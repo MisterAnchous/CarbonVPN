@@ -1,0 +1,157 @@
+export type NavTabId = 'dashboard' | 'tunnels' | 'radar' | 'settings';
+
+export type TunnelRouteMode =
+  | 'PinnedServer'
+  | 'CountryAuto'
+  | 'MoscowAuto'
+  | 'MainVpn'
+  | 'Direct'
+  | 'Block';
+
+export interface TunnelRule {
+  id: string;
+  name: string;
+  icon: string;
+  enabled: boolean;
+  alwaysOn: boolean;
+  killSwitch: boolean;
+  routeMode: TunnelRouteMode;
+  targetKey: string;
+  processes: string[];
+  domains: string[];
+  ipCidrs: string[];
+  isBuiltInPreset: boolean;
+  isFavorite?: boolean;
+  isHidden?: boolean;
+}
+
+export interface ServerNodeDto {
+  name: string;
+  countryCode: string;
+  countryNameRu: string;
+  protocol: string;
+  port: number;
+  isGaming: boolean;
+  isAiReady: boolean;
+  isAdFreeYt: boolean;
+  isLte: boolean;
+  lteMultiplier?: string | null;
+  isAuto: boolean;
+  isBridge: boolean;
+  isTorrentFriendly: boolean;
+  subscriptionIndex?: number;
+  section?: string | null;
+  pingMs?: number | null;
+}
+
+export interface CountrySummary {
+  countryCode: string;
+  countryNameRu: string;
+  nodeCount: number;
+  lteNodeCount: number;
+  bestPingMs?: number | null;
+  hasAiReady: boolean;
+  hasGaming: boolean;
+  hasAdFreeYt: boolean;
+  recommendedServer: string;
+  recommendedLteServer?: string | null;
+}
+
+export interface SubscriptionMeta {
+  maskedSourceUrl: string;
+  hasSourceUrl: boolean;
+  title: string;
+  uploadBytes: number;
+  downloadBytes: number;
+  totalBytes: number;
+  expireUnix: number;
+  announceText: string;
+  updatedAt?: string | null;
+  nodeCount: number;
+  lastError?: string | null;
+}
+
+export interface ForeignVpnWarning {
+  hasConflict: boolean;
+  summary: string;
+  activeAdapters: string[];
+  activeProcesses: string[];
+}
+
+export interface AdapterCandidate {
+  name: string;
+  description: string;
+  type: 'Wi-Fi' | 'Ethernet' | 'Other' | string;
+  isUp: boolean;
+  hasDefaultGateway: boolean;
+  hasInternetAccess: boolean;
+  ipAddress?: string | null;
+}
+
+export interface TunnelRuntimeStatus {
+  tunnelId: string;
+  effectiveTarget: string;
+  pingMs?: number | null;
+  isBlockedKillSwitch: boolean;
+  warning?: string | null;
+  activeConnectionsCount: number;
+}
+
+export interface RadarItem {
+  key: string;
+  processName: string;
+  processPath: string;
+  iconBase64?: string | null;
+  host: string;
+  destinationIp: string;
+  currentChain: string;
+  matchedRule: string;
+  matchedTunnelId: string;
+  uploadBytes: number;
+  downloadBytes: number;
+  downloadSpeedBps: number;
+  connectionCount: number;
+}
+
+export interface RunningAppInfo {
+  processName: string;
+  displayTitle: string;
+  executablePath?: string | null;
+  iconBase64?: string | null;
+}
+
+export interface AppStateSnapshot {
+  coreRunning: boolean;
+  isElevated: boolean;
+  isSelfTestMode: boolean;
+  isPreviewMode?: boolean;
+  mainVpnEnabled: boolean;
+  mainSelectionMode: 'CountryAuto' | 'PinnedServer' | string;
+  mainCountryCode: string;
+  mainPinnedServer?: string | null;
+  activeMainNode?: string | null;
+  hotspotLteMode: boolean;
+  preferredHotspotInterface?: string | null;
+  networkAdapters: AdapterCandidate[];
+  autostartEnabled: boolean;
+  startMinimizedToTray: boolean;
+  subscription: SubscriptionMeta;
+  countries: CountrySummary[];
+  servers: ServerNodeDto[];
+  favoriteServers?: string[];
+  tunnels: TunnelRule[];
+  tunnelStatuses: Record<string, TunnelRuntimeStatus>;
+  foreignVpn: ForeignVpnWarning;
+  configWarnings: string[];
+  totalUploadBytes: number;
+  totalDownloadBytes: number;
+  uploadSpeedBps: number;
+  downloadSpeedBps: number;
+  lastError?: string | null;
+  lastToast?: string | null;
+}
+
+export interface ToastMessage {
+  kind: 'info' | 'success' | 'warning' | 'error';
+  message: string;
+}

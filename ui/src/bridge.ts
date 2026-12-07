@@ -1,0 +1,203 @@
+import type {
+  AppStateSnapshot,
+  RadarItem,
+  RunningAppInfo,
+  ToastMessage,
+  TunnelRouteMode,
+  TunnelRule,
+} from './types';
+
+interface IpcResponse<T = unknown> {
+  type: 'response';
+  id: string;
+  ok: boolean;
+  data?: T;
+  error?: string;
+}
+
+interface IpcEvent {
+  type: 'event';
+  event: 'state' | 'radar' | 'runningApps' | 'toast';
+  data: unknown;
+}
+
+type PendingCall = {
+  resolve: (value: any) => void;
+  reject: (err: Error) => void;
+  timer: number;
+};
+
+declare global {
+  interface Window {
+    chrome?: {
+      webview?: {
+        postMessage: (message: string) => void;
+        addEventListener: (
+          type: 'message',
+          listener: (ev: { data: unknown }) => void
+        ) => void;
+        removeEventListener: (
+          type: 'message',
+          listener: (ev: { data: unknown }) => void
+        ) => void;
+      };
+    };
+  }
+}
+
+class HostBridge {
+  private pending = new Map<string, PendingCall>();
+  private stateListeners = new Set<(state: AppStateSnapshot) => void>();
+  private radarListeners = new Set<(items: RadarItem[]) => void>();
+  private toastListeners = new Set<(toast: ToastMessage) => void>();
+  private seq = 0;
+
+  constructor() {
+    const wv = window.chrome?.webview;
+    if (wv) {
+      wv.addEventListener('message', this.handleMessage);
+    }
+  }
+
+  public get isNativeHost(): boolean {
+    return Boolean(window.chrome?.webview);
+  }
+
+  private handleMessage = (ev: { data: unknown }) => {
+    try {
+      const msg =
+        typeof ev.data === 'string'
+          ? (JSON.parse(ev.data) as IpcResponse | IpcEvent)
+          : (ev.data as IpcResponse | IpcEvent);
+
+      if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'response') {
+        const call = this.pending.get(msg.id);
+        if (!call) return;
+        window.clearTimeout(call.timer);
+        this.pending.delete(msg.id);
+        if (msg.ok) {
+          call.resolve(msg.data);
+        } else {
+          call.reject(new Error(msg.error || 'Неизвестная ошибка хоста'));
+        }
+      } else if (msg.type === 'event') {
+        if (msg.event === 'state') {
+          const snapshot = msg.data as AppStateSnapshot;
+          this.stateListeners.forEach((cb) => cb(snapshot));
+        } else if (msg.event === 'radar') {
+          const items = msg.data as RadarItem[];
+          this.radarListeners.forEach((cb) => cb(items));
+        } else if (msg.event === 'toast') {
+          const toast = msg.data as ToastMessage;
+          this.toastListeners.forEach((cb) => cb(toast));
+        }
+      }
+    } catch {
+      // Ignore malformed IPC payloads cleanly
+    }
+  };
+
+  public invoke<T>(action: string, payload?: unknown, timeoutMs = 45000): Promise<T> {
+    const wv = window.chrome?.webview;
+    if (!wv) {
+      return Promise.reject(new Error('WebView2 host unavailable'));
+    }
+    const id = `req_${++this.seq}_${Date.now()}`;
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Таймаут команды ${action}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      wv.postMessage(JSON.stringify({ id, action, payload: payload ?? {} }));
+    });
+  }
+
+  public onState(cb: (state: AppStateSnapshot) => void): () => void {
+    this.stateListeners.add(cb);
+    return () => this.stateListeners.delete(cb);
+  }
+
+  public onRadar(cb: (items: RadarItem[]) => void): () => void {
+    this.radarListeners.add(cb);
+    return () => this.radarListeners.delete(cb);
+  }
+
+  public onToast(cb: (toast: ToastMessage) => void): () => void {
+    this.toastListeners.add(cb);
+    return () => this.toastListeners.delete(cb);
+  }
+
+  // Typed API methods
+  getState = () => this.invoke<AppStateSnapshot>('getState');
+  startCore = (bypassForeignCheck = false) =>
+    this.invoke<AppStateSnapshot>('startCore', { bypassForeignCheck });
+  stopCore = () => this.invoke<AppStateSnapshot>('stopCore');
+  recheckForeignVpn = () =>
+    this.invoke<AppStateSnapshot>('recheckForeignVpn');
+  toggleMainVpn = (enabled: boolean) =>
+    this.invoke<AppStateSnapshot>('toggleMainVpn', { enabled });
+  selectMainCountry = (countryCode: string, pinnedServer?: string | null) =>
+    this.invoke<AppStateSnapshot>('selectMainCountry', {
+      countryCode,
+      pinnedServer: pinnedServer ?? null,
+    });
+  toggleHotspotLte = (enabled: boolean, interfaceName?: string | null) =>
+    this.invoke<AppStateSnapshot>('toggleHotspotLte', {
+      enabled,
+      interfaceName: interfaceName ?? null,
+    });
+  refreshSubscription = (subscriptionUrl?: string) =>
+    this.invoke<AppStateSnapshot>('refreshSubscription', {
+      subscriptionUrl: subscriptionUrl ?? null,
+    }, 60000);
+  saveTunnel = (tunnel: TunnelRule) =>
+    this.invoke<AppStateSnapshot>('saveTunnel', tunnel);
+  setTunnelFavorite = (id: string, isFavorite: boolean) =>
+    this.invoke<AppStateSnapshot>('setTunnelFavorite', { id, isFavorite });
+  setFavoriteServers = (serverNames: string[]) =>
+    this.invoke<AppStateSnapshot>('setFavoriteServers', { serverNames });
+  reorderTunnels = (tunnelIds: string[]) =>
+    this.invoke<AppStateSnapshot>('reorderTunnels', { tunnelIds });
+  setTunnelHidden = (id: string, isHidden: boolean) =>
+    this.invoke<AppStateSnapshot>('setTunnelHidden', { id, isHidden });
+  deleteTunnel = (id: string) =>
+    this.invoke<AppStateSnapshot>('deleteTunnel', { id });
+  pingServer = (name: string) =>
+    this.invoke<{ name: string; pingMs: number | null }>('pingServer', { name });
+  pingCountryServers = (countryCode?: string | null) =>
+    this.invoke<AppStateSnapshot>('pingCountryServers', {
+      countryCode: countryCode ?? null,
+    }, 60000);
+  pingServersBatch = (names: string[]) =>
+    this.invoke<AppStateSnapshot>('pingServersBatch', { names }, 60000);
+  getRunningApps = () =>
+    this.invoke<RunningAppInfo[]>('getRunningApps');
+  getRadar = () => this.invoke<RadarItem[]>('getRadar');
+  reassignRadarItem = (params: {
+    processName: string;
+    host: string;
+    targetTunnelId: string;
+    routeMode?: TunnelRouteMode;
+    targetKey?: string;
+    newTunnelName?: string;
+  }) => this.invoke<AppStateSnapshot>('reassignRadarItem', params);
+  setAutostart = (enabled: boolean, startMinimized: boolean) =>
+    this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
+  setSubscriptionUrl = (url: string) =>
+    this.invoke<AppStateSnapshot>('setSubscriptionUrl', { url });
+  windowAction = (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') =>
+    this.invoke<{ ok: boolean }>('windowAction', { action });
+  notifyUiReady = async (): Promise<void> => {
+    if (!this.isNativeHost) return;
+    try {
+      await this.invoke<{ ok: boolean }>('uiReady', {}, 5000);
+    } catch {
+      // Safe to ignore outside WebView2 or if host does not support uiReady
+    }
+  };
+}
+
+export const bridge = new HostBridge();

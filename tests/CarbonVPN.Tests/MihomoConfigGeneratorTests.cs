@@ -1,0 +1,802 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using CarbonVPN.Core.Models;
+using CarbonVPN.Core.Services;
+using Xunit;
+
+namespace CarbonVPN.Tests;
+
+public sealed class MihomoConfigGeneratorTests
+{
+    private const string SampleMoscowHy2Node = "🇷🇺 🎮 ⚡️ Россия, Москва | Hysteria2";
+    private static string RuntimeDir => TestPaths.ResolveRuntimeDir();
+    private static string MihomoExe => TestPaths.ResolveMihomoExe();
+
+    private static List<ServerNode> CreateSampleNodes()
+    {
+        const string yaml = """
+            proxies:
+              - name: "🇩🇪 🎮 ⚡️ ⭐️ Германия"
+                type: vless
+                server: 198.51.100.10
+                port: 443
+                uuid: "00000000-0000-0000-0000-000000000010"
+                tls: true
+                flow: xtls-rprx-vision
+                reality-opts:
+                  public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                  short-id: 0123456789abcdef
+              - name: "🇩🇪 🎮 ⚡️ ⭐️ LTE Авто - Германия"
+                type: vless
+                server: 198.51.100.11
+                port: 443
+                uuid: "00000000-0000-0000-0000-000000000011"
+              - name: "🇳🇱 ⚡️ ⭐️ Нидерланды"
+                type: trojan
+                server: 198.51.100.20
+                port: 443
+                password: trojan-test-password
+              - name: "🇷🇺 🎮 ⚡️ Россия, Москва | Hysteria2"
+                type: hysteria2
+                server: 198.51.100.30
+                port: 30443
+                password: moscow-hy2-password
+              - name: "🇷🇺 ⚡️ Россия, Москва #2"
+                type: vless
+                server: 198.51.100.31
+                port: 443
+                uuid: "00000000-0000-0000-0000-000000000031"
+              - name: "🇷🇺 0.1X - LTE №48 - Москва"
+                type: vless
+                server: 198.51.100.34
+                port: 443
+                uuid: "00000000-0000-0000-0000-000000000034"
+            """;
+
+        return SubscriptionService.ParseSubscriptionYaml(yaml).Nodes;
+    }
+
+    private static string CreateWorkDirWithGeo()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "CarbonVPN_MihomoTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        foreach (string file in new[] { "Country.mmdb", "ASN.mmdb", "geoip.dat", "geosite.dat" })
+        {
+            string src = Path.Combine(RuntimeDir, file);
+            if (File.Exists(src))
+            {
+                File.Copy(src, Path.Combine(dir, file), overwrite: true);
+            }
+        }
+
+        return dir;
+    }
+
+    private static List<TunnelRule> CreateSampleTunnels() =>
+    [
+        new TunnelRule
+        {
+            Id = "pinned_ru",
+            Name = "Pinned Moscow App",
+            Enabled = true,
+            AlwaysOn = true,
+            KillSwitch = true,
+            RouteMode = TunnelRouteMode.PinnedServer,
+            TargetKey = SampleMoscowHy2Node,
+            Processes = ["app.exe"],
+            Domains = ["app.example.com"],
+            IpCidrs = ["198.51.100.0/24"]
+        },
+        new TunnelRule
+        {
+            Id = "moscow_web",
+            Name = "Moscow Auto Site",
+            Enabled = true,
+            AlwaysOn = true,
+            KillSwitch = true,
+            RouteMode = TunnelRouteMode.MoscowAuto,
+            Domains = ["portal.example.org"]
+        },
+        new TunnelRule
+        {
+            Id = "direct_app",
+            Name = "Direct Local App",
+            Enabled = true,
+            AlwaysOn = true,
+            KillSwitch = false,
+            RouteMode = TunnelRouteMode.Direct,
+            Processes = ["directapp.exe"]
+        }
+    ];
+
+    [Fact]
+    public void Generate_MissingPinnedNodeWithKillSwitch_RejectsOnlyThePinnedRoute()
+    {
+        const string yaml = """
+            proxies:
+              - name: "🇩🇪 Германия Тест"
+                type: vless
+                server: 192.0.2.1
+                port: 443
+                uuid: 00000000-0000-0000-0000-000000000001
+            """;
+        var config = new AppConfig { Tunnels = CreateSampleTunnels() };
+        var generated = MihomoConfigGenerator.Generate(config, SubscriptionService.ParseSubscriptionYaml(yaml).Nodes);
+
+        Assert.Equal("REJECT", generated.InitialTunnelStatuses["pinned_ru"].EffectiveTarget);
+        Assert.True(generated.InitialTunnelStatuses["pinned_ru"].IsBlockedKillSwitch);
+        Assert.Equal("DIRECT", generated.InitialTunnelStatuses["direct_app"].EffectiveTarget);
+    }
+
+    [Fact]
+    public void MainSelectorTargets_RestoreDependentSelectorAndPreserveIndependentSessions()
+    {
+        var config = new AppConfig { Tunnels = CreateSampleTunnels() };
+        config.Tunnels.Add(new TunnelRule
+        {
+            Id = "work", Enabled = true, AlwaysOn = false,
+            RouteMode = TunnelRouteMode.CountryAuto, TargetKey = "NL", KillSwitch = true
+        });
+        var nodes = CreateSampleNodes();
+        config.MainVpnEnabled = false;
+        var off = MihomoConfigGenerator.Generate(config, nodes).MainSelectorTargets(config.Tunnels);
+        config.MainVpnEnabled = true;
+        var on = MihomoConfigGenerator.Generate(config, nodes).MainSelectorTargets(config.Tunnels);
+
+        Assert.Equal(2, on.Count);
+        Assert.Equal("DIRECT", off["MAIN-VPN"]);
+        Assert.Equal("DIRECT", off["TUNNEL_work"]);
+        Assert.Equal("COUNTRY_DE", on["MAIN-VPN"]);
+        Assert.Equal("COUNTRY_NL", on["TUNNEL_work"]);
+        Assert.True(VpnController.UsesPreviousSelection(["DIRECT", "TUNNEL_work"], on));
+        Assert.True(VpnController.UsesPreviousSelection(["node", "COUNTRY_DE", "MAIN-VPN"], off));
+        Assert.False(VpnController.UsesPreviousSelection(["node", "COUNTRY_NL", "TUNNEL_work"], on));
+        Assert.False(VpnController.UsesPreviousSelection(["DIRECT", "TUNNEL_direct_app"], on));
+        Assert.False(VpnController.UsesPreviousSelection(["node", "MOSCOW-AUTO", "TUNNEL_moscow_web"], on));
+        Assert.False(VpnController.UsesPreviousSelection([SampleMoscowHy2Node, "TUNNEL_pinned_ru"], off));
+    }
+
+    [Fact]
+    public async Task Generate_MainOnGermany_PassesRealMihomoValidationAndUsesRedirHost()
+    {
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            ConfigStore store = new(workDir);
+            AppConfig cfg = store.Load();
+            cfg.MainVpnEnabled = true;
+            cfg.MainCountryCode = "DE";
+            cfg.MixedPort = 29110;
+            cfg.ApiPort = 29111;
+
+            List<ServerNode> nodes = CreateSampleNodes();
+            GeneratedMihomoConfig res = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+
+            Assert.Contains("enhanced-mode: redir-host", res.Yaml);
+            Assert.DoesNotContain("fake-ip", res.Yaml);
+            Assert.Contains("https://1.1.1.1/dns-query#MAIN-VPN", res.Yaml);
+            Assert.Equal("COUNTRY_DE", res.ActiveMainNode);
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, res.Yaml, workDir);
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Generate_MainOffWithAlwaysOnTunnels_PassesMihomoValidation()
+    {
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            ConfigStore store = new(workDir);
+            AppConfig cfg = store.Load();
+            cfg.MainVpnEnabled = false;
+            cfg.MixedPort = 29112;
+            cfg.ApiPort = 29113;
+            cfg.Tunnels = CreateSampleTunnels();
+
+            List<ServerNode> nodes = CreateSampleNodes();
+            GeneratedMihomoConfig res = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+
+            Assert.Equal("DIRECT", res.ActiveMainNode);
+            Assert.Equal(SampleMoscowHy2Node, res.InitialTunnelStatuses["pinned_ru"].EffectiveTarget);
+            Assert.Equal("MOSCOW-AUTO", res.InitialTunnelStatuses["moscow_web"].EffectiveTarget);
+            Assert.Equal("DIRECT", res.InitialTunnelStatuses["direct_app"].EffectiveTarget);
+
+            // Direct tunnel must NOT emit REJECT rules
+            Assert.DoesNotContain("PROCESS-NAME,directapp.exe,REJECT", res.Yaml);
+            // Kill-Switch tunnel MUST emit REJECT fallback after its TUNNEL_* rules
+            Assert.Contains("PROCESS-NAME,app.exe,TUNNEL_pinned_ru", res.Yaml);
+            Assert.Contains("PROCESS-NAME,app.exe,REJECT", res.Yaml);
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, res.Yaml, workDir);
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Generate_HotspotLteMode_BindsInterfaceAndSelectsLteGroup()
+    {
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            ConfigStore store = new(workDir);
+            AppConfig cfg = store.Load();
+            cfg.HotspotLteMode = true;
+            cfg.PreferredHotspotInterface = "Wi-Fi";
+            cfg.MixedPort = 29114;
+            cfg.ApiPort = 29115;
+
+            List<ServerNode> nodes = CreateSampleNodes();
+            GeneratedMihomoConfig res = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+
+            Assert.Contains("interface-name: Wi-Fi", res.Yaml);
+            Assert.Contains("auto-detect-interface: false", res.Yaml);
+            Assert.Equal("COUNTRY_LTE_DE", res.ActiveMainNode);
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, res.Yaml, workDir);
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Generate_MissingPinnedServerWithKillSwitch_EmitsRejectAndWarning()
+    {
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            ConfigStore store = new(workDir);
+            AppConfig cfg = store.Load();
+            cfg.MixedPort = 29116;
+            cfg.ApiPort = 29117;
+            cfg.Tunnels.Add(new TunnelRule
+            {
+                Id = "pinned_missing",
+                Name = "Pinned Missing",
+                Enabled = true,
+                AlwaysOn = true,
+                KillSwitch = true,
+                RouteMode = TunnelRouteMode.PinnedServer,
+                TargetKey = "NonExistent Server",
+                Processes = ["missing.exe"]
+            });
+
+            List<ServerNode> nodes = CreateSampleNodes();
+            GeneratedMihomoConfig res = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+
+            Assert.True(res.InitialTunnelStatuses["pinned_missing"].IsBlockedKillSwitch);
+            Assert.Equal("REJECT", res.InitialTunnelStatuses["pinned_missing"].EffectiveTarget);
+            Assert.NotEmpty(res.Warnings);
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, res.Yaml, workDir);
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Generate_NormalizesProcessesAndDomainsAndValidatesWithMihomo()
+    {
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            ConfigStore store = new(workDir);
+            AppConfig cfg = store.Load();
+            cfg.MixedPort = 29118;
+            cfg.ApiPort = 29119;
+            cfg.Tunnels.Add(new TunnelRule
+            {
+                Id = "custom1",
+                Name = "Custom Normalize",
+                RouteMode = TunnelRouteMode.CountryAuto,
+                TargetKey = "NL",
+                KillSwitch = true,
+                Processes = [@"C:\Apps\MyApp\custom.exe"],
+                Domains = ["https://www.Example.com/login?x=1", "*.sub.domain.org:8443"],
+                IpCidrs = ["203.0.113.5"]
+            });
+
+            List<ServerNode> nodes = CreateSampleNodes();
+            GeneratedMihomoConfig res = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+
+            Assert.Contains("PROCESS-NAME,custom.exe,TUNNEL_custom1", res.Yaml);
+            Assert.Contains("DOMAIN-SUFFIX,www.example.com,TUNNEL_custom1", res.Yaml);
+            Assert.Contains("DOMAIN-SUFFIX,sub.domain.org,TUNNEL_custom1", res.Yaml);
+            Assert.Contains("IP-CIDR,203.0.113.5/32,TUNNEL_custom1,no-resolve", res.Yaml);
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, res.Yaml, workDir);
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task VpnController_SelfTestMode_StartsSwitchesSelectorAndStopsWithoutTun()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_CtrlTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string seedYaml = Path.Combine(tempDir, "seed.yaml");
+        File.WriteAllText(seedYaml, """
+            proxies:
+              - name: "🇩🇪 🎮 ⚡️ ⭐️ Германия"
+                type: vless
+                server: 198.51.100.10
+                port: 443
+                uuid: "00000000-0000-0000-0000-000000000010"
+              - name: "🇷🇺 🎮 ⚡️ Россия, Москва | Hysteria2"
+                type: hysteria2
+                server: 198.51.100.30
+                port: 30443
+                password: moscow-hy2-password
+            """);
+
+        // Pre-write isolated config with dynamic ports in 29100-29900
+        ConfigStore store = new(tempDir);
+        AppConfig cfg = store.Load();
+        cfg.MixedPort = 29157;
+        cfg.ApiPort = 29156;
+        store.Save(cfg);
+
+        using VpnController controller = new(tempDir, RuntimeDir, seedYaml)
+        {
+            IsSelfTestMode = true
+        };
+
+        try
+        {
+            await controller.InitializeAsync();
+            AppStateSnapshot started = await controller.StartCoreAsync(bypassForeignCheck: true);
+            Assert.True(started.CoreRunning);
+            Assert.True(started.IsSelfTestMode);
+
+            AppStateSnapshot offSnap = await controller.ToggleMainVpnAsync(false);
+            Assert.True(offSnap.CoreRunning);
+            Assert.False(offSnap.MainVpnEnabled);
+            Assert.Equal("Напрямую (без VPN)", offSnap.ActiveMainNode);
+
+            AppStateSnapshot deSnap = await controller.SelectMainCountryAsync("DE");
+            Assert.True(deSnap.MainVpnEnabled);
+            Assert.Equal("DE", deSnap.MainCountryCode);
+
+            AppStateSnapshot stopped = await controller.StopCoreAsync();
+            Assert.False(stopped.CoreRunning);
+        }
+        finally
+        {
+            await controller.StopCoreAsync();
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Generate_IncludesSnifferStoreSelectedFalseGeoAutoUpdateFalseMtuAndLoopbackPriority()
+    {
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            ConfigStore store = new(workDir);
+            AppConfig cfg = store.Load();
+            cfg.MixedPort = 29120;
+            cfg.ApiPort = 29121;
+            cfg.Tunnels = CreateSampleTunnels();
+
+            List<ServerNode> nodes = CreateSampleNodes();
+            GeneratedMihomoConfig res = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+
+            Assert.Contains("sniffer:", res.Yaml);
+            Assert.Contains("store-selected: false", res.Yaml);
+            Assert.Contains("geo-auto-update: false", res.Yaml);
+            Assert.Contains("mtu: 1400", res.Yaml);
+            Assert.Contains("+.ru:", res.Yaml);
+            Assert.Contains("+.xn--p1ai:", res.Yaml);
+            Assert.Contains("+.su:", res.Yaml);
+
+            int loopbackIdx = res.Yaml.IndexOf("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", StringComparison.Ordinal);
+            int tunnelIdx = res.Yaml.IndexOf("PROCESS-NAME,app.exe,TUNNEL_pinned_ru", StringComparison.Ordinal);
+            Assert.True(loopbackIdx >= 0 && tunnelIdx > loopbackIdx,
+                "Loopback DIRECT rule must appear before tunnel process rules.");
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, res.Yaml, workDir);
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Generate_NonAlwaysOnTunnel_SwitchesToDirectWhenMainOffAndKeepsBothOptions()
+    {
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            ConfigStore store = new(workDir);
+            AppConfig cfg = store.Load();
+            cfg.MixedPort = 29122;
+            cfg.ApiPort = 29123;
+            cfg.Tunnels.Add(new TunnelRule
+            {
+                Id = "youtube",
+                Name = "YouTube",
+                Enabled = true,
+                AlwaysOn = false,
+                KillSwitch = true,
+                RouteMode = TunnelRouteMode.CountryAuto,
+                TargetKey = "NL",
+                Domains = ["youtube.com"]
+            });
+
+            List<ServerNode> nodes = CreateSampleNodes();
+
+            cfg.MainVpnEnabled = false;
+            GeneratedMihomoConfig offCfg = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+            Assert.Equal("DIRECT", offCfg.InitialTunnelStatuses["youtube"].EffectiveTarget);
+            Assert.False(offCfg.InitialTunnelStatuses["youtube"].IsBlockedKillSwitch);
+            Assert.Contains("DOMAIN-SUFFIX,youtube.com,TUNNEL_youtube", offCfg.Yaml);
+            Assert.DoesNotContain("DOMAIN-SUFFIX,youtube.com,REJECT", offCfg.Yaml);
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, offCfg.Yaml, workDir);
+
+            cfg.MainVpnEnabled = true;
+            GeneratedMihomoConfig onCfg = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+            Assert.Equal("COUNTRY_NL", onCfg.InitialTunnelStatuses["youtube"].EffectiveTarget);
+            Assert.Contains("DOMAIN-SUFFIX,youtube.com,TUNNEL_youtube", onCfg.Yaml);
+            Assert.Contains("DOMAIN-SUFFIX,youtube.com,REJECT", onCfg.Yaml);
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, onCfg.Yaml, workDir);
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Generate_HotspotLteWithDeadInterface_OmitsInterfaceNameAndUsesLtePinnedFallback()
+    {
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            ConfigStore store = new(workDir);
+            AppConfig cfg = store.Load();
+            cfg.HotspotLteMode = true;
+            cfg.PreferredHotspotInterface = "Ethernet";
+            cfg.MainSelectionMode = "PinnedServer";
+            cfg.MainCountryCode = "DE";
+            cfg.MainPinnedServer = "🇩🇪 🎮 ⚡️ ⭐️ Германия";
+            cfg.MixedPort = 29124;
+            cfg.ApiPort = 29125;
+
+            List<ServerNode> nodes = CreateSampleNodes();
+            GeneratedMihomoConfig res = MihomoConfigGenerator.Generate(
+                cfg,
+                nodes,
+                enableTun: false,
+                preferredInterfaceIsUp: false);
+
+            Assert.DoesNotContain("interface-name:", res.Yaml);
+            Assert.Contains("auto-detect-interface: true", res.Yaml);
+            Assert.Equal("COUNTRY_LTE_DE", res.ActiveMainNode);
+            Assert.Contains(res.Warnings, w => w.Contains("отключён", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(res.Warnings, w => w.Contains("LTE", StringComparison.OrdinalIgnoreCase));
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, res.Yaml, workDir);
+        }
+        finally
+        {
+            Directory.Delete(workDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task VpnController_SelfTestMode_TunnelAlwaysOnDisableAndModeSwitch_ClosesActiveSocketsWithoutTouchingOtherTunnels()
+    {
+        if (!File.Exists(MihomoExe))
+        {
+            return;
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_SocketResetTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        using FakeSocks5Proxy socksDe = new();
+        using FakeSocks5Proxy socksNl = new();
+        using FakeSocks5Proxy socksRu = new();
+        socksDe.Start();
+        socksNl.Start();
+        socksRu.Start();
+
+        string seedYaml = $"""
+            proxies:
+              - name: "🇩🇪 Германия Тест"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksDe.Port}
+              - name: "🇳🇱 Нидерланды Тест"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksNl.Port}
+              - name: "🇷🇺 Москва Тест"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksRu.Port}
+            """;
+        string seedFile = Path.Combine(tempDir, "seed.yaml");
+        File.WriteAllText(seedFile, seedYaml);
+
+        int mixedPort = GetFreePort();
+        int apiPort = GetFreePort();
+        ConfigStore store = new(tempDir);
+        AppConfig cfg = store.Load();
+        cfg.MainVpnEnabled = false;
+        cfg.MixedPort = mixedPort;
+        cfg.ApiPort = apiPort;
+        cfg.Tunnels.Add(new TunnelRule
+        {
+            Id = "tg",
+            Name = "Telegram Test",
+            Enabled = true,
+            AlwaysOn = true,
+            KillSwitch = false,
+            RouteMode = TunnelRouteMode.CountryAuto,
+            TargetKey = "DE",
+            Domains = ["tg-reset.invalid"]
+        });
+        cfg.Tunnels.Add(new TunnelRule
+        {
+            Id = "keep",
+            Name = "Keep Alive Test",
+            Enabled = true,
+            AlwaysOn = true,
+            KillSwitch = false,
+            RouteMode = TunnelRouteMode.PinnedServer,
+            TargetKey = "🇷🇺 Москва Тест",
+            Domains = ["keep-alive.invalid"]
+        });
+        store.Save(cfg);
+
+        using VpnController controller = new(tempDir, RuntimeDir, seedFile)
+        {
+            IsSelfTestMode = true
+        };
+
+        try
+        {
+            await controller.InitializeAsync();
+            await controller.StartCoreAsync(bypassForeignCheck: true);
+
+            // 1. Open persistent connections through TUNNEL_tg (AlwaysOn=true -> DE) and TUNNEL_keep (RU).
+            using TcpClient tgClient1 = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443);
+            using TcpClient keepClient = await OpenHttpConnectTunnelAsync(mixedPort, "keep-alive.invalid", 443);
+
+            // Verify both streams pass echo traffic before mutation.
+            Assert.True(await EchoPingAsync(tgClient1));
+            Assert.True(await EchoPingAsync(keepClient));
+
+            // 1b. Toggling IsFavorite (via dedicated API and via SaveTunnelAsync) MUST NOT hot-reload or drop any active sockets.
+            AppStateSnapshot pinned = await controller.SetTunnelFavoriteAsync("tg", true);
+            Assert.True(pinned.Tunnels.Single(t => t.Id == "tg").IsFavorite);
+            Assert.True(await EchoPingAsync(tgClient1));
+            Assert.True(await EchoPingAsync(keepClient));
+
+            TunnelRule tgFavoriteOnly = controller.GetSnapshot().Tunnels.Single(t => t.Id == "tg");
+            tgFavoriteOnly.IsFavorite = false;
+            AppStateSnapshot unpinnedViaSave = await controller.SaveTunnelAsync(tgFavoriteOnly);
+            Assert.False(unpinnedViaSave.Tunnels.Single(t => t.Id == "tg").IsFavorite);
+            Assert.True(await EchoPingAsync(tgClient1));
+            Assert.True(await EchoPingAsync(keepClient));
+
+            // 2. Turn AlwaysOn OFF on tg (with MainVpnEnabled=false): existing tg socket MUST drop immediately.
+            TunnelRule tgRule = controller.GetSnapshot().Tunnels.Single(t => t.Id == "tg");
+            tgRule.AlwaysOn = false;
+            AppStateSnapshot afterAlwaysOnOff = await controller.SaveTunnelAsync(tgRule);
+            Assert.Equal("Напрямую (без VPN)", afterAlwaysOnOff.TunnelStatuses["tg"].EffectiveTarget);
+
+            await AssertClientClosedAsync(tgClient1);
+            Assert.True(await EchoPingAsync(keepClient));
+
+            // 3. Switch tg to PinnedServer NL (AlwaysOn=true) and verify RouteMode change drops socket too.
+            tgRule.AlwaysOn = true;
+            tgRule.RouteMode = TunnelRouteMode.PinnedServer;
+            tgRule.TargetKey = "🇳🇱 Нидерланды Тест";
+            await controller.SaveTunnelAsync(tgRule);
+
+            using TcpClient tgClient2 = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443);
+            Assert.True(await EchoPingAsync(tgClient2));
+
+            tgRule.RouteMode = TunnelRouteMode.Direct;
+            tgRule.TargetKey = string.Empty;
+            await controller.SaveTunnelAsync(tgRule);
+            await AssertClientClosedAsync(tgClient2);
+            Assert.True(await EchoPingAsync(keepClient));
+
+            // 4. Disable tunnel (Enabled=false) drops socket too.
+            tgRule.Enabled = true;
+            tgRule.RouteMode = TunnelRouteMode.PinnedServer;
+            tgRule.TargetKey = "🇩🇪 Германия Тест";
+            await controller.SaveTunnelAsync(tgRule);
+
+            using TcpClient tgClient3 = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443);
+            Assert.True(await EchoPingAsync(tgClient3));
+
+            tgRule.Enabled = false;
+            await controller.SaveTunnelAsync(tgRule);
+            await AssertClientClosedAsync(tgClient3);
+            Assert.True(await EchoPingAsync(keepClient));
+
+            // 5. Re-enable and DeleteTunnelAsync drops socket too.
+            tgRule.Enabled = true;
+            await controller.SaveTunnelAsync(tgRule);
+            using TcpClient tgClient4 = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443);
+            Assert.True(await EchoPingAsync(tgClient4));
+
+            await controller.DeleteTunnelAsync("tg");
+            await AssertClientClosedAsync(tgClient4);
+            Assert.True(await EchoPingAsync(keepClient));
+        }
+        finally
+        {
+            await controller.StopCoreAsync();
+            if (Directory.Exists(tempDir))
+            {
+                try
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+                catch
+                {
+                    // Best effort cleanup.
+                }
+            }
+        }
+    }
+
+    private static int GetFreePort()
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private static async Task<TcpClient> OpenHttpConnectTunnelAsync(int proxyPort, string host, int port)
+    {
+        TcpClient client = new();
+        await client.ConnectAsync(IPAddress.Loopback, proxyPort);
+        NetworkStream stream = client.GetStream();
+        byte[] req = Encoding.ASCII.GetBytes($"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+        await stream.WriteAsync(req);
+
+        byte[] buf = new byte[512];
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(5));
+        int read = await stream.ReadAsync(buf, cts.Token);
+        string resp = Encoding.ASCII.GetString(buf, 0, read);
+        Assert.Contains("200", resp);
+        return client;
+    }
+
+    private static async Task<bool> EchoPingAsync(TcpClient client)
+    {
+        try
+        {
+            NetworkStream stream = client.GetStream();
+            byte[] payload = "PING"u8.ToArray();
+            await stream.WriteAsync(payload);
+            byte[] buf = new byte[4];
+            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(3));
+            int total = 0;
+            while (total < 4)
+            {
+                int n = await stream.ReadAsync(buf.AsMemory(total, 4 - total), cts.Token);
+                if (n == 0)
+                {
+                    return false;
+                }
+                total += n;
+            }
+            return Encoding.ASCII.GetString(buf) == "PING";
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static async Task AssertClientClosedAsync(TcpClient client)
+    {
+        NetworkStream stream = client.GetStream();
+        byte[] buf = new byte[64];
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(3));
+        try
+        {
+            // Trigger or observe EOF/reset after Mihomo closes the connection.
+            int n = await stream.ReadAsync(buf, cts.Token);
+            Assert.Equal(0, n);
+        }
+        catch (IOException)
+        {
+            // Connection reset by Mihomo is also expected.
+        }
+    }
+
+    private sealed class FakeSocks5Proxy : IDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Parse("127.0.0.2"), 0);
+        private readonly CancellationTokenSource _cts = new();
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        public void Start()
+        {
+            _listener.Start();
+            _ = Task.Run(AcceptLoopAsync);
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                try
+                {
+                    TcpClient client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                    _ = Task.Run(() => HandleClientAsync(client));
+                }
+                catch
+                {
+                    break;
+                }
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    NetworkStream s = client.GetStream();
+                    byte[] buf = new byte[512];
+                    int n = await s.ReadAsync(buf, _cts.Token);
+                    if (n < 2 || buf[0] != 5) return;
+                    await s.WriteAsync(new byte[] { 5, 0 }, _cts.Token);
+
+                    n = await s.ReadAsync(buf, _cts.Token);
+                    if (n < 7 || buf[0] != 5 || buf[1] != 1) return;
+                    await s.WriteAsync(new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 }, _cts.Token);
+
+                    while (!_cts.IsCancellationRequested)
+                    {
+                        int read = await s.ReadAsync(buf, _cts.Token);
+                        if (read <= 0) break;
+                        await s.WriteAsync(buf.AsMemory(0, read), _cts.Token);
+                    }
+                }
+                catch
+                {
+                    // Normal client/server disconnect.
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            _cts.Dispose();
+        }
+    }
+}

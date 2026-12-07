@@ -1,0 +1,221 @@
+using System.ComponentModel;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using Forms = System.Windows.Forms;
+
+namespace CarbonVPN.App;
+
+internal static class TrayMenu
+{
+    internal const uint RefreshSubscription = 1;
+    internal const uint Exit = 2;
+
+    private const uint MiimId = 0x0002;
+    private const uint MiimString = 0x0040;
+    private const uint MiimFType = 0x0100;
+    private const uint MftSeparator = 0x0800;
+    private const uint TpmRightButton = 0x0002;
+    private const uint TpmRightAlign = 0x0008;
+    private const uint TpmBottomAlign = 0x0020;
+    private const uint TpmVertical = 0x0040;
+    private const uint TpmNoNotify = 0x0080;
+    private const uint TpmReturnCmd = 0x0100;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint WmNull = 0;
+
+    internal static uint Show(nint owner, Rectangle iconBounds)
+    {
+        var menu = CreatePopupMenu();
+        if (menu == 0)
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        try
+        {
+            InsertItem(menu, 0, RefreshSubscription, "Обновить подписку");
+            InsertItem(menu, 1, 0, null);
+            InsertItem(menu, 2, Exit, "Выход");
+
+            var alignment = Forms.SystemInformation.RightAlignedMenus ? TpmRightAlign : 0;
+            var x = alignment == TpmRightAlign ? iconBounds.Right : iconBounds.Left;
+            var workingArea = Forms.Screen.FromPoint(iconBounds.Location).WorkingArea;
+            var opensDown = iconBounds.Bottom <= workingArea.Top;
+            var y = opensDown ? iconBounds.Bottom : iconBounds.Top;
+            var flags = TpmRightButton | TpmVertical | TpmNoNotify | TpmReturnCmd | alignment
+                | (opensDown ? 0 : TpmBottomAlign);
+            var parameters = new PopupParameters
+            {
+                Size = (uint)Marshal.SizeOf<PopupParameters>(),
+                ExcludeLeft = iconBounds.Left,
+                ExcludeTop = iconBounds.Top,
+                ExcludeRight = iconBounds.Right,
+                ExcludeBottom = iconBounds.Bottom
+            };
+
+            // Put the invisible owner on the icon's monitor so USER32 uses that monitor's DPI.
+            SetWindowPos(owner, 0, iconBounds.Left, iconBounds.Top, 0, 0,
+                SwpNoSize | SwpNoZOrder | SwpNoActivate);
+            SetForegroundWindow(owner);
+
+            var darkMode = DarkMenuTheme.Value;
+            var previousMode = darkMode?.Enable(owner);
+            try
+            {
+                return TrackPopupMenuEx(menu, flags, x, y, owner, ref parameters);
+            }
+            finally
+            {
+                if (previousMode is int mode)
+                {
+                    darkMode?.Restore(mode);
+                }
+
+                // Explorer tray menus need a posted message after tracking to reopen reliably.
+                PostMessageW(owner, WmNull, 0, 0);
+            }
+        }
+        finally
+        {
+            DestroyMenu(menu);
+        }
+    }
+
+    private static void InsertItem(nint menu, uint position, uint command, string? label)
+    {
+        var item = new MenuItemInfo
+        {
+            Size = (uint)Marshal.SizeOf<MenuItemInfo>(),
+            Mask = label is null ? MiimFType : MiimString | MiimId,
+            Type = label is null ? MftSeparator : 0,
+            Id = command,
+            Text = label
+        };
+        if (!InsertMenuItemW(menu, position, true, ref item))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
+
+    private static readonly Lazy<MenuTheme?> DarkMenuTheme = new(MenuTheme.TryLoad);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int SetPreferredAppMode(int mode);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private delegate bool AllowDarkModeForWindow(nint window, [MarshalAs(UnmanagedType.I1)] bool allow);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void FlushMenuThemes();
+
+    private sealed class MenuTheme(
+        SetPreferredAppMode setPreferredAppMode,
+        AllowDarkModeForWindow? allowDarkModeForWindow,
+        FlushMenuThemes? flushMenuThemes)
+    {
+        private const int ForceDark = 2;
+        private const uint LoadLibrarySearchSystem32 = 0x00000800;
+
+        internal static MenuTheme? TryLoad()
+        {
+            // On Windows 10 1809, ordinal 135 has a different signature.
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362))
+            {
+                return null;
+            }
+
+            var library = LoadLibraryExW("uxtheme.dll", 0, LoadLibrarySearchSystem32);
+            if (library == 0)
+            {
+                return null;
+            }
+
+            var setMode = GetOrdinal<SetPreferredAppMode>(library, 135);
+            if (setMode is null)
+            {
+                NativeLibrary.Free(library);
+                return null;
+            }
+
+            // Keep the system module loaded for the lifetime of these delegates.
+            return new MenuTheme(setMode, GetOrdinal<AllowDarkModeForWindow>(library, 133),
+                GetOrdinal<FlushMenuThemes>(library, 136));
+        }
+
+        internal int? Enable(nint owner)
+        {
+            if (Forms.SystemInformation.HighContrast)
+            {
+                return null;
+            }
+
+            var previousMode = setPreferredAppMode(ForceDark);
+            allowDarkModeForWindow?.Invoke(owner, true);
+            flushMenuThemes?.Invoke();
+            return previousMode;
+        }
+
+        internal void Restore(int previousMode)
+        {
+            setPreferredAppMode(previousMode);
+            flushMenuThemes?.Invoke();
+        }
+
+        private static T? GetOrdinal<T>(nint module, int ordinal) where T : Delegate
+        {
+            var function = GetProcAddress(module, ordinal);
+            return function == 0 ? null : Marshal.GetDelegateForFunctionPointer<T>(function);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct MenuItemInfo
+    {
+        public uint Size, Mask, Type, State, Id;
+        public nint SubMenu, CheckedBitmap, UncheckedBitmap;
+        public nuint ItemData;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? Text;
+        public uint TextLength;
+        public nint ItemBitmap;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PopupParameters
+    {
+        public uint Size;
+        public int ExcludeLeft, ExcludeTop, ExcludeRight, ExcludeBottom;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern nint CreatePopupMenu();
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool InsertMenuItemW(nint menu, uint item, bool byPosition, ref MenuItemInfo info);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint TrackPopupMenuEx(nint menu, uint flags, int x, int y, nint owner,
+        ref PopupParameters parameters);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyMenu(nint menu);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint window, nint insertAfter, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool PostMessageW(nint window, uint message, nint wParam, nint lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint LoadLibraryExW(string fileName, nint file, uint flags);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern nint GetProcAddress(nint module, nint ordinal);
+}

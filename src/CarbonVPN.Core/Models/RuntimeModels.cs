@@ -1,0 +1,90 @@
+namespace CarbonVPN.Core.Models;
+
+public sealed class ForeignVpnWarning
+{
+    public bool HasConflict { get; set; }
+    public string Summary { get; set; } = string.Empty;
+    public List<string> ActiveAdapters { get; set; } = [];
+    public List<string> ActiveProcesses { get; set; } = [];
+
+    internal bool BlocksStart(bool bypassForeignCheck, bool enableTun) =>
+        (enableTun && ActiveAdapters.Count > 0) || (HasConflict && !bypassForeignCheck);
+}
+
+public sealed class AdapterCandidate
+{
+    public string Name { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public string Type { get; set; } = "Other"; // "Wi-Fi" | "Ethernet" | "Other"
+    public bool IsUp { get; set; }
+    public bool HasDefaultGateway { get; set; }
+    public bool HasInternetAccess { get; set; }
+    public string? IpAddress { get; set; }
+}
+
+public sealed class TunnelRuntimeStatus
+{
+    public string TunnelId { get; set; } = string.Empty;
+    public string EffectiveTarget { get; set; } = string.Empty;
+    public int? PingMs { get; set; }
+    public bool IsBlockedKillSwitch { get; set; }
+    public string? Warning { get; set; }
+    public int ActiveConnectionsCount { get; set; }
+}
+
+public sealed class RadarItem
+{
+    public string Key { get; set; } = string.Empty;
+    public string ProcessName { get; set; } = string.Empty;
+    public string ProcessPath { get; set; } = string.Empty;
+    public string? IconBase64 { get; set; }
+    public string Host { get; set; } = string.Empty;
+    public string DestinationIp { get; set; } = string.Empty;
+    public string CurrentChain { get; set; } = string.Empty;
+    public string MatchedRule { get; set; } = string.Empty;
+    public string MatchedTunnelId { get; set; } = string.Empty;
+    public long UploadBytes { get; set; }
+    public long DownloadBytes { get; set; }
+    public long DownloadSpeedBps { get; set; }
+    public int ConnectionCount { get; set; }
+}
+
+public sealed class RunningAppInfo
+{
+    public string ProcessName { get; set; } = string.Empty;
+    public string DisplayTitle { get; set; } = string.Empty;
+    public string? ExecutablePath { get; set; }
+    public string? IconBase64 { get; set; }
+}
+
+public sealed class AppStateSnapshot
+{
+    public bool CoreRunning { get; set; }
+    public bool IsElevated { get; set; }
+    public bool IsSelfTestMode { get; set; }
+    public bool IsPreviewMode { get; set; }
+    public bool MainVpnEnabled { get; set; }
+    public string MainSelectionMode { get; set; } = "CountryAuto";
+    public string MainCountryCode { get; set; } = "DE";
+    public string? MainPinnedServer { get; set; }
+    public string? ActiveMainNode { get; set; }
+    public bool HotspotLteMode { get; set; }
+    public string? PreferredHotspotInterface { get; set; }
+    public List<AdapterCandidate> NetworkAdapters { get; set; } = [];
+    public bool AutostartEnabled { get; set; }
+    public bool StartMinimizedToTray { get; set; } = true;
+    public SubscriptionMeta Subscription { get; set; } = new();
+    public List<CountrySummary> Countries { get; set; } = [];
+    public List<ServerNodeDto> Servers { get; set; } = [];
+    public IReadOnlyList<string> FavoriteServers { get; init; } = [];
+    public List<TunnelRule> Tunnels { get; set; } = [];
+    public Dictionary<string, TunnelRuntimeStatus> TunnelStatuses { get; set; } = new(StringComparer.Ordinal);
+    public ForeignVpnWarning ForeignVpn { get; set; } = new();
+    public List<string> ConfigWarnings { get; set; } = [];
+    public long TotalUploadBytes { get; set; }
+    public long TotalDownloadBytes { get; set; }
+    public long UploadSpeedBps { get; set; }
+    public long DownloadSpeedBps { get; set; }
+    public string? LastError { get; set; }
+    public string? LastToast { get; set; }
+}

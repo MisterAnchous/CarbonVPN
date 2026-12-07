@@ -1,0 +1,296 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Archive,
+  ChevronDown,
+  KeyRound,
+  MonitorCog,
+  RotateCcw,
+} from 'lucide-react';
+import type { AppStateSnapshot, TunnelRule } from '../types';
+import { formatUpdatedTime } from '../utils/formatters';
+import { TunnelIcon } from './TunnelIcon';
+
+interface ServersSettingsViewProps {
+  state: AppStateSnapshot;
+  onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
+  onSetAutostart: (enabled: boolean, startMinimized: boolean) => void;
+  onSetSubscriptionUrl: (url: string) => Promise<void> | void;
+  onRefreshSubscription: () => Promise<void> | void;
+}
+
+export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
+  state,
+  onToggleHidden,
+  onSetAutostart,
+  onSetSubscriptionUrl,
+  onRefreshSubscription,
+}) => {
+  const [showArchive, setShowArchive] = useState(false);
+  const [showSubEditor, setShowSubEditor] = useState(!state.subscription.hasSourceUrl);
+  const [subUrlInput, setSubUrlInput] = useState('');
+  const [isSavingSub, setIsSavingSub] = useState(false);
+
+  const hiddenTunnels = useMemo(
+    () => state.tunnels.filter((t) => Boolean(t.isHidden)),
+    [state.tunnels]
+  );
+
+  const handleSaveSubscriptionUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = subUrlInput.trim();
+    if (!trimmed || isSavingSub) return;
+    setIsSavingSub(true);
+    try {
+      await onSetSubscriptionUrl(trimmed);
+      setSubUrlInput('');
+      setShowSubEditor(false);
+    } finally {
+      setIsSavingSub(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5 pb-8">
+      {/* Header */}
+      <div>
+        <h1 className="text-lg font-bold text-zinc-100">Настройки</h1>
+      </div>
+
+      <div className="space-y-4">
+        {/* Autostart & Tray Card */}
+        <div className="p-5 rounded-2xl bg-[#121215] border border-zinc-800/80 space-y-4">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#1a1a1f] border border-zinc-700/80 flex items-center justify-center text-zinc-200">
+              <MonitorCog className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-zinc-100">
+                Автозапуск и трей
+              </h2>
+              <p className="text-xs text-zinc-400">
+                Поведение при старте Windows и сворачивании окна
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-3 pt-1">
+            <div className="flex items-center justify-between gap-4 p-3 rounded-xl bg-[#0c0c0f] border border-zinc-800/80">
+              <div>
+                <div className="text-xs font-semibold text-zinc-200">
+                  Запускать вместе с Windows
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  Автоматически поднимает туннели при входе в систему
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={state.autostartEnabled}
+                onClick={() =>
+                  onSetAutostart(
+                    !state.autostartEnabled,
+                    state.startMinimizedToTray
+                  )
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
+                  state.autostartEnabled
+                    ? 'bg-zinc-200 border-zinc-100'
+                    : 'bg-zinc-800 border-zinc-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full shadow transition-transform ${
+                    state.autostartEnabled
+                      ? 'translate-x-5.5 bg-zinc-950'
+                      : 'translate-x-1 bg-zinc-300'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 p-3 rounded-xl bg-[#0c0c0f] border border-zinc-800/80">
+              <div>
+                <div className="text-xs font-semibold text-zinc-200">
+                  Сворачивать в трей при запуске
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  Запускается в фоне без открытия окна — управление через иконку в трее
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={state.startMinimizedToTray}
+                onClick={() =>
+                  onSetAutostart(
+                    state.autostartEnabled,
+                    !state.startMinimizedToTray
+                  )
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
+                  state.startMinimizedToTray
+                    ? 'bg-zinc-200 border-zinc-100'
+                    : 'bg-zinc-800 border-zinc-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full shadow transition-transform ${
+                    state.startMinimizedToTray
+                      ? 'translate-x-5.5 bg-zinc-950'
+                      : 'translate-x-1 bg-zinc-300'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Subscription URL Card */}
+        <div className="p-5 rounded-2xl bg-[#121215] border border-zinc-800/80 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#1a1a1f] border border-zinc-700/80 flex items-center justify-center text-zinc-200">
+                <KeyRound className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-zinc-100">
+                  Ссылка подписки ({state.subscription.title || 'Подписка VPN'})
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  Обновлено: {formatUpdatedTime(state.subscription.updatedAt)} ·{' '}
+                  {state.subscription.nodeCount} серверов
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void onRefreshSubscription()}
+                className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#18181c] hover:bg-[#222228] text-zinc-200 border border-zinc-700/80 cursor-pointer"
+              >
+                Обновить сейчас
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSubEditor((v) => !v)}
+                className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#1f1f25] hover:bg-[#282830] text-zinc-100 border border-zinc-600/70 cursor-pointer"
+              >
+                {showSubEditor ? 'Скрыть' : 'Изменить ссылку'}
+              </button>
+            </div>
+          </div>
+
+          <div className="px-3.5 py-2.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80 flex items-center justify-between gap-3">
+            <span className="text-xs font-mono text-zinc-400 truncate">
+              {state.subscription.hasSourceUrl
+                ? state.subscription.maskedSourceUrl || 'https://*** (скрыто)'
+                : 'Ссылка подписки не задана'}
+            </span>
+            <span
+              className={`text-[11px] font-semibold shrink-0 ${
+                state.subscription.hasSourceUrl
+                  ? 'text-zinc-200'
+                  : 'text-amber-300'
+              }`}
+            >
+              {state.subscription.hasSourceUrl ? 'Подключена' : 'Не задана'}
+            </span>
+          </div>
+
+          {showSubEditor && (
+            <form
+              onSubmit={handleSaveSubscriptionUrl}
+              className="flex flex-col sm:flex-row gap-2 pt-1"
+            >
+              <input
+                type="password"
+                value={subUrlInput}
+                onChange={(e) => setSubUrlInput(e.target.value)}
+                placeholder="Вставьте новую ссылку подписки (https://...)"
+                className="flex-1 px-3.5 py-2 rounded-xl bg-[#09090b] border border-zinc-700 focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
+              />
+              <button
+                type="submit"
+                disabled={isSavingSub || !subUrlInput.trim()}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-zinc-100 hover:bg-white text-zinc-950 cursor-pointer disabled:opacity-50"
+              >
+                {isSavingSub ? 'Сохранение...' : 'Сохранить и загрузить'}
+              </button>
+            </form>
+          )}
+
+          {state.subscription.announceText && (
+            <div className="p-3 rounded-xl bg-[#16161b] border border-zinc-800 text-xs text-zinc-300 leading-relaxed">
+              {state.subscription.announceText}
+            </div>
+          )}
+
+          {state.subscription.lastError && (
+            <div className="p-3 rounded-xl bg-[#1c1012] border border-red-900/50 text-xs text-red-200">
+              Ошибка подписки: {state.subscription.lastError}
+            </div>
+          )}
+        </div>
+
+        {/* Hidden Tunnels Archive (collapsed by default) */}
+        <div className="rounded-2xl bg-[#101013] border border-zinc-800/70 overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowArchive((v) => !v)}
+            className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#15151a] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5">
+              <Archive className="w-4 h-4 text-zinc-500" />
+              <span className="text-xs font-medium text-zinc-400">
+                Архив скрытых туннелей ({hiddenTunnels.length})
+              </span>
+            </div>
+            <ChevronDown
+              className={`w-4 h-4 text-zinc-500 transition-transform ${
+                showArchive ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {showArchive && (
+            <div className="px-5 pb-4 pt-2 border-t border-zinc-800/60 space-y-2">
+              {hiddenTunnels.length === 0 ? (
+                <div className="py-2 text-xs text-zinc-500">
+                  Скрытых туннелей нет
+                </div>
+              ) : (
+                hiddenTunnels.map((t) => (
+                  <div
+                    key={t.id}
+                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <TunnelIcon
+                        icon={t.icon}
+                        className="w-4 h-4 text-zinc-400 shrink-0"
+                      />
+                      <span className="text-xs font-medium text-zinc-300 truncate">
+                        {t.name}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void onToggleHidden(t)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#18181c] hover:bg-[#232329] text-zinc-200 border border-zinc-700/80 transition-colors cursor-pointer shrink-0"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Вернуть</span>
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

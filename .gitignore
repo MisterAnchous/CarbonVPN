@@ -1,0 +1,57 @@
+# Build outputs & compiled artifacts
+bin/
+obj/
+dist/
+publish/
+out/
+artifacts/
+runtime/
+src/CarbonVPN.App/wwwroot/
+ui/dist/
+ui/node_modules/
+*.tsbuildinfo
+*.pdb
+*.nupkg
+*.snupkg
+
+# IDE & user-specific files
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.DS_Store
+Thumbs.db
+
+# Internal docs
+MEMORY.md
+AGENTS.md
+
+# Secrets, subscriptions, runtime state, logs & dumps
+.env
+.env.*
+*.env
+*.yaml
+*.yml
+*.dat
+*.log
+*.dmp
+*.db
+*.tmp
+*.tmp.*
+*.bak
+*.key
+*.pem
+*.pfx
+*.secret
+subscription.dat
+subscription.txt
+quattro.txt
+config.json
+subscription_cache*
+backup-old-vpn/
+_work/
+probe_work/
+.runtime/
+.repair/

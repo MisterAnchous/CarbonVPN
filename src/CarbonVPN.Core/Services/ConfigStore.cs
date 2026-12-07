@@ -1,0 +1,310 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using CarbonVPN.Core.Models;
+
+namespace CarbonVPN.Core.Services;
+
+/// <summary>
+/// Persists and normalizes <see cref="AppConfig"/> with atomic writes and Windows DPAPI
+/// encryption for the subscription URL stored separately in <c>subscription.dat</c>.
+/// </summary>
+public sealed class ConfigStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private readonly string _dataDir;
+    private readonly string _configPath;
+    private readonly string _subscriptionDataPath;
+    private readonly object _gate = new();
+
+    public ConfigStore(string? baseDataDir = null)
+    {
+        _dataDir = string.IsNullOrWhiteSpace(baseDataDir)
+            ? ResolveDefaultDataDirectory()
+            : baseDataDir;
+        _configPath = Path.Combine(_dataDir, "config.json");
+        _subscriptionDataPath = Path.Combine(_dataDir, "subscription.dat");
+    }
+
+    public static string ResolveDefaultDataDirectory()
+    {
+        string? explicitDataDir = Environment.GetEnvironmentVariable("CARBONVPN_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(explicitDataDir))
+        {
+            return explicitDataDir.Trim();
+        }
+
+        string? envLocalAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        string localAppData = !string.IsNullOrWhiteSpace(envLocalAppData)
+            ? envLocalAppData.Trim()
+            : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(localAppData, "CarbonVPN");
+    }
+
+    public string BaseDataDir => _dataDir;
+    public string ConfigPath => _configPath;
+    public string SubscriptionDataPath => _subscriptionDataPath;
+
+    public AppConfig Load()
+    {
+        lock (_gate)
+        {
+            Directory.CreateDirectory(_dataDir);
+
+            AppConfig config;
+            bool existed = File.Exists(_configPath);
+            bool hasLegacySubscriptionField = false;
+
+            if (existed)
+            {
+                try
+                {
+                    string json = File.ReadAllText(_configPath, Encoding.UTF8);
+                    config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? new AppConfig();
+                    hasLegacySubscriptionField = ContainsSubscriptionUrlProperty(json);
+                }
+                catch
+                {
+                    config = new AppConfig();
+                    existed = false;
+                }
+            }
+            else
+            {
+                config = new AppConfig();
+            }
+
+            string legacyPlaintextUrl = config.SubscriptionUrl?.Trim() ?? string.Empty;
+            bool migratedLegacyUrl = false;
+
+            if (!string.IsNullOrEmpty(legacyPlaintextUrl))
+            {
+                // One-time seamless migration: move plaintext subscriptionUrl from legacy config.json
+                // into DPAPI-encrypted subscription.dat before stripping it from config.json.
+                SaveEncryptedSubscriptionUrl(legacyPlaintextUrl);
+                config.SubscriptionUrl = legacyPlaintextUrl;
+                migratedLegacyUrl = true;
+            }
+            else
+            {
+                config.SubscriptionUrl = TryLoadEncryptedSubscriptionUrl();
+            }
+
+            bool changed = Normalize(config, existed);
+            if (!existed || changed || migratedLegacyUrl || hasLegacySubscriptionField)
+            {
+                SaveConfigJsonInternal(config);
+            }
+
+            return config;
+        }
+    }
+
+    public void Save(AppConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        lock (_gate)
+        {
+            Normalize(config, fileExisted: true);
+            PersistSubscriptionUrl(config.SubscriptionUrl);
+            SaveConfigJsonInternal(config);
+        }
+    }
+
+    /// <summary>
+    /// Masks subscription URL token path so secrets are never leaked to UI or logs.
+    /// </summary>
+    public static string MaskUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = url.Trim();
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+        {
+            string hostPart = $"{uri.Scheme}://{uri.Authority}";
+            string path = uri.AbsolutePath.Trim('/');
+            string maskedPath = string.IsNullOrEmpty(path)
+                ? string.Empty
+                : "/" + MaskToken(path);
+            string maskedQuery = string.IsNullOrEmpty(uri.Query) ? string.Empty : "?***";
+            return hostPart + maskedPath + maskedQuery;
+        }
+
+        return MaskToken(trimmed);
+    }
+
+    private static string MaskToken(string value)
+    {
+        if (value.Length <= 3)
+        {
+            return "***";
+        }
+
+        if (value.Length <= 7)
+        {
+            return $"{value[..2]}...{value[^1..]}";
+        }
+
+        return $"{value[..4]}...{value[^3..]}";
+    }
+
+    private static bool ContainsSubscriptionUrlProperty(string json)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "subscriptionUrl", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed JSON; caller handles fallback.
+        }
+
+        return false;
+    }
+
+    private static bool Normalize(AppConfig config, bool fileExisted)
+    {
+        bool changed = false;
+
+        if (!fileExisted)
+        {
+            config.MainVpnEnabled = true;
+            config.MainSelectionMode = "CountryAuto";
+            config.MainCountryCode = "DE";
+            config.MixedPort = 28757;
+            config.ApiPort = 28756;
+            config.StartMinimizedToTray = true;
+            changed = true;
+        }
+
+        config.SubscriptionUrl = config.SubscriptionUrl?.Trim() ?? string.Empty;
+
+        if (config.MixedPort <= 0)
+        {
+            config.MixedPort = 28757;
+            changed = true;
+        }
+
+        if (config.ApiPort <= 0)
+        {
+            config.ApiPort = 28756;
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(config.MainCountryCode))
+        {
+            config.MainCountryCode = "DE";
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(config.MainSelectionMode))
+        {
+            config.MainSelectionMode = "CountryAuto";
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(config.ApiSecret))
+        {
+            config.ApiSecret = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            changed = true;
+        }
+
+        config.Tunnels ??= [];
+        config.FavoriteServers ??= [];
+
+        if (config.CachedMeta is not null)
+        {
+            config.CachedMeta.HasSourceUrl = !string.IsNullOrWhiteSpace(config.SubscriptionUrl);
+            config.CachedMeta.MaskedSourceUrl = MaskUrl(config.SubscriptionUrl);
+        }
+
+        return changed;
+    }
+
+    private void PersistSubscriptionUrl(string? subscriptionUrl)
+    {
+        string trimmed = subscriptionUrl?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            if (File.Exists(_subscriptionDataPath))
+            {
+                File.Delete(_subscriptionDataPath);
+            }
+
+            return;
+        }
+
+        SaveEncryptedSubscriptionUrl(trimmed);
+    }
+
+    private void SaveEncryptedSubscriptionUrl(string plainUrl)
+    {
+        Directory.CreateDirectory(_dataDir);
+        byte[] plainBytes = Encoding.UTF8.GetBytes(plainUrl);
+        byte[] protectedBytes = ProtectedData.Protect(plainBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
+        string tempPath = Path.Combine(_dataDir, $"subscription.dat.tmp.{Guid.NewGuid():N}");
+        File.WriteAllBytes(tempPath, protectedBytes);
+        File.Move(tempPath, _subscriptionDataPath, overwrite: true);
+    }
+
+    private string TryLoadEncryptedSubscriptionUrl()
+    {
+        if (!File.Exists(_subscriptionDataPath))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            byte[] protectedBytes = File.ReadAllBytes(_subscriptionDataPath);
+            if (protectedBytes.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            byte[] plainBytes = ProtectedData.Unprotect(protectedBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
+            return Encoding.UTF8.GetString(plainBytes).Trim();
+        }
+        catch
+        {
+            // Cannot decrypt (e.g., corrupted file or different Windows user profile); fall back cleanly.
+            return string.Empty;
+        }
+    }
+
+    private void SaveConfigJsonInternal(AppConfig config)
+    {
+        Directory.CreateDirectory(_dataDir);
+        JsonObject jsonObject = JsonSerializer.SerializeToNode(config, JsonOptions)?.AsObject()
+            ?? new JsonObject();
+        jsonObject.Remove("subscriptionUrl");
+
+        string json = JsonSerializer.Serialize(jsonObject, JsonOptions);
+        string tempPath = Path.Combine(_dataDir, $"config.json.tmp.{Guid.NewGuid():N}");
+        File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tempPath, _configPath, overwrite: true);
+    }
+}

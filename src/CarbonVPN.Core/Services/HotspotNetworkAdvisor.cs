@@ -1,0 +1,163 @@
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using CarbonVPN.Core.Models;
+
+namespace CarbonVPN.Core.Services;
+
+/// <summary>
+/// Enumerates physical/uplink network adapters (Wi-Fi / Ethernet) for Hotspot LTE binding,
+/// excluding Loopback, Tunnel, and virtual Wintun/TAP interfaces.
+/// </summary>
+public static class HotspotNetworkAdvisor
+{
+    private static readonly string[] ExcludedMarkers =
+    [
+        "CarbonVPN-TUN",
+        "Meta Tunnel",
+        "sing-tun",
+        "Wintun",
+        "TAP-Windows",
+        "Loopback",
+        "Pseudo-Interface"
+    ];
+
+    public static List<AdapterCandidate> GetAdapters()
+    {
+        List<AdapterCandidate> result = [];
+
+        try
+        {
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                {
+                    continue;
+                }
+
+                string name = nic.Name ?? string.Empty;
+                string desc = nic.Description ?? string.Empty;
+                if (ExcludedMarkers.Any(m =>
+                        name.Contains(m, StringComparison.OrdinalIgnoreCase) ||
+                        desc.Contains(m, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                string type = nic.NetworkInterfaceType switch
+                {
+                    NetworkInterfaceType.Wireless80211 => "Wi-Fi",
+                    NetworkInterfaceType.Ethernet or
+                    NetworkInterfaceType.Ethernet3Megabit or
+                    NetworkInterfaceType.FastEthernetT or
+                    NetworkInterfaceType.FastEthernetFx or
+                    NetworkInterfaceType.GigabitEthernet => "Ethernet",
+                    _ => "Other"
+                };
+
+                bool isUp = nic.OperationalStatus == OperationalStatus.Up;
+                string? ipv4 = null;
+                bool hasGateway = false;
+
+                try
+                {
+                    IPInterfaceProperties ipProps = nic.GetIPProperties();
+                    ipv4 = ipProps.UnicastAddresses
+                        .Where(u => u.Address.AddressFamily == AddressFamily.InterNetwork)
+                        .Select(u => u.Address.ToString())
+                        .FirstOrDefault();
+
+                    hasGateway = ipProps.GatewayAddresses.Any(g =>
+                        g.Address.AddressFamily == AddressFamily.InterNetwork &&
+                        !System.Net.IPAddress.IsLoopback(g.Address) &&
+                        g.Address.GetAddressBytes().Any(b => b != 0));
+                }
+                catch
+                {
+                    // Ignore adapter property read errors.
+                }
+
+                result.Add(new AdapterCandidate
+                {
+                    Name = name,
+                    Description = desc,
+                    Type = type,
+                    IsUp = isUp,
+                    HasDefaultGateway = hasGateway,
+                    HasInternetAccess = isUp && hasGateway && !string.IsNullOrEmpty(ipv4),
+                    IpAddress = ipv4
+                });
+            }
+        }
+        catch
+        {
+            // Never fail snapshot generation on network API errors.
+        }
+
+        return
+        [
+            .. result
+                .OrderByDescending(a => a.HasInternetAccess)
+                .ThenByDescending(a => a.IsUp)
+                .ThenByDescending(a => a.Type == "Wi-Fi")
+                .ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+        ];
+    }
+
+    public static async Task<List<AdapterCandidate>> ProbeAdaptersAsync(CancellationToken ct = default)
+    {
+        List<AdapterCandidate> adapters = GetAdapters();
+        IEnumerable<Task> tasks = adapters.Select(async adapter =>
+        {
+            if (!adapter.IsUp || !adapter.HasDefaultGateway || string.IsNullOrWhiteSpace(adapter.IpAddress))
+            {
+                adapter.HasInternetAccess = false;
+                return;
+            }
+
+            adapter.HasInternetAccess = await ProbeWanReachabilityAsync(adapter.IpAddress, ct).ConfigureAwait(false);
+        });
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+
+        return
+        [
+            .. adapters
+                .OrderByDescending(a => a.HasInternetAccess)
+                .ThenByDescending(a => a.IsUp)
+                .ThenByDescending(a => a.Type == "Wi-Fi")
+                .ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+        ];
+    }
+
+    private static async Task<bool> ProbeWanReachabilityAsync(string localIpv4, CancellationToken ct)
+    {
+        if (!IPAddress.TryParse(localIpv4, out IPAddress? localIp) || localIp.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+
+        foreach (string targetIp in new[] { "77.88.8.8", "1.1.1.1" })
+        {
+            try
+            {
+                using Socket socket = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                socket.Bind(new IPEndPoint(localIp, 0));
+                using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(900);
+                await socket.ConnectAsync(IPAddress.Parse(targetIp), 443, cts.Token).ConfigureAwait(false);
+                return true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Try fallback probe IP
+            }
+        }
+
+        return false;
+    }
+}

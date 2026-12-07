@@ -1,0 +1,188 @@
+<Window x:Class="CarbonVPN.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="CarbonVPN"
+        Width="1220"
+        Height="780"
+        MinWidth="980"
+        MinHeight="640"
+        Background="#09090b"
+        WindowStyle="None"
+        AllowsTransparency="False"
+        ResizeMode="CanResize"
+        WindowStartupLocation="CenterScreen">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0"
+                      ResizeBorderThickness="6"
+                      GlassFrameThickness="0"
+                      CornerRadius="0"
+                      UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
+
+    <Window.Resources>
+        <Style x:Key="SplashCaptionButtonStyle" TargetType="Button">
+            <Setter Property="Width" Value="32" />
+            <Setter Property="Height" Value="32" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="#a1a1aa" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="ButtonBorder"
+                                CornerRadius="8"
+                                Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ButtonBorder" Property="Background" Value="#1b1b20" />
+                                <Setter Property="Foreground" Value="#f4f4f5" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="ButtonBorder" Property="Background" Value="#27272a" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="SplashCloseButtonStyle" TargetType="Button" BasedOn="{StaticResource SplashCaptionButtonStyle}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="ButtonBorder"
+                                CornerRadius="8"
+                                Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ButtonBorder" Property="Background" Value="#272024" />
+                                <Setter Property="Foreground" Value="#f4f4f5" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="ButtonBorder" Property="Background" Value="#34282e" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid x:Name="RootGrid" Background="#09090b">
+        <wv2:WebView2 x:Name="WebView"
+                      Visibility="Visible"
+                      Margin="-4000,0,4000,0"
+                      Panel.ZIndex="0" />
+
+        <Grid x:Name="SplashOverlay"
+              Panel.ZIndex="10"
+              Background="#09090b"
+              Opacity="1"
+              MouseLeftButtonDown="SplashOverlay_MouseLeftButtonDown">
+            <!-- Top-right window controls matching Web UI TopBar -->
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Top"
+                        Margin="0,8,16,0">
+                <Button x:Name="SplashMinimizeButton"
+                        Style="{StaticResource SplashCaptionButtonStyle}"
+                        ToolTip="Свернуть"
+                        Click="SplashMinimizeButton_Click">
+                    <Path Data="M 3,8 L 13,8"
+                          Width="16"
+                          Height="16"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.5"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round" />
+                </Button>
+                <Button x:Name="SplashCloseButton"
+                        Style="{StaticResource SplashCloseButtonStyle}"
+                        Margin="4,0,0,0"
+                        ToolTip="Свернуть в трей"
+                        Click="SplashCloseButton_Click">
+                    <Path Data="M 4,4 L 12,12 M 12,4 L 4,12"
+                          Width="16"
+                          Height="16"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.5"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round" />
+                </Button>
+            </StackPanel>
+
+            <!-- Centered CarbonVPN Splash Card -->
+            <StackPanel HorizontalAlignment="Center"
+                        VerticalAlignment="Center">
+                <Border Width="68"
+                        Height="68"
+                        CornerRadius="18"
+                        Background="#18181b"
+                        BorderBrush="#27272a"
+                        BorderThickness="1"
+                        HorizontalAlignment="Center">
+                    <Path Data="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"
+                          Width="30"
+                          Height="30"
+                          Stretch="Uniform"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center"
+                          Stroke="#e4e4e7"
+                          StrokeThickness="1.75"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round"
+                          StrokeLineJoin="Round" />
+                </Border>
+
+                <TextBlock Text="CarbonVPN"
+                           FontSize="20"
+                           FontWeight="SemiBold"
+                           Foreground="#f4f4f5"
+                           HorizontalAlignment="Center"
+                           Margin="0,16,0,0" />
+
+                <TextBlock Text="Запуск интерфейса..."
+                           FontSize="12"
+                           Foreground="#71717a"
+                           HorizontalAlignment="Center"
+                           Margin="0,6,0,0" />
+
+                <Border Width="168"
+                        Height="3"
+                        Margin="0,20,0,0"
+                        CornerRadius="1.5"
+                        Background="#18181b"
+                        BorderBrush="#27272a"
+                        BorderThickness="0.5"
+                        ClipToBounds="True"
+                        HorizontalAlignment="Center">
+                    <Canvas Width="168" Height="3">
+                        <Border x:Name="SplashProgressThumb"
+                                Width="64"
+                                Height="3"
+                                CornerRadius="1.5"
+                                Canvas.Left="-64">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                                    <GradientStop Color="#0010B981" Offset="0" />
+                                    <GradientStop Color="#A1A1AA" Offset="0.35" />
+                                    <GradientStop Color="#10B981" Offset="0.7" />
+                                    <GradientStop Color="#0010B981" Offset="1" />
+                                </LinearGradientBrush>
+                            </Border.Background>
+                        </Border>
+                    </Canvas>
+                </Border>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

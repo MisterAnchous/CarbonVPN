@@ -1,0 +1,35 @@
+namespace CarbonVPN.Core.Models;
+
+public sealed class SubscriptionMeta
+{
+    public string MaskedSourceUrl { get; set; } = string.Empty;
+    public bool HasSourceUrl { get; set; }
+    public string Title { get; set; } = "Подписка VPN";
+    public long UploadBytes { get; set; }
+    public long DownloadBytes { get; set; }
+    public long TotalBytes { get; set; }
+    public long ExpireUnix { get; set; }
+    public string AnnounceText { get; set; } = string.Empty;
+    public DateTimeOffset? UpdatedAt { get; set; }
+    public int NodeCount { get; set; }
+    public string? LastError { get; set; }
+}
+
+public sealed class AppConfig
+{
+    public string SubscriptionUrl { get; set; } = string.Empty;
+    public bool MainVpnEnabled { get; set; } = true;
+    public string MainSelectionMode { get; set; } = "CountryAuto"; // "CountryAuto" | "PinnedServer"
+    public string MainCountryCode { get; set; } = "DE";
+    public string? MainPinnedServer { get; set; }
+    public bool HotspotLteMode { get; set; }
+    public string? PreferredHotspotInterface { get; set; }
+    public bool AutostartEnabled { get; set; }
+    public bool StartMinimizedToTray { get; set; } = true;
+    public int MixedPort { get; set; } = 28757;
+    public int ApiPort { get; set; } = 28756;
+    public string ApiSecret { get; set; } = string.Empty;
+    public List<TunnelRule> Tunnels { get; set; } = [];
+    public List<string> FavoriteServers { get; set; } = [];
+    public SubscriptionMeta? CachedMeta { get; set; }
+}

@@ -1,0 +1,711 @@
+using System.Diagnostics;
+using System.Net;
+using System.Text;
+using CarbonVPN.Core.Models;
+using YamlDotNet.Serialization;
+
+namespace CarbonVPN.Core.Services;
+
+public sealed record GeneratedMihomoConfig(
+    string Yaml,
+    List<string> Warnings,
+    string ActiveMainNode,
+    Dictionary<string, TunnelRuntimeStatus> InitialTunnelStatuses)
+{
+    internal Dictionary<string, string> MainSelectorTargets(IEnumerable<TunnelRule> tunnels)
+    {
+        Dictionary<string, string> targets = new(StringComparer.Ordinal) { ["MAIN-VPN"] = ActiveMainNode };
+        foreach (TunnelRule tunnel in tunnels.Where(t => t.Enabled && !t.AlwaysOn))
+        {
+            targets[$"TUNNEL_{tunnel.Id}"] = InitialTunnelStatuses[tunnel.Id].EffectiveTarget;
+        }
+        return targets;
+    }
+
+    internal Dictionary<string, string> AllSelectorTargets(IEnumerable<TunnelRule> tunnels)
+    {
+        Dictionary<string, string> targets = new(StringComparer.Ordinal) { ["MAIN-VPN"] = ActiveMainNode };
+        foreach (TunnelRule tunnel in tunnels.Where(t => t.Enabled))
+        {
+            if (InitialTunnelStatuses.TryGetValue(tunnel.Id, out TunnelRuntimeStatus? status))
+            {
+                targets[$"TUNNEL_{tunnel.Id}"] = status.EffectiveTarget;
+            }
+        }
+        return targets;
+    }
+}
+
+/// <summary>
+/// Generates production (TUN) and isolated test (no-TUN) Mihomo YAML configurations
+/// using redir-host DNS, country url-test groups, per-tunnel selectors, and kill-switch rules.
+/// </summary>
+public static class MihomoConfigGenerator
+{
+    private static readonly ISerializer YamlSerializer = new SerializerBuilder()
+        .ConfigureDefaultValuesHandling(DefaultValuesHandling.Preserve)
+        .Build();
+
+    public static GeneratedMihomoConfig Generate(
+        AppConfig config,
+        IReadOnlyList<ServerNode> nodes,
+        bool enableTun = true,
+        int? overrideMixedPort = null,
+        int? overrideApiPort = null,
+        string? overrideInterfaceName = null,
+        bool preferredInterfaceIsUp = true)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(nodes);
+
+        List<string> warnings = [];
+        Dictionary<string, TunnelRuntimeStatus> tunnelStatuses = new(StringComparer.Ordinal);
+        Dictionary<string, ServerNode> nodesByName = nodes.ToDictionary(n => n.Name, StringComparer.Ordinal);
+
+        // 1. Country proxy groups
+        List<Dictionary<string, object?>> proxyGroups = [];
+        HashSet<string> countryGroupNames = new(StringComparer.Ordinal);
+        HashSet<string> countryLteGroupNames = new(StringComparer.Ordinal);
+
+        List<CountrySummary> countries = NodeCatalog.BuildCountries(nodes);
+        foreach (CountrySummary country in countries)
+        {
+            string cc = country.CountryCode.ToUpperInvariant();
+            List<ServerNode> countryNodes = [.. nodes.Where(n => string.Equals(n.CountryCode, cc, StringComparison.OrdinalIgnoreCase))];
+            List<string> nonLteNames = [.. countryNodes.Where(n => !n.IsLte).Select(n => n.Name)];
+            List<string> lteNames = [.. countryNodes.Where(n => n.IsLte).Select(n => n.Name)];
+
+            List<string> primaryNames = nonLteNames.Count > 0 ? nonLteNames : lteNames;
+            if (primaryNames.Count > 0)
+            {
+                string groupName = $"COUNTRY_{cc}";
+                countryGroupNames.Add(groupName);
+                proxyGroups.Add(BuildUrlTestGroup(groupName, primaryNames));
+            }
+
+            if (lteNames.Count > 0)
+            {
+                string lteGroupName = $"COUNTRY_LTE_{cc}";
+                countryLteGroupNames.Add(lteGroupName);
+                proxyGroups.Add(BuildUrlTestGroup(lteGroupName, lteNames));
+            }
+        }
+
+        // 2. Moscow Auto group
+        List<ServerNode> cleanMoscowNodes = NodeCatalog.GetCleanMoscowNodes(nodes, config.HotspotLteMode);
+        List<string> cleanMoscowNames = [.. cleanMoscowNodes.Select(n => n.Name)];
+        if (cleanMoscowNames.Count > 0)
+        {
+            proxyGroups.Add(BuildUrlTestGroup("MOSCOW-AUTO", cleanMoscowNames));
+        }
+        else
+        {
+            proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["name"] = "MOSCOW-AUTO",
+                ["type"] = "select",
+                ["proxies"] = new List<string> { "REJECT" }
+            });
+        }
+
+        // 3. MAIN-VPN selector
+        string mainCc = string.IsNullOrWhiteSpace(config.MainCountryCode)
+            ? "DE"
+            : config.MainCountryCode.Trim().ToUpperInvariant();
+        string mainNormalGroup = $"COUNTRY_{mainCc}";
+        string mainLteGroup = $"COUNTRY_LTE_{mainCc}";
+
+        string activeMainTarget;
+        if (!config.MainVpnEnabled)
+        {
+            activeMainTarget = "DIRECT";
+        }
+        else if (string.Equals(config.MainSelectionMode, "PinnedServer", StringComparison.OrdinalIgnoreCase) &&
+                 !string.IsNullOrWhiteSpace(config.MainPinnedServer))
+        {
+            if (nodesByName.TryGetValue(config.MainPinnedServer, out ServerNode? pinnedNode))
+            {
+                if (config.HotspotLteMode && !pinnedNode.IsLte && countryLteGroupNames.Contains(mainLteGroup))
+                {
+                    activeMainTarget = mainLteGroup;
+                    warnings.Add($"Режим LTE активен: выбранный узел '{pinnedNode.Name}' не LTE, временно используется {mainLteGroup}.");
+                }
+                else
+                {
+                    activeMainTarget = pinnedNode.Name;
+                }
+            }
+            else
+            {
+                warnings.Add($"Выбранный основной сервер '{config.MainPinnedServer}' отсутствует в подписке, переключено на авто-выбор {mainCc}.");
+                activeMainTarget = ResolveCountryGroupOrDirect(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
+            }
+        }
+        else
+        {
+            activeMainTarget = ResolveCountryGroupOrDirect(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
+            if (activeMainTarget == "DIRECT")
+            {
+                warnings.Add($"Для страны {mainCc} нет доступных серверов в подписке; основной VPN временно направлен в DIRECT.");
+            }
+        }
+
+        List<string> mainOptions = [];
+        HashSet<string> mainSeen = new(StringComparer.Ordinal);
+        void AddMainOption(string item)
+        {
+            if (!string.IsNullOrWhiteSpace(item) && mainSeen.Add(item))
+            {
+                mainOptions.Add(item);
+            }
+        }
+
+        AddMainOption(activeMainTarget);
+        AddMainOption("DIRECT");
+        foreach (string g in countryGroupNames)
+        {
+            AddMainOption(g);
+        }
+
+        foreach (string g in countryLteGroupNames)
+        {
+            AddMainOption(g);
+        }
+
+        foreach (ServerNode n in nodes)
+        {
+            AddMainOption(n.Name);
+        }
+
+        proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["name"] = "MAIN-VPN",
+            ["type"] = "select",
+            ["proxies"] = mainOptions
+        });
+
+        // 4. Active tunnels, rules, and DNS nameserver-policy
+        List<TunnelRule> activeTunnels =
+        [
+            .. config.Tunnels.Where(t => t.Enabled)
+        ];
+
+        List<string> rules =
+        [
+            "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+            "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve"
+        ];
+        Dictionary<string, object?> nameserverPolicy = new(StringComparer.Ordinal)
+        {
+            ["+.ru"] = new List<string> { "system", "77.88.8.8" },
+            ["+.xn--p1ai"] = new List<string> { "system", "77.88.8.8" },
+            ["+.su"] = new List<string> { "system", "77.88.8.8" }
+        };
+        if (Uri.TryCreate(config.SubscriptionUrl, UriKind.Absolute, out Uri? subUri) &&
+            !string.IsNullOrWhiteSpace(subUri.Host))
+        {
+            // Keep subscription host on DIRECT so strict CDNs/WAFs never drop foreign VPN exit IPs.
+            rules.Add($"DOMAIN,{subUri.Host},DIRECT");
+            nameserverPolicy[subUri.Host] = new List<string> { "system", "77.88.8.8" };
+        }
+
+        foreach (TunnelRule tunnel in activeTunnels)
+        {
+            string groupName = $"TUNNEL_{tunnel.Id}";
+            List<string> tunnelProxies = [];
+            bool isBlockedKillSwitch = false;
+            string? tunnelWarning = null;
+            bool routesThroughRussianTunnel = false;
+            bool isVpnMode = tunnel.RouteMode is TunnelRouteMode.PinnedServer or TunnelRouteMode.CountryAuto or TunnelRouteMode.MoscowAuto or TunnelRouteMode.MainVpn;
+
+            switch (tunnel.RouteMode)
+            {
+                case TunnelRouteMode.Direct:
+                    tunnelProxies.Add("DIRECT");
+                    break;
+
+                case TunnelRouteMode.Block:
+                    tunnelProxies.Add("REJECT");
+                    isBlockedKillSwitch = true;
+                    break;
+
+                case TunnelRouteMode.MainVpn:
+                    tunnelProxies.Add("MAIN-VPN");
+                    break;
+
+                case TunnelRouteMode.MoscowAuto:
+                    routesThroughRussianTunnel = true;
+                    if (cleanMoscowNames.Count > 0)
+                    {
+                        tunnelProxies.Add("MOSCOW-AUTO");
+                        foreach (string mName in cleanMoscowNames)
+                        {
+                            tunnelProxies.Add(mName);
+                        }
+                    }
+                    else if (tunnel.KillSwitch)
+                    {
+                        tunnelProxies.Add("REJECT");
+                        isBlockedKillSwitch = true;
+                        tunnelWarning = $"Туннель '{tunnel.Name}': не найдено чистых серверов Москвы, сработал Kill-Switch (REJECT).";
+                        warnings.Add(tunnelWarning);
+                    }
+                    else
+                    {
+                        tunnelProxies.Add("DIRECT");
+                        tunnelWarning = $"Туннель '{tunnel.Name}': не найдено чистых серверов Москвы, откат в DIRECT.";
+                        warnings.Add(tunnelWarning);
+                    }
+                    break;
+
+                case TunnelRouteMode.PinnedServer:
+                    if (!string.IsNullOrWhiteSpace(tunnel.TargetKey) &&
+                        nodesByName.TryGetValue(tunnel.TargetKey, out ServerNode? pinnedNode))
+                    {
+                        tunnelProxies.Add(pinnedNode.Name);
+                        routesThroughRussianTunnel = string.Equals(pinnedNode.CountryCode, "RU", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (tunnel.KillSwitch)
+                    {
+                        tunnelProxies.Add("REJECT");
+                        isBlockedKillSwitch = true;
+                        tunnelWarning = $"Туннель '{tunnel.Name}': сервер '{tunnel.TargetKey}' отсутствует в подписке. Kill-Switch заблокировал трафик (REJECT).";
+                        warnings.Add(tunnelWarning);
+                    }
+                    else
+                    {
+                        string fallback = ResolveCountryGroupOrDirect(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
+                        tunnelProxies.Add(fallback);
+                        tunnelWarning = $"Туннель '{tunnel.Name}': сервер '{tunnel.TargetKey}' не найден в подписке, переключено на {fallback}.";
+                        warnings.Add(tunnelWarning);
+                    }
+                    break;
+
+                case TunnelRouteMode.CountryAuto:
+                    string cc = string.IsNullOrWhiteSpace(tunnel.TargetKey)
+                        ? mainCc
+                        : tunnel.TargetKey.Trim().ToUpperInvariant();
+                    routesThroughRussianTunnel = string.Equals(cc, "RU", StringComparison.OrdinalIgnoreCase);
+                    string targetGroup = ResolveCountryGroupOrDirect(
+                        config.HotspotLteMode,
+                        $"COUNTRY_LTE_{cc}",
+                        $"COUNTRY_{cc}",
+                        countryLteGroupNames,
+                        countryGroupNames);
+                    if (targetGroup != "DIRECT")
+                    {
+                        tunnelProxies.Add(targetGroup);
+                    }
+                    else if (tunnel.KillSwitch)
+                    {
+                        tunnelProxies.Add("REJECT");
+                        isBlockedKillSwitch = true;
+                        tunnelWarning = $"Туннель '{tunnel.Name}': для страны {cc} нет серверов, Kill-Switch заблокировал трафик (REJECT).";
+                        warnings.Add(tunnelWarning);
+                    }
+                    else
+                    {
+                        tunnelProxies.Add("DIRECT");
+                        tunnelWarning = $"Туннель '{tunnel.Name}': для страны {cc} нет серверов, откат в DIRECT.";
+                        warnings.Add(tunnelWarning);
+                    }
+                    break;
+            }
+
+            if (!tunnel.AlwaysOn)
+            {
+                if (!config.MainVpnEnabled)
+                {
+                    tunnelProxies = ["DIRECT", .. tunnelProxies];
+                    isBlockedKillSwitch = false;
+                }
+                else if (!tunnelProxies.Contains("DIRECT", StringComparer.Ordinal))
+                {
+                    tunnelProxies.Add("DIRECT");
+                }
+            }
+
+            tunnelProxies = [.. tunnelProxies.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.Ordinal)];
+
+            proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["name"] = groupName,
+                ["type"] = "select",
+                ["proxies"] = tunnelProxies
+            });
+
+            string effectiveTarget = tunnelProxies.FirstOrDefault() ?? "DIRECT";
+            tunnelStatuses[tunnel.Id] = new TunnelRuntimeStatus
+            {
+                TunnelId = tunnel.Id,
+                EffectiveTarget = effectiveTarget,
+                IsBlockedKillSwitch = isBlockedKillSwitch,
+                Warning = tunnelWarning
+            };
+
+            List<string> normalizedProcs = NormalizeDistinct(tunnel.Processes, NormalizeProcessName);
+            List<string> normalizedDomains = NormalizeDistinct(tunnel.Domains, NormalizeDomain);
+            List<string> normalizedCidrs = NormalizeDistinct(tunnel.IpCidrs, NormalizeIpCidr);
+
+            foreach (string proc in normalizedProcs)
+            {
+                rules.Add($"PROCESS-NAME,{proc},{groupName}");
+            }
+
+            foreach (string domain in normalizedDomains)
+            {
+                rules.Add($"DOMAIN-SUFFIX,{domain},{groupName}");
+            }
+
+            foreach (string cidr in normalizedCidrs)
+            {
+                rules.Add($"IP-CIDR,{cidr},{groupName},no-resolve");
+            }
+
+            // Safety Kill-Switch fallback rules immediately after tunnel rules
+            if (tunnel.KillSwitch &&
+                (tunnel.AlwaysOn || config.MainVpnEnabled) &&
+                tunnel.RouteMode is TunnelRouteMode.PinnedServer or TunnelRouteMode.CountryAuto or TunnelRouteMode.MoscowAuto)
+            {
+                foreach (string proc in normalizedProcs)
+                {
+                    rules.Add($"PROCESS-NAME,{proc},REJECT");
+                }
+
+                foreach (string domain in normalizedDomains)
+                {
+                    rules.Add($"DOMAIN-SUFFIX,{domain},REJECT");
+                }
+
+                foreach (string cidr in normalizedCidrs)
+                {
+                    rules.Add($"IP-CIDR,{cidr},REJECT,no-resolve");
+                }
+            }
+
+            // DNS policy for tunnel domains
+            if (normalizedDomains.Count > 0)
+            {
+                List<string>? dnsServers = null;
+                if (tunnel.RouteMode == TunnelRouteMode.Direct ||
+                    (tunnel.RouteMode == TunnelRouteMode.MainVpn && !config.MainVpnEnabled) ||
+                    (!tunnel.AlwaysOn && !config.MainVpnEnabled))
+                {
+                    dnsServers = ["system", "77.88.8.8"];
+                }
+                else if (isVpnMode && !isBlockedKillSwitch && effectiveTarget is not "DIRECT" and not "REJECT")
+                {
+                    string policyGroup = tunnel.RouteMode == TunnelRouteMode.MainVpn ? "MAIN-VPN" : groupName;
+                    dnsServers = routesThroughRussianTunnel
+                        ? [$"https://1.1.1.1/dns-query#{policyGroup}", $"77.88.8.8#{policyGroup}"]
+                        : [$"https://1.1.1.1/dns-query#{policyGroup}"];
+                }
+
+                if (dnsServers is not null)
+                {
+                    foreach (string domain in normalizedDomains)
+                    {
+                        nameserverPolicy[$"+.{domain}"] = dnsServers;
+                    }
+                }
+            }
+        }
+
+        // Private LAN bypass + final fallback
+        rules.Add("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
+        rules.Add("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve");
+        rules.Add("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
+        rules.Add("MATCH,MAIN-VPN");
+
+        string? effectiveInterfaceName = null;
+        if (!string.IsNullOrWhiteSpace(overrideInterfaceName))
+        {
+            effectiveInterfaceName = overrideInterfaceName.Trim();
+        }
+        else if (config.HotspotLteMode && !string.IsNullOrWhiteSpace(config.PreferredHotspotInterface))
+        {
+            if (preferredInterfaceIsUp)
+            {
+                effectiveInterfaceName = config.PreferredHotspotInterface.Trim();
+            }
+            else
+            {
+                warnings.Add($"Выбранный адаптер '{config.PreferredHotspotInterface}' отключён — используется автоопределение интерфейса.");
+            }
+        }
+        bool bindCustomInterface = !string.IsNullOrWhiteSpace(effectiveInterfaceName);
+
+        Dictionary<string, object?> dnsConfig = new(StringComparer.Ordinal)
+        {
+            ["enable"] = true,
+            ["ipv6"] = false,
+            ["enhanced-mode"] = "redir-host",
+            ["respect-rules"] = true,
+            ["default-nameserver"] = new List<string> { "77.88.8.8", "1.1.1.1" },
+            ["proxy-server-nameserver"] = new List<string> { "system", "77.88.8.8" },
+            ["direct-nameserver"] = new List<string> { "system", "77.88.8.8" },
+            ["direct-nameserver-follow-policy"] = true,
+            ["nameserver"] = config.MainVpnEnabled
+                ? new List<string> { "https://1.1.1.1/dns-query#MAIN-VPN", "https://8.8.8.8/dns-query#MAIN-VPN" }
+                : new List<string> { "system", "77.88.8.8" }
+        };
+
+        if (nameserverPolicy.Count > 0)
+        {
+            dnsConfig["nameserver-policy"] = nameserverPolicy;
+        }
+
+        Dictionary<string, object?> tunConfig = new(StringComparer.Ordinal)
+        {
+            ["enable"] = enableTun,
+            ["stack"] = "mixed",
+            ["device"] = "CarbonVPN-TUN",
+            ["mtu"] = 1400,
+            ["auto-route"] = enableTun,
+            ["strict-route"] = enableTun,
+            ["auto-detect-interface"] = !bindCustomInterface,
+            ["dns-hijack"] = new List<string> { "any:53", "tcp://any:53" }
+        };
+
+        Dictionary<string, object?> snifferConfig = new(StringComparer.Ordinal)
+        {
+            ["enable"] = true,
+            ["force-dns-mapping"] = true,
+            ["parse-pure-ip"] = true,
+            ["override-destination"] = false,
+            ["sniff"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["HTTP"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["ports"] = new List<object> { 80, "8080-8880" },
+                    ["override-destination"] = true
+                },
+                ["TLS"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["ports"] = new List<object> { 443, 8443 }
+                },
+                ["QUIC"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["ports"] = new List<object> { 443, 8443 }
+                }
+            },
+            ["skip-domain"] = new List<string> { "Mijia Cloud", "+.push.apple.com" }
+        };
+
+        Dictionary<string, object?> root = new(StringComparer.Ordinal)
+        {
+            ["mixed-port"] = overrideMixedPort ?? config.MixedPort,
+            ["allow-lan"] = false,
+            ["bind-address"] = "127.0.0.1",
+            ["mode"] = "rule",
+            ["log-level"] = "info",
+            ["ipv6"] = false,
+            ["find-process-mode"] = "always",
+            ["external-controller"] = $"127.0.0.1:{overrideApiPort ?? config.ApiPort}",
+            ["secret"] = config.ApiSecret,
+            ["unified-delay"] = true,
+            ["tcp-concurrent"] = true,
+            ["keep-alive-interval"] = 30,
+            ["geo-auto-update"] = false,
+            ["profile"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["store-selected"] = false
+            }
+        };
+
+        if (bindCustomInterface)
+        {
+            root["interface-name"] = effectiveInterfaceName!;
+        }
+
+        root["sniffer"] = snifferConfig;
+        root["tun"] = tunConfig;
+        root["dns"] = dnsConfig;
+        root["proxies"] = nodes.Select(n => n.RawProxy).ToList();
+        root["proxy-groups"] = proxyGroups;
+        root["rules"] = rules;
+
+        string yaml = YamlSerializer.Serialize(root);
+        return new GeneratedMihomoConfig(yaml, warnings, activeMainTarget, tunnelStatuses);
+    }
+
+    public static async Task ValidateWithMihomoAsync(
+        string mihomoExePath,
+        string yaml,
+        string workDir,
+        CancellationToken ct = default)
+    {
+        if (!File.Exists(mihomoExePath))
+        {
+            throw new FileNotFoundException($"Mihomo executable not found at '{mihomoExePath}'.", mihomoExePath);
+        }
+
+        Directory.CreateDirectory(workDir);
+
+        ProcessStartInfo psi = new()
+        {
+            FileName = mihomoExePath,
+            Arguments = $"-d \"{workDir}\" -f - -t",
+            WorkingDirectory = workDir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        using Process proc = new() { StartInfo = psi };
+        proc.Start();
+
+        await proc.StandardInput.WriteAsync(yaml.AsMemory(), ct).ConfigureAwait(false);
+        await proc.StandardInput.FlushAsync(ct).ConfigureAwait(false);
+        proc.StandardInput.Close();
+
+        Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+        Task<string> stderrTask = proc.StandardError.ReadToEndAsync(ct);
+
+        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+        string stdout = await stdoutTask.ConfigureAwait(false);
+        string stderr = await stderrTask.ConfigureAwait(false);
+
+        if (proc.ExitCode != 0)
+        {
+            string combined = string.Join(Environment.NewLine,
+                new[] { stderr.Trim(), stdout.Trim() }.Where(s => !string.IsNullOrWhiteSpace(s)));
+            throw new InvalidOperationException(
+                $"Mihomo config validation failed (exit code {proc.ExitCode}): {combined}");
+        }
+    }
+
+    public static string NormalizeProcessName(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        string normalized = raw.Trim().Replace('/', '\\');
+        return Path.GetFileName(normalized);
+    }
+
+    public static string NormalizeDomain(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        string s = raw.Trim();
+        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+        {
+            s = s["http://".Length..];
+        }
+        else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            s = s["https://".Length..];
+        }
+
+        int cut = s.IndexOfAny(['/', '?', '#']);
+        if (cut >= 0)
+        {
+            s = s[..cut];
+        }
+
+        int at = s.LastIndexOf('@');
+        if (at >= 0)
+        {
+            s = s[(at + 1)..];
+        }
+
+        int colon = s.LastIndexOf(':');
+        if (colon > 0 && int.TryParse(s[(colon + 1)..], out _))
+        {
+            s = s[..colon];
+        }
+
+        while (s.StartsWith("*.", StringComparison.Ordinal))
+        {
+            s = s[2..];
+        }
+
+        s = s.Trim('.');
+        return s.ToLowerInvariant();
+    }
+
+    public static string NormalizeIpCidr(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        string s = raw.Trim();
+        if (IPAddress.TryParse(s, out IPAddress? ip))
+        {
+            return ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                ? $"{ip}/128"
+                : $"{ip}/32";
+        }
+
+        return s;
+    }
+
+    private static List<string> NormalizeDistinct(IEnumerable<string> items, Func<string, string> normalizer)
+    {
+        List<string> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string item in items)
+        {
+            string norm = normalizer(item);
+            if (!string.IsNullOrWhiteSpace(norm) && seen.Add(norm))
+            {
+                result.Add(norm);
+            }
+        }
+
+        return result;
+    }
+
+    private static Dictionary<string, object?> BuildUrlTestGroup(string name, List<string> proxies) =>
+        new(StringComparer.Ordinal)
+        {
+            ["name"] = name,
+            ["type"] = "url-test",
+            ["url"] = "https://www.gstatic.com/generate_204",
+            ["interval"] = 120,
+            ["tolerance"] = 40,
+            ["timeout"] = 3000,
+            ["lazy"] = true,
+            ["proxies"] = proxies
+        };
+
+    private static string ResolveCountryGroupOrDirect(
+        bool hotspotLteMode,
+        string lteGroupName,
+        string normalGroupName,
+        HashSet<string> lteGroups,
+        HashSet<string> normalGroups)
+    {
+        if (hotspotLteMode && lteGroups.Contains(lteGroupName))
+        {
+            return lteGroupName;
+        }
+
+        if (normalGroups.Contains(normalGroupName))
+        {
+            return normalGroupName;
+        }
+
+        if (lteGroups.Contains(lteGroupName))
+        {
+            return lteGroupName;
+        }
+
+        return "DIRECT";
+    }
+}

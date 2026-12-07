@@ -1,0 +1,170 @@
+import React from 'react';
+import {
+  Maximize2,
+  Minus,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import type { AppStateSnapshot } from '../types';
+import { formatUpdatedTime } from '../utils/formatters';
+
+interface TopBarProps {
+  state: AppStateSnapshot;
+  isNativeHost: boolean;
+  isRefreshingSub: boolean;
+  onRefreshSubscription: () => void;
+  onWindowAction: (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') => void;
+}
+
+export const TopBar: React.FC<TopBarProps> = ({
+  state,
+  isNativeHost,
+  isRefreshingSub,
+  onRefreshSubscription,
+  onWindowAction,
+}) => {
+  const handleHeaderMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.app-no-drag, button, input, select, a')) return;
+    onWindowAction('drag');
+  };
+
+  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.app-no-drag, button, input, select, a')) return;
+    onWindowAction('maximize');
+  };
+
+  return (
+    <header
+      onMouseDown={handleHeaderMouseDown}
+      onDoubleClick={handleHeaderDoubleClick}
+      className="app-drag-region h-12 shrink-0 flex items-center justify-between px-4 bg-[#09090b] border-b border-[#222228] z-30"
+    >
+      {/* Left: Brand */}
+      <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2.5">
+          <svg
+            viewBox="0 0 32 32"
+            fill="none"
+            className={`w-6 h-6 shrink-0 transition-all ${
+              state.coreRunning
+                ? state.mainVpnEnabled
+                  ? 'text-[#10b981] drop-shadow-[0_0_7px_rgba(16,185,129,0.65)]'
+                  : 'text-[#a855f7] drop-shadow-[0_0_7px_rgba(168,85,247,0.65)]'
+                : 'text-[#e4e4e7]'
+            }`}
+            aria-hidden="true"
+          >
+            <defs>
+              <linearGradient id="carbonShieldGrad" x1="16" y1="2" x2="16" y2="30" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#222228" />
+                <stop offset="100%" stopColor="#111115" />
+              </linearGradient>
+            </defs>
+            <polygon
+              points="16,2 28,6.5 27,17 16,30 5,17 4,6.5"
+              fill="url(#carbonShieldGrad)"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinejoin="miter"
+            />
+            <polyline
+              points="10,16 14.2,20.2 22,11.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <div className="flex items-baseline gap-2">
+            <span className="text-sm font-semibold tracking-tight text-zinc-100">
+              CarbonVPN
+            </span>
+            {!isNativeHost && (
+              <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[#18181c] text-zinc-400 border border-[#2a2a31]">
+                DEMO
+              </span>
+            )}
+          </div>
+        </div>
+
+        {state.isSelfTestMode && (
+          <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#18181c] text-zinc-300 border border-[#2d2d35]">
+            Self-Test
+          </span>
+        )}
+
+        {state.isPreviewMode && (
+          <span
+            title="Безопасный просмотр UI: ваш активный VPN не затрагивается, TUN и процессы не запускаются."
+            className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#18181c] text-zinc-300 border border-[#2f2f38]"
+          >
+            Превью UI · VPN не трогается
+          </span>
+        )}
+
+        {!state.isElevated && !state.isSelfTestMode && !state.isPreviewMode && (
+          <span
+            title="При нажатии на «Запустить CarbonVPN» Windows запросит права администратора (UAC) для создания TUN-адаптера."
+            className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#16161a] text-zinc-400 border border-[#292930]"
+          >
+            Потребует UAC при старте
+          </span>
+        )}
+      </div>
+
+      {/* Right: Refresh Subscription + Window Controls */}
+      <div className="app-no-drag flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onRefreshSubscription}
+          disabled={isRefreshingSub}
+          className="group flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#141418] hover:bg-[#1c1c22] text-zinc-200 border border-[#292931] hover:border-[#3c3c47] transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+          title="Обновить список серверов и квоту подписки"
+        >
+          <RefreshCw
+            className={`w-3.5 h-3.5 text-zinc-300 transition-transform ${
+              isRefreshingSub ? 'animate-spin' : 'group-hover:rotate-45'
+            }`}
+          />
+          <span>{isRefreshingSub ? 'Обновление...' : 'Обновить подписку'}</span>
+          <span className="hidden sm:inline text-[11px] text-zinc-500 border-l border-[#2a2a32] pl-2 tabular-nums">
+            {formatUpdatedTime(state.subscription.updatedAt)}
+          </span>
+        </button>
+
+        <div className="h-4 w-px bg-[#24242a] mx-1" />
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onWindowAction('minimize')}
+            title="Свернуть"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#1b1b20] transition-colors cursor-pointer"
+          >
+            <Minus className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onWindowAction('maximize')}
+            title="Развернуть / Восстановить"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#1b1b20] transition-colors cursor-pointer"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onWindowAction('close')}
+            title="Закрыть в трей"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#272024] transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+};
