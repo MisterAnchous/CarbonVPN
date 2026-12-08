@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -20,6 +20,7 @@ import type {
 } from '../types';
 import {
   formatBytes,
+  formatDuration,
   formatPing,
   formatSpeed,
   getPingTone,
@@ -34,14 +35,19 @@ interface DashboardViewProps {
   onStopCore: () => void;
   onRecheckForeignVpn: () => Promise<void> | void;
   onToggleMainVpn: (enabled: boolean) => void;
-  onSelectMainCountry: (countryCode: string, pinnedServer?: string | null) => void;
+  onSelectAndConnectServer: (
+    countryCode: string,
+    serverName: string
+  ) => Promise<void> | void;
   onToggleHotspotLte: (enabled: boolean, interfaceName?: string | null) => void;
   onPingServer: (name: string) => Promise<void>;
-  onPingVisibleServers: (names: string[]) => Promise<void>;
+  onPingServersBatch: (names: string[]) => Promise<boolean>;
   onSetFavoriteServers: (serverNames: string[]) => Promise<void> | void;
   onSetSubscriptionUrl: (url: string) => Promise<void> | void;
   onRefreshSubscription: () => Promise<void> | void;
 }
+
+const BATCH_PING_SIZE = 18;
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   state,
@@ -50,10 +56,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onStopCore,
   onRecheckForeignVpn,
   onToggleMainVpn,
-  onSelectMainCountry,
+  onSelectAndConnectServer,
   onToggleHotspotLte,
   onPingServer,
-  onPingVisibleServers,
+  onPingServersBatch,
   onSetFavoriteServers,
   onSetSubscriptionUrl,
   onRefreshSubscription,
@@ -62,13 +68,50 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [search, setSearch] = useState('');
   const [visibleLimit, setVisibleLimit] = useState(80);
   const [pingingNames, setPingingNames] = useState<Record<string, boolean>>({});
-  const [isBatchPinging, setIsBatchPinging] = useState(false);
+  const [batchPingProgress, setBatchPingProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [isCancellingBatch, setIsCancellingBatch] = useState(false);
+  const batchPingAbortRef = useRef(false);
+  const mountedRef = useRef(true);
   const [draggingServer, setDraggingServer] = useState<string | null>(null);
   const [dragFavoriteOrder, setDragFavoriteOrder] = useState<string[] | null>(null);
   const favoriteRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const suppressStarClickRef = useRef<string | null>(null);
+  const suppressRowClickUntilRef = useRef<number>(0);
   const [subUrlInput, setSubUrlInput] = useState('');
   const [isSavingSub, setIsSavingSub] = useState(false);
+
+  const connectedSinceMs =
+    state.coreRunning && state.mainVpnEnabled && state.connectedSinceUtc
+      ? Date.parse(state.connectedSinceUtc)
+      : Number.NaN;
+  const isUptimeActive = Number.isFinite(connectedSinceMs);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      batchPingAbortRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isUptimeActive) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isUptimeActive, state.connectedSinceUtc]);
+
+  const uptimeLabel = isUptimeActive
+    ? formatDuration(Math.max(0, Math.floor((nowMs - connectedSinceMs) / 1000)))
+    : null;
+
+  const isBatchPinging = batchPingProgress !== null;
 
   const handleRecheckEnv = async () => {
     if (isRecheckingEnv) return;
@@ -171,16 +214,55 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  const handlePingVisible = async () => {
-    if (isBatchPinging) return;
-    const names = visibleServers.slice(0, 25).map((s) => s.name);
-    if (names.length === 0) return;
-    setIsBatchPinging(true);
-    try {
-      await onPingVisibleServers(names);
-    } finally {
-      setIsBatchPinging(false);
+  const handlePingAll = async () => {
+    if (isBatchPinging) {
+      batchPingAbortRef.current = true;
+      setIsCancellingBatch(true);
+      return;
     }
+
+    const names = filteredServers.map((s) => s.name);
+    if (names.length === 0) return;
+
+    batchPingAbortRef.current = false;
+    setIsCancellingBatch(false);
+    setBatchPingProgress({ done: 0, total: names.length });
+
+    try {
+      for (let offset = 0; offset < names.length; offset += BATCH_PING_SIZE) {
+        if (batchPingAbortRef.current || !mountedRef.current) {
+          break;
+        }
+        const chunk = names.slice(offset, offset + BATCH_PING_SIZE);
+        const ok = await onPingServersBatch(chunk);
+        if (!mountedRef.current) {
+          return;
+        }
+        if (!ok) {
+          break;
+        }
+        const done = Math.min(names.length, offset + chunk.length);
+        setBatchPingProgress({ done, total: names.length });
+      }
+    } finally {
+      batchPingAbortRef.current = false;
+      if (mountedRef.current) {
+        setBatchPingProgress(null);
+        setIsCancellingBatch(false);
+      }
+    }
+  };
+
+  const handleRowSelectServer = (srv: ServerNodeDto) => {
+    if (Date.now() < suppressRowClickUntilRef.current) return;
+    if (isBusyCore) return;
+    const isAlreadyConnectedToPinned =
+      state.coreRunning &&
+      state.mainVpnEnabled &&
+      state.mainSelectionMode === 'PinnedServer' &&
+      state.mainPinnedServer === srv.name;
+    if (isAlreadyConnectedToPinned) return;
+    void onSelectAndConnectServer(srv.countryCode, srv.name);
   };
 
   const handleToggleFavoriteServer = (serverName: string) => {
@@ -256,6 +338,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       window.removeEventListener('pointercancel', onUp);
       if (isDragging) {
         suppressStarClickRef.current = serverName;
+        suppressRowClickUntilRef.current = Date.now() + 250;
         window.setTimeout(() => {
           if (suppressStarClickRef.current === serverName) {
             suppressStarClickRef.current = null;
@@ -426,6 +509,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </div>
               </div>
             </button>
+
+            {uptimeLabel && (
+              <div
+                data-testid="vpn-uptime-timer"
+                title="Время работы активной VPN-сессии"
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#121216] border border-[#26262e] text-[11px] font-mono font-medium text-zinc-300 tabular-nums"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500/90" />
+                <span>{uptimeLabel}</span>
+              </div>
+            )}
 
             {state.coreRunning && (
               <button
@@ -643,9 +737,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
             <button
               type="button"
-              onClick={handlePingVisible}
-              disabled={isBatchPinging || visibleServers.length === 0}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-semibold bg-[#18181c] hover:bg-[#222228] text-zinc-100 border border-zinc-700/80 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+              onClick={() => void handlePingAll()}
+              disabled={!isBatchPinging && filteredServers.length === 0}
+              title={
+                isBatchPinging
+                  ? 'Нажмите, чтобы отменить замер пинга'
+                  : `Замерить пинг всех отфильтрованных серверов (${filteredServers.length})`
+              }
+              className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-50 shrink-0 tabular-nums ${
+                isBatchPinging
+                  ? 'bg-[#222229] hover:bg-[#2a2a33] text-zinc-100 border-zinc-500/80'
+                  : 'bg-[#18181c] hover:bg-[#222228] text-zinc-100 border-zinc-700/80'
+              }`}
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 text-zinc-300 ${
@@ -654,8 +757,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               />
               <span>
                 {isBatchPinging
-                  ? 'Замер пинга...'
-                  : 'Замерить пинг видимых'}
+                  ? isCancellingBatch
+                    ? 'Остановка...'
+                    : `Пинг ${batchPingProgress.done}/${batchPingProgress.total}...`
+                  : 'Пинг всех'}
               </span>
             </button>
           </div>
@@ -707,12 +812,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           delete favoriteRowRefs.current[srv.name];
                         }
                       }}
-                      className={`p-3 rounded-2xl border transition-all flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                      role="button"
+                      tabIndex={0}
+                      data-server-row={srv.name}
+                      onClick={() => handleRowSelectServer(srv)}
+                      onKeyDown={(e) => {
+                        if (
+                          e.target === e.currentTarget &&
+                          (e.key === 'Enter' || e.key === ' ')
+                        ) {
+                          e.preventDefault();
+                          handleRowSelectServer(srv);
+                        }
+                      }}
+                      className={`p-3 rounded-2xl border transition-all flex flex-col md:flex-row md:items-center justify-between gap-3 cursor-pointer ${
                         isDragging
                           ? 'bg-[#1e1d19] border-amber-400/60 ring-1 ring-amber-400/40 shadow-lg relative z-10'
                           : isCurrentMain
-                            ? 'bg-[#1a1a20] border-zinc-400/50'
-                            : 'bg-[#121215] hover:bg-[#16161b] border-zinc-800/80'
+                            ? 'bg-[#1a1a20] hover:bg-[#1f1f27] border-zinc-400/50 hover:border-zinc-300/70'
+                            : 'bg-[#121215] hover:bg-[#191920] border-zinc-800/80 hover:border-zinc-600/80'
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -729,7 +847,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={() => void handlePingSingle(srv.name)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handlePingSingle(srv.name);
+                          }}
                           disabled={isPinging}
                           title="Измерить пинг до этого узла"
                           className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold border tabular-nums transition-colors cursor-pointer ${getPingTone(
@@ -741,9 +862,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
                         <button
                           type="button"
-                          onClick={() =>
-                            onSelectMainCountry(srv.countryCode, srv.name)
-                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRowSelectServer(srv);
+                          }}
                           className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
                             isCurrentMain
                               ? 'bg-zinc-100 text-zinc-950 border-zinc-200'
@@ -757,8 +879,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         {/* Favorite star (click to pin/unpin, drag when active) */}
                         <button
                           type="button"
-                          onClick={() => handleToggleFavoriteServer(srv.name)}
-                          onPointerDown={(e) => handleFavoritePointerDown(e, srv.name)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleFavoriteServer(srv.name);
+                          }}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            handleFavoritePointerDown(e, srv.name);
+                          }}
                           aria-pressed={isFavorite}
                           title={
                             isFavorite

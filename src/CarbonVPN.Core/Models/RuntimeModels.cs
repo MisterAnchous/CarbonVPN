@@ -60,6 +60,7 @@ public sealed class RunningAppInfo
 public sealed class AppStateSnapshot
 {
     public bool CoreRunning { get; set; }
+    public DateTimeOffset? ConnectedSinceUtc { get; set; }
     public bool IsElevated { get; set; }
     public bool IsSelfTestMode { get; set; }
     public bool IsPreviewMode { get; set; }
@@ -73,6 +74,7 @@ public sealed class AppStateSnapshot
     public List<AdapterCandidate> NetworkAdapters { get; set; } = [];
     public bool AutostartEnabled { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
+    public bool AutoPingEnabled { get; set; } = true;
     public SubscriptionMeta Subscription { get; set; } = new();
     public List<CountrySummary> Countries { get; set; } = [];
     public List<ServerNodeDto> Servers { get; set; } = [];

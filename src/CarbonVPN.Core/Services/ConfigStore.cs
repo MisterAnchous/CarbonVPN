@@ -197,6 +197,7 @@ public sealed class ConfigStore
             config.MixedPort = 28757;
             config.ApiPort = 28756;
             config.StartMinimizedToTray = true;
+            config.AutoPingEnabled = true;
             changed = true;
         }
 

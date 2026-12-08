@@ -26,6 +26,7 @@ public sealed class AppConfig
     public string? PreferredHotspotInterface { get; set; }
     public bool AutostartEnabled { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
+    public bool AutoPingEnabled { get; set; } = true;
     public int MixedPort { get; set; } = 28757;
     public int ApiPort { get; set; } = 28756;
     public string ApiSecret { get; set; } = string.Empty;

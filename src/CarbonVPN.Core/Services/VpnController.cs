@@ -26,6 +26,11 @@ public sealed class VpnController : IDisposable
         "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe", "yandex.exe", "vivaldi.exe"
     };
 
+    public static readonly TimeSpan DefaultAutoPingInterval = TimeSpan.FromMinutes(20);
+    private const int AutoPingFullThreshold = 60;
+    private const int AutoPingFallbackTopCount = 40;
+    private const int AutoPingBatchSize = 16;
+
     private readonly string _baseDataDir;
     private readonly string _runtimeDir;
     private readonly string _workDir;
@@ -36,6 +41,7 @@ public sealed class VpnController : IDisposable
     private readonly MihomoProcessSupervisor _probeSupervisor = new();
     private readonly SemaphoreSlim _opLock = new(1, 1);
     private readonly SemaphoreSlim _probeLock = new(1, 1);
+    private readonly SemaphoreSlim _autoPingRunLock = new(1, 1);
     private string _probeNodesSignature = string.Empty;
 
     private AppConfig _config = new();
@@ -62,11 +68,20 @@ public sealed class VpnController : IDisposable
 
     private CancellationTokenSource? _radarPollingCts;
     private Task? _radarPollingTask;
+    private readonly object _autoPingLoopLock = new();
+    private CancellationTokenSource? _autoPingCts;
+    private Task? _autoPingTask;
+    private int _manualPingInFlight;
+    private DateTimeOffset? _connectedSinceUtc;
     private readonly object _probeTimerLock = new();
     private CancellationTokenSource? _probeIdleCts;
     private bool _coreStartedWithVpnDns;
     private bool _previewSimulatedRunning;
     private bool _disposed;
+
+    internal TimeSpan AutoPingInterval { get; set; } = DefaultAutoPingInterval;
+
+    private bool IsCoreEffectivelyRunning => IsPreviewMode ? _previewSimulatedRunning : _supervisor.IsRunning;
 
     public VpnController(
         string? baseDataDir = null,
@@ -165,9 +180,11 @@ public sealed class VpnController : IDisposable
 
     public AppStateSnapshot GetSnapshot()
     {
+        bool coreRunning = IsCoreEffectivelyRunning;
         return new AppStateSnapshot
         {
-            CoreRunning = IsPreviewMode ? _previewSimulatedRunning : _supervisor.IsRunning,
+            CoreRunning = coreRunning,
+            ConnectedSinceUtc = coreRunning && _config.MainVpnEnabled ? _connectedSinceUtc : null,
             IsElevated = IsProcessElevated(),
             IsSelfTestMode = IsSelfTestMode,
             IsPreviewMode = IsPreviewMode,
@@ -181,6 +198,7 @@ public sealed class VpnController : IDisposable
             NetworkAdapters = [.. _adapters],
             AutostartEnabled = _config.AutostartEnabled,
             StartMinimizedToTray = _config.StartMinimizedToTray,
+            AutoPingEnabled = _config.AutoPingEnabled,
             Subscription = _config.CachedMeta ?? new SubscriptionMeta
             {
                 HasSourceUrl = !string.IsNullOrWhiteSpace(_config.SubscriptionUrl),
@@ -210,7 +228,11 @@ public sealed class VpnController : IDisposable
         {
             if (IsPreviewMode)
             {
-                _previewSimulatedRunning = true;
+                if (!_previewSimulatedRunning)
+                {
+                    _previewSimulatedRunning = true;
+                    _connectedSinceUtc = _config.MainVpnEnabled ? DateTimeOffset.UtcNow : null;
+                }
                 _lastError = null;
                 EmitToast("info", "Режим превью UI: визуальный запуск (ваш активный VPN не затронут)");
                 return EmitState();
@@ -293,8 +315,13 @@ public sealed class VpnController : IDisposable
                 ct).ConfigureAwait(false);
 
             _coreStartedWithVpnDns = _config.MainVpnEnabled;
+            _connectedSinceUtc = _config.MainVpnEnabled ? DateTimeOffset.UtcNow : null;
             await RefreshActiveNodeFromApiAsync(ct).ConfigureAwait(false);
             StartRadarPolling();
+            if (_config.AutoPingEnabled)
+            {
+                StartAutoPingLoop();
+            }
             EmitToast("success", IsSelfTestMode ? "Ядро запущено в тестовом режиме (без TUN)" : "CarbonVPN запущен");
             return EmitState();
         }
@@ -318,6 +345,7 @@ public sealed class VpnController : IDisposable
             if (IsPreviewMode)
             {
                 _previewSimulatedRunning = false;
+                _connectedSinceUtc = null;
                 _uploadSpeedBps = 0;
                 _downloadSpeedBps = 0;
                 _lastError = null;
@@ -325,8 +353,10 @@ public sealed class VpnController : IDisposable
                 return EmitState();
             }
 
+            StopAutoPingLoop();
             StopRadarPolling();
             await _supervisor.StopAsync().ConfigureAwait(false);
+            _connectedSinceUtc = null;
             _coreStartedWithVpnDns = false;
             _uploadSpeedBps = 0;
             _downloadSpeedBps = 0;
@@ -347,6 +377,7 @@ public sealed class VpnController : IDisposable
         {
             _config.MainVpnEnabled = enabled;
             await ApplyMainSelectionAsync(ct).ConfigureAwait(false);
+            UpdateConnectedSinceForMainVpnState();
 
             EmitToast("info", enabled ? "Основной VPN включён" : "Основной VPN переключён в DIRECT (закреплённые туннели активны)");
             return EmitState();
@@ -382,6 +413,7 @@ public sealed class VpnController : IDisposable
             }
 
             await ApplyMainSelectionAsync(ct).ConfigureAwait(false);
+            UpdateConnectedSinceForMainVpnState();
 
             if (!string.IsNullOrWhiteSpace(pinnedServer))
             {
@@ -757,49 +789,57 @@ public sealed class VpnController : IDisposable
             return null;
         }
 
-        int? delay;
-        string? resolvedNodeName = ResolvePingTargetNodeName(name);
-        MihomoApiClient? api = _supervisor.IsRunning && _supervisor.ApiClient is { } liveApi
-            ? liveApi
-            : await EnsureProbeApiAsync(ct).ConfigureAwait(false);
-
-        if (api is not null)
+        Interlocked.Increment(ref _manualPingInFlight);
+        try
         {
-            delay = await api.MeasureDelayAsync(name, timeoutMs: 3500, ct: ct).ConfigureAwait(false);
-            if (!delay.HasValue && !string.IsNullOrWhiteSpace(resolvedNodeName) && resolvedNodeName != name)
+            int? delay;
+            string? resolvedNodeName = ResolvePingTargetNodeName(name);
+            MihomoApiClient? api = _supervisor.IsRunning && _supervisor.ApiClient is { } liveApi
+                ? liveApi
+                : await EnsureProbeApiAsync(ct).ConfigureAwait(false);
+
+            if (api is not null)
             {
-                delay = await api.MeasureDelayAsync(resolvedNodeName, timeoutMs: 3500, ct: ct).ConfigureAwait(false);
+                delay = await api.MeasureDelayAsync(name, timeoutMs: 3500, ct: ct).ConfigureAwait(false);
+                if (!delay.HasValue && !string.IsNullOrWhiteSpace(resolvedNodeName) && resolvedNodeName != name)
+                {
+                    delay = await api.MeasureDelayAsync(resolvedNodeName, timeoutMs: 3500, ct: ct).ConfigureAwait(false);
+                }
+
+                if (!_supervisor.IsRunning && _probeSupervisor.IsRunning)
+                {
+                    ResetProbeIdleTimer();
+                }
+            }
+            else
+            {
+                string lookupName = resolvedNodeName ?? name;
+                ServerNode? node = _nodes.FirstOrDefault(n => string.Equals(n.Name, lookupName, StringComparison.Ordinal));
+                if (node is null)
+                {
+                    return null;
+                }
+
+                string? localBindIp = await GetBestPhysicalIpv4Async(ct).ConfigureAwait(false);
+                delay = await MeasureTcpPingAsync(node.Server, node.Port, localBindIp, 2500, ct).ConfigureAwait(false);
             }
 
-            if (!_supervisor.IsRunning && _probeSupervisor.IsRunning)
+            string targetName = resolvedNodeName ?? name;
+            ServerNode? target = _nodes.FirstOrDefault(n => string.Equals(n.Name, targetName, StringComparison.Ordinal));
+            if (target is not null)
             {
-                ResetProbeIdleTimer();
-            }
-        }
-        else
-        {
-            string lookupName = resolvedNodeName ?? name;
-            ServerNode? node = _nodes.FirstOrDefault(n => string.Equals(n.Name, lookupName, StringComparison.Ordinal));
-            if (node is null)
-            {
-                return null;
+                target.PingMs = delay;
+                _countries = NodeCatalog.BuildCountries(_nodes);
+                SyncTunnelStatusMetadata();
+                EmitState();
             }
 
-            string? localBindIp = await GetBestPhysicalIpv4Async(ct).ConfigureAwait(false);
-            delay = await MeasureTcpPingAsync(node.Server, node.Port, localBindIp, 2500, ct).ConfigureAwait(false);
+            return delay;
         }
-
-        string targetName = resolvedNodeName ?? name;
-        ServerNode? target = _nodes.FirstOrDefault(n => string.Equals(n.Name, targetName, StringComparison.Ordinal));
-        if (target is not null)
+        finally
         {
-            target.PingMs = delay;
-            _countries = NodeCatalog.BuildCountries(_nodes);
-            SyncTunnelStatusMetadata();
-            EmitState();
+            Interlocked.Decrement(ref _manualPingInFlight);
         }
-
-        return delay;
     }
 
     public async Task<AppStateSnapshot> PingCountryServersAsync(string? countryCode = null, CancellationToken ct = default)
@@ -860,41 +900,49 @@ public sealed class VpnController : IDisposable
             return GetSnapshot();
         }
 
-        MihomoApiClient? api = _supervisor.IsRunning && _supervisor.ApiClient is { } liveApi
-            ? liveApi
-            : await EnsureProbeApiAsync(ct).ConfigureAwait(false);
-
-        string? localBindIp = api is null
-            ? await GetBestPhysicalIpv4Async(ct).ConfigureAwait(false)
-            : null;
-
-        using SemaphoreSlim gate = new(10, 10);
-        IEnumerable<Task> tasks = targets.Select(async node =>
+        Interlocked.Increment(ref _manualPingInFlight);
+        try
         {
-            await gate.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                int? delay = api is not null
-                    ? await api.MeasureDelayAsync(node.Name, timeoutMs: 3500, ct: ct).ConfigureAwait(false)
-                    : await MeasureTcpPingAsync(node.Server, node.Port, localBindIp, 2500, ct).ConfigureAwait(false);
-                node.PingMs = delay;
-            }
-            finally
-            {
-                gate.Release();
-            }
-        });
+            MihomoApiClient? api = _supervisor.IsRunning && _supervisor.ApiClient is { } liveApi
+                ? liveApi
+                : await EnsureProbeApiAsync(ct).ConfigureAwait(false);
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+            string? localBindIp = api is null
+                ? await GetBestPhysicalIpv4Async(ct).ConfigureAwait(false)
+                : null;
 
-        if (api is not null && !_supervisor.IsRunning && _probeSupervisor.IsRunning)
-        {
-            ResetProbeIdleTimer();
+            using SemaphoreSlim gate = new(10, 10);
+            IEnumerable<Task> tasks = targets.Select(async node =>
+            {
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    int? delay = api is not null
+                        ? await api.MeasureDelayAsync(node.Name, timeoutMs: 3500, ct: ct).ConfigureAwait(false)
+                        : await MeasureTcpPingAsync(node.Server, node.Port, localBindIp, 2500, ct).ConfigureAwait(false);
+                    node.PingMs = delay;
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            });
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+
+            if (api is not null && !_supervisor.IsRunning && _probeSupervisor.IsRunning)
+            {
+                ResetProbeIdleTimer();
+            }
+
+            _countries = NodeCatalog.BuildCountries(_nodes);
+            SyncTunnelStatusMetadata();
+            return EmitState();
         }
-
-        _countries = NodeCatalog.BuildCountries(_nodes);
-        SyncTunnelStatusMetadata();
-        return EmitState();
+        finally
+        {
+            Interlocked.Decrement(ref _manualPingInFlight);
+        }
     }
 
     public Task<List<RunningAppInfo>> GetRunningAppsAsync(CancellationToken ct = default)
@@ -1224,6 +1272,46 @@ public sealed class VpnController : IDisposable
         finally
         {
             _opLock.Release();
+        }
+    }
+
+    public async Task<AppStateSnapshot> SetAutoPingEnabledAsync(bool enabled, CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            _config.AutoPingEnabled = enabled;
+            _configStore.Save(_config);
+
+            if (!IsPreviewMode)
+            {
+                if (enabled && _supervisor.IsRunning)
+                {
+                    StartAutoPingLoop();
+                }
+                else if (!enabled)
+                {
+                    StopAutoPingLoop();
+                }
+            }
+
+            return EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    private void UpdateConnectedSinceForMainVpnState()
+    {
+        if (IsCoreEffectivelyRunning && _config.MainVpnEnabled)
+        {
+            _connectedSinceUtc ??= DateTimeOffset.UtcNow;
+        }
+        else
+        {
+            _connectedSinceUtc = null;
         }
     }
 
@@ -1589,6 +1677,254 @@ public sealed class VpnController : IDisposable
         }
     }
 
+    internal static List<ServerNode> SelectAutoPingTargets(
+        IReadOnlyList<ServerNode> nodes,
+        IReadOnlyList<string> favoriteServers,
+        string? activeMainNode,
+        string? mainPinnedServer,
+        int fullPingThreshold = AutoPingFullThreshold,
+        int fallbackTopCount = AutoPingFallbackTopCount)
+    {
+        if (nodes is null || nodes.Count == 0)
+        {
+            return [];
+        }
+
+        if (nodes.Count <= fullPingThreshold)
+        {
+            return [.. nodes];
+        }
+
+        Dictionary<string, ServerNode> byName = new(StringComparer.Ordinal);
+        foreach (ServerNode node in nodes)
+        {
+            byName.TryAdd(node.Name, node);
+        }
+
+        HashSet<string> added = new(StringComparer.Ordinal);
+        List<ServerNode> selected = [];
+
+        void TryAddByName(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return;
+            }
+
+            string trimmed = name.Trim();
+            if (byName.TryGetValue(trimmed, out ServerNode? match) && added.Add(match.Name))
+            {
+                selected.Add(match);
+            }
+        }
+
+        if (favoriteServers is not null)
+        {
+            foreach (string fav in favoriteServers)
+            {
+                TryAddByName(fav);
+            }
+        }
+
+        TryAddByName(activeMainNode);
+        TryAddByName(mainPinnedServer);
+
+        foreach (ServerNode node in nodes.Take(Math.Max(0, fallbackTopCount)))
+        {
+            if (added.Add(node.Name))
+            {
+                selected.Add(node);
+            }
+        }
+
+        return selected;
+    }
+
+    private void StartAutoPingLoop()
+    {
+        StopAutoPingLoop();
+        if (_disposed || IsPreviewMode || !_config.AutoPingEnabled || !_supervisor.IsRunning)
+        {
+            return;
+        }
+
+        CancellationTokenSource cts = new();
+        CancellationToken token = cts.Token;
+        TimeSpan interval = AutoPingInterval > TimeSpan.Zero ? AutoPingInterval : DefaultAutoPingInterval;
+
+        lock (_autoPingLoopLock)
+        {
+            if (_disposed)
+            {
+                cts.Dispose();
+                return;
+            }
+
+            _autoPingCts = cts;
+            _autoPingTask = Task.Run(async () =>
+            {
+                using PeriodicTimer timer = new(interval);
+                try
+                {
+                    while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+                    {
+                        if (_disposed || !_supervisor.IsRunning || !_config.AutoPingEnabled)
+                        {
+                            break;
+                        }
+
+                        try
+                        {
+                            await RunAutoPingTickAsync(token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                        catch
+                        {
+                            // Background auto-ping is best-effort and must stay silent on transient errors.
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected on stop or disable.
+                }
+            }, token);
+        }
+    }
+
+    private void StopAutoPingLoop()
+    {
+        CancellationTokenSource? cts;
+        Task? task;
+        lock (_autoPingLoopLock)
+        {
+            cts = _autoPingCts;
+            task = _autoPingTask;
+            _autoPingCts = null;
+            _autoPingTask = null;
+        }
+
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+            task?.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+            // Ignore cancellation wait errors.
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    private async Task RunAutoPingTickAsync(CancellationToken ct)
+    {
+        if (_disposed ||
+            !_config.AutoPingEnabled ||
+            !_supervisor.IsRunning ||
+            _supervisor.ApiClient is not { } api ||
+            Volatile.Read(ref _manualPingInFlight) > 0)
+        {
+            return;
+        }
+
+        if (!await _autoPingRunLock.WaitAsync(0, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        try
+        {
+            List<ServerNode> nodesSnapshot = [.. _nodes];
+            if (nodesSnapshot.Count == 0)
+            {
+                return;
+            }
+
+            List<string> favoritesSnapshot = [.. _config.FavoriteServers];
+            List<ServerNode> targets = SelectAutoPingTargets(
+                nodesSnapshot,
+                favoritesSnapshot,
+                _activeMainNode,
+                _config.MainPinnedServer);
+
+            if (targets.Count == 0)
+            {
+                return;
+            }
+
+            bool anyMeasured = false;
+            using SemaphoreSlim gate = new(6, 6);
+
+            for (int offset = 0; offset < targets.Count; offset += AutoPingBatchSize)
+            {
+                if (ct.IsCancellationRequested ||
+                    _disposed ||
+                    !_config.AutoPingEnabled ||
+                    !_supervisor.IsRunning ||
+                    Volatile.Read(ref _manualPingInFlight) > 0)
+                {
+                    break;
+                }
+
+                List<ServerNode> batch = [.. targets.Skip(offset).Take(AutoPingBatchSize)];
+                IEnumerable<Task> tasks = batch.Select(async node =>
+                {
+                    await gate.WaitAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        if (ct.IsCancellationRequested ||
+                            !_supervisor.IsRunning ||
+                            Volatile.Read(ref _manualPingInFlight) > 0)
+                        {
+                            return;
+                        }
+
+                        int? delay = await api.MeasureDelayAsync(node.Name, timeoutMs: 3500, ct: ct)
+                            .ConfigureAwait(false);
+                        node.PingMs = delay;
+                        anyMeasured = true;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Ignore individual node timeout during background auto-ping.
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                });
+
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+
+            if (anyMeasured && !_disposed && _supervisor.IsRunning)
+            {
+                _countries = NodeCatalog.BuildCountries(_nodes);
+                SyncTunnelStatusMetadata();
+                EmitState();
+            }
+        }
+        finally
+        {
+            _autoPingRunLock.Release();
+        }
+    }
+
     private static string ResolveMatchedTunnelId(List<string> chains)
     {
         for (int i = chains.Count - 1; i >= 0; i--)
@@ -1655,7 +1991,9 @@ public sealed class VpnController : IDisposable
             return;
         }
 
+        StopAutoPingLoop();
         StopRadarPolling();
+        _connectedSinceUtc = null;
         _uploadSpeedBps = 0;
         _downloadSpeedBps = 0;
         _coreStartedWithVpnDns = false;
@@ -2454,9 +2792,11 @@ public sealed class VpnController : IDisposable
         _disposed = true;
         _supervisor.UnexpectedExit -= OnSupervisorUnexpectedExit;
         CancelProbeIdleTimer();
+        StopAutoPingLoop();
         StopRadarPolling();
         _probeSupervisor.Dispose();
         _probeLock.Dispose();
+        _autoPingRunLock.Dispose();
         _supervisor.Dispose();
         _opLock.Dispose();
     }

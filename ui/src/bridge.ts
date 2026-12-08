@@ -186,6 +186,8 @@ class HostBridge {
   }) => this.invoke<AppStateSnapshot>('reassignRadarItem', params);
   setAutostart = (enabled: boolean, startMinimized: boolean) =>
     this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
+  setAutoPing = (enabled: boolean) =>
+    this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
   setSubscriptionUrl = (url: string) =>
     this.invoke<AppStateSnapshot>('setSubscriptionUrl', { url });
   windowAction = (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') =>

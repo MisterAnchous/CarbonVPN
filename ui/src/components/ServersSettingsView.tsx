@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Activity,
   Archive,
   ChevronDown,
   KeyRound,
@@ -14,6 +15,7 @@ interface ServersSettingsViewProps {
   state: AppStateSnapshot;
   onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
   onSetAutostart: (enabled: boolean, startMinimized: boolean) => void;
+  onSetAutoPing: (enabled: boolean) => void;
   onSetSubscriptionUrl: (url: string) => Promise<void> | void;
   onRefreshSubscription: () => Promise<void> | void;
 }
@@ -22,6 +24,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   state,
   onToggleHidden,
   onSetAutostart,
+  onSetAutoPing,
   onSetSubscriptionUrl,
   onRefreshSubscription,
 }) => {
@@ -143,6 +146,54 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                 />
               </button>
             </div>
+          </div>
+        </div>
+
+        {/* Background Auto-Ping Card */}
+        <div className="p-5 rounded-2xl bg-[#121215] border border-zinc-800/80 space-y-4">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#1a1a1f] border border-zinc-700/80 flex items-center justify-center text-zinc-200">
+              <Activity className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-zinc-100">
+                Мониторинг задержки
+              </h2>
+              <p className="text-xs text-zinc-400">
+                Фоновое обновление пинга серверов при активном ядре
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 p-3 rounded-xl bg-[#0c0c0f] border border-zinc-800/80">
+            <div>
+              <div className="text-xs font-semibold text-zinc-200">
+                Авто-пинг серверов (раз в 20 мин)
+              </div>
+              <div className="text-[11px] text-zinc-400">
+                Периодически замеряет пинг избранных, активного и основных узлов без помех ручному замеру
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="Авто-пинг серверов (раз в 20 мин)"
+              aria-checked={state.autoPingEnabled}
+              onClick={() => onSetAutoPing(!state.autoPingEnabled)}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
+                state.autoPingEnabled
+                  ? 'bg-zinc-200 border-zinc-100'
+                  : 'bg-zinc-800 border-zinc-700'
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full shadow transition-transform ${
+                  state.autoPingEnabled
+                    ? 'translate-x-5.5 bg-zinc-950'
+                    : 'translate-x-1 bg-zinc-300'
+                }`}
+              />
+            </button>
           </div>
         </div>
 

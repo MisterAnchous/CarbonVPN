@@ -122,6 +122,7 @@ export interface RunningAppInfo {
 
 export interface AppStateSnapshot {
   coreRunning: boolean;
+  connectedSinceUtc?: string | null;
   isElevated: boolean;
   isSelfTestMode: boolean;
   isPreviewMode?: boolean;
@@ -135,6 +136,7 @@ export interface AppStateSnapshot {
   networkAdapters: AdapterCandidate[];
   autostartEnabled: boolean;
   startMinimizedToTray: boolean;
+  autoPingEnabled: boolean;
   subscription: SubscriptionMeta;
   countries: CountrySummary[];
   servers: ServerNodeDto[];

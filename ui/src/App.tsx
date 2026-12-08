@@ -94,13 +94,15 @@ export const App: React.FC = () => {
   }, [isNative, pushToast]);
 
   const runAction = useCallback(
-    async (fn: () => Promise<AppStateSnapshot>) => {
+    async (fn: () => Promise<AppStateSnapshot>): Promise<boolean> => {
       try {
         const next = await fn();
         setState(next);
+        return true;
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Ошибка выполнения команды';
         pushToast({ kind: 'error', message: msg });
+        return false;
       }
     },
     [pushToast]
@@ -115,6 +117,9 @@ export const App: React.FC = () => {
         setState((prev) => ({
           ...prev,
           coreRunning: true,
+          connectedSinceUtc: prev.mainVpnEnabled
+            ? (prev.connectedSinceUtc ?? new Date().toISOString())
+            : null,
           foreignVpn: bypassForeignCheck
             ? { ...prev.foreignVpn, hasConflict: false }
             : prev.foreignVpn,
@@ -132,7 +137,11 @@ export const App: React.FC = () => {
       if (isNative) {
         await runAction(() => bridge.stopCore());
       } else {
-        setState((prev) => ({ ...prev, coreRunning: false }));
+        setState((prev) => ({
+          ...prev,
+          coreRunning: false,
+          connectedSinceUtc: null,
+        }));
         pushToast({ kind: 'info', message: 'Ядро CarbonVPN остановлено (демо)' });
       }
     } finally {
@@ -161,7 +170,14 @@ export const App: React.FC = () => {
     if (isNative) {
       await runAction(() => bridge.toggleMainVpn(enabled));
     } else {
-      setState((prev) => ({ ...prev, mainVpnEnabled: enabled }));
+      setState((prev) => ({
+        ...prev,
+        mainVpnEnabled: enabled,
+        connectedSinceUtc:
+          prev.coreRunning && enabled
+            ? (prev.connectedSinceUtc ?? new Date().toISOString())
+            : null,
+      }));
       pushToast({
         kind: enabled ? 'success' : 'info',
         message: enabled
@@ -171,36 +187,35 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSelectMainCountry = async (
+  const handleSelectAndConnectServer = async (
     countryCode: string,
-    pinnedServer?: string | null
+    serverName: string
   ) => {
+    const normalizedCode = countryCode.toUpperCase();
     if (isNative) {
-      await runAction(() => bridge.selectMainCountry(countryCode, pinnedServer));
+      const ok = await runAction(() =>
+        bridge.selectMainCountry(normalizedCode, serverName)
+      );
+      if (ok && !state.coreRunning && !isBusyCore) {
+        await handleStartCore(false);
+      }
     } else {
-      setState((prev) => {
-        const country = prev.countries.find(
-          (c) => c.countryCode.toUpperCase() === countryCode.toUpperCase()
-        );
-        const resolved =
-          pinnedServer ||
-          (prev.hotspotLteMode && country?.recommendedLteServer
-            ? country.recommendedLteServer
-            : country?.recommendedServer) ||
-          prev.activeMainNode;
-        return {
-          ...prev,
-          mainCountryCode: countryCode.toUpperCase(),
-          mainSelectionMode: pinnedServer ? 'PinnedServer' : 'CountryAuto',
-          mainPinnedServer: pinnedServer ?? null,
-          activeMainNode: resolved,
-        };
-      });
+      setState((prev) => ({
+        ...prev,
+        coreRunning: true,
+        mainVpnEnabled: true,
+        mainCountryCode: normalizedCode,
+        mainSelectionMode: 'PinnedServer',
+        mainPinnedServer: serverName,
+        activeMainNode: serverName,
+        connectedSinceUtc:
+          prev.coreRunning && prev.mainVpnEnabled && prev.connectedSinceUtc
+            ? prev.connectedSinceUtc
+            : new Date().toISOString(),
+      }));
       pushToast({
         kind: 'success',
-        message: pinnedServer
-          ? `Выбран узел: ${pinnedServer}`
-          : `Основная страна переключена на ${countryCode}`,
+        message: `Подключение к узлу: ${serverName}`,
       });
     }
   };
@@ -301,14 +316,22 @@ export const App: React.FC = () => {
     }
   };
 
-  const handlePingVisibleServers = async (names: string[]) => {
+  const handlePingServersBatch = async (names: string[]): Promise<boolean> => {
+    if (names.length === 0) return true;
     if (isNative) {
-      await runAction(() => bridge.pingServersBatch(names));
-    } else {
-      for (const name of names) {
-        await handlePingServer(name);
-      }
+      return runAction(() => bridge.pingServersBatch(names));
     }
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
+    const nameSet = new Set(names);
+    setState((prev) => ({
+      ...prev,
+      servers: prev.servers.map((s) =>
+        nameSet.has(s.name)
+          ? { ...s, pingMs: 25 + Math.floor(Math.random() * 65) }
+          : s
+      ),
+    }));
+    return true;
   };
 
   const handleSaveTunnel = async (rule: TunnelRule) => {
@@ -522,6 +545,17 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSetAutoPing = (enabled: boolean) => {
+    if (isNative) {
+      void runAction(() => bridge.setAutoPing(enabled));
+    } else {
+      setState((prev) => ({
+        ...prev,
+        autoPingEnabled: enabled,
+      }));
+    }
+  };
+
   const handlePingTunnelTarget = async (rule: TunnelRule) => {
     const target =
       rule.routeMode === 'PinnedServer'
@@ -595,10 +629,10 @@ export const App: React.FC = () => {
                 onStopCore={handleStopCore}
                 onRecheckForeignVpn={handleRecheckForeignVpn}
                 onToggleMainVpn={handleToggleMainVpn}
-                onSelectMainCountry={handleSelectMainCountry}
+                onSelectAndConnectServer={handleSelectAndConnectServer}
                 onToggleHotspotLte={handleToggleHotspotLte}
                 onPingServer={handlePingServer}
-                onPingVisibleServers={handlePingVisibleServers}
+                onPingServersBatch={handlePingServersBatch}
                 onSetFavoriteServers={handleSetFavoriteServers}
                 onSetSubscriptionUrl={handleSetSubscriptionUrl}
                 onRefreshSubscription={() => handleRefreshSubscription()}
@@ -632,6 +666,7 @@ export const App: React.FC = () => {
                 state={state}
                 onToggleHidden={handleToggleTunnelHidden}
                 onSetAutostart={handleSetAutostart}
+                onSetAutoPing={handleSetAutoPing}
                 onSetSubscriptionUrl={handleSetSubscriptionUrl}
                 onRefreshSubscription={() => handleRefreshSubscription()}
               />

@@ -653,6 +653,12 @@ public partial class MainWindow : Window
                 return await _controller.SetAutostartAsync(enabled, startMinimized);
             }
 
+            case "setAutoPing":
+            {
+                var enabled = GetRequiredBool(payload, "enabled");
+                return await _controller.SetAutoPingEnabledAsync(enabled);
+            }
+
             case "setSubscriptionUrl":
             {
                 var url = GetRequiredString(payload, "url");

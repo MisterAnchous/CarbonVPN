@@ -35,6 +35,16 @@ export function formatSpeed(bps?: number | null): string {
   return `${mbps.toFixed(mbps >= 100 ? 0 : 1)} МБ/с`;
 }
 
+export function formatDuration(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  return [hours, minutes, seconds]
+    .map((part) => String(part).padStart(2, '0'))
+    .join(':');
+}
+
 export function formatPing(pingMs?: number | null): string {
   if (pingMs === null || pingMs === undefined || pingMs <= 0) return '—';
   return `${Math.round(pingMs)} мс`;

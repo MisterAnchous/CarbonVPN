@@ -688,4 +688,166 @@ public sealed class SafetyAndDetectorTests
             }
         }
     }
+
+    [Fact]
+    public async Task VpnController_SessionTimer_TracksLifecycleAndSurvivesSnapshotReloads()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_TimerTest_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null)
+            {
+                IsPreviewMode = true
+            };
+            await controller.InitializeAsync();
+
+            // Stopped core -> no connected timestamp.
+            AppStateSnapshot initial = controller.GetSnapshot();
+            Assert.False(initial.CoreRunning);
+            Assert.Null(initial.ConnectedSinceUtc);
+
+            // Start core with MainVpnEnabled = true -> sets ConnectedSinceUtc.
+            DateTimeOffset beforeStart = DateTimeOffset.UtcNow.AddSeconds(-1);
+            AppStateSnapshot started = await controller.StartCoreAsync();
+            DateTimeOffset afterStart = DateTimeOffset.UtcNow.AddSeconds(1);
+            Assert.True(started.CoreRunning);
+            Assert.True(started.MainVpnEnabled);
+            Assert.NotNull(started.ConnectedSinceUtc);
+            Assert.InRange(started.ConnectedSinceUtc!.Value, beforeStart, afterStart);
+
+            // Subsequent GetSnapshot calls (e.g. closing & reopening UI window) preserve the exact timestamp.
+            DateTimeOffset firstTimestamp = started.ConnectedSinceUtc.Value;
+            AppStateSnapshot reopened = controller.GetSnapshot();
+            Assert.Equal(firstTimestamp, reopened.ConnectedSinceUtc);
+
+            // Switching server while VPN is active preserves the session timer.
+            AppStateSnapshot switched = await controller.SelectMainCountryAsync("NL", "NL Node #1");
+            Assert.Equal(firstTimestamp, switched.ConnectedSinceUtc);
+
+            // Disabling Main VPN (tunnels-only mode) clears the VPN session timer.
+            AppStateSnapshot tunnelsOnly = await controller.ToggleMainVpnAsync(false);
+            Assert.True(tunnelsOnly.CoreRunning);
+            Assert.False(tunnelsOnly.MainVpnEnabled);
+            Assert.Null(tunnelsOnly.ConnectedSinceUtc);
+
+            // Selecting a server from tunnels-only mode re-enables Main VPN and starts a new timer.
+            await Task.Delay(20);
+            AppStateSnapshot reconnectedViaServer = await controller.SelectMainCountryAsync("DE", "DE Node #1");
+            Assert.True(reconnectedViaServer.MainVpnEnabled);
+            Assert.NotNull(reconnectedViaServer.ConnectedSinceUtc);
+            Assert.True(reconnectedViaServer.ConnectedSinceUtc!.Value >= firstTimestamp);
+
+            // Stopping core clears ConnectedSinceUtc.
+            AppStateSnapshot stopped = await controller.StopCoreAsync();
+            Assert.False(stopped.CoreRunning);
+            Assert.Null(stopped.ConnectedSinceUtc);
+
+            // Starting core when MainVpnEnabled = false keeps timer null until Main VPN is turned on.
+            await controller.ToggleMainVpnAsync(false);
+            AppStateSnapshot startedTunnelsOnly = await controller.StartCoreAsync();
+            Assert.True(startedTunnelsOnly.CoreRunning);
+            Assert.False(startedTunnelsOnly.MainVpnEnabled);
+            Assert.Null(startedTunnelsOnly.ConnectedSinceUtc);
+
+            AppStateSnapshot enabledMainAgain = await controller.ToggleMainVpnAsync(true);
+            Assert.NotNull(enabledMainAgain.ConnectedSinceUtc);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AutoPingSetting_DefaultsTrueAndPersistsAcrossRestart()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_AutoPingCfg_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            ConfigStore store = new(tempDir);
+            AppConfig initialCfg = store.Load();
+            Assert.True(initialCfg.AutoPingEnabled);
+
+            using VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null);
+            await controller.InitializeAsync();
+            Assert.True(controller.GetSnapshot().AutoPingEnabled);
+            Assert.Equal(TimeSpan.FromMinutes(20), VpnController.DefaultAutoPingInterval);
+
+            AppStateSnapshot disabledSnap = await controller.SetAutoPingEnabledAsync(false);
+            Assert.False(disabledSnap.AutoPingEnabled);
+
+            AppConfig reloadedDisabled = new ConfigStore(tempDir).Load();
+            Assert.False(reloadedDisabled.AutoPingEnabled);
+
+            using VpnController controller2 = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null);
+            await controller2.InitializeAsync();
+            Assert.False(controller2.GetSnapshot().AutoPingEnabled);
+
+            AppStateSnapshot reenabledSnap = await controller2.SetAutoPingEnabledAsync(true);
+            Assert.True(reenabledSnap.AutoPingEnabled);
+            Assert.True(new ConfigStore(tempDir).Load().AutoPingEnabled);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void SelectAutoPingTargets_PingsAllUpTo60AndPrioritizesFavoritesActiveAndTop40ForLargeLists()
+    {
+        List<ServerNode> smallList =
+        [
+            .. Enumerable.Range(1, 60).Select(i => new ServerNode
+            {
+                Name = $"Node #{i}",
+                CountryCode = "DE",
+                CountryNameRu = "Германия",
+                Protocol = "vless"
+            })
+        ];
+
+        List<ServerNode> smallTargets = VpnController.SelectAutoPingTargets(
+            smallList,
+            favoriteServers: ["Node #50"],
+            activeMainNode: "Node #10",
+            mainPinnedServer: null);
+        Assert.Equal(60, smallTargets.Count);
+
+        List<ServerNode> largeList =
+        [
+            .. Enumerable.Range(1, 180).Select(i => new ServerNode
+            {
+                Name = $"Node #{i}",
+                CountryCode = "DE",
+                CountryNameRu = "Германия",
+                Protocol = "vless"
+            })
+        ];
+
+        List<ServerNode> largeTargets = VpnController.SelectAutoPingTargets(
+            largeList,
+            favoriteServers: ["Node #150", "Node #5", "Node #170", "Missing Node"],
+            activeMainNode: "Node #120",
+            mainPinnedServer: "Node #130");
+
+        // Favorites (3 valid: #150, #5, #170), active (#120), pinned (#130), plus top 40 (#1..#40, minus #5 already added) = 44 unique nodes.
+        Assert.Equal(44, largeTargets.Count);
+        Assert.Equal(largeTargets.Count, largeTargets.Select(n => n.Name).Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal("Node #150", largeTargets[0].Name);
+        Assert.Equal("Node #5", largeTargets[1].Name);
+        Assert.Equal("Node #170", largeTargets[2].Name);
+        Assert.Equal("Node #120", largeTargets[3].Name);
+        Assert.Equal("Node #130", largeTargets[4].Name);
+        Assert.Contains(largeTargets, n => n.Name == "Node #1");
+        Assert.Contains(largeTargets, n => n.Name == "Node #40");
+        Assert.DoesNotContain(largeTargets, n => n.Name == "Node #41");
+        Assert.DoesNotContain(largeTargets, n => n.Name == "Node #180");
+    }
 }

@@ -94,6 +94,7 @@ export const MOCK_RADAR_ITEMS: RadarItem[] = [
 
 export const MOCK_APP_STATE: AppStateSnapshot = {
   coreRunning: true,
+  connectedSinceUtc: new Date(Date.now() - 42_000).toISOString(),
   isElevated: true,
   isSelfTestMode: false,
   mainVpnEnabled: true,
@@ -126,6 +127,7 @@ export const MOCK_APP_STATE: AppStateSnapshot = {
   ],
   autostartEnabled: true,
   startMinimizedToTray: true,
+  autoPingEnabled: true,
   subscription: {
     maskedSourceUrl: 'https://sub.example.invalid/********',
     hasSourceUrl: true,
