@@ -74,7 +74,7 @@ jobs:
 
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh
-        run: .\scripts\Build-Installer.ps1 -Version "${{ steps.ver.outputs.version }}" -OutputDir "out"
+        run: .\scripts\Build-Installer.ps1 -Version "${{ steps.ver.outputs.version }}"
 
       - name: Build Portable ZIP
         shell: pwsh
