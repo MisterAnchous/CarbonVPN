@@ -1,0 +1,97 @@
+name: Build and Release Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.1)'
+        required: true
+        default: '1.0.1'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ github.event.inputs.version }}".TrimStart('v')
+          } else {
+            $v = "${{ github.ref_name }}".TrimStart('v')
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "tag=v$v" >> $env:GITHUB_OUTPUT
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Restore runtime assets from v1.0.0 release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path runtime -Force | Out-Null
+          $zipUrl = "https://github.com/${{ github.repository }}/releases/download/v1.0.0/CarbonVPN-v1.0.0-win-x64.zip"
+          $tmpZip = Join-Path $env:RUNNER_TEMP "v1.0.0.zip"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "v1.0.0-extract"
+          Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip
+          Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+          $runtimeSrc = Get-ChildItem -Path $tmpDir -Recurse -Directory -Filter "runtime" | Select-Object -First 1
+          if (-not $runtimeSrc) { throw "Could not find runtime folder inside v1.0.0 zip" }
+          Copy-Item -Path (Join-Path $runtimeSrc.FullName "*") -Destination "runtime" -Force
+          Get-ChildItem runtime
+
+      - name: Run unit tests
+        shell: pwsh
+        run: dotnet test tests/CarbonVPN.Tests/CarbonVPN.Tests.csproj -c Release --filter "FullyQualifiedName!~LiveIsolatedMihomoIntegrationTests"
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: .\scripts\Build-Installer.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Build Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = "${{ steps.ver.outputs.version }}"
+          $portableDir = Join-Path $env:RUNNER_TEMP "CarbonVPN-portable"
+          dotnet publish src/CarbonVPN.App/CarbonVPN.App.csproj -c Release -r win-x64 --self-contained false -p:Platform=x64 -p:Version=$v -p:DebugType=none -p:DebugSymbols=false -o $portableDir
+          Get-ChildItem -Path $portableDir -Include "*.pdb","*.xml" -Recurse -File | Remove-Item -Force
+          Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath "out/CarbonVPN-v$v-win-x64.zip" -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: CarbonVPN ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            out/CarbonVPN-Setup-${{ steps.ver.outputs.version }}-win-x64.exe
+            out/CarbonVPN-v${{ steps.ver.outputs.version }}-win-x64.zip
