@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -33,6 +34,7 @@ public partial class MainWindow : Window
 
     private readonly VpnController _controller;
     private readonly Func<bool, Task<AppStateSnapshot>> _startCoreHandler;
+    private readonly Func<Task<AppStateSnapshot>> _installUpdateHandler;
     private readonly Task<CoreWebView2Environment>? _prewarmedEnvironmentTask;
     private readonly TaskCompletionSource<bool> _navigationCompletedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<bool> _firstGetStateTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -57,10 +59,12 @@ public partial class MainWindow : Window
     public MainWindow(
         VpnController controller,
         Func<bool, Task<AppStateSnapshot>> startCoreHandler,
+        Func<Task<AppStateSnapshot>> installUpdateHandler,
         Task<CoreWebView2Environment>? prewarmedEnvironmentTask = null)
     {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _startCoreHandler = startCoreHandler ?? throw new ArgumentNullException(nameof(startCoreHandler));
+        _installUpdateHandler = installUpdateHandler ?? throw new ArgumentNullException(nameof(installUpdateHandler));
         _prewarmedEnvironmentTask = prewarmedEnvironmentTask;
 
         InitializeComponent();
@@ -663,6 +667,22 @@ public partial class MainWindow : Window
             {
                 var url = GetRequiredString(payload, "url");
                 return await _controller.SetSubscriptionUrlAsync(url);
+            }
+
+            case "checkAppUpdate":
+                return await _controller.CheckForUpdatesAsync();
+
+            case "installAppUpdate":
+                return await _installUpdateHandler();
+
+            case "openReleasePage":
+            {
+                var url = GetRequiredString(payload, "url");
+                if (url.StartsWith("https://github.com/MisterAnchous/CarbonVPN/", StringComparison.OrdinalIgnoreCase))
+                {
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                }
+                return new { ok = true };
             }
 
             case "windowAction":

@@ -2,13 +2,17 @@ import React, { useMemo, useState } from 'react';
 import {
   Activity,
   Archive,
+  CheckCircle2,
   ChevronDown,
+  Download,
+  ExternalLink,
   KeyRound,
   MonitorCog,
+  RefreshCw,
   RotateCcw,
 } from 'lucide-react';
 import type { AppStateSnapshot, TunnelRule } from '../types';
-import { formatUpdatedTime } from '../utils/formatters';
+import { formatBytes, formatUpdatedTime } from '../utils/formatters';
 import { TunnelIcon } from './TunnelIcon';
 
 interface ServersSettingsViewProps {
@@ -18,6 +22,9 @@ interface ServersSettingsViewProps {
   onSetAutoPing: (enabled: boolean) => void;
   onSetSubscriptionUrl: (url: string) => Promise<void> | void;
   onRefreshSubscription: () => Promise<void> | void;
+  onCheckAppUpdate: () => Promise<void> | void;
+  onInstallAppUpdate: () => Promise<void> | void;
+  onOpenReleasePage: (url: string) => void;
 }
 
 export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
@@ -27,11 +34,37 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   onSetAutoPing,
   onSetSubscriptionUrl,
   onRefreshSubscription,
+  onCheckAppUpdate,
+  onInstallAppUpdate,
+  onOpenReleasePage,
 }) => {
   const [showArchive, setShowArchive] = useState(false);
   const [showSubEditor, setShowSubEditor] = useState(!state.subscription.hasSourceUrl);
   const [subUrlInput, setSubUrlInput] = useState('');
   const [isSavingSub, setIsSavingSub] = useState(false);
+
+  const appUpdate = state.appUpdate ?? {
+    currentVersion: '1.0.3',
+    latestVersion: null,
+    updateAvailable: false,
+    status: 'idle',
+    downloadProgress: null,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    assetName: null,
+    assetKind: null,
+    downloadUrl: null,
+    expectedSha256: null,
+    releaseUrl: null,
+    releaseNotes: null,
+    publishedAt: null,
+    checkedAt: null,
+    error: null,
+  };
+  const isCheckingUpdate = appUpdate.status === 'checking';
+  const isDownloadingUpdate = appUpdate.status === 'downloading';
+  const isInstallingUpdate = appUpdate.status === 'installing';
+  const isUpdateBusy = isCheckingUpdate || isDownloadingUpdate || isInstallingUpdate;
 
   const hiddenTunnels = useMemo(
     () => state.tunnels.filter((t) => Boolean(t.isHidden)),
@@ -281,6 +314,134 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
           {state.subscription.lastError && (
             <div className="p-3 rounded-xl bg-[#1c1012] border border-red-900/50 text-xs text-red-200">
               Ошибка подписки: {state.subscription.lastError}
+            </div>
+          )}
+        </div>
+
+        {/* App Self-Update Card (On-Demand Only) */}
+        <div
+          data-testid="app-update-card"
+          className="p-5 rounded-2xl bg-[#121215] border border-zinc-800/80 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#1a1a1f] border border-zinc-700/80 flex items-center justify-center text-zinc-200">
+                <Download className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-zinc-100">
+                  Обновление приложения
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  Текущая версия: v{appUpdate.currentVersion}
+                  {appUpdate.checkedAt
+                    ? ` · Проверено в ${formatUpdatedTime(appUpdate.checkedAt)}`
+                    : ' · Проверка выполняется только вручную'}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void onCheckAppUpdate()}
+              disabled={isUpdateBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#18181c] hover:bg-[#222228] text-zinc-200 border border-zinc-700/80 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${isCheckingUpdate ? 'animate-spin' : ''}`}
+              />
+              <span>
+                {isCheckingUpdate ? 'Проверка...' : 'Проверить обновления'}
+              </span>
+            </button>
+          </div>
+
+          {appUpdate.status === 'up_to_date' && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80 flex items-center gap-2 text-xs text-zinc-300">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                Установлена актуальная версия CarbonVPN (v{appUpdate.currentVersion}).
+              </span>
+            </div>
+          )}
+
+          {appUpdate.status === 'available' && appUpdate.updateAvailable && (
+            <div className="p-3.5 rounded-xl bg-[#16161d] border border-zinc-600/60 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-bold text-zinc-100">
+                    Доступна новая версия v{appUpdate.latestVersion}
+                  </div>
+                  <div className="text-[11px] text-zinc-400">
+                    {appUpdate.assetName || 'Пакет обновления'}
+                    {appUpdate.totalBytes > 0
+                      ? ` · ${formatBytes(appUpdate.totalBytes)}`
+                      : ''}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {appUpdate.releaseUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenReleasePage(appUpdate.releaseUrl!)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium bg-[#18181c] hover:bg-[#232329] text-zinc-300 border border-zinc-700/80 transition-colors cursor-pointer"
+                    >
+                      <span>GitHub</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void onInstallAppUpdate()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-zinc-100 hover:bg-white text-zinc-950 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Обновить сейчас</span>
+                  </button>
+                </div>
+              </div>
+
+              {appUpdate.releaseNotes && (
+                <div className="p-2.5 rounded-lg bg-[#0d0d11] border border-zinc-800/80 text-[11px] text-zinc-300 whitespace-pre-line max-h-32 overflow-y-auto leading-relaxed">
+                  {appUpdate.releaseNotes}
+                </div>
+              )}
+            </div>
+          )}
+
+          {isDownloadingUpdate && (
+            <div className="p-3.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80 space-y-2">
+              <div className="flex items-center justify-between text-xs text-zinc-200 tabular-nums">
+                <span>Загрузка обновления v{appUpdate.latestVersion}...</span>
+                <span>
+                  {appUpdate.downloadProgress ?? 0}%
+                  {appUpdate.totalBytes > 0
+                    ? ` (${formatBytes(appUpdate.downloadedBytes)} / ${formatBytes(appUpdate.totalBytes)})`
+                    : ''}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+                <div
+                  className="h-full bg-zinc-100 transition-all duration-150"
+                  style={{ width: `${Math.min(100, Math.max(0, appUpdate.downloadProgress ?? 0))}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {isInstallingUpdate && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-[#0c0c0f] border border-zinc-700/80 flex items-center gap-2 text-xs text-zinc-200">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-zinc-300 shrink-0" />
+              <span>
+                Обновление загружено. CarbonVPN перезапустится для установки новой версии...
+              </span>
+            </div>
+          )}
+
+          {appUpdate.error && (
+            <div className="p-3 rounded-xl bg-[#1c1012] border border-red-900/50 text-xs text-red-200">
+              {appUpdate.error}
             </div>
           )}
         </div>

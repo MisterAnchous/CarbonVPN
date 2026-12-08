@@ -78,7 +78,7 @@ public partial class App : System.Windows.Application
             };
             await _controller.InitializeAsync(_shutdownCts.Token);
 
-            _mainWindow = new MainWindow(_controller, RequestStartCoreAsync, prewarmedEnvTask);
+            _mainWindow = new MainWindow(_controller, RequestStartCoreAsync, RequestInstallAppUpdateAsync, prewarmedEnvTask);
             if (options.Preview)
             {
                 _mainWindow.AllowClose = true;
@@ -155,7 +155,7 @@ public partial class App : System.Windows.Application
             };
             await _controller.InitializeAsync(_shutdownCts.Token);
 
-            _mainWindow = new MainWindow(_controller, RequestStartCoreAsync, prewarmedEnvTask)
+            _mainWindow = new MainWindow(_controller, RequestStartCoreAsync, RequestInstallAppUpdateAsync, prewarmedEnvTask)
             {
                 AllowClose = true,
                 ShowActivated = false
@@ -316,6 +316,37 @@ public partial class App : System.Windows.Application
 
         var snapshot = _controller.GetSnapshot();
         _ = Dispatcher.BeginInvoke(() => _ = ExitApplicationAsync(stopCore: false, exitCode: 0));
+        return snapshot;
+    }
+
+    private async Task<AppStateSnapshot> RequestInstallAppUpdateAsync()
+    {
+        if (_controller is null)
+        {
+            throw new InvalidOperationException("Controller is not initialized.");
+        }
+
+        PreparedAppUpdate? prepared = await _controller.PrepareAppUpdateAsync(_shutdownCts.Token);
+        if (prepared is null)
+        {
+            return _controller.GetSnapshot();
+        }
+
+        try
+        {
+            AppUpdateService.LaunchPreparedUpdate(prepared);
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            return _controller.MarkUpdateFailed("Установка обновления отменена пользователем (UAC).");
+        }
+        catch (Exception ex)
+        {
+            return _controller.MarkUpdateFailed($"Не удалось запустить установщик обновления: {ex.Message}");
+        }
+
+        var snapshot = _controller.GetSnapshot();
+        _ = Dispatcher.BeginInvoke(() => _ = ExitApplicationAsync(stopCore: true, exitCode: 0));
         return snapshot;
     }
 

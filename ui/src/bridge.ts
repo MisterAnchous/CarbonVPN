@@ -190,6 +190,12 @@ class HostBridge {
     this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
   setSubscriptionUrl = (url: string) =>
     this.invoke<AppStateSnapshot>('setSubscriptionUrl', { url });
+  checkAppUpdate = () =>
+    this.invoke<AppStateSnapshot>('checkAppUpdate', {}, 30000);
+  installAppUpdate = () =>
+    this.invoke<AppStateSnapshot>('installAppUpdate', {}, 300000);
+  openReleasePage = (url: string) =>
+    this.invoke<{ ok: boolean }>('openReleasePage', { url }, 5000);
   windowAction = (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') =>
     this.invoke<{ ok: boolean }>('windowAction', { action });
   notifyUiReady = async (): Promise<void> => {

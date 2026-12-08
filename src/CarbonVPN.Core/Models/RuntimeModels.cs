@@ -57,6 +57,46 @@ public sealed class RunningAppInfo
     public string? IconBase64 { get; set; }
 }
 
+public sealed class AppUpdateInfo
+{
+    public string CurrentVersion { get; set; } = "1.0.0";
+    public string? LatestVersion { get; set; }
+    public bool UpdateAvailable { get; set; }
+    public string Status { get; set; } = "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "installing" | "error"
+    public int? DownloadProgress { get; set; }
+    public long DownloadedBytes { get; set; }
+    public long TotalBytes { get; set; }
+    public string? AssetName { get; set; }
+    public string? AssetKind { get; set; } // "installer" | "portable"
+    public string? DownloadUrl { get; set; }
+    public string? ExpectedSha256 { get; set; }
+    public string? ReleaseUrl { get; set; }
+    public string? ReleaseNotes { get; set; }
+    public DateTimeOffset? PublishedAt { get; set; }
+    public DateTimeOffset? CheckedAt { get; set; }
+    public string? Error { get; set; }
+
+    public AppUpdateInfo Clone() => new()
+    {
+        CurrentVersion = CurrentVersion,
+        LatestVersion = LatestVersion,
+        UpdateAvailable = UpdateAvailable,
+        Status = Status,
+        DownloadProgress = DownloadProgress,
+        DownloadedBytes = DownloadedBytes,
+        TotalBytes = TotalBytes,
+        AssetName = AssetName,
+        AssetKind = AssetKind,
+        DownloadUrl = DownloadUrl,
+        ExpectedSha256 = ExpectedSha256,
+        ReleaseUrl = ReleaseUrl,
+        ReleaseNotes = ReleaseNotes,
+        PublishedAt = PublishedAt,
+        CheckedAt = CheckedAt,
+        Error = Error
+    };
+}
+
 public sealed class AppStateSnapshot
 {
     public bool CoreRunning { get; set; }
@@ -87,6 +127,7 @@ public sealed class AppStateSnapshot
     public long TotalDownloadBytes { get; set; }
     public long UploadSpeedBps { get; set; }
     public long DownloadSpeedBps { get; set; }
+    public AppUpdateInfo AppUpdate { get; set; } = new();
     public string? LastError { get; set; }
     public string? LastToast { get; set; }
 }

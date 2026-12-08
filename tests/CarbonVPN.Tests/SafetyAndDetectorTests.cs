@@ -850,4 +850,102 @@ public sealed class SafetyAndDetectorTests
         Assert.DoesNotContain(largeTargets, n => n.Name == "Node #41");
         Assert.DoesNotContain(largeTargets, n => n.Name == "Node #180");
     }
+
+    [Fact]
+    public void AppUpdateService_VersionComparisonAndReleaseParsing_SelectsMatchingAssetByInstallMode()
+    {
+        Assert.True(AppUpdateService.IsNewerVersion("1.0.2", "v1.0.3"));
+        Assert.True(AppUpdateService.IsNewerVersion("1.0.2-beta1", "1.0.2"));
+        Assert.False(AppUpdateService.IsNewerVersion("1.0.3", "v1.0.3"));
+        Assert.False(AppUpdateService.IsNewerVersion("1.1.0", "1.0.9"));
+
+        const string sampleReleaseJson = """
+            {
+              "tag_name": "v1.0.4",
+              "html_url": "https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.0.4",
+              "published_at": "2026-12-08T21:00:00Z",
+              "body": "Changelog line 1\nChangelog line 2",
+              "assets": [
+                {
+                  "name": "CarbonVPN-Setup-1.0.4-win-x64.exe",
+                  "browser_download_url": "https://github.com/MisterAnchous/CarbonVPN/releases/download/v1.0.4/CarbonVPN-Setup-1.0.4-win-x64.exe",
+                  "size": 76683318,
+                  "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                },
+                {
+                  "name": "CarbonVPN-v1.0.4-win-x64.zip",
+                  "browser_download_url": "https://github.com/MisterAnchous/CarbonVPN/releases/download/v1.0.4/CarbonVPN-v1.0.4-win-x64.zip",
+                  "size": 38205306
+                }
+              ]
+            }
+            """;
+
+        AppUpdateInfo installerInfo = AppUpdateService.ParseReleaseJson(sampleReleaseJson, "1.0.3", "installer");
+        Assert.True(installerInfo.UpdateAvailable);
+        Assert.Equal("available", installerInfo.Status);
+        Assert.Equal("1.0.4", installerInfo.LatestVersion);
+        Assert.Equal("installer", installerInfo.AssetKind);
+        Assert.Equal("CarbonVPN-Setup-1.0.4-win-x64.exe", installerInfo.AssetName);
+        Assert.Equal("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", installerInfo.ExpectedSha256);
+
+        AppUpdateInfo portableInfo = AppUpdateService.ParseReleaseJson(sampleReleaseJson, "1.0.3", "portable");
+        Assert.True(portableInfo.UpdateAvailable);
+        Assert.Equal("portable", portableInfo.AssetKind);
+        Assert.Equal("CarbonVPN-v1.0.4-win-x64.zip", portableInfo.AssetName);
+
+        AppUpdateInfo upToDate = AppUpdateService.ParseReleaseJson(sampleReleaseJson, "1.0.4", "portable");
+        Assert.False(upToDate.UpdateAvailable);
+        Assert.Equal("up_to_date", upToDate.Status);
+    }
+
+    [Fact]
+    public async Task AppUpdateService_InstallModeDetectionAndPreviewGuard_WorkSafely()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_UpdMode_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            Assert.Equal("portable", AppUpdateService.DetectInstallMode(tempDir));
+
+            File.WriteAllText(Path.Combine(tempDir, "unins000.exe"), "marker");
+            Assert.Equal("installer", AppUpdateService.DetectInstallMode(tempDir));
+
+            string psInstaller = AppUpdateService.BuildInstallerHelperScript(
+                installerPath: @"C:\Temp\CarbonVPN-Setup-1.0.4-win-x64.exe",
+                installDir: @"C:\Program Files\CarbonVPN",
+                parentPid: 1234,
+                relaunchWithStartOnLaunch: true,
+                workDir: @"C:\Temp\upd");
+            Assert.Contains("/VERYSILENT", psInstaller);
+            Assert.Contains("--start-on-launch", psInstaller);
+
+            string psPortable = AppUpdateService.BuildPortableHelperScript(
+                sourceDir: @"C:\Temp\upd\extracted",
+                installDir: @"C:\Tools\CarbonVPN",
+                parentPid: 1234,
+                relaunchWithStartOnLaunch: false,
+                workDir: @"C:\Temp\upd");
+            Assert.Contains("robocopy.exe", psPortable);
+            Assert.Contains("subscription.dat", psPortable);
+
+            // Preview mode must never run actual self-update installation.
+            using VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null)
+            {
+                IsPreviewMode = true
+            };
+            await controller.InitializeAsync();
+            Assert.Equal("idle", controller.GetSnapshot().AppUpdate.Status);
+            PreparedAppUpdate? blocked = await controller.PrepareAppUpdateAsync();
+            Assert.Null(blocked);
+            Assert.Equal("error", controller.GetSnapshot().AppUpdate.Status);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
 }

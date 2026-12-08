@@ -556,6 +556,91 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleCheckAppUpdate = async () => {
+    if (isNative) {
+      await runAction(() => bridge.checkAppUpdate());
+    } else {
+      setState((prev) => ({
+        ...prev,
+        appUpdate: {
+          ...(prev.appUpdate ?? {
+            currentVersion: '1.0.3',
+            updateAvailable: false,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            status: 'idle',
+          }),
+          status: 'checking',
+          error: null,
+        },
+      }));
+      await new Promise((resolve) => window.setTimeout(resolve, 120));
+      setState((prev) => ({
+        ...prev,
+        appUpdate: {
+          currentVersion: prev.appUpdate?.currentVersion ?? '1.0.3',
+          latestVersion: '1.0.4',
+          updateAvailable: true,
+          status: 'available',
+          downloadProgress: null,
+          downloadedBytes: 0,
+          totalBytes: 38_200_000,
+          assetName: 'CarbonVPN-v1.0.4-win-x64.zip',
+          assetKind: 'portable',
+          downloadUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.0.4',
+          releaseUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.0.4',
+          releaseNotes: 'Улучшения стабильности и производительности (демо-режим).',
+          publishedAt: new Date().toISOString(),
+          checkedAt: new Date().toISOString(),
+          error: null,
+        },
+      }));
+    }
+  };
+
+  const handleInstallAppUpdate = async () => {
+    if (isNative) {
+      await runAction(() => bridge.installAppUpdate());
+    } else {
+      const total = state.appUpdate?.totalBytes || 38_200_000;
+      for (const pct of [35, 75, 100]) {
+        setState((prev) => ({
+          ...prev,
+          appUpdate: prev.appUpdate
+            ? {
+                ...prev.appUpdate,
+                status: 'downloading',
+                downloadProgress: pct,
+                downloadedBytes: Math.round((total * pct) / 100),
+                error: null,
+              }
+            : prev.appUpdate,
+        }));
+        await new Promise((resolve) => window.setTimeout(resolve, 80));
+      }
+      setState((prev) => ({
+        ...prev,
+        appUpdate: prev.appUpdate
+          ? {
+              ...prev.appUpdate,
+              status: 'installing',
+              downloadProgress: 100,
+              downloadedBytes: total,
+            }
+          : prev.appUpdate,
+      }));
+    }
+  };
+
+  const handleOpenReleasePage = (url: string) => {
+    if (!url) return;
+    if (isNative) {
+      void bridge.openReleasePage(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
   const handlePingTunnelTarget = async (rule: TunnelRule) => {
     const target =
       rule.routeMode === 'PinnedServer'
@@ -669,6 +754,9 @@ export const App: React.FC = () => {
                 onSetAutoPing={handleSetAutoPing}
                 onSetSubscriptionUrl={handleSetSubscriptionUrl}
                 onRefreshSubscription={() => handleRefreshSubscription()}
+                onCheckAppUpdate={handleCheckAppUpdate}
+                onInstallAppUpdate={handleInstallAppUpdate}
+                onOpenReleasePage={handleOpenReleasePage}
               />
             )}
           </div>

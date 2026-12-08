@@ -120,6 +120,34 @@ export interface RunningAppInfo {
   iconBase64?: string | null;
 }
 
+export type AppUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'installing'
+  | 'error';
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion?: string | null;
+  updateAvailable: boolean;
+  status: AppUpdateStatus | string;
+  downloadProgress?: number | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  assetName?: string | null;
+  assetKind?: 'installer' | 'portable' | string | null;
+  downloadUrl?: string | null;
+  expectedSha256?: string | null;
+  releaseUrl?: string | null;
+  releaseNotes?: string | null;
+  publishedAt?: string | null;
+  checkedAt?: string | null;
+  error?: string | null;
+}
+
 export interface AppStateSnapshot {
   coreRunning: boolean;
   connectedSinceUtc?: string | null;
@@ -149,6 +177,7 @@ export interface AppStateSnapshot {
   totalDownloadBytes: number;
   uploadSpeedBps: number;
   downloadSpeedBps: number;
+  appUpdate?: AppUpdateInfo;
   lastError?: string | null;
   lastToast?: string | null;
 }
