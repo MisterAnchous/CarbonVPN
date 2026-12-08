@@ -11,6 +11,11 @@
 - **Защищённое хранение подписки** — URL подписки не хранится в открытом виде в `config.json`, а шифруется через Windows DPAPI (`DataProtectionScope.CurrentUser`) в `%LOCALAPPDATA%\CarbonVPN\subscription.dat`.
 - **Системный трей и автозапуск** — сворачивание в трей с нативным тёмным контекстным меню и тихий автозапуск через Планировщик заданий Windows.
 
+## Установка (Windows 10 / 11 x64)
+
+- **Установщик (рекомендуется):** скачайте `CarbonVPN-Setup-1.0.0-win-x64.exe` со страницы [Releases](https://github.com/MisterAnchous/CarbonVPN/releases/latest) и запустите. Сборка автономная (self-contained) — отдельная установка .NET Runtime не требуется, создаются ярлыки в меню «Пуск» и на Рабочем столе, поддерживается корректное удаление через параметры Windows.
+- **Портативная версия:** скачайте `CarbonVPN-v1.0.0-win-x64.zip`, распакуйте и запустите `CarbonVPN.exe` (требуется [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)).
+
 ## Требования для сборки
 
 - **ОС:** Windows 10 / 11 (x64) с установленным Microsoft Edge WebView2 Runtime.
@@ -41,6 +46,14 @@ dotnet build CarbonVPN.sln -c Release
 
 Готовый билд находится в `src/CarbonVPN.App/bin/x64/Release/net10.0-windows/`.
 
+4. *(Опционально)* Соберите автономный Windows-установщик (требуется [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+
+```powershell
+.\scripts\Build-Installer.ps1 -Version 1.0.0
+```
+
+Готовый файл появится в `out/CarbonVPN-Setup-1.0.0-win-x64.exe`.
+
 ## Запуск
 
 - **Обычный режим:** запустите `CarbonVPN.exe` (для создания и управления TUN-адаптером требуются права администратора). Вставьте URL подписки во вкладке **«Главная»** или **«Настройки»** и нажмите **«Сохранить и загрузить»**.
@@ -69,7 +82,8 @@ dotnet test CarbonVPN.sln -c Release --no-build --filter "FullyQualifiedName!~Li
 - `src/CarbonVPN.App/` — WPF-оболочка, мост WebView2 IPC, иконка и меню системного трея.
 - `ui/` — интерфейс на React 19, TypeScript, Tailwind CSS v4 и Vite.
 - `tests/CarbonVPN.Tests/` — модульные и интеграционные тесты.
-- `scripts/` — вспомогательные скрипты деплоя сборки и предпросмотра UI.
+- `installer/` — скрипт Inno Setup 6 для сборки установщика Windows 10/11.
+- `scripts/` — скрипты сборки установщика, деплоя и предпросмотра UI.
 
 ## Лицензия
 
