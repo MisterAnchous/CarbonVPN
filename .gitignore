@@ -47,7 +47,6 @@ AGENTS.md
 *.secret
 subscription.dat
 subscription.txt
-quattro.txt
 config.json
 subscription_cache*
 backup-old-vpn/
