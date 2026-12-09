@@ -29,7 +29,10 @@ public sealed class AppConfig
     public bool AutoPingEnabled { get; set; } = true;
     public int MixedPort { get; set; } = 28757;
     public int ApiPort { get; set; } = 28756;
+    public int ProbePort { get; set; } = 17891;
     public string ApiSecret { get; set; } = string.Empty;
+    public bool GeminiCalibrationEnabled { get; set; }
+    public string? GeminiCalibrationActiveNode { get; set; }
     public List<TunnelRule> Tunnels { get; set; } = [];
     public List<string> FavoriteServers { get; set; } = [];
     public SubscriptionMeta? CachedMeta { get; set; }

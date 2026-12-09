@@ -663,6 +663,15 @@ public partial class MainWindow : Window
                 return await _controller.SetAutoPingEnabledAsync(enabled);
             }
 
+            case "setGeminiCalibrationSettings":
+            {
+                var enabled = GetRequiredBool(payload, "enabled");
+                return await _controller.SetGeminiCalibrationSettingsAsync(enabled);
+            }
+
+            case "runGeminiCalibration":
+                return await _controller.RunGeminiCalibrationNowAsync();
+
             case "setSubscriptionUrl":
             {
                 var url = GetRequiredString(payload, "url");

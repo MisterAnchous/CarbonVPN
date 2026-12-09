@@ -10,7 +10,9 @@ public sealed record GeneratedMihomoConfig(
     string Yaml,
     List<string> Warnings,
     string ActiveMainNode,
-    Dictionary<string, TunnelRuntimeStatus> InitialTunnelStatuses)
+    Dictionary<string, TunnelRuntimeStatus> InitialTunnelStatuses,
+    int EffectiveProbePort = 0,
+    string? ActiveSmartGoogleAiNode = null)
 {
     internal Dictionary<string, string> MainSelectorTargets(IEnumerable<TunnelRule> tunnels)
     {
@@ -25,6 +27,10 @@ public sealed record GeneratedMihomoConfig(
     internal Dictionary<string, string> AllSelectorTargets(IEnumerable<TunnelRule> tunnels)
     {
         Dictionary<string, string> targets = new(StringComparer.Ordinal) { ["MAIN-VPN"] = ActiveMainNode };
+        if (!string.IsNullOrWhiteSpace(ActiveSmartGoogleAiNode))
+        {
+            targets[MihomoConfigGenerator.SmartGoogleAiGroupName] = ActiveSmartGoogleAiNode;
+        }
         foreach (TunnelRule tunnel in tunnels.Where(t => t.Enabled))
         {
             if (InitialTunnelStatuses.TryGetValue(tunnel.Id, out TunnelRuntimeStatus? status))
@@ -42,6 +48,45 @@ public sealed record GeneratedMihomoConfig(
 /// </summary>
 public static class MihomoConfigGenerator
 {
+    public const int DefaultProbePort = 17891;
+    public const string ProbeSelectGroupName = "PROBE-SELECT";
+    public const string ProbeListenerName = "carbonvpn-probe-http";
+    public const string SmartGoogleAiGroupName = "SMART_GOOGLE_AI";
+
+    public static readonly string[] SmartGoogleAiProcesses =
+    [
+        "Antigravity.exe",
+        "language_server.exe",
+        "language_server_windows_x64.exe"
+    ];
+
+    public static readonly string[] SmartGoogleAiDomains =
+    [
+        "gemini.google.com",
+        "aistudio.google.com",
+        "notebooklm.google.com",
+        "labs.google",
+        "google.com",
+        "google.ru",
+        "ogs.google.com",
+        "accounts.google.com",
+        "generativelanguage.googleapis.com",
+        "proactivebackend-pa.googleapis.com",
+        "alkalimining-pa.googleapis.com",
+        "robinfrontend-pa.googleapis.com",
+        "aisandbox-pa.googleapis.com",
+        "geller-pa.googleapis.com",
+        "gemini.gstatic.com",
+        "antigravity.google",
+        "antigravity-pa.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "autopush-cloudcode-pa.googleapis.com",
+        "oauth2.googleapis.com",
+        "gstatic.com",
+        "googleapis.com"
+    ];
+
     private static readonly ISerializer YamlSerializer = new SerializerBuilder()
         .ConfigureDefaultValuesHandling(DefaultValuesHandling.Preserve)
         .Build();
@@ -53,7 +98,8 @@ public static class MihomoConfigGenerator
         int? overrideMixedPort = null,
         int? overrideApiPort = null,
         string? overrideInterfaceName = null,
-        bool preferredInterfaceIsUp = true)
+        bool preferredInterfaceIsUp = true,
+        int? overrideProbePort = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(nodes);
@@ -184,6 +230,64 @@ public static class MihomoConfigGenerator
             ["proxies"] = mainOptions
         });
 
+        // 3b. Hidden PROBE-SELECT selector for isolated node probing (never affects MAIN-VPN or active tunnels)
+        List<string> probeOptions =
+        [
+            .. nodes
+                .Select(n => n.Name)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.Ordinal)
+        ];
+        if (probeOptions.Count == 0)
+        {
+            probeOptions.Add("DIRECT");
+        }
+
+        proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["name"] = ProbeSelectGroupName,
+            ["type"] = "select",
+            ["hidden"] = true,
+            ["proxies"] = probeOptions
+        });
+
+        // 3c. Built-in standalone SMART_GOOGLE_AI select group (only emitted while Smart Calibration is enabled)
+        string? activeSmartGoogleAiNode = null;
+        bool smartGoogleAiHasValidNode = false;
+        if (config.GeminiCalibrationEnabled)
+        {
+            List<string> smartProxies = [];
+            if (!string.IsNullOrWhiteSpace(config.GeminiCalibrationActiveNode) &&
+                nodesByName.TryGetValue(config.GeminiCalibrationActiveNode, out ServerNode? smartNode))
+            {
+                smartProxies.Add(smartNode.Name);
+                activeSmartGoogleAiNode = smartNode.Name;
+                smartGoogleAiHasValidNode = true;
+            }
+            else
+            {
+                // Keep traffic protected by Kill-Switch until calibration picks a clean node.
+                smartProxies.Add("REJECT");
+                activeSmartGoogleAiNode = "REJECT";
+            }
+
+            foreach (ServerNode n in nodes)
+            {
+                if (!string.IsNullOrWhiteSpace(n.Name))
+                {
+                    smartProxies.Add(n.Name);
+                }
+            }
+
+            smartProxies = [.. smartProxies.Distinct(StringComparer.Ordinal)];
+            proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["name"] = SmartGoogleAiGroupName,
+                ["type"] = "select",
+                ["proxies"] = smartProxies
+            });
+        }
+
         // 4. Active tunnels, rules, and DNS nameserver-policy
         List<TunnelRule> activeTunnels =
         [
@@ -209,6 +313,32 @@ public static class MihomoConfigGenerator
             // Keep subscription host on DIRECT so strict CDNs/WAFs never drop foreign VPN exit IPs.
             rules.Add($"DOMAIN,{subUri.Host},DIRECT");
             nameserverPolicy[subUri.Host] = new List<string> { "system", "77.88.8.8" };
+        }
+
+        // Built-in SMART_GOOGLE_AI rules are placed ABOVE user tunnels so Google AI routing
+        // works reliably without sync issues or manual tunnel configuration.
+        if (config.GeminiCalibrationEnabled)
+        {
+            foreach (string proc in SmartGoogleAiProcesses)
+            {
+                rules.Add($"PROCESS-NAME,{proc},{SmartGoogleAiGroupName}");
+            }
+
+            foreach (string domain in SmartGoogleAiDomains)
+            {
+                rules.Add($"DOMAIN-SUFFIX,{domain},{SmartGoogleAiGroupName}");
+            }
+
+            // Kill-Switch REJECT fallbacks immediately after SMART_GOOGLE_AI rules.
+            foreach (string proc in SmartGoogleAiProcesses)
+            {
+                rules.Add($"PROCESS-NAME,{proc},REJECT");
+            }
+
+            foreach (string domain in SmartGoogleAiDomains)
+            {
+                rules.Add($"DOMAIN-SUFFIX,{domain},REJECT");
+            }
         }
 
         foreach (TunnelRule tunnel in activeTunnels)
@@ -413,6 +543,16 @@ public static class MihomoConfigGenerator
             }
         }
 
+        // Enforce SMART_GOOGLE_AI DNS policy last so it always wins over overlapping user tunnels.
+        if (config.GeminiCalibrationEnabled && smartGoogleAiHasValidNode)
+        {
+            List<string> smartDns = [$"https://1.1.1.1/dns-query#{SmartGoogleAiGroupName}"];
+            foreach (string domain in SmartGoogleAiDomains)
+            {
+                nameserverPolicy[$"+.{domain}"] = smartDns;
+            }
+        }
+
         // Private LAN bypass + final fallback
         rules.Add("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
         rules.Add("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve");
@@ -494,16 +634,20 @@ public static class MihomoConfigGenerator
             ["skip-domain"] = new List<string> { "Mijia Cloud", "+.push.apple.com" }
         };
 
+        int effectiveMixedPort = overrideMixedPort ?? config.MixedPort;
+        int effectiveApiPort = overrideApiPort ?? config.ApiPort;
+        int effectiveProbePort = ResolveEffectiveProbePort(config.ProbePort, overrideProbePort, effectiveMixedPort, effectiveApiPort);
+
         Dictionary<string, object?> root = new(StringComparer.Ordinal)
         {
-            ["mixed-port"] = overrideMixedPort ?? config.MixedPort,
+            ["mixed-port"] = effectiveMixedPort,
             ["allow-lan"] = false,
             ["bind-address"] = "127.0.0.1",
             ["mode"] = "rule",
             ["log-level"] = "info",
             ["ipv6"] = false,
             ["find-process-mode"] = "always",
-            ["external-controller"] = $"127.0.0.1:{overrideApiPort ?? config.ApiPort}",
+            ["external-controller"] = $"127.0.0.1:{effectiveApiPort}",
             ["secret"] = config.ApiSecret,
             ["unified-delay"] = true,
             ["tcp-concurrent"] = true,
@@ -514,6 +658,21 @@ public static class MihomoConfigGenerator
                 ["store-selected"] = false
             }
         };
+
+        if (effectiveProbePort > 0)
+        {
+            root["listeners"] = new List<Dictionary<string, object?>>
+            {
+                new(StringComparer.Ordinal)
+                {
+                    ["name"] = ProbeListenerName,
+                    ["type"] = "http",
+                    ["port"] = effectiveProbePort,
+                    ["listen"] = "127.0.0.1",
+                    ["proxy"] = ProbeSelectGroupName
+                }
+            };
+        }
 
         if (bindCustomInterface)
         {
@@ -528,7 +687,7 @@ public static class MihomoConfigGenerator
         root["rules"] = rules;
 
         string yaml = YamlSerializer.Serialize(root);
-        return new GeneratedMihomoConfig(yaml, warnings, activeMainTarget, tunnelStatuses);
+        return new GeneratedMihomoConfig(yaml, warnings, activeMainTarget, tunnelStatuses, effectiveProbePort, activeSmartGoogleAiNode);
     }
 
     public static async Task ValidateWithMihomoAsync(
@@ -683,6 +842,37 @@ public static class MihomoConfigGenerator
             ["lazy"] = true,
             ["proxies"] = proxies
         };
+
+    private static int ResolveEffectiveProbePort(
+        int configuredProbePort,
+        int? overrideProbePort,
+        int mixedPort,
+        int apiPort)
+    {
+        if (overrideProbePort.HasValue)
+        {
+            return overrideProbePort.Value is > 0 and <= 65535 ? overrideProbePort.Value : 0;
+        }
+
+        int candidate = configuredProbePort is > 0 and <= 65535
+            ? configuredProbePort
+            : DefaultProbePort;
+
+        if (candidate != mixedPort && candidate != apiPort)
+        {
+            return candidate;
+        }
+
+        int alt = apiPort + 2;
+        if (alt is > 0 and <= 65535 && alt != mixedPort && alt != apiPort)
+        {
+            return alt;
+        }
+
+        return DefaultProbePort != mixedPort && DefaultProbePort != apiPort
+            ? DefaultProbePort
+            : 17892;
+    }
 
     private static string ResolveCountryGroupOrDirect(
         bool hotspotLteMode,

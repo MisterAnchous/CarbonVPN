@@ -556,6 +556,138 @@ export const App: React.FC = () => {
     }
   };
 
+  const runDemoGeminiCalibration = async () => {
+    const eligible = state.servers.filter(
+      (s) =>
+        s.countryCode.toUpperCase() !== 'RU' &&
+        !s.isBridge &&
+        !s.isAuto &&
+        !/мост|bridge|авто|auto|balancer|балансир/i.test(s.name)
+    );
+
+    setState((prev) => ({
+      ...prev,
+      geminiCalibration: {
+        ...(prev.geminiCalibration ?? {
+          enabled: true,
+          reserveCount: 0,
+          reserveNodes: [],
+        }),
+        status: 'calibrating',
+        probedCount: 0,
+        totalCandidates: eligible.length,
+        lastError: null,
+      },
+    }));
+
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+
+    const nowIso = new Date().toISOString();
+    if (eligible.length === 0) {
+      setState((prev) => ({
+        ...prev,
+        geminiCalibration: {
+          ...(prev.geminiCalibration ?? {
+            enabled: true,
+          }),
+          status: 'error',
+          activeNode: null,
+          activeNodePingMs: null,
+          reserveNodes: [],
+          reserveCount: 0,
+          probedCount: 0,
+          totalCandidates: 0,
+          lastCheckedAt: nowIso,
+          lastError:
+            'Чистые серверы для Google Gemini не найдены. Попробуйте обновить подписку.',
+        },
+      }));
+      return;
+    }
+
+    const ordered = [...eligible].sort((a, b) => {
+      const rank = (cc: string) =>
+        ['DE', 'NL', 'FI', 'SE', 'PL', 'GB', 'CH', 'AT', 'FR', 'IE', 'NO'].includes(cc)
+          ? 0
+          : ['US', 'CA', 'TR', 'KZ'].includes(cc)
+            ? 1
+            : 2;
+      const rDiff = rank(a.countryCode) - rank(b.countryCode);
+      if (rDiff !== 0) return rDiff;
+      return (a.pingMs ?? 9999) - (b.pingMs ?? 9999);
+    });
+    const primary = ordered[0].name;
+    const primaryPingMs = ordered[0].pingMs ?? null;
+    const reserve = ordered.slice(1, 5).map((n) => n.name);
+
+    setState((prev) => ({
+      ...prev,
+      geminiCalibration: {
+        ...(prev.geminiCalibration ?? {
+          enabled: true,
+        }),
+        status: 'ready',
+        activeNode: primary,
+        activeNodePingMs: primaryPingMs,
+        reserveNodes: reserve,
+        reserveCount: reserve.length,
+        probedCount: Math.min(ordered.length, 5),
+        totalCandidates: ordered.length,
+        lastCheckedAt: nowIso,
+        lastSwitchedAt: nowIso,
+        lastError: null,
+      },
+    }));
+  };
+
+  const handleSetGeminiCalibrationSettings = async (enabled: boolean) => {
+    if (isNative) {
+      await runAction(() => bridge.setGeminiCalibrationSettings(enabled));
+    } else {
+      let shouldCalibrate = false;
+      setState((prev) => {
+        const current = prev.geminiCalibration ?? {
+          enabled: false,
+          status: 'idle',
+          activeNode: null,
+          activeNodePingMs: null,
+          reserveCount: 0,
+          reserveNodes: [],
+          probedCount: 0,
+          totalCandidates: 0,
+          lastCheckedAt: null,
+          lastSwitchedAt: null,
+          lastError: null,
+        };
+
+        if (enabled && !current.activeNode) {
+          shouldCalibrate = true;
+        }
+
+        return {
+          ...prev,
+          geminiCalibration: {
+            ...current,
+            enabled,
+          },
+        };
+      });
+
+      if (shouldCalibrate) {
+        await runDemoGeminiCalibration();
+      }
+    }
+  };
+
+  const handleRunGeminiCalibration = async () => {
+    if (isNative) {
+      await runAction(() => bridge.runGeminiCalibration());
+    } else {
+      if (!state.geminiCalibration?.enabled) return;
+      await runDemoGeminiCalibration();
+    }
+  };
+
   const handleCheckAppUpdate = async () => {
     if (isNative) {
       await runAction(() => bridge.checkAppUpdate());
@@ -564,7 +696,7 @@ export const App: React.FC = () => {
         ...prev,
         appUpdate: {
           ...(prev.appUpdate ?? {
-            currentVersion: '1.0.3',
+            currentVersion: '1.0.4',
             updateAvailable: false,
             downloadedBytes: 0,
             totalBytes: 0,
@@ -578,7 +710,7 @@ export const App: React.FC = () => {
       setState((prev) => ({
         ...prev,
         appUpdate: {
-          currentVersion: prev.appUpdate?.currentVersion ?? '1.0.3',
+          currentVersion: prev.appUpdate?.currentVersion ?? '1.0.4',
           latestVersion: '1.0.4',
           updateAvailable: true,
           status: 'available',
@@ -752,6 +884,8 @@ export const App: React.FC = () => {
                 onToggleHidden={handleToggleTunnelHidden}
                 onSetAutostart={handleSetAutostart}
                 onSetAutoPing={handleSetAutoPing}
+                onSetGeminiCalibrationSettings={handleSetGeminiCalibrationSettings}
+                onRunGeminiCalibration={handleRunGeminiCalibration}
                 onSetSubscriptionUrl={handleSetSubscriptionUrl}
                 onRefreshSubscription={() => handleRefreshSubscription()}
                 onCheckAppUpdate={handleCheckAppUpdate}

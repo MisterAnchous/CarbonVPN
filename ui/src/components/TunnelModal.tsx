@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   AppWindow,
   Check,
   EyeOff,
@@ -24,6 +25,7 @@ import {
   ROUTE_MODE_LABELS,
   stripFlagEmojis,
 } from '../utils/formatters';
+import { hasGoogleAiConflict } from '../utils/googleAiConflicts';
 import { CountryFlag } from './CountryFlag';
 import { TUNNEL_ICON_OPTIONS, TunnelIcon } from './TunnelIcon';
 
@@ -31,6 +33,7 @@ interface TunnelModalProps {
   initialRule: TunnelRule | null;
   servers: ServerNodeDto[];
   countries: CountrySummary[];
+  geminiCalibrationEnabled?: boolean;
   onLoadRunningApps: () => Promise<RunningAppInfo[]>;
   onSave: (rule: TunnelRule) => Promise<void> | void;
   onToggleHidden?: (rule: TunnelRule) => Promise<void> | void;
@@ -50,6 +53,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   initialRule,
   servers,
   countries,
+  geminiCalibrationEnabled = false,
   onLoadRunningApps,
   onSave,
   onToggleHidden,
@@ -80,6 +84,13 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   const [manualExe, setManualExe] = useState('');
   const [domainInput, setDomainInput] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+
+  const hasGoogleAiOverlap = useMemo(
+    () =>
+      Boolean(geminiCalibrationEnabled) &&
+      hasGoogleAiConflict(processes, domains),
+    [geminiCalibrationEnabled, processes, domains]
+  );
 
   const refreshApps = async () => {
     setIsLoadingApps(true);
@@ -263,6 +274,18 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
 
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-6 space-y-5">
+          {hasGoogleAiOverlap && (
+            <div
+              data-testid="tunnel-modal-google-ai-conflict"
+              className="p-3.5 rounded-xl bg-[#18140d] border border-amber-800/60 flex items-start gap-2.5 text-xs text-amber-200/95 leading-relaxed"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                Включена Умная калибровка Google AI — трафик Google перехватывается ею. Чтобы задать свой сервер для Google, выключите её в Настройках.
+              </span>
+            </div>
+          )}
+
           {/* Name & Icon */}
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-4">
             <div className="sm:col-span-7 space-y-1.5">

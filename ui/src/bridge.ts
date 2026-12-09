@@ -188,6 +188,10 @@ class HostBridge {
     this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
   setAutoPing = (enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
+  setGeminiCalibrationSettings = (enabled: boolean) =>
+    this.invoke<AppStateSnapshot>('setGeminiCalibrationSettings', { enabled });
+  runGeminiCalibration = () =>
+    this.invoke<AppStateSnapshot>('runGeminiCalibration', {}, 120000);
   setSubscriptionUrl = (url: string) =>
     this.invoke<AppStateSnapshot>('setSubscriptionUrl', { url });
   checkAppUpdate = () =>

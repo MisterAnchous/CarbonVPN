@@ -148,6 +148,22 @@ export interface AppUpdateInfo {
   error?: string | null;
 }
 
+export type GeminiCalibrationState = 'idle' | 'calibrating' | 'ready' | 'error';
+
+export interface GeminiCalibrationStatus {
+  enabled: boolean;
+  status: GeminiCalibrationState | string;
+  activeNode?: string | null;
+  activeNodePingMs?: number | null;
+  reserveCount: number;
+  reserveNodes: string[];
+  probedCount: number;
+  totalCandidates: number;
+  lastCheckedAt?: string | null;
+  lastSwitchedAt?: string | null;
+  lastError?: string | null;
+}
+
 export interface AppStateSnapshot {
   coreRunning: boolean;
   connectedSinceUtc?: string | null;
@@ -178,6 +194,7 @@ export interface AppStateSnapshot {
   uploadSpeedBps: number;
   downloadSpeedBps: number;
   appUpdate?: AppUpdateInfo;
+  geminiCalibration?: GeminiCalibrationStatus;
   lastError?: string | null;
   lastToast?: string | null;
 }

@@ -97,6 +97,36 @@ public sealed class AppUpdateInfo
     };
 }
 
+public sealed class GeminiCalibrationStatus
+{
+    public bool Enabled { get; set; }
+    public string Status { get; set; } = "idle"; // "idle" | "calibrating" | "ready" | "error"
+    public string? ActiveNode { get; set; }
+    public int? ActiveNodePingMs { get; set; }
+    public int ReserveCount { get; set; }
+    public List<string> ReserveNodes { get; set; } = [];
+    public int ProbedCount { get; set; }
+    public int TotalCandidates { get; set; }
+    public DateTimeOffset? LastCheckedAt { get; set; }
+    public DateTimeOffset? LastSwitchedAt { get; set; }
+    public string? LastError { get; set; }
+
+    public GeminiCalibrationStatus Clone() => new()
+    {
+        Enabled = Enabled,
+        Status = Status,
+        ActiveNode = ActiveNode,
+        ActiveNodePingMs = ActiveNodePingMs,
+        ReserveCount = ReserveCount,
+        ReserveNodes = [.. ReserveNodes],
+        ProbedCount = ProbedCount,
+        TotalCandidates = TotalCandidates,
+        LastCheckedAt = LastCheckedAt,
+        LastSwitchedAt = LastSwitchedAt,
+        LastError = LastError
+    };
+}
+
 public sealed class AppStateSnapshot
 {
     public bool CoreRunning { get; set; }
@@ -128,6 +158,7 @@ public sealed class AppStateSnapshot
     public long UploadSpeedBps { get; set; }
     public long DownloadSpeedBps { get; set; }
     public AppUpdateInfo AppUpdate { get; set; } = new();
+    public GeminiCalibrationStatus GeminiCalibration { get; set; } = new();
     public string? LastError { get; set; }
     public string? LastToast { get; set; }
 }

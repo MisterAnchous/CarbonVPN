@@ -196,8 +196,11 @@ public sealed class ConfigStore
             config.MainCountryCode = "DE";
             config.MixedPort = 28757;
             config.ApiPort = 28756;
+            config.ProbePort = MihomoConfigGenerator.DefaultProbePort;
             config.StartMinimizedToTray = true;
             config.AutoPingEnabled = true;
+            config.GeminiCalibrationEnabled = false;
+            config.GeminiCalibrationActiveNode = null;
             changed = true;
         }
 
@@ -212,6 +215,33 @@ public sealed class ConfigStore
         if (config.ApiPort <= 0)
         {
             config.ApiPort = 28756;
+            changed = true;
+        }
+
+        if (config.ProbePort is <= 0 or > 65535 ||
+            config.ProbePort == config.ApiPort ||
+            config.ProbePort == config.MixedPort)
+        {
+            int fallbackProbe = MihomoConfigGenerator.DefaultProbePort;
+            if (fallbackProbe == config.ApiPort || fallbackProbe == config.MixedPort)
+            {
+                fallbackProbe = config.ApiPort + 2;
+                if (fallbackProbe == config.MixedPort || fallbackProbe > 65535)
+                {
+                    fallbackProbe = 17892;
+                }
+            }
+
+            config.ProbePort = fallbackProbe;
+            changed = true;
+        }
+
+        string? normalizedGeminiNode = string.IsNullOrWhiteSpace(config.GeminiCalibrationActiveNode)
+            ? null
+            : config.GeminiCalibrationActiveNode.Trim();
+        if (!string.Equals(config.GeminiCalibrationActiveNode, normalizedGeminiNode, StringComparison.Ordinal))
+        {
+            config.GeminiCalibrationActiveNode = normalizedGeminiNode;
             changed = true;
         }
 

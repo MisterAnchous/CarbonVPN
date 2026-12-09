@@ -38,6 +38,7 @@ public sealed class VpnController : IDisposable
     private readonly ConfigStore _configStore;
     private readonly SubscriptionService _subscriptionService;
     private readonly AppUpdateService _updateService = new();
+    private readonly GeminiCalibrationService _geminiCalibration = new();
     private readonly MihomoProcessSupervisor _supervisor = new();
     private readonly MihomoProcessSupervisor _probeSupervisor = new();
     private readonly SemaphoreSlim _opLock = new(1, 1);
@@ -74,6 +75,12 @@ public sealed class VpnController : IDisposable
     private readonly object _autoPingLoopLock = new();
     private CancellationTokenSource? _autoPingCts;
     private Task? _autoPingTask;
+    private readonly object _geminiWatchdogLoopLock = new();
+    private CancellationTokenSource? _geminiWatchdogCts;
+    private Task? _geminiWatchdogTask;
+    private readonly object _geminiRunLock = new();
+    private CancellationTokenSource? _geminiRunCts;
+    private int _activeProbePort;
     private int _manualPingInFlight;
     private DateTimeOffset? _connectedSinceUtc;
     private readonly object _probeTimerLock = new();
@@ -83,6 +90,8 @@ public sealed class VpnController : IDisposable
     private bool _disposed;
 
     internal TimeSpan AutoPingInterval { get; set; } = DefaultAutoPingInterval;
+    internal TimeSpan GeminiWatchdogInterval { get; set; } = GeminiCalibrationService.DefaultWatchdogInterval;
+    internal Func<MihomoApiClient, int, IGeminiNodeProber>? GeminiProberFactory { get; set; }
 
     private bool IsCoreEffectivelyRunning => IsPreviewMode ? _previewSimulatedRunning : _supervisor.IsRunning;
 
@@ -126,6 +135,21 @@ public sealed class VpnController : IDisposable
             _nodes = sub.Nodes;
             _config.CachedMeta = sub.Meta;
             _countries = NodeCatalog.BuildCountries(_nodes);
+
+            if (!string.IsNullOrWhiteSpace(_config.GeminiCalibrationActiveNode) && _nodes.Count > 0)
+            {
+                ServerNode? persistedSmartNode = _nodes.FirstOrDefault(n =>
+                    string.Equals(n.Name, _config.GeminiCalibrationActiveNode, StringComparison.Ordinal));
+                if (persistedSmartNode is not null)
+                {
+                    _geminiCalibration.RestorePersistedActiveNode(persistedSmartNode.Name, persistedSmartNode.PingMs);
+                }
+                else
+                {
+                    _config.GeminiCalibrationActiveNode = null;
+                    _configStore.Save(_config);
+                }
+            }
 
             _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
             _foreignVpn = ForeignVpnDetector.Detect(_supervisor.ProcessId, _runtimeDir);
@@ -220,6 +244,7 @@ public sealed class VpnController : IDisposable
             UploadSpeedBps = _uploadSpeedBps,
             DownloadSpeedBps = _downloadSpeedBps,
             AppUpdate = _appUpdate.Clone(),
+            GeminiCalibration = _geminiCalibration.BuildStatusSnapshot(_config.GeminiCalibrationEnabled),
             LastError = _lastError,
             LastToast = _lastToast
         };
@@ -227,6 +252,8 @@ public sealed class VpnController : IDisposable
 
     public async Task<AppStateSnapshot> StartCoreAsync(bool bypassForeignCheck = false, CancellationToken ct = default)
     {
+        bool shouldTriggerInitialGeminiCalibration = false;
+
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -297,11 +324,13 @@ public sealed class VpnController : IDisposable
             string mihomoExe = Path.Combine(_runtimeDir, "mihomo.exe");
             SyncGeoAssets(_runtimeDir, _workDir);
 
+            int effectiveProbePort = ResolveAvailableProbePort();
             GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(
                 _config,
                 _nodes,
                 enableTun: !IsSelfTestMode,
-                preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
+                preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp(),
+                overrideProbePort: effectiveProbePort);
             _configWarnings = generated.Warnings;
             _activeMainNode = HumanizeTargetName(generated.ActiveMainNode);
             _tunnelStatuses = generated.InitialTunnelStatuses;
@@ -318,6 +347,7 @@ public sealed class VpnController : IDisposable
                 _config.ApiSecret,
                 ct).ConfigureAwait(false);
 
+            _activeProbePort = generated.EffectiveProbePort;
             _coreStartedWithVpnDns = _config.MainVpnEnabled;
             _connectedSinceUtc = _config.MainVpnEnabled ? DateTimeOffset.UtcNow : null;
             await RefreshActiveNodeFromApiAsync(ct).ConfigureAwait(false);
@@ -325,6 +355,14 @@ public sealed class VpnController : IDisposable
             if (_config.AutoPingEnabled)
             {
                 StartAutoPingLoop();
+            }
+            if (_config.GeminiCalibrationEnabled)
+            {
+                StartGeminiWatchdogLoop();
+                if (!IsSelfTestMode && NeedsInitialGeminiCalibration())
+                {
+                    shouldTriggerInitialGeminiCalibration = true;
+                }
             }
             EmitToast("success", IsSelfTestMode ? "Ядро запущено в тестовом режиме (без TUN)" : "CarbonVPN запущен");
             return EmitState();
@@ -338,6 +376,10 @@ public sealed class VpnController : IDisposable
         finally
         {
             _opLock.Release();
+            if (shouldTriggerInitialGeminiCalibration)
+            {
+                TriggerBackgroundGeminiCalibration();
+            }
         }
     }
 
@@ -357,9 +399,12 @@ public sealed class VpnController : IDisposable
                 return EmitState();
             }
 
+            StopGeminiWatchdogLoop();
+            CancelActiveGeminiCalibration();
             StopAutoPingLoop();
             StopRadarPolling();
             await _supervisor.StopAsync().ConfigureAwait(false);
+            _activeProbePort = 0;
             _connectedSinceUtc = null;
             _coreStartedWithVpnDns = false;
             _uploadSpeedBps = 0;
@@ -510,6 +555,12 @@ public sealed class VpnController : IDisposable
 
             _nodes = result.Nodes;
             _countries = NodeCatalog.BuildCountries(_nodes);
+            _geminiCalibration.PruneUnavailableNodes(_nodes);
+            if (!string.IsNullOrWhiteSpace(_config.GeminiCalibrationActiveNode) &&
+                !_nodes.Any(n => string.Equals(n.Name, _config.GeminiCalibrationActiveNode, StringComparison.Ordinal)))
+            {
+                _config.GeminiCalibrationActiveNode = null;
+            }
             _config.CachedMeta = result.Meta;
             _configStore.Save(_config);
             _lastError = null;
@@ -774,6 +825,7 @@ public sealed class VpnController : IDisposable
                 : null;
 
             _config.Tunnels.Remove(existing);
+
             _configStore.Save(_config);
             await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
             await CloseTunnelConnectionsBestEffortAsync(previousRule, previousStatus, updatedRule: null, updatedStatus: null, ct).ConfigureAwait(false);
@@ -980,6 +1032,11 @@ public sealed class VpnController : IDisposable
 
         foreach (MihomoConnectionItem conn in snap.Connections)
         {
+            if (conn.Chains.Contains(MihomoConfigGenerator.ProbeSelectGroupName, StringComparer.Ordinal))
+            {
+                continue;
+            }
+
             string procName = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.Process);
             string procPath = conn.Metadata.ProcessPath ?? string.Empty;
             if (string.IsNullOrWhiteSpace(procName) && !string.IsNullOrWhiteSpace(procPath))
@@ -1307,6 +1364,694 @@ public sealed class VpnController : IDisposable
         }
     }
 
+    public async Task<AppStateSnapshot> SetGeminiCalibrationSettingsAsync(
+        bool enabled,
+        CancellationToken ct = default)
+    {
+        bool shouldTriggerInitialCalibration = false;
+        bool shouldTriggerPreviewCalibration = false;
+
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            bool wasEnabled = _config.GeminiCalibrationEnabled;
+
+            if (enabled)
+            {
+                if (string.IsNullOrWhiteSpace(_config.SubscriptionUrl) && _nodes.Count == 0)
+                {
+                    throw new InvalidOperationException("Сначала добавьте ссылку подписки.");
+                }
+
+                // Restore previously verified node from in-memory hot reserve if still present in subscription.
+                GeminiCalibrationStatus cachedStatus = _geminiCalibration.BuildStatusSnapshot(true);
+                if (!string.IsNullOrWhiteSpace(cachedStatus.ActiveNode) &&
+                    _nodes.Any(n => string.Equals(n.Name, cachedStatus.ActiveNode, StringComparison.Ordinal)))
+                {
+                    _config.GeminiCalibrationActiveNode = cachedStatus.ActiveNode;
+                }
+                else if (!string.IsNullOrWhiteSpace(_config.GeminiCalibrationActiveNode) &&
+                         _nodes.FirstOrDefault(n => string.Equals(n.Name, _config.GeminiCalibrationActiveNode, StringComparison.Ordinal)) is { } persistedNode)
+                {
+                    _geminiCalibration.RestorePersistedActiveNode(persistedNode.Name, persistedNode.PingMs);
+                }
+                else
+                {
+                    _config.GeminiCalibrationActiveNode = null;
+                }
+
+                _config.GeminiCalibrationEnabled = true;
+            }
+            else
+            {
+                _config.GeminiCalibrationEnabled = false;
+                StopGeminiWatchdogLoop();
+                CancelActiveGeminiCalibration();
+                // Preserve in-memory hot reserve so re-enabling is instant.
+            }
+
+            _configStore.Save(_config);
+
+            bool enabledChanged = wasEnabled != _config.GeminiCalibrationEnabled;
+            if (!IsPreviewMode && _supervisor.IsRunning && enabledChanged)
+            {
+                await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
+                await CloseSmartGoogleAiConnectionsBestEffortAsync(includeMatchingSelectors: true, ct)
+                    .ConfigureAwait(false);
+            }
+            else if (!_supervisor.IsRunning || IsPreviewMode)
+            {
+                GeneratedMihomoConfig preview = MihomoConfigGenerator.Generate(
+                    _config,
+                    _nodes,
+                    enableTun: !IsSelfTestMode,
+                    preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
+                UpdateGeneratedStatus(preview);
+            }
+
+            if (IsPreviewMode)
+            {
+                if (_config.GeminiCalibrationEnabled && NeedsInitialGeminiCalibration())
+                {
+                    shouldTriggerPreviewCalibration = true;
+                }
+            }
+            else
+            {
+                SyncGeminiWatchdogForCurrentConfig();
+                if (!IsSelfTestMode &&
+                    _config.GeminiCalibrationEnabled &&
+                    _supervisor.IsRunning &&
+                    NeedsInitialGeminiCalibration())
+                {
+                    shouldTriggerInitialCalibration = true;
+                }
+            }
+
+            return EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+            if (shouldTriggerInitialCalibration)
+            {
+                TriggerBackgroundGeminiCalibration();
+            }
+            else if (shouldTriggerPreviewCalibration)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await RunPreviewGeminiCalibrationAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Preview calibration errors are recorded in GeminiCalibration.LastError.
+                    }
+                });
+            }
+        }
+    }
+
+    public async Task<AppStateSnapshot> RunGeminiCalibrationNowAsync(CancellationToken ct = default)
+    {
+        if (IsPreviewMode)
+        {
+            return await RunPreviewGeminiCalibrationAsync(ct).ConfigureAwait(false);
+        }
+
+        List<ServerNode> nodesSnapshot;
+        bool hotspotLteMode;
+        MihomoApiClient? api;
+        int probePort;
+
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!_config.GeminiCalibrationEnabled)
+            {
+                throw new InvalidOperationException("Сначала включите Умную калибровку Google AI.");
+            }
+
+            if (!_supervisor.IsRunning || _supervisor.ApiClient is null || _activeProbePort <= 0)
+            {
+                throw new InvalidOperationException("Запустите ядро CarbonVPN, чтобы выполнить подбор сервера.");
+            }
+
+            if (_nodes.Count == 0)
+            {
+                throw new InvalidOperationException("Список серверов пуст. Сначала загрузите подписку.");
+            }
+
+            nodesSnapshot = [.. _nodes];
+            hotspotLteMode = _config.HotspotLteMode;
+            api = _supervisor.ApiClient;
+            probePort = _activeProbePort;
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+
+        using CancellationTokenSource runCts = CreateGeminiRunCts(ct);
+        bool ownsProber = GeminiProberFactory is null;
+        IGeminiNodeProber prober = GeminiProberFactory?.Invoke(api, probePort)
+            ?? new MihomoGeminiNodeProber(api, probePort);
+        try
+        {
+            bool foundClean = await _geminiCalibration.CalibrateAsync(
+                nodesSnapshot,
+                prober,
+                ApplyCalibratedNodeToSmartGoogleAiAsync,
+                hotspotLteMode,
+                onProgress: () => EmitState(),
+                ct: runCts.Token).ConfigureAwait(false);
+
+            GeminiCalibrationStatus status = _geminiCalibration.BuildStatusSnapshot(_config.GeminiCalibrationEnabled);
+
+            if (foundClean && !string.IsNullOrWhiteSpace(status.ActiveNode))
+            {
+                EmitToast("success", $"Google AI: подобран чистый сервер {status.ActiveNode} (резерв: {status.ReserveCount})");
+            }
+            else if (!string.IsNullOrWhiteSpace(status.LastError))
+            {
+                EmitToast("warning", status.LastError);
+            }
+
+            return EmitState();
+        }
+        finally
+        {
+            if (ownsProber && prober is IDisposable disposableProber)
+            {
+                disposableProber.Dispose();
+            }
+
+            ClearGeminiRunCts(runCts);
+        }
+    }
+
+    internal async Task<GeminiWatchdogOutcome> RunGeminiWatchdogTickAsync(CancellationToken ct = default)
+    {
+        if (_disposed || IsPreviewMode || !_config.GeminiCalibrationEnabled)
+        {
+            return GeminiWatchdogOutcome.Skipped;
+        }
+
+        List<ServerNode> nodesSnapshot;
+        bool hotspotLteMode;
+        MihomoApiClient? api;
+        int probePort;
+
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!_config.GeminiCalibrationEnabled ||
+                !_supervisor.IsRunning ||
+                _supervisor.ApiClient is null ||
+                _activeProbePort <= 0 ||
+                _nodes.Count == 0)
+            {
+                return GeminiWatchdogOutcome.Skipped;
+            }
+
+            nodesSnapshot = [.. _nodes];
+            hotspotLteMode = _config.HotspotLteMode;
+            api = _supervisor.ApiClient;
+            probePort = _activeProbePort;
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+
+        string? currentLeafNode = await ResolveCurrentGroupLeafNodeAsync(
+            api,
+            MihomoConfigGenerator.SmartGoogleAiGroupName,
+            ct).ConfigureAwait(false);
+
+        bool ownsProber = GeminiProberFactory is null;
+        IGeminiNodeProber prober = GeminiProberFactory?.Invoke(api, probePort)
+            ?? new MihomoGeminiNodeProber(api, probePort);
+        try
+        {
+            GeminiWatchdogOutcome outcome = await _geminiCalibration.CheckCurrentAndFailoverAsync(
+                currentLeafNode,
+                nodesSnapshot,
+                prober,
+                ApplyCalibratedNodeToSmartGoogleAiAsync,
+                hotspotLteMode,
+                onProgress: () => EmitState(),
+                ct: ct).ConfigureAwait(false);
+
+            if (outcome is GeminiWatchdogOutcome.FailedOverFromReserve or GeminiWatchdogOutcome.RefilledPool)
+            {
+                GeminiCalibrationStatus st = _geminiCalibration.BuildStatusSnapshot(_config.GeminiCalibrationEnabled);
+                if (!string.IsNullOrWhiteSpace(st.ActiveNode))
+                {
+                    EmitToast("info", $"Google AI: переключено на чистый сервер {st.ActiveNode}");
+                }
+            }
+
+            EmitState();
+            return outcome;
+        }
+        finally
+        {
+            if (ownsProber && prober is IDisposable disposableProber)
+            {
+                disposableProber.Dispose();
+            }
+        }
+    }
+
+    private async Task<AppStateSnapshot> RunPreviewGeminiCalibrationAsync(CancellationToken ct)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!_config.GeminiCalibrationEnabled)
+            {
+                throw new InvalidOperationException("Сначала включите Умную калибровку Google AI.");
+            }
+
+            List<ServerNode> candidates = GeminiCalibrationService.SelectCandidates(_nodes, _config.HotspotLteMode);
+            if (candidates.Count == 0)
+            {
+                throw new InvalidOperationException("В подписке нет подходящих статичных серверов.");
+            }
+
+            PreviewStaticProber previewProber = new();
+            await _geminiCalibration.CalibrateAsync(
+                _nodes,
+                previewProber,
+                (nodeName, _) =>
+                {
+                    _config.GeminiCalibrationActiveNode = nodeName;
+                    return Task.CompletedTask;
+                },
+                _config.HotspotLteMode,
+                onProgress: () => EmitState(),
+                confirmFirstCandidateOnWeb: false,
+                ct: ct).ConfigureAwait(false);
+
+            return EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    private async Task ApplyCalibratedNodeToSmartGoogleAiAsync(string cleanNodeName, CancellationToken ct)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!_config.GeminiCalibrationEnabled)
+            {
+                return;
+            }
+
+            bool hadValidNode = !string.IsNullOrWhiteSpace(_config.GeminiCalibrationActiveNode) &&
+                _nodes.Any(n => string.Equals(n.Name, _config.GeminiCalibrationActiveNode, StringComparison.Ordinal));
+
+            _config.GeminiCalibrationActiveNode = cleanNodeName;
+            _configStore.Save(_config);
+
+            GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(
+                _config,
+                _nodes,
+                enableTun: !IsSelfTestMode,
+                preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp(),
+                overrideProbePort: _activeProbePort > 0 ? _activeProbePort : null);
+
+            if (!_supervisor.IsRunning)
+            {
+                UpdateGeneratedStatus(generated);
+                EmitState();
+                return;
+            }
+
+            bool needsReload = !hadValidNode;
+            if (!needsReload)
+            {
+                try
+                {
+                    await _supervisor.SwitchSelectorAsync(
+                        MihomoConfigGenerator.SmartGoogleAiGroupName,
+                        cleanNodeName,
+                        ct).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException) when (!ct.IsCancellationRequested)
+                {
+                    // Fallback if SMART_GOOGLE_AI in running Mihomo did not yet contain cleanNodeName.
+                    needsReload = true;
+                }
+            }
+
+            if (needsReload)
+            {
+                await RegenerateAndHotReloadIfRunningAsync(ct, generated).ConfigureAwait(false);
+            }
+            else
+            {
+                UpdateGeneratedStatus(generated);
+                await RefreshActiveNodeFromApiAsync(ct).ConfigureAwait(false);
+            }
+
+            await CloseSmartGoogleAiConnectionsBestEffortAsync(includeMatchingSelectors: !hadValidNode, ct)
+                .ConfigureAwait(false);
+            EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    private static async Task<string?> ResolveCurrentGroupLeafNodeAsync(
+        MihomoApiClient api,
+        string groupName,
+        CancellationToken ct)
+    {
+        try
+        {
+            Dictionary<string, MihomoProxyInfo> proxies = await api.GetProxiesAsync(ct).ConfigureAwait(false);
+            string current = groupName;
+            HashSet<string> visited = new(StringComparer.Ordinal);
+
+            for (int depth = 0; depth < 6; depth++)
+            {
+                if (!visited.Add(current))
+                {
+                    break;
+                }
+
+                if (!proxies.TryGetValue(current, out MihomoProxyInfo? info))
+                {
+                    return null;
+                }
+
+                if (string.IsNullOrWhiteSpace(info.Now))
+                {
+                    return current is "DIRECT" or "REJECT" ||
+                           string.Equals(current, groupName, StringComparison.Ordinal) ||
+                           current.StartsWith("TUNNEL_", StringComparison.Ordinal)
+                        ? null
+                        : current;
+                }
+
+                current = info.Now;
+                if (current is "DIRECT" or "REJECT")
+                {
+                    return null;
+                }
+            }
+
+            return current is "DIRECT" or "REJECT" ||
+                   string.Equals(current, groupName, StringComparison.Ordinal) ||
+                   current.StartsWith("TUNNEL_", StringComparison.Ordinal)
+                ? null
+                : current;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private bool NeedsInitialGeminiCalibration()
+    {
+        GeminiCalibrationStatus snapshot = _geminiCalibration.BuildStatusSnapshot(_config.GeminiCalibrationEnabled);
+        if (string.IsNullOrWhiteSpace(snapshot.ActiveNode))
+        {
+            return true;
+        }
+
+        return !_nodes.Any(n => string.Equals(n.Name, snapshot.ActiveNode, StringComparison.Ordinal));
+    }
+
+    private void TriggerBackgroundGeminiCalibration()
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RunGeminiCalibrationNowAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Background initial calibration errors are recorded in GeminiCalibration.LastError.
+            }
+        });
+    }
+
+    private void SyncGeminiWatchdogForCurrentConfig()
+    {
+        if (_disposed || IsPreviewMode)
+        {
+            return;
+        }
+
+        if (_config.GeminiCalibrationEnabled && _supervisor.IsRunning)
+        {
+            StartGeminiWatchdogLoop();
+        }
+        else
+        {
+            StopGeminiWatchdogLoop();
+        }
+    }
+
+    private void StartGeminiWatchdogLoop()
+    {
+        StopGeminiWatchdogLoop();
+        if (_disposed || IsPreviewMode || !_config.GeminiCalibrationEnabled || !_supervisor.IsRunning)
+        {
+            return;
+        }
+
+        CancellationTokenSource cts = new();
+        CancellationToken token = cts.Token;
+        TimeSpan interval = GeminiWatchdogInterval > TimeSpan.Zero
+            ? GeminiWatchdogInterval
+            : GeminiCalibrationService.DefaultWatchdogInterval;
+
+        lock (_geminiWatchdogLoopLock)
+        {
+            if (_disposed)
+            {
+                cts.Dispose();
+                return;
+            }
+
+            _geminiWatchdogCts = cts;
+            _geminiWatchdogTask = Task.Run(async () =>
+            {
+                using PeriodicTimer timer = new(interval);
+                try
+                {
+                    while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+                    {
+                        if (_disposed || !_supervisor.IsRunning || !_config.GeminiCalibrationEnabled)
+                        {
+                            break;
+                        }
+
+                        try
+                        {
+                            await RunGeminiWatchdogTickAsync(token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                        catch
+                        {
+                            // Watchdog is best-effort and must not crash the core loop.
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected on stop or disable.
+                }
+            }, token);
+        }
+    }
+
+    private void StopGeminiWatchdogLoop()
+    {
+        CancellationTokenSource? cts;
+        Task? task;
+        lock (_geminiWatchdogLoopLock)
+        {
+            cts = _geminiWatchdogCts;
+            task = _geminiWatchdogTask;
+            _geminiWatchdogCts = null;
+            _geminiWatchdogTask = null;
+        }
+
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+            task?.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+            // Ignore cancellation wait errors.
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    private CancellationTokenSource CreateGeminiRunCts(CancellationToken callerCt)
+    {
+        CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(callerCt);
+        CancellationTokenSource? previous;
+        lock (_geminiRunLock)
+        {
+            previous = _geminiRunCts;
+            _geminiRunCts = linked;
+        }
+
+        try { previous?.Cancel(); } catch { }
+        return linked;
+    }
+
+    private void ClearGeminiRunCts(CancellationTokenSource current)
+    {
+        lock (_geminiRunLock)
+        {
+            if (ReferenceEquals(_geminiRunCts, current))
+            {
+                _geminiRunCts = null;
+            }
+        }
+    }
+
+    private void CancelActiveGeminiCalibration()
+    {
+        CancellationTokenSource? active;
+        lock (_geminiRunLock)
+        {
+            active = _geminiRunCts;
+            _geminiRunCts = null;
+        }
+
+        try { active?.Cancel(); } catch { }
+    }
+
+    private int ResolveAvailableProbePort()
+    {
+        int preferred = _config.ProbePort is > 0 and <= 65535
+            ? _config.ProbePort
+            : MihomoConfigGenerator.DefaultProbePort;
+
+        if (preferred != _config.MixedPort &&
+            preferred != _config.ApiPort &&
+            IsLoopbackPortAvailable(preferred))
+        {
+            return preferred;
+        }
+
+        return GetFreeLoopbackPort();
+    }
+
+    private static bool IsLoopbackPortAvailable(int port)
+    {
+        try
+        {
+            using TcpListener listener = new(IPAddress.Loopback, port);
+            listener.Start();
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+    }
+
+    private async Task CloseSmartGoogleAiConnectionsBestEffortAsync(
+        bool includeMatchingSelectors,
+        CancellationToken ct)
+    {
+        MihomoApiClient? api = _supervisor.ApiClient;
+        if (api is null || !_supervisor.IsRunning)
+        {
+            return;
+        }
+
+        try
+        {
+            MihomoConnectionsSnapshot snap = await api.GetConnectionsAsync(ct).ConfigureAwait(false);
+            foreach (MihomoConnectionItem conn in snap.Connections)
+            {
+                if (conn.Metadata.DestinationIP.StartsWith("127.", StringComparison.Ordinal) ||
+                    conn.Chains.Contains(MihomoConfigGenerator.ProbeSelectGroupName, StringComparer.Ordinal))
+                {
+                    continue;
+                }
+
+                bool belongsToSmartGroup = conn.Chains.Contains(
+                    MihomoConfigGenerator.SmartGoogleAiGroupName,
+                    StringComparer.Ordinal);
+                bool matchesGoogleAiSelectors = includeMatchingSelectors &&
+                    ConnectionMatchesSelectors(
+                        conn,
+                        MihomoConfigGenerator.SmartGoogleAiProcesses,
+                        MihomoConfigGenerator.SmartGoogleAiDomains,
+                        []);
+
+                if (belongsToSmartGroup || matchesGoogleAiSelectors)
+                {
+                    try
+                    {
+                        await api.CloseConnectionAsync(conn.Id, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Non-fatal if a single connection already closed.
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Non-fatal cleanup of stale SMART_GOOGLE_AI connections.
+        }
+    }
+
+    private sealed class PreviewStaticProber : IGeminiNodeProber
+    {
+        public Task<GeminiProbeResult> ProbeApiAsync(string nodeName, CancellationToken ct) =>
+            Task.FromResult(new GeminiProbeResult(GeminiProbeVerdict.Clean, 403, "Preview clean"));
+
+        public Task<GeminiProbeVerdict> ProbeWebAsync(string nodeName, CancellationToken ct) =>
+            Task.FromResult(GeminiProbeVerdict.Clean);
+    }
+
     private void UpdateConnectedSinceForMainVpnState()
     {
         if (IsCoreEffectivelyRunning && _config.MainVpnEnabled)
@@ -1470,7 +2215,8 @@ public sealed class VpnController : IDisposable
             _config,
             _nodes,
             enableTun: !IsSelfTestMode,
-            preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
+            preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp(),
+            overrideProbePort: _activeProbePort > 0 ? _activeProbePort : null);
         if (!_supervisor.IsRunning)
         {
             UpdateGeneratedStatus(generated);
@@ -1520,7 +2266,8 @@ public sealed class VpnController : IDisposable
             _config,
             _nodes,
             enableTun: !IsSelfTestMode,
-            preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
+            preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp(),
+            overrideProbePort: _activeProbePort > 0 ? _activeProbePort : null);
         if (!_supervisor.IsRunning)
         {
             UpdateGeneratedStatus(generated);
@@ -2121,8 +2868,11 @@ public sealed class VpnController : IDisposable
             return;
         }
 
+        StopGeminiWatchdogLoop();
+        CancelActiveGeminiCalibration();
         StopAutoPingLoop();
         StopRadarPolling();
+        _activeProbePort = 0;
         _connectedSinceUtc = null;
         _uploadSpeedBps = 0;
         _downloadSpeedBps = 0;
@@ -2594,7 +3344,8 @@ public sealed class VpnController : IDisposable
                 overrideMixedPort: 0,
                 overrideApiPort: probeApiPort,
                 overrideInterfaceName: uplinkName,
-                preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
+                preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp(),
+                overrideProbePort: 0);
 
             await _probeSupervisor.StartAsync(
                 probeCfg.Yaml,
@@ -2922,8 +3673,11 @@ public sealed class VpnController : IDisposable
         _disposed = true;
         _supervisor.UnexpectedExit -= OnSupervisorUnexpectedExit;
         CancelProbeIdleTimer();
+        StopGeminiWatchdogLoop();
+        CancelActiveGeminiCalibration();
         StopAutoPingLoop();
         StopRadarPolling();
+        _geminiCalibration.Dispose();
         _probeSupervisor.Dispose();
         _probeLock.Dispose();
         _autoPingRunLock.Dispose();

@@ -815,6 +815,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       role="button"
                       tabIndex={0}
                       data-server-row={srv.name}
+                      data-active-server={isCurrentMain ? 'true' : undefined}
+                      aria-current={isCurrentMain ? 'true' : undefined}
                       onClick={() => handleRowSelectServer(srv)}
                       onKeyDown={(e) => {
                         if (
@@ -829,17 +831,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         isDragging
                           ? 'bg-[#1e1d19] border-amber-400/60 ring-1 ring-amber-400/40 shadow-lg relative z-10'
                           : isCurrentMain
-                            ? 'bg-[#1a1a20] hover:bg-[#1f1f27] border-zinc-400/50 hover:border-zinc-300/70'
+                            ? 'bg-[#1b1b22] hover:bg-[#202028] border-zinc-400/60 hover:border-zinc-300/80'
                             : 'bg-[#121215] hover:bg-[#191920] border-zinc-800/80 hover:border-zinc-600/80'
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
                         <CountryFlag code={srv.countryCode} size="md" />
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
                             <span className="text-xs sm:text-sm font-semibold text-zinc-100 truncate">
                               {stripFlagEmojis(srv.name)}
                             </span>
+                            {isCurrentMain && (
+                              <span
+                                data-testid="active-server-indicator"
+                                title="Активный сервер"
+                                className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500/15 border border-emerald-400/40 text-emerald-400 shrink-0"
+                              >
+                                <Check className="w-2.5 h-2.5 stroke-[2.75]" />
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -858,22 +869,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           )}`}
                         >
                           {isPinging ? '...' : srv.pingMs ? formatPing(srv.pingMs) : 'Пинг'}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleRowSelectServer(srv);
-                          }}
-                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
-                            isCurrentMain
-                              ? 'bg-zinc-100 text-zinc-950 border-zinc-200'
-                              : 'bg-[#18181c] hover:bg-[#232329] text-zinc-200 border-zinc-700/80 hover:border-zinc-500/70'
-                          }`}
-                        >
-                          {isCurrentMain && <Check className="w-3.5 h-3.5 shrink-0" />}
-                          <span>{isCurrentMain ? 'Выбран' : 'Выбрать'}</span>
                         </button>
 
                         {/* Favorite star (click to pin/unpin, drag when active) */}

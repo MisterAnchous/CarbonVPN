@@ -28,6 +28,7 @@ import {
   ROUTE_MODE_LABELS,
   stripFlagEmojis,
 } from '../utils/formatters';
+import { tunnelHasGoogleAiConflict } from '../utils/googleAiConflicts';
 import { CountryFlag } from './CountryFlag';
 import { TunnelIcon } from './TunnelIcon';
 import { TunnelModal } from './TunnelModal';
@@ -387,10 +388,14 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
         {orderedTunnels.map((rule) => {
           const runtime = state.tunnelStatuses[rule.id];
           const isDragging = draggingTunnelId === rule.id;
+          const hasGoogleAiOverlap =
+            Boolean(state.geminiCalibration?.enabled) &&
+            tunnelHasGoogleAiConflict(rule);
 
           return (
             <div
               key={rule.id}
+              data-tunnel-card={rule.id}
               ref={(el) => {
                 tunnelRowRefs.current[rule.id] = el;
               }}
@@ -524,6 +529,19 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Smart Google AI conflict notice */}
+              {hasGoogleAiOverlap && (
+                <div
+                  data-testid="tunnel-google-ai-conflict"
+                  className="px-3.5 py-2.5 rounded-xl bg-[#18140d] border border-amber-800/60 flex items-start gap-2 text-xs text-amber-200/95 leading-relaxed"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    Включена Умная калибровка Google AI — трафик Google перехватывается ею. Чтобы задать свой сервер для Google, выключите её в Настройках.
+                  </span>
+                </div>
+              )}
 
               {/* Inline Quick Controls */}
               <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-[#212127]">
@@ -662,6 +680,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
           initialRule={modalRule}
           servers={state.servers}
           countries={state.countries}
+          geminiCalibrationEnabled={Boolean(state.geminiCalibration?.enabled)}
           onLoadRunningApps={onLoadRunningApps}
           onSave={onSaveTunnel}
           onToggleHidden={onToggleHidden}

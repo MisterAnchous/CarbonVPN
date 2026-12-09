@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
+  AlertTriangle,
   Archive,
   CheckCircle2,
   ChevronDown,
@@ -10,9 +12,11 @@ import {
   MonitorCog,
   RefreshCw,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 import type { AppStateSnapshot, TunnelRule } from '../types';
-import { formatBytes, formatUpdatedTime } from '../utils/formatters';
+import { formatBytes, formatUpdatedTime, stripFlagEmojis } from '../utils/formatters';
+import { findConflictingActiveTunnels } from '../utils/googleAiConflicts';
 import { TunnelIcon } from './TunnelIcon';
 
 interface ServersSettingsViewProps {
@@ -20,6 +24,8 @@ interface ServersSettingsViewProps {
   onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
   onSetAutostart: (enabled: boolean, startMinimized: boolean) => void;
   onSetAutoPing: (enabled: boolean) => void;
+  onSetGeminiCalibrationSettings: (enabled: boolean) => Promise<void> | void;
+  onRunGeminiCalibration: () => Promise<void> | void;
   onSetSubscriptionUrl: (url: string) => Promise<void> | void;
   onRefreshSubscription: () => Promise<void> | void;
   onCheckAppUpdate: () => Promise<void> | void;
@@ -32,19 +38,22 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   onToggleHidden,
   onSetAutostart,
   onSetAutoPing,
+  onSetGeminiCalibrationSettings,
+  onRunGeminiCalibration,
   onSetSubscriptionUrl,
   onRefreshSubscription,
   onCheckAppUpdate,
   onInstallAppUpdate,
   onOpenReleasePage,
 }) => {
+  const [showSmartCalibration, setShowSmartCalibration] = useState(false);
   const [showArchive, setShowArchive] = useState(false);
   const [showSubEditor, setShowSubEditor] = useState(!state.subscription.hasSourceUrl);
   const [subUrlInput, setSubUrlInput] = useState('');
   const [isSavingSub, setIsSavingSub] = useState(false);
 
   const appUpdate = state.appUpdate ?? {
-    currentVersion: '1.0.3',
+    currentVersion: '1.0.4',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',
@@ -70,6 +79,43 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
     () => state.tunnels.filter((t) => Boolean(t.isHidden)),
     [state.tunnels]
   );
+
+  const conflictingGoogleTunnels = useMemo(
+    () => findConflictingActiveTunnels(state.tunnels),
+    [state.tunnels]
+  );
+
+  const geminiCalibration = state.geminiCalibration ?? {
+    enabled: false,
+    status: 'idle',
+    activeNode: null,
+    activeNodePingMs: null,
+    reserveCount: 0,
+    reserveNodes: [],
+    probedCount: 0,
+    totalCandidates: 0,
+    lastCheckedAt: null,
+    lastSwitchedAt: null,
+    lastError: null,
+  };
+  const hasSubscription = Boolean(
+    state.subscription.hasSourceUrl || state.servers.length > 0
+  );
+  const isCalibratingGemini = geminiCalibration.status === 'calibrating';
+  const hasGeminiError =
+    !isCalibratingGemini &&
+    (geminiCalibration.status === 'error' ||
+      Boolean(geminiCalibration.lastError));
+  const canRecalibrateGemini =
+    hasSubscription &&
+    geminiCalibration.enabled &&
+    state.coreRunning &&
+    !isCalibratingGemini;
+  const showGeminiStatusRow =
+    isCalibratingGemini ||
+    hasGeminiError ||
+    geminiCalibration.enabled ||
+    Boolean(geminiCalibration.activeNode);
 
   const handleSaveSubscriptionUrl = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -442,6 +488,213 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
           {appUpdate.error && (
             <div className="p-3 rounded-xl bg-[#1c1012] border border-red-900/50 text-xs text-red-200">
               {appUpdate.error}
+            </div>
+          )}
+        </div>
+
+        {/* Smart Calibration (collapsed by default) */}
+        <div
+          data-testid="smart-calibration-card"
+          className="rounded-2xl bg-[#101013] border border-zinc-800/70 overflow-hidden"
+        >
+          <button
+            type="button"
+            data-testid="smart-calibration-toggle"
+            aria-expanded={showSmartCalibration}
+            onClick={() => setShowSmartCalibration((v) => !v)}
+            className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#15151a] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Sparkles className="w-4 h-4 text-zinc-500 shrink-0" />
+              <span className="text-xs font-medium text-zinc-400">
+                Умная калибровка
+              </span>
+              {geminiCalibration.enabled && (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-[#18181f] text-zinc-300 border border-zinc-700/70">
+                  Вкл.
+                </span>
+              )}
+            </div>
+            <ChevronDown
+              className={`w-4 h-4 text-zinc-500 transition-transform shrink-0 ${
+                showSmartCalibration ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {showSmartCalibration && (
+            <div
+              data-testid="smart-calibration-panel"
+              className="px-5 pb-4 pt-3 border-t border-zinc-800/60 space-y-3"
+            >
+              {/* Main standalone Google AI & Gemini toggle */}
+              <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80">
+                <div className="space-y-1 min-w-0">
+                  <div className="text-xs font-semibold text-zinc-100">
+                    Google AI и Gemini
+                  </div>
+                  <div className="text-[11px] text-zinc-400 leading-relaxed">
+                    Не открывается Gemini или выдаёт ошибку региона? Включите — CarbonVPN сам настроит маршрут и подберёт самый быстрый чистый сервер
+                  </div>
+                  {!hasSubscription && (
+                    <div
+                      data-testid="gemini-no-subscription-hint"
+                      className="text-[11px] font-medium text-amber-300/90 pt-0.5"
+                    >
+                      Сначала добавьте ссылку подписки
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  data-testid="gemini-calibration-switch"
+                  aria-label="Google AI и Gemini"
+                  aria-checked={geminiCalibration.enabled}
+                  disabled={!hasSubscription}
+                  onClick={() =>
+                    void onSetGeminiCalibrationSettings(
+                      !geminiCalibration.enabled
+                    )
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border disabled:opacity-45 disabled:cursor-not-allowed ${
+                    geminiCalibration.enabled
+                      ? 'bg-zinc-200 border-zinc-100'
+                      : 'bg-zinc-800 border-zinc-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full shadow transition-transform ${
+                      geminiCalibration.enabled
+                        ? 'translate-x-5.5 bg-zinc-950'
+                        : 'translate-x-1 bg-zinc-300'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Compact live status row + recalibrate button */}
+              {showGeminiStatusRow && (
+                <div
+                  data-testid="gemini-calibration-status"
+                  className="space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80">
+                    <div className="flex items-center gap-2 text-xs text-zinc-300 min-w-0 flex-1">
+                      {isCalibratingGemini ? (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-zinc-300 shrink-0" />
+                          <span className="text-zinc-200 tabular-nums">
+                            Ищем быстрый чистый сервер… (проверено{' '}
+                            {geminiCalibration.probedCount})
+                          </span>
+                        </>
+                      ) : hasGeminiError ? (
+                        <div
+                          data-testid="gemini-calibration-error"
+                          className="flex items-start gap-2 text-red-200 leading-relaxed"
+                        >
+                          <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
+                          <span>
+                            {geminiCalibration.lastError ||
+                              'Не удалось найти чистый сервер для Google AI. Попробуйте обновить подписку и повторить позже.'}
+                          </span>
+                        </div>
+                      ) : geminiCalibration.enabled &&
+                        geminiCalibration.activeNode ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <div
+                            className="truncate tabular-nums"
+                            title={geminiCalibration.activeNode}
+                          >
+                            <span className="text-zinc-200 font-medium">
+                              Работает
+                            </span>
+                            <span className="text-zinc-500"> · </span>
+                            <span
+                              data-testid="gemini-active-node"
+                              className="text-zinc-100 font-medium"
+                            >
+                              {stripFlagEmojis(geminiCalibration.activeNode)}
+                            </span>
+                            {geminiCalibration.activeNodePingMs != null &&
+                              geminiCalibration.activeNodePingMs > 0 && (
+                                <>
+                                  <span className="text-zinc-500"> · </span>
+                                  <span
+                                    data-testid="gemini-active-node-ping"
+                                    className="text-zinc-300"
+                                  >
+                                    {geminiCalibration.activeNodePingMs} мс
+                                  </span>
+                                </>
+                              )}
+                            <span className="text-zinc-500"> · </span>
+                            <span className="text-zinc-400">
+                              резерв:{' '}
+                              <span data-testid="gemini-reserve-count">
+                                {geminiCalibration.reserveCount}
+                              </span>
+                            </span>
+                          </div>
+                        </>
+                      ) : geminiCalibration.enabled && !state.coreRunning ? (
+                        <span className="text-zinc-400">
+                          Маршрут готов — запустите VPN на «Главной», чтобы автоматически подобрать самый быстрый чистый сервер.
+                        </span>
+                      ) : geminiCalibration.enabled ? (
+                        <span className="text-zinc-400">
+                          Нажмите «Переподобрать сервер», чтобы найти самый быстрый чистый узел.
+                        </span>
+                      ) : geminiCalibration.activeNode ? (
+                        <span className="text-zinc-400 truncate tabular-nums">
+                          Выключено · сохранён сервер{' '}
+                          <span className="text-zinc-300">
+                            {stripFlagEmojis(geminiCalibration.activeNode)}
+                          </span>{' '}
+                          (резерв: {geminiCalibration.reserveCount}) для мгновенного включения
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {geminiCalibration.enabled && (
+                      <button
+                        type="button"
+                        data-testid="gemini-recalibrate-btn"
+                        disabled={!canRecalibrateGemini}
+                        onClick={() => void onRunGeminiCalibration()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#18181c] hover:bg-[#222228] text-zinc-100 border border-zinc-700/80 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isCalibratingGemini ? 'animate-spin' : ''}`}
+                        />
+                        <span>
+                          {isCalibratingGemini
+                            ? 'Поиск...'
+                            : 'Переподобрать сервер'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Conflict warning when active manual tunnels overlap Google AI */}
+              {geminiCalibration.enabled &&
+                conflictingGoogleTunnels.length > 0 && (
+                  <div
+                    data-testid="gemini-conflict-warning"
+                    className="p-3.5 rounded-xl bg-[#18140d] border border-amber-800/60 flex items-start gap-2.5 text-xs text-amber-200/95 leading-relaxed"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      {conflictingGoogleTunnels.length === 1
+                        ? `Туннель «${conflictingGoogleTunnels[0].name}» содержит домены Google. Пока включена Умная калибровка, весь трафик Google AI идёт через неё. Удалите этот туннель или выключите Умную калибровку, если хотите настраивать Google вручную.`
+                        : `Туннели ${conflictingGoogleTunnels.map((t) => `«${t.name}»`).join(', ')} содержат домены Google. Пока включена Умная калибровка, весь трафик Google AI идёт через неё. Удалите эти туннели или выключите Умную калибровку, если хотите настраивать Google вручную.`}
+                    </span>
+                  </div>
+                )}
             </div>
           )}
         </div>
