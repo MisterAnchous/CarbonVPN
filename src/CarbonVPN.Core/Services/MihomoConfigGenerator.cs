@@ -12,7 +12,8 @@ public sealed record GeneratedMihomoConfig(
     string ActiveMainNode,
     Dictionary<string, TunnelRuntimeStatus> InitialTunnelStatuses,
     int EffectiveProbePort = 0,
-    string? ActiveSmartGoogleAiNode = null)
+    string? ActiveSmartGoogleAiNode = null,
+    IReadOnlyList<int>? EffectiveProbePorts = null)
 {
     internal Dictionary<string, string> MainSelectorTargets(IEnumerable<TunnelRule> tunnels)
     {
@@ -49,9 +50,21 @@ public sealed record GeneratedMihomoConfig(
 public static class MihomoConfigGenerator
 {
     public const int DefaultProbePort = 17891;
+    public const int DefaultProbeSlotCount = 4;
     public const string ProbeSelectGroupName = "PROBE-SELECT";
     public const string ProbeListenerName = "carbonvpn-probe-http";
     public const string SmartGoogleAiGroupName = "SMART_GOOGLE_AI";
+
+    public static string GetProbeSelectGroupName(int slotIndex) =>
+        slotIndex <= 0 ? ProbeSelectGroupName : $"{ProbeSelectGroupName}-{slotIndex}";
+
+    public static string GetProbeListenerName(int slotIndex) =>
+        slotIndex <= 0 ? ProbeListenerName : $"{ProbeListenerName}-{slotIndex}";
+
+    public static bool IsProbeSelectGroup(string? groupName) =>
+        !string.IsNullOrWhiteSpace(groupName) &&
+        (string.Equals(groupName, ProbeSelectGroupName, StringComparison.Ordinal) ||
+         groupName.StartsWith(ProbeSelectGroupName + "-", StringComparison.Ordinal));
 
     public static readonly string[] SmartGoogleAiProcesses =
     [
@@ -99,10 +112,21 @@ public static class MihomoConfigGenerator
         int? overrideApiPort = null,
         string? overrideInterfaceName = null,
         bool preferredInterfaceIsUp = true,
-        int? overrideProbePort = null)
+        int? overrideProbePort = null,
+        IReadOnlyList<int>? overrideProbePorts = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(nodes);
+
+        int effectiveMixedPort = overrideMixedPort ?? config.MixedPort;
+        int effectiveApiPort = overrideApiPort ?? config.ApiPort;
+        List<int> effectiveProbePorts = ResolveEffectiveProbePorts(
+            config.ProbePort,
+            overrideProbePort,
+            overrideProbePorts,
+            effectiveMixedPort,
+            effectiveApiPort);
+        int effectiveProbePort = effectiveProbePorts.Count > 0 ? effectiveProbePorts[0] : 0;
 
         List<string> warnings = [];
         Dictionary<string, TunnelRuntimeStatus> tunnelStatuses = new(StringComparer.Ordinal);
@@ -230,7 +254,7 @@ public static class MihomoConfigGenerator
             ["proxies"] = mainOptions
         });
 
-        // 3b. Hidden PROBE-SELECT selector for isolated node probing (never affects MAIN-VPN or active tunnels)
+        // 3b. Hidden PROBE-SELECT* selectors for isolated parallel node probing (never affects MAIN-VPN or active tunnels)
         List<string> probeOptions =
         [
             .. nodes
@@ -243,13 +267,17 @@ public static class MihomoConfigGenerator
             probeOptions.Add("DIRECT");
         }
 
-        proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+        int probeGroupCount = Math.Max(1, effectiveProbePorts.Count);
+        for (int slot = 0; slot < probeGroupCount; slot++)
         {
-            ["name"] = ProbeSelectGroupName,
-            ["type"] = "select",
-            ["hidden"] = true,
-            ["proxies"] = probeOptions
-        });
+            proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["name"] = GetProbeSelectGroupName(slot),
+                ["type"] = "select",
+                ["hidden"] = true,
+                ["proxies"] = new List<string>(probeOptions)
+            });
+        }
 
         // 3c. Built-in standalone SMART_GOOGLE_AI select group (only emitted while Smart Calibration is enabled)
         string? activeSmartGoogleAiNode = null;
@@ -634,10 +662,6 @@ public static class MihomoConfigGenerator
             ["skip-domain"] = new List<string> { "Mijia Cloud", "+.push.apple.com" }
         };
 
-        int effectiveMixedPort = overrideMixedPort ?? config.MixedPort;
-        int effectiveApiPort = overrideApiPort ?? config.ApiPort;
-        int effectiveProbePort = ResolveEffectiveProbePort(config.ProbePort, overrideProbePort, effectiveMixedPort, effectiveApiPort);
-
         Dictionary<string, object?> root = new(StringComparer.Ordinal)
         {
             ["mixed-port"] = effectiveMixedPort,
@@ -659,19 +683,22 @@ public static class MihomoConfigGenerator
             }
         };
 
-        if (effectiveProbePort > 0)
+        if (effectiveProbePorts.Count > 0)
         {
-            root["listeners"] = new List<Dictionary<string, object?>>
+            List<Dictionary<string, object?>> listeners = new(effectiveProbePorts.Count);
+            for (int slot = 0; slot < effectiveProbePorts.Count; slot++)
             {
-                new(StringComparer.Ordinal)
+                listeners.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
-                    ["name"] = ProbeListenerName,
+                    ["name"] = GetProbeListenerName(slot),
                     ["type"] = "http",
-                    ["port"] = effectiveProbePort,
+                    ["port"] = effectiveProbePorts[slot],
                     ["listen"] = "127.0.0.1",
-                    ["proxy"] = ProbeSelectGroupName
-                }
-            };
+                    ["proxy"] = GetProbeSelectGroupName(slot)
+                });
+            }
+
+            root["listeners"] = listeners;
         }
 
         if (bindCustomInterface)
@@ -687,7 +714,7 @@ public static class MihomoConfigGenerator
         root["rules"] = rules;
 
         string yaml = YamlSerializer.Serialize(root);
-        return new GeneratedMihomoConfig(yaml, warnings, activeMainTarget, tunnelStatuses, effectiveProbePort, activeSmartGoogleAiNode);
+        return new GeneratedMihomoConfig(yaml, warnings, activeMainTarget, tunnelStatuses, effectiveProbePort, activeSmartGoogleAiNode, effectiveProbePorts);
     }
 
     public static async Task ValidateWithMihomoAsync(
@@ -843,35 +870,54 @@ public static class MihomoConfigGenerator
             ["proxies"] = proxies
         };
 
-    private static int ResolveEffectiveProbePort(
+    private static List<int> ResolveEffectiveProbePorts(
         int configuredProbePort,
         int? overrideProbePort,
+        IReadOnlyList<int>? overrideProbePorts,
         int mixedPort,
         int apiPort)
     {
-        if (overrideProbePort.HasValue)
+        if (overrideProbePorts is not null)
         {
-            return overrideProbePort.Value is > 0 and <= 65535 ? overrideProbePort.Value : 0;
+            List<int> explicitPorts = [];
+            HashSet<int> seen = [];
+            foreach (int p in overrideProbePorts)
+            {
+                if (p is > 0 and <= 65535 && p != mixedPort && p != apiPort && seen.Add(p))
+                {
+                    explicitPorts.Add(p);
+                }
+            }
+
+            return explicitPorts;
         }
 
-        int candidate = configuredProbePort is > 0 and <= 65535
+        if (overrideProbePort.HasValue)
+        {
+            int p = overrideProbePort.Value;
+            return p is > 0 and <= 65535 && p != mixedPort && p != apiPort
+                ? [p]
+                : [];
+        }
+
+        int basePort = configuredProbePort is > 0 and <= 65535
             ? configuredProbePort
             : DefaultProbePort;
 
-        if (candidate != mixedPort && candidate != apiPort)
+        List<int> ports = new(DefaultProbeSlotCount);
+        HashSet<int> used = [mixedPort, apiPort];
+        int candidate = basePort;
+        while (ports.Count < DefaultProbeSlotCount && candidate <= 65535)
         {
-            return candidate;
+            if (used.Add(candidate))
+            {
+                ports.Add(candidate);
+            }
+
+            candidate++;
         }
 
-        int alt = apiPort + 2;
-        if (alt is > 0 and <= 65535 && alt != mixedPort && alt != apiPort)
-        {
-            return alt;
-        }
-
-        return DefaultProbePort != mixedPort && DefaultProbePort != apiPort
-            ? DefaultProbePort
-            : 17892;
+        return ports;
     }
 
     private static string ResolveCountryGroupOrDirect(

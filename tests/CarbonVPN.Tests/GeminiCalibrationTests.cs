@@ -707,6 +707,552 @@ public sealed class GeminiCalibrationTests
         }
     }
 
+    [Fact]
+    public async Task Watchdog_RetriesOnceOnNetworkError_FailsOverWithShortCooldown_AndPreservesStateOnTotalOffline()
+    {
+        Assert.Equal(TimeSpan.FromMinutes(3), GeminiCalibrationService.DefaultWatchdogInterval);
+
+        List<ServerNode> nodes =
+        [
+            new() { Name = "🇦🇹 Австрия #2", CountryCode = "AT", Protocol = "vless", PingMs = 60 },
+            new() { Name = "🇨🇭 Швейцария #1", CountryCode = "CH", Protocol = "vless", PingMs = 70 },
+            new() { Name = "🇩🇪 Германия #1", CountryCode = "DE", Protocol = "vless", PingMs = 80 }
+        ];
+
+        Queue<GeminiProbeVerdict> at2Queue = new([
+            GeminiProbeVerdict.NetworkError,
+            GeminiProbeVerdict.Clean,
+            GeminiProbeVerdict.NetworkError,
+            GeminiProbeVerdict.NetworkError
+        ]);
+
+        SequenceGeminiProber prober = new(nodeName =>
+        {
+            if (nodeName == "🇦🇹 Австрия #2" && at2Queue.Count > 0)
+            {
+                return new GeminiProbeResult(at2Queue.Dequeue(), 200, "AT", 150);
+            }
+
+            return new GeminiProbeResult(GeminiProbeVerdict.Clean, 200, "CH", 140);
+        });
+
+        List<string> applied = [];
+        using GeminiCalibrationService service = new()
+        {
+            WatchdogRetryDelay = TimeSpan.Zero
+        };
+
+        // Initial calibration puts AT #2 active, CH #1 and DE #1 in reserve.
+        Assert.True(await service.CalibrateAsync(
+            nodes,
+            new FakeGeminiProber(),
+            (n, _) => { applied.Add(n); return Task.CompletedTask; },
+            targetCleanPoolSize: 3));
+        Assert.Equal("🇦🇹 Австрия #2", service.BuildStatusSnapshot(true).ActiveNode);
+        Assert.Equal(2, service.BuildStatusSnapshot(true).ReserveCount);
+
+        // 1. Single transient NetworkError followed by Clean retry -> stays on AT #2 (Healthy), no failover!
+        applied.Clear();
+        GeminiWatchdogOutcome recovered = await service.CheckCurrentAndFailoverAsync(
+            "🇦🇹 Австрия #2",
+            nodes,
+            prober,
+            (n, _) => { applied.Add(n); return Task.CompletedTask; });
+        Assert.Equal(GeminiWatchdogOutcome.Healthy, recovered);
+        Assert.Empty(applied);
+        Assert.Equal(2, prober.ProbeLog.Count);
+        Assert.False(service.IsNodeInNetworkCooldown("🇦🇹 Австрия #2"));
+
+        // 2. Two consecutive NetworkErrors in same tick -> immediate failover from reserve + short network cooldown (NOT geo-block cooldown)!
+        prober.ProbeLog.Clear();
+        GeminiWatchdogOutcome failedOver = await service.CheckCurrentAndFailoverAsync(
+            "🇦🇹 Австрия #2",
+            nodes,
+            prober,
+            (n, _) => { applied.Add(n); return Task.CompletedTask; });
+        Assert.Equal(GeminiWatchdogOutcome.FailedOverFromReserve, failedOver);
+        Assert.Equal(["🇨🇭 Швейцария #1"], applied);
+        Assert.True(service.IsNodeInNetworkCooldown("🇦🇹 Австрия #2"));
+        Assert.False(service.IsNodeInBlockedCooldown("🇦🇹 Австрия #2"));
+
+        // 3. Total local internet outage (reserve empty + every candidate returns NetworkError):
+        // must NOT poison cooldown cache and must NOT erase ActiveNode!
+        using GeminiCalibrationService offlineService = new()
+        {
+            WatchdogRetryDelay = TimeSpan.Zero
+        };
+        offlineService.RestorePersistedActiveNode("🇨🇭 Швейцария #1", 70);
+        FakeGeminiProber allOfflineProber = new()
+        {
+            DefaultApiVerdict = GeminiProbeVerdict.NetworkError
+        };
+
+        List<string> offlineApplied = [];
+        GeminiWatchdogOutcome offlineOutcome = await offlineService.CheckCurrentAndFailoverAsync(
+            "🇨🇭 Швейцария #1",
+            nodes,
+            allOfflineProber,
+            (n, _) => { offlineApplied.Add(n); return Task.CompletedTask; });
+
+        Assert.Equal(GeminiWatchdogOutcome.TransientNetworkError, offlineOutcome);
+        Assert.Empty(offlineApplied);
+        GeminiCalibrationStatus offlineStatus = offlineService.BuildStatusSnapshot(true);
+        Assert.Equal("🇨🇭 Швейцария #1", offlineStatus.ActiveNode);
+        Assert.Equal("ready", offlineStatus.Status);
+        Assert.False(offlineService.IsNodeInNetworkCooldown("🇨🇭 Швейцария #1"));
+        Assert.False(offlineService.IsNodeInBlockedCooldown("🇨🇭 Швейцария #1"));
+    }
+
+    [Fact]
+    public async Task Watchdog_UpdatesLivePingAndFailsOverOnConsistentLagWhenFasterReserveExists()
+    {
+        List<ServerNode> nodes =
+        [
+            new() { Name = "🇦🇹 Австрия #2", CountryCode = "AT", Protocol = "vless", PingMs = 447 },
+            new() { Name = "🇨🇭 Швейцария #1", CountryCode = "CH", Protocol = "vless", PingMs = 460 }
+        ];
+
+        using GeminiCalibrationService service = new()
+        {
+            WatchdogRetryDelay = TimeSpan.Zero
+        };
+        FakeGeminiProber prober = new();
+        List<string> applied = [];
+
+        Assert.True(await service.CalibrateAsync(
+            nodes,
+            prober,
+            (n, _) => { applied.Add(n); return Task.CompletedTask; },
+            targetCleanPoolSize: 2));
+        Assert.Equal("🇦🇹 Австрия #2", service.BuildStatusSnapshot(true).ActiveNode);
+
+        // 1. Live delay measurement updates ActiveNodePingMs instead of staying stuck on stale subscription PingMs (447).
+        GeminiWatchdogOutcome healthy = await service.CheckCurrentAndFailoverAsync(
+            "🇦🇹 Австрия #2",
+            nodes,
+            prober,
+            (n, _) => { applied.Add(n); return Task.CompletedTask; },
+            measureDelayAsync: (name, _) => Task.FromResult<int?>(name == "🇦🇹 Австрия #2" ? 95 : 85));
+        Assert.Equal(GeminiWatchdogOutcome.Healthy, healthy);
+        Assert.Equal(95, service.BuildStatusSnapshot(true).ActiveNodePingMs);
+
+        // 2. Active node consistently lags (>500ms) while reserve is faster (72ms) -> silent failover to reserve!
+        applied.Clear();
+        GeminiWatchdogOutcome lagFailover = await service.CheckCurrentAndFailoverAsync(
+            "🇦🇹 Австрия #2",
+            nodes,
+            prober,
+            (n, _) => { applied.Add(n); return Task.CompletedTask; },
+            measureDelayAsync: (name, _) => Task.FromResult<int?>(name == "🇦🇹 Австрия #2" ? 640 : 72));
+        Assert.Equal(GeminiWatchdogOutcome.FailedOverFromReserve, lagFailover);
+        Assert.Equal(["🇨🇭 Швейцария #1"], applied);
+        Assert.Equal("🇨🇭 Швейцария #1", service.BuildStatusSnapshot(true).ActiveNode);
+        Assert.Equal(72, service.BuildStatusSnapshot(true).ActiveNodePingMs);
+    }
+
+    [Fact]
+    public async Task Generate_EmitsFourParallelProbeListenersAndHiddenGroups_AndPassesRealMihomoValidation()
+    {
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            ConfigStore store = new(workDir);
+            AppConfig cfg = store.Load();
+            cfg.MixedPort = 29300;
+            cfg.ApiPort = 29301;
+            cfg.ProbePort = 29310;
+            cfg.GeminiCalibrationEnabled = true;
+            cfg.GeminiCalibrationActiveNode = "🇺🇸 США #1";
+
+            List<ServerNode> nodes = CreateSampleStaticNodes();
+            GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+
+            Assert.Equal(29310, generated.EffectiveProbePort);
+            Assert.NotNull(generated.EffectiveProbePorts);
+            Assert.Equal([29310, 29311, 29312, 29313], generated.EffectiveProbePorts);
+
+            for (int slot = 0; slot < MihomoConfigGenerator.DefaultProbeSlotCount; slot++)
+            {
+                string groupName = MihomoConfigGenerator.GetProbeSelectGroupName(slot);
+                string listenerName = MihomoConfigGenerator.GetProbeListenerName(slot);
+                int port = 29310 + slot;
+
+                Assert.True(MihomoConfigGenerator.IsProbeSelectGroup(groupName));
+                Assert.Contains($"name: {groupName}", generated.Yaml);
+                Assert.Contains($"name: {listenerName}", generated.Yaml);
+                Assert.Contains($"port: {port}", generated.Yaml);
+                Assert.Contains($"proxy: {groupName}", generated.Yaml);
+            }
+
+            Assert.Equal("PROBE-SELECT", MihomoConfigGenerator.GetProbeSelectGroupName(0));
+            Assert.Equal("carbonvpn-probe-http", MihomoConfigGenerator.GetProbeListenerName(0));
+            Assert.Equal("PROBE-SELECT-3", MihomoConfigGenerator.GetProbeSelectGroupName(3));
+            Assert.Equal("carbonvpn-probe-http-3", MihomoConfigGenerator.GetProbeListenerName(3));
+            Assert.False(MihomoConfigGenerator.IsProbeSelectGroup("MAIN-VPN"));
+            Assert.False(MihomoConfigGenerator.IsProbeSelectGroup(MihomoConfigGenerator.SmartGoogleAiGroupName));
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, generated.Yaml, workDir);
+        }
+        finally
+        {
+            if (Directory.Exists(workDir))
+            {
+                Directory.Delete(workDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ParallelCalibration_FastReturnsOnFastCleanNode_AndRefillReservePopulatesSilently()
+    {
+        List<ServerNode> nodes =
+        [
+            new() { Name = "🇨🇭 CH Fast #1", CountryCode = "CH", Protocol = "vless", PingMs = 55 },
+            new() { Name = "🇩🇪 DE Hanging #1", CountryCode = "DE", Protocol = "vless", PingMs = 60 },
+            new() { Name = "🇳🇱 NL Hanging #2", CountryCode = "NL", Protocol = "vless", PingMs = 65 },
+            new() { Name = "🇦🇹 AT Hanging #3", CountryCode = "AT", Protocol = "vless", PingMs = 70 },
+            new() { Name = "🇸🇪 SE Clean #2", CountryCode = "SE", Protocol = "vless", PingMs = 80 },
+            new() { Name = "🇫🇷 FR Clean #3", CountryCode = "FR", Protocol = "vless", PingMs = 90 },
+            new() { Name = "🇳🇴 NO Clean #4", CountryCode = "NO", Protocol = "vless", PingMs = 100 },
+            new() { Name = "🇫🇮 FI Clean #5", CountryCode = "FI", Protocol = "vless", PingMs = 110 }
+        ];
+
+        int inFlight = 0;
+        int maxInFlight = 0;
+
+        ParallelTestProber prober = new(
+            maxConcurrency: 4,
+            async (nodeName, ct) =>
+            {
+                int current = Interlocked.Increment(ref inFlight);
+                int prevMax;
+                do
+                {
+                    prevMax = Volatile.Read(ref maxInFlight);
+                    if (current <= prevMax) break;
+                }
+                while (Interlocked.CompareExchange(ref maxInFlight, current, prevMax) != prevMax);
+
+                try
+                {
+                    if (nodeName.Contains("Hanging", StringComparison.Ordinal))
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                        return new GeminiProbeResult(GeminiProbeVerdict.NetworkError, Detail: "Timeout");
+                    }
+
+                    await Task.Delay(30, ct);
+                    return new GeminiProbeResult(GeminiProbeVerdict.Clean, 200, "CH", 45);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref inFlight);
+                }
+            });
+
+        using GeminiCalibrationService service = new();
+        List<string> applied = [];
+
+        System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+        bool ok = await service.CalibrateAsync(
+            nodes,
+            prober,
+            (n, _) => { applied.Add(n); return Task.CompletedTask; },
+            fastReturnOnFirstClean: true);
+        sw.Stop();
+
+        Assert.True(ok);
+        Assert.Equal(["🇨🇭 CH Fast #1"], applied);
+        Assert.Equal("ready", service.BuildStatusSnapshot(true).Status);
+        Assert.True(maxInFlight >= 2, $"Expected parallel probing across slots, observed maxInFlight={maxInFlight}.");
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"Fast return should cancel hanging wave peers quickly, elapsed={sw.ElapsedMilliseconds}ms.");
+
+        // Now silently refill reserve up to 4 without touching ActiveNode or calling applyNodeAsync!
+        FakeGeminiProber refillProber = new()
+        {
+            ApiVerdicts =
+            {
+                ["🇩🇪 DE Hanging #1"] = GeminiProbeVerdict.NetworkError,
+                ["🇳🇱 NL Hanging #2"] = GeminiProbeVerdict.NetworkError,
+                ["🇦🇹 AT Hanging #3"] = GeminiProbeVerdict.NetworkError
+            }
+        };
+        int added = await service.RefillReserveAsync("🇨🇭 CH Fast #1", nodes, refillProber);
+        Assert.Equal(4, added);
+
+        GeminiCalibrationStatus afterRefill = service.BuildStatusSnapshot(true);
+        Assert.Equal("ready", afterRefill.Status);
+        Assert.Equal("🇨🇭 CH Fast #1", afterRefill.ActiveNode);
+        Assert.Equal(4, afterRefill.ReserveCount);
+        Assert.Equal(["🇸🇪 SE Clean #2", "🇫🇷 FR Clean #3", "🇳🇴 NO Clean #4", "🇫🇮 FI Clean #5"], afterRefill.ReserveNodes);
+    }
+
+    [Fact]
+    public async Task VpnController_SelfTestMode_StartupReserveRefillKeepsHealthyConnectionAlive_AndUsesFourProbePorts()
+    {
+        if (!File.Exists(MihomoExe))
+        {
+            return;
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_SmartReserve_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        using TaggedFakeSocks5Proxy socksCh1 = new("CH1");
+        using TaggedFakeSocks5Proxy socksDe1 = new("DE1");
+        using TaggedFakeSocks5Proxy socksNl1 = new("NL1");
+        using TaggedFakeSocks5Proxy socksSe1 = new("SE1");
+        socksCh1.Start();
+        socksDe1.Start();
+        socksNl1.Start();
+        socksSe1.Start();
+
+        string seedYaml = $"""
+            proxies:
+              - name: "🇨🇭 Швейцария #1"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksCh1.Port}
+              - name: "🇩🇪 Германия #1"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksDe1.Port}
+              - name: "🇳🇱 Нидерланды #1"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksNl1.Port}
+              - name: "🇸🇪 Швеция #1"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksSe1.Port}
+            """;
+        string seedFile = Path.Combine(tempDir, "seed.yaml");
+        File.WriteAllText(seedFile, seedYaml);
+
+        int mixedPort = GetFreePort();
+        int apiPort = GetFreePort();
+        int probePort = GetFreePort();
+
+        ConfigStore store = new(tempDir);
+        AppConfig cfg = store.Load();
+        cfg.MainVpnEnabled = false;
+        cfg.MixedPort = mixedPort;
+        cfg.ApiPort = apiPort;
+        cfg.ProbePort = probePort;
+        cfg.GeminiCalibrationEnabled = true;
+        cfg.GeminiCalibrationActiveNode = "🇨🇭 Швейцария #1";
+        store.Save(cfg);
+
+        FakeGeminiProber fakeProber = new()
+        {
+            DefaultApiVerdict = GeminiProbeVerdict.Clean
+        };
+
+        using VpnController controller = new(tempDir, RuntimeDir, seedFile)
+        {
+            IsSelfTestMode = true,
+            EnableStartupReserveCheckInSelfTest = true,
+            GeminiStartupReserveDelay = TimeSpan.FromMilliseconds(80),
+            GeminiWatchdogRetryDelay = TimeSpan.Zero,
+            GeminiMultiPortProberFactory = (_, _) => fakeProber,
+            GeminiDelayMeasurer = (name, _) => Task.FromResult<int?>(name switch
+            {
+                "🇨🇭 Швейцария #1" => 48,
+                "🇩🇪 Германия #1" => 55,
+                "🇳🇱 Нидерланды #1" => 62,
+                "🇸🇪 Швеция #1" => 70,
+                _ => null
+            })
+        };
+
+        try
+        {
+            await controller.InitializeAsync();
+            Assert.Equal("🇨🇭 Швейцария #1", controller.GetSnapshot().GeminiCalibration.ActiveNode);
+            Assert.Equal(0, controller.GetSnapshot().GeminiCalibration.ReserveCount);
+
+            await controller.StartCoreAsync(bypassForeignCheck: true);
+            Assert.Equal(4, controller.ActiveProbePorts.Count);
+
+            // Open an active connection via SMART_GOOGLE_AI (CH1) before startup reserve refill runs.
+            using TcpClient liveGeminiConn = await OpenHttpConnectTunnelAsync(mixedPort, "gemini.google.com", 443);
+            Assert.Equal("CH1:PING", await TaggedEchoAsync(liveGeminiConn));
+
+            // Wait for background startup check + reserve refill to populate reserve without interrupting CH1.
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline && controller.GetSnapshot().GeminiCalibration.ReserveCount < 3)
+            {
+                await Task.Delay(50);
+            }
+
+            GeminiCalibrationStatus status = controller.GetSnapshot().GeminiCalibration;
+            Assert.Equal("ready", status.Status);
+            Assert.Equal("🇨🇭 Швейцария #1", status.ActiveNode);
+            Assert.Equal(48, status.ActiveNodePingMs);
+            Assert.Equal(3, status.ReserveCount);
+
+            // Live connection on healthy active node MUST remain untouched and alive!
+            Assert.Equal("CH1:PING", await TaggedEchoAsync(liveGeminiConn));
+        }
+        finally
+        {
+            await controller.StopCoreAsync();
+            if (Directory.Exists(tempDir))
+            {
+                try
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+                catch
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task VpnController_SelfTestMode_FastCalibrationPrefiltersDeadNodesAndRefillsReserveInBackground()
+    {
+        if (!File.Exists(MihomoExe))
+        {
+            return;
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_SmartFast_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        using TaggedFakeSocks5Proxy socksCh1 = new("CH1");
+        using TaggedFakeSocks5Proxy socksDe1 = new("DE1");
+        using TaggedFakeSocks5Proxy socksNl1 = new("NL1");
+        using TaggedFakeSocks5Proxy socksSe1 = new("SE1");
+        using TaggedFakeSocks5Proxy socksFr1 = new("FR1");
+        using TaggedFakeSocks5Proxy socksDead = new("DEAD");
+        socksCh1.Start();
+        socksDe1.Start();
+        socksNl1.Start();
+        socksSe1.Start();
+        socksFr1.Start();
+        socksDead.Start();
+
+        string seedYaml = $"""
+            proxies:
+              - name: "🇦🇹 Австрия Мёртвая"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksDead.Port}
+              - name: "🇨🇭 Швейцария #1"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksCh1.Port}
+              - name: "🇩🇪 Германия #1"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksDe1.Port}
+              - name: "🇳🇱 Нидерланды #1"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksNl1.Port}
+              - name: "🇸🇪 Швеция #1"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksSe1.Port}
+              - name: "🇫🇷 Франция #1"
+                type: socks5
+                server: 127.0.0.2
+                port: {socksFr1.Port}
+            """;
+        string seedFile = Path.Combine(tempDir, "seed.yaml");
+        File.WriteAllText(seedFile, seedYaml);
+
+        int mixedPort = GetFreePort();
+        int apiPort = GetFreePort();
+        int probePort = GetFreePort();
+
+        ConfigStore store = new(tempDir);
+        AppConfig cfg = store.Load();
+        cfg.MainVpnEnabled = false;
+        cfg.MixedPort = mixedPort;
+        cfg.ApiPort = apiPort;
+        cfg.ProbePort = probePort;
+        cfg.GeminiCalibrationEnabled = true;
+        store.Save(cfg);
+
+        List<int> receivedProbePorts = [];
+        ParallelTestProber parallelProber = new(
+            maxConcurrency: 4,
+            async (nodeName, ct) =>
+            {
+                // Make CH #1 finish fast, others slightly slower so fast-return triggers on CH #1.
+                await Task.Delay(nodeName == "🇨🇭 Швейцария #1" ? 15 : 120, ct);
+                return new GeminiProbeResult(GeminiProbeVerdict.Clean, 200, "CH", 45);
+            });
+
+        using VpnController controller = new(tempDir, RuntimeDir, seedFile)
+        {
+            IsSelfTestMode = true,
+            EnableFastCalibrationReturnInSelfTest = true,
+            GeminiMultiPortProberFactory = (_, ports) =>
+            {
+                receivedProbePorts = [.. ports];
+                return parallelProber;
+            },
+            GeminiDelayMeasurer = (name, _) => Task.FromResult<int?>(name switch
+            {
+                "🇦🇹 Австрия Мёртвая" => null, // Dead node dropped by pre-filter!
+                "🇨🇭 Швейцария #1" => 42,
+                "🇩🇪 Германия #1" => 58,
+                "🇳🇱 Нидерланды #1" => 64,
+                "🇸🇪 Швеция #1" => 75,
+                "🇫🇷 Франция #1" => 88,
+                _ => null
+            })
+        };
+
+        try
+        {
+            await controller.InitializeAsync();
+            await controller.StartCoreAsync(bypassForeignCheck: true);
+            Assert.Equal(4, controller.ActiveProbePorts.Count);
+
+            AppStateSnapshot calibrated = await controller.RunGeminiCalibrationNowAsync();
+            Assert.Equal(4, receivedProbePorts.Count);
+            Assert.Equal("ready", calibrated.GeminiCalibration.Status);
+            Assert.Equal("🇨🇭 Швейцария #1", calibrated.GeminiCalibration.ActiveNode);
+            Assert.Equal(42, calibrated.GeminiCalibration.ActiveNodePingMs);
+
+            // Dead node dropped by ping pre-filter must never be HTTP-probed!
+            Assert.DoesNotContain("🇦🇹 Австрия Мёртвая", parallelProber.ProbeLog);
+
+            // Background reserve refill automatically tops up reserve to 4 without changing ActiveNode!
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline && controller.GetSnapshot().GeminiCalibration.ReserveCount < 4)
+            {
+                await Task.Delay(50);
+            }
+
+            GeminiCalibrationStatus finalStatus = controller.GetSnapshot().GeminiCalibration;
+            Assert.Equal("ready", finalStatus.Status);
+            Assert.Equal("🇨🇭 Швейцария #1", finalStatus.ActiveNode);
+            Assert.Equal(4, finalStatus.ReserveCount);
+        }
+        finally
+        {
+            await controller.StopCoreAsync();
+            if (Directory.Exists(tempDir))
+            {
+                try
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+                catch
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+    }
+
     private static List<ServerNode> CreateSampleStaticNodes()
     {
         const string yaml = """
@@ -815,6 +1361,45 @@ public sealed class GeminiCalibrationTests
                 : GeminiProbeVerdict.Clean;
             return Task.FromResult(verdict);
         }
+    }
+
+    private sealed class SequenceGeminiProber(Func<string, GeminiProbeResult> handler) : IGeminiNodeProber
+    {
+        public List<string> ProbeLog { get; } = [];
+
+        public Task<GeminiProbeResult> ProbeApiAsync(string nodeName, CancellationToken ct)
+        {
+            lock (ProbeLog)
+            {
+                ProbeLog.Add(nodeName);
+            }
+
+            return Task.FromResult(handler(nodeName));
+        }
+
+        public Task<GeminiProbeVerdict> ProbeWebAsync(string nodeName, CancellationToken ct) =>
+            Task.FromResult(GeminiProbeVerdict.Clean);
+    }
+
+    private sealed class ParallelTestProber(
+        int maxConcurrency,
+        Func<string, CancellationToken, Task<GeminiProbeResult>> handler) : IGeminiNodeProber
+    {
+        public int MaxConcurrency { get; } = maxConcurrency;
+        public List<string> ProbeLog { get; } = [];
+
+        public async Task<GeminiProbeResult> ProbeApiAsync(string nodeName, CancellationToken ct)
+        {
+            lock (ProbeLog)
+            {
+                ProbeLog.Add(nodeName);
+            }
+
+            return await handler(nodeName, ct).ConfigureAwait(false);
+        }
+
+        public Task<GeminiProbeVerdict> ProbeWebAsync(string nodeName, CancellationToken ct) =>
+            Task.FromResult(GeminiProbeVerdict.Clean);
     }
 
     private sealed class TaggedFakeSocks5Proxy(string tag) : IDisposable

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Text;
@@ -31,6 +32,7 @@ public enum GeminiWatchdogOutcome
 
 public interface IGeminiNodeProber
 {
+    int MaxConcurrency => 1;
     Task<GeminiProbeResult> ProbeApiAsync(string nodeName, CancellationToken ct);
     Task<GeminiProbeVerdict> ProbeWebAsync(string nodeName, CancellationToken ct);
 }
@@ -47,66 +49,107 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
     private const string ChromeUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+    private sealed class ProbeSlot : IDisposable
+    {
+        public string GroupName { get; }
+        public HttpClient ApiHttp { get; }
+        public HttpClient WebHttp { get; }
+
+        public ProbeSlot(int slotIndex, int probePort, TimeSpan probeTimeout)
+        {
+            GroupName = MihomoConfigGenerator.GetProbeSelectGroupName(slotIndex);
+
+            WebProxy loopbackProxy = new($"http://127.0.0.1:{probePort}")
+            {
+                BypassProxyOnLocal = false
+            };
+
+            // PooledConnectionLifetime = TimeSpan.Zero ensures every probe opens a fresh HTTP CONNECT
+            // tunnel through 127.0.0.1:<probePort> so Mihomo routes it via the newly selected PROBE-SELECT* node.
+            SocketsHttpHandler apiHandler = new()
+            {
+                UseProxy = true,
+                Proxy = loopbackProxy,
+                UseCookies = false,
+                AllowAutoRedirect = true,
+                MaxAutomaticRedirections = 3,
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+                PooledConnectionLifetime = TimeSpan.Zero,
+                ConnectTimeout = probeTimeout
+            };
+            ApiHttp = new HttpClient(apiHandler)
+            {
+                Timeout = Timeout.InfiniteTimeSpan
+            };
+
+            SocketsHttpHandler webHandler = new()
+            {
+                UseProxy = true,
+                Proxy = loopbackProxy,
+                UseCookies = false,
+                AllowAutoRedirect = true,
+                MaxAutomaticRedirections = 3,
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+                PooledConnectionLifetime = TimeSpan.Zero,
+                ConnectTimeout = probeTimeout
+            };
+            WebHttp = new HttpClient(webHandler)
+            {
+                Timeout = Timeout.InfiniteTimeSpan
+            };
+        }
+
+        public void Dispose()
+        {
+            ApiHttp.Dispose();
+            WebHttp.Dispose();
+        }
+    }
+
     private readonly MihomoApiClient _api;
     private readonly TimeSpan _probeTimeout;
-    private readonly SemaphoreSlim _probeSelectLock = new(1, 1);
-    private readonly HttpClient _apiHttp;
-    private readonly HttpClient _webHttp;
+    private readonly ProbeSlot[] _slots;
+    private readonly ConcurrentQueue<ProbeSlot> _availableSlots = new();
+    private readonly SemaphoreSlim _slotSemaphore;
     private bool _disposed;
+
+    public int MaxConcurrency => _slots.Length;
 
     public MihomoGeminiNodeProber(
         MihomoApiClient api,
         int probePort,
         TimeSpan? probeTimeout = null)
+        : this(api, [probePort], probeTimeout)
+    {
+    }
+
+    public MihomoGeminiNodeProber(
+        MihomoApiClient api,
+        IReadOnlyList<int> probePorts,
+        TimeSpan? probeTimeout = null)
     {
         _api = api ?? throw new ArgumentNullException(nameof(api));
-        if (probePort is <= 0 or > 65535)
+        ArgumentNullException.ThrowIfNull(probePorts);
+
+        List<int> validPorts = [.. probePorts.Where(p => p is > 0 and <= 65535).Distinct()];
+        if (validPorts.Count == 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(probePort), "Probe port must be in 1..65535.");
+            throw new ArgumentOutOfRangeException(nameof(probePorts), "Probe port must be in 1..65535.");
         }
 
         _probeTimeout = probeTimeout is { TotalMilliseconds: >= 500 } t
             ? t
             : GeminiCalibrationService.DefaultProbeTimeout;
 
-        WebProxy loopbackProxy = new($"http://127.0.0.1:{probePort}")
+        _slots = new ProbeSlot[validPorts.Count];
+        for (int i = 0; i < validPorts.Count; i++)
         {
-            BypassProxyOnLocal = false
-        };
+            ProbeSlot slot = new(i, validPorts[i], _probeTimeout);
+            _slots[i] = slot;
+            _availableSlots.Enqueue(slot);
+        }
 
-        // PooledConnectionLifetime = TimeSpan.Zero ensures every probe opens a fresh HTTP CONNECT
-        // tunnel through 127.0.0.1:<probePort> so Mihomo routes it via the newly selected PROBE-SELECT node.
-        SocketsHttpHandler apiHandler = new()
-        {
-            UseProxy = true,
-            Proxy = loopbackProxy,
-            UseCookies = false,
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 3,
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
-            PooledConnectionLifetime = TimeSpan.Zero,
-            ConnectTimeout = _probeTimeout
-        };
-        _apiHttp = new HttpClient(apiHandler)
-        {
-            Timeout = Timeout.InfiniteTimeSpan
-        };
-
-        SocketsHttpHandler webHandler = new()
-        {
-            UseProxy = true,
-            Proxy = loopbackProxy,
-            UseCookies = false,
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 3,
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
-            PooledConnectionLifetime = TimeSpan.Zero,
-            ConnectTimeout = _probeTimeout
-        };
-        _webHttp = new HttpClient(webHandler)
-        {
-            Timeout = Timeout.InfiniteTimeSpan
-        };
+        _slotSemaphore = new SemaphoreSlim(_slots.Length, _slots.Length);
     }
 
     public async Task<GeminiProbeResult> ProbeApiAsync(string nodeName, CancellationToken ct)
@@ -117,13 +160,19 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
             return new GeminiProbeResult(GeminiProbeVerdict.NetworkError, Detail: "Empty node name.");
         }
 
-        await _probeSelectLock.WaitAsync(ct).ConfigureAwait(false);
+        await _slotSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        if (!_availableSlots.TryDequeue(out ProbeSlot? slot))
+        {
+            _slotSemaphore.Release();
+            return new GeminiProbeResult(GeminiProbeVerdict.NetworkError, Detail: "No probe slot available.");
+        }
+
         try
         {
             using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(_probeTimeout);
 
-            await _api.SelectProxyAsync(MihomoConfigGenerator.ProbeSelectGroupName, nodeName, timeoutCts.Token)
+            await _api.SelectProxyAsync(slot.GroupName, nodeName, timeoutCts.Token)
                 .ConfigureAwait(false);
 
             using HttpRequestMessage req = new(HttpMethod.Get, GeminiCalibrationService.ApiProbeUrl);
@@ -133,7 +182,7 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
             req.Headers.TryAddWithoutValidation("User-Agent", ChromeUserAgent);
 
             Stopwatch sw = Stopwatch.StartNew();
-            using HttpResponseMessage resp = await _apiHttp
+            using HttpResponseMessage resp = await slot.ApiHttp
                 .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
                 .ConfigureAwait(false);
 
@@ -159,7 +208,8 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
         }
         finally
         {
-            _probeSelectLock.Release();
+            _availableSlots.Enqueue(slot);
+            _slotSemaphore.Release();
         }
     }
 
@@ -171,13 +221,19 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
             return GeminiProbeVerdict.NetworkError;
         }
 
-        await _probeSelectLock.WaitAsync(ct).ConfigureAwait(false);
+        await _slotSemaphore.WaitAsync(ct).ConfigureAwait(false);
+        if (!_availableSlots.TryDequeue(out ProbeSlot? slot))
+        {
+            _slotSemaphore.Release();
+            return GeminiProbeVerdict.NetworkError;
+        }
+
         try
         {
             using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(_probeTimeout);
 
-            await _api.SelectProxyAsync(MihomoConfigGenerator.ProbeSelectGroupName, nodeName, timeoutCts.Token)
+            await _api.SelectProxyAsync(slot.GroupName, nodeName, timeoutCts.Token)
                 .ConfigureAwait(false);
 
             using HttpRequestMessage req = new(HttpMethod.Get, GeminiCalibrationService.WebConfirmUrl);
@@ -186,7 +242,7 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
             req.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
             req.Headers.TryAddWithoutValidation("User-Agent", ChromeUserAgent);
 
-            using HttpResponseMessage resp = await _webHttp
+            using HttpResponseMessage resp = await slot.WebHttp
                 .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
                 .ConfigureAwait(false);
 
@@ -207,7 +263,8 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
         }
         finally
         {
-            _probeSelectLock.Release();
+            _availableSlots.Enqueue(slot);
+            _slotSemaphore.Release();
         }
     }
 
@@ -242,9 +299,12 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
         }
 
         _disposed = true;
-        _apiHttp.Dispose();
-        _webHttp.Dispose();
-        _probeSelectLock.Dispose();
+        foreach (ProbeSlot slot in _slots)
+        {
+            slot.Dispose();
+        }
+
+        _slotSemaphore.Dispose();
     }
 }
 
@@ -260,10 +320,15 @@ public sealed partial class GeminiCalibrationService : IDisposable
     public const int TargetCleanPoolSize = 5; // 1 active + up to 4 standby reserve nodes
     public const int MaxCandidatesPerRun = 60;
     public const int NodesPerCountryPerRound = 2;
+    public const int FastCleanPingThresholdMs = 180;
+    public const int WatchdogMaxHealthyDelayMs = 500;
+    public const int WatchdogMaxHealthyProbeMs = 2000;
 
     public static readonly TimeSpan DefaultProbeTimeout = TimeSpan.FromMilliseconds(3500);
-    public static readonly TimeSpan DefaultWatchdogInterval = TimeSpan.FromMinutes(10);
-    private static readonly TimeSpan BlockedNodeCooldown = TimeSpan.FromMinutes(30);
+    public static readonly TimeSpan DefaultWatchdogInterval = TimeSpan.FromMinutes(3);
+    public static readonly TimeSpan DefaultWatchdogRetryDelay = TimeSpan.FromMilliseconds(1500);
+    public static readonly TimeSpan BlockedNodeCooldown = TimeSpan.FromMinutes(30);
+    public static readonly TimeSpan FailedNodeCooldown = TimeSpan.FromMinutes(7);
 
     private static readonly HashSet<string> BlockedCountryCodes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -345,16 +410,38 @@ public sealed partial class GeminiCalibrationService : IDisposable
     private readonly List<string> _reserveNodes = [];
     private readonly Dictionary<string, int> _nodeLatenciesMs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _recentlyBlocked = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _recentlyFailed = new(StringComparer.Ordinal);
 
     private string _status = "idle";
     private string? _activeNode;
     private int? _activeNodePingMs;
     private int _probedCount;
     private int _totalCandidates;
+    private int _consecutiveNetworkErrors;
     private DateTimeOffset? _lastCheckedAt;
     private DateTimeOffset? _lastSwitchedAt;
     private string? _lastError;
     private bool _disposed;
+
+    internal TimeSpan WatchdogRetryDelay { get; set; } = DefaultWatchdogRetryDelay;
+
+    internal bool IsNodeInBlockedCooldown(string nodeName)
+    {
+        lock (_stateLock)
+        {
+            PruneExpiredCooldownsLocked(DateTimeOffset.UtcNow);
+            return _recentlyBlocked.ContainsKey(nodeName);
+        }
+    }
+
+    internal bool IsNodeInNetworkCooldown(string nodeName)
+    {
+        lock (_stateLock)
+        {
+            PruneExpiredCooldownsLocked(DateTimeOffset.UtcNow);
+            return _recentlyFailed.ContainsKey(nodeName);
+        }
+    }
 
     public bool IsCalibrating
     {
@@ -419,8 +506,10 @@ public sealed partial class GeminiCalibrationService : IDisposable
             _reserveNodes.Clear();
             _nodeLatenciesMs.Clear();
             _recentlyBlocked.Clear();
+            _recentlyFailed.Clear();
             _probedCount = 0;
             _totalCandidates = 0;
+            _consecutiveNetworkErrors = 0;
             _lastCheckedAt = null;
             _lastSwitchedAt = null;
             _lastError = null;
@@ -689,6 +778,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
         bool confirmFirstCandidateOnWeb = false,
         int targetCleanPoolSize = TargetCleanPoolSize,
         int maxCandidates = MaxCandidatesPerRun,
+        bool fastReturnOnFirstClean = false,
         CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -699,7 +789,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
         await _calibrationLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            return await CalibrateInternalAsync(
+            CalibrationRunResult result = await CalibrateInternalAsync(
                 nodes,
                 prober,
                 applyNodeAsync,
@@ -709,7 +799,195 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 targetCleanPoolSize,
                 maxCandidates,
                 clearBlockedHistory: true,
+                extraExcludeNode: null,
+                preserveStateOnTotalNetworkOutage: false,
+                fastReturnOnFirstClean: fastReturnOnFirstClean,
                 ct).ConfigureAwait(false);
+            return result.FoundClean;
+        }
+        finally
+        {
+            _calibrationLock.Release();
+        }
+    }
+
+    public async Task<int> RefillReserveAsync(
+        string? currentActiveNode,
+        IReadOnlyList<ServerNode> nodes,
+        IGeminiNodeProber prober,
+        bool hotspotLteMode = false,
+        Action? onProgress = null,
+        int targetCleanPoolSize = TargetCleanPoolSize,
+        int maxCandidates = MaxCandidatesPerRun,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(nodes);
+        ArgumentNullException.ThrowIfNull(prober);
+
+        int targetReserveCount = Math.Clamp(targetCleanPoolSize, 1, 8) - 1;
+        if (targetReserveCount <= 0)
+        {
+            return 0;
+        }
+
+        if (!await _calibrationLock.WaitAsync(0, ct).ConfigureAwait(false))
+        {
+            return 0;
+        }
+
+        try
+        {
+            HashSet<string> availableNames = new(
+                nodes.Select(n => n.Name).Where(n => !string.IsNullOrWhiteSpace(n)),
+                StringComparer.Ordinal);
+
+            HashSet<string> exclude = new(StringComparer.Ordinal);
+            string? effectiveActive;
+            int initialReserveCount;
+
+            lock (_stateLock)
+            {
+                PruneExpiredCooldownsLocked(DateTimeOffset.UtcNow);
+                _reserveNodes.RemoveAll(n => !availableNames.Contains(n));
+                effectiveActive = !string.IsNullOrWhiteSpace(currentActiveNode) ? currentActiveNode : _activeNode;
+                initialReserveCount = _reserveNodes.Count;
+                if (initialReserveCount >= targetReserveCount)
+                {
+                    return 0;
+                }
+
+                if (!string.IsNullOrWhiteSpace(effectiveActive))
+                {
+                    exclude.Add(effectiveActive);
+                }
+
+                foreach (string existing in _reserveNodes)
+                {
+                    exclude.Add(existing);
+                }
+
+                foreach (string blocked in _recentlyBlocked.Keys)
+                {
+                    exclude.Add(blocked);
+                }
+
+                foreach (string failed in _recentlyFailed.Keys)
+                {
+                    exclude.Add(failed);
+                }
+            }
+
+            List<ServerNode> candidates =
+            [
+                .. SelectCandidates(nodes, hotspotLteMode, exclude).Take(Math.Max(1, maxCandidates))
+            ];
+            if (candidates.Count == 0)
+            {
+                return 0;
+            }
+
+            int concurrency = Math.Clamp(prober.MaxConcurrency, 1, MihomoConfigGenerator.DefaultProbeSlotCount);
+            int added = 0;
+
+            for (int offset = 0; offset < candidates.Count; offset += concurrency)
+            {
+                ct.ThrowIfCancellationRequested();
+                lock (_stateLock)
+                {
+                    if (_reserveNodes.Count >= targetReserveCount)
+                    {
+                        break;
+                    }
+                }
+
+                List<ServerNode> wave = [.. candidates.Skip(offset).Take(concurrency)];
+                using CancellationTokenSource waveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+                Task[] waveTasks = [.. wave.Select(candidate => Task.Run(async () =>
+                {
+                    if (waveCts.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    Stopwatch sw = Stopwatch.StartNew();
+                    GeminiProbeResult result;
+                    try
+                    {
+                        result = await prober.ProbeApiAsync(candidate.Name, waveCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    sw.Stop();
+                    int elapsedMs = result.ElapsedMs is > 0
+                        ? result.ElapsedMs.Value
+                        : Math.Max(1, (int)sw.ElapsedMilliseconds);
+
+                    if (result.Verdict == GeminiProbeVerdict.GeoBlocked)
+                    {
+                        RecordBlockedNode(candidate.Name, DateTimeOffset.UtcNow);
+                        return;
+                    }
+
+                    if (result.Verdict != GeminiProbeVerdict.Clean)
+                    {
+                        return;
+                    }
+
+                    int displayLatencyMs = candidate.PingMs is > 0 ? candidate.PingMs.Value : elapsedMs;
+                    bool shouldNotify = false;
+                    bool reachedTarget = false;
+
+                    lock (_stateLock)
+                    {
+                        if (!string.Equals(candidate.Name, _activeNode, StringComparison.Ordinal) &&
+                            !string.Equals(candidate.Name, effectiveActive, StringComparison.Ordinal) &&
+                            !_reserveNodes.Contains(candidate.Name, StringComparer.Ordinal))
+                        {
+                            _nodeLatenciesMs[candidate.Name] = displayLatencyMs;
+                            _reserveNodes.Add(candidate.Name);
+                            SortReserveNodesLocked(nodes);
+                            if (_reserveNodes.Count > targetReserveCount)
+                            {
+                                _reserveNodes.RemoveRange(targetReserveCount, _reserveNodes.Count - targetReserveCount);
+                            }
+
+                            added++;
+                            shouldNotify = true;
+                        }
+
+                        if (_reserveNodes.Count >= targetReserveCount)
+                        {
+                            reachedTarget = true;
+                        }
+                    }
+
+                    if (shouldNotify)
+                    {
+                        onProgress?.Invoke();
+                    }
+
+                    if (reachedTarget)
+                    {
+                        try { waveCts.Cancel(); } catch { }
+                    }
+                }, ct))];
+
+                try
+                {
+                    await Task.WhenAll(waveTasks).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // Wave cancelled early after reaching reserve target.
+                }
+            }
+
+            return added;
         }
         finally
         {
@@ -727,6 +1005,8 @@ public sealed partial class GeminiCalibrationService : IDisposable
         bool confirmFirstCandidateOnWeb = false,
         int targetCleanPoolSize = TargetCleanPoolSize,
         int maxCandidates = MaxCandidatesPerRun,
+        Func<string, CancellationToken, Task<int?>>? measureDelayAsync = null,
+        bool fastReturnOnFirstClean = false,
         CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -762,6 +1042,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                         _activeNode = reserveCandidate;
                         _activeNodePingMs = latency;
                         _status = "ready";
+                        _consecutiveNetworkErrors = 0;
                         _lastCheckedAt = now;
                         _lastSwitchedAt = now;
                         _lastError = null;
@@ -771,7 +1052,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                     return GeminiWatchdogOutcome.FailedOverFromReserve;
                 }
 
-                bool refilled = await CalibrateInternalAsync(
+                CalibrationRunResult refilled = await CalibrateInternalAsync(
                     nodes,
                     prober,
                     applyNodeAsync,
@@ -781,17 +1062,203 @@ public sealed partial class GeminiCalibrationService : IDisposable
                     targetCleanPoolSize,
                     maxCandidates,
                     clearBlockedHistory: false,
+                    extraExcludeNode: null,
+                    preserveStateOnTotalNetworkOutage: true,
+                    fastReturnOnFirstClean: fastReturnOnFirstClean,
                     ct).ConfigureAwait(false);
-                return refilled ? GeminiWatchdogOutcome.RefilledPool : GeminiWatchdogOutcome.NoCleanNodesFound;
+                return refilled.FoundClean
+                    ? GeminiWatchdogOutcome.RefilledPool
+                    : refilled.AllNetworkErrors
+                        ? GeminiWatchdogOutcome.TransientNetworkError
+                        : GeminiWatchdogOutcome.NoCleanNodesFound;
             }
 
-            // Single lightweight (~300 byte) health check against the currently active tunnel node.
+            // Lightweight health check against the currently active tunnel node.
             GeminiProbeResult probe = await prober.ProbeApiAsync(currentActiveNode, ct).ConfigureAwait(false);
             DateTimeOffset checkedAt = DateTimeOffset.UtcNow;
 
+            if (probe.Verdict == GeminiProbeVerdict.NetworkError)
+            {
+                lock (_stateLock)
+                {
+                    _consecutiveNetworkErrors++;
+                    _lastCheckedAt = checkedAt;
+                }
+
+                // Immediately do one confirmatory retry within the same tick instead of waiting another 3 minutes.
+                if (WatchdogRetryDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(WatchdogRetryDelay, ct).ConfigureAwait(false);
+                }
+
+                probe = await prober.ProbeApiAsync(currentActiveNode, ct).ConfigureAwait(false);
+                checkedAt = DateTimeOffset.UtcNow;
+
+                if (probe.Verdict == GeminiProbeVerdict.NetworkError)
+                {
+                    // Second consecutive NetworkError: immediate failover (short network cooldown, separate from 30-min geo-block).
+                    if (TryDequeueReserveNode(availableNames, excludeNode: currentActiveNode, out string? reserveAfterNetErr))
+                    {
+                        RecordFailedNode(currentActiveNode, checkedAt);
+                        await applyNodeAsync(reserveAfterNetErr!, ct).ConfigureAwait(false);
+                        DateTimeOffset switchedAt = DateTimeOffset.UtcNow;
+                        int? reserveLatency = measureDelayAsync is not null
+                            ? await SafeMeasureDelayAsync(measureDelayAsync, reserveAfterNetErr!, ct).ConfigureAwait(false)
+                            : null;
+                        int? displayLatency = reserveLatency is > 0
+                            ? reserveLatency
+                            : ResolveDisplayLatencyMs(reserveAfterNetErr!, nodes);
+                        lock (_stateLock)
+                        {
+                            _activeNode = reserveAfterNetErr;
+                            _activeNodePingMs = displayLatency;
+                            if (displayLatency.HasValue)
+                            {
+                                _nodeLatenciesMs[reserveAfterNetErr!] = displayLatency.Value;
+                            }
+                            _status = "ready";
+                            _consecutiveNetworkErrors = 0;
+                            _lastCheckedAt = switchedAt;
+                            _lastSwitchedAt = switchedAt;
+                            _lastError = null;
+                        }
+
+                        onProgress?.Invoke();
+                        return GeminiWatchdogOutcome.FailedOverFromReserve;
+                    }
+
+                    // No reserve available: recalibrate excluding currentActiveNode without poisoning cooldowns yet.
+                    CalibrationRunResult recal = await CalibrateInternalAsync(
+                        nodes,
+                        prober,
+                        applyNodeAsync,
+                        hotspotLteMode,
+                        onProgress,
+                        confirmFirstCandidateOnWeb,
+                        targetCleanPoolSize,
+                        maxCandidates,
+                        clearBlockedHistory: false,
+                        extraExcludeNode: currentActiveNode,
+                        preserveStateOnTotalNetworkOutage: true,
+                        fastReturnOnFirstClean: fastReturnOnFirstClean,
+                        ct).ConfigureAwait(false);
+
+                    if (recal.FoundClean)
+                    {
+                        RecordFailedNode(currentActiveNode, DateTimeOffset.UtcNow);
+                        return GeminiWatchdogOutcome.RefilledPool;
+                    }
+
+                    if (recal.AllNetworkErrors)
+                    {
+                        // Total local internet outage: do NOT poison cooldown caches and do NOT erase active node.
+                        lock (_stateLock)
+                        {
+                            _lastCheckedAt = DateTimeOffset.UtcNow;
+                        }
+
+                        onProgress?.Invoke();
+                        return GeminiWatchdogOutcome.TransientNetworkError;
+                    }
+
+                    RecordFailedNode(currentActiveNode, DateTimeOffset.UtcNow);
+                    return GeminiWatchdogOutcome.NoCleanNodesFound;
+                }
+            }
+
             if (probe.Verdict == GeminiProbeVerdict.Clean)
             {
-                int? latency = ResolveDisplayLatencyMs(currentActiveNode, nodes, probe.ElapsedMs);
+                int? liveDelayMs = measureDelayAsync is not null
+                    ? await SafeMeasureDelayAsync(measureDelayAsync, currentActiveNode, ct).ConfigureAwait(false)
+                    : null;
+
+                int? latency = liveDelayMs is > 0
+                    ? liveDelayMs.Value
+                    : ResolveDisplayLatencyMs(currentActiveNode, nodes, probe.ElapsedMs);
+
+                bool isLagging = (liveDelayMs is > WatchdogMaxHealthyDelayMs) ||
+                                 (probe.ElapsedMs is > WatchdogMaxHealthyProbeMs);
+
+                if (isLagging && HasAvailableReserve(availableNames, excludeNode: currentActiveNode))
+                {
+                    if (WatchdogRetryDelay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(WatchdogRetryDelay, ct).ConfigureAwait(false);
+                    }
+
+                    bool confirmedLag = false;
+                    int? confirmedDelayMs = liveDelayMs;
+                    int? confirmedProbeMs = probe.ElapsedMs;
+
+                    if (measureDelayAsync is not null)
+                    {
+                        int? recheckDelay = await SafeMeasureDelayAsync(measureDelayAsync, currentActiveNode, ct)
+                            .ConfigureAwait(false);
+                        if (recheckDelay is > 0)
+                        {
+                            confirmedDelayMs = recheckDelay;
+                            latency = recheckDelay;
+                            confirmedLag = recheckDelay.Value > WatchdogMaxHealthyDelayMs;
+                        }
+                        else
+                        {
+                            confirmedLag = probe.ElapsedMs is > WatchdogMaxHealthyProbeMs;
+                        }
+                    }
+                    else
+                    {
+                        GeminiProbeResult recheckProbe = await prober.ProbeApiAsync(currentActiveNode, ct)
+                            .ConfigureAwait(false);
+                        if (recheckProbe.Verdict == GeminiProbeVerdict.Clean)
+                        {
+                            confirmedProbeMs = recheckProbe.ElapsedMs;
+                            confirmedLag = recheckProbe.ElapsedMs is > WatchdogMaxHealthyProbeMs;
+                        }
+                    }
+
+                    if (confirmedLag)
+                    {
+                        int currentMetricMs = confirmedDelayMs is > 0
+                            ? confirmedDelayMs.Value
+                            : (confirmedProbeMs ?? latency ?? int.MaxValue);
+
+                        (string? fasterReserve, int? fasterLatencyMs) = await TrySelectFasterReserveAsync(
+                            availableNames,
+                            currentActiveNode,
+                            currentMetricMs,
+                            usingLiveDelay: confirmedDelayMs is > 0,
+                            nodes,
+                            measureDelayAsync,
+                            ct).ConfigureAwait(false);
+
+                        if (!string.IsNullOrWhiteSpace(fasterReserve))
+                        {
+                            await applyNodeAsync(fasterReserve, ct).ConfigureAwait(false);
+                            DateTimeOffset switchedAt = DateTimeOffset.UtcNow;
+                            int? newDisplayLatency = fasterLatencyMs is > 0
+                                ? fasterLatencyMs
+                                : ResolveDisplayLatencyMs(fasterReserve, nodes);
+                            lock (_stateLock)
+                            {
+                                _activeNode = fasterReserve;
+                                _activeNodePingMs = newDisplayLatency;
+                                if (newDisplayLatency.HasValue)
+                                {
+                                    _nodeLatenciesMs[fasterReserve] = newDisplayLatency.Value;
+                                }
+                                _status = "ready";
+                                _consecutiveNetworkErrors = 0;
+                                _lastCheckedAt = switchedAt;
+                                _lastSwitchedAt = switchedAt;
+                                _lastError = null;
+                            }
+
+                            onProgress?.Invoke();
+                            return GeminiWatchdogOutcome.FailedOverFromReserve;
+                        }
+                    }
+                }
+
                 lock (_stateLock)
                 {
                     _activeNode = currentActiveNode;
@@ -801,6 +1268,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                         _nodeLatenciesMs[currentActiveNode] = latency.Value;
                     }
                     _status = "ready";
+                    _consecutiveNetworkErrors = 0;
                     _lastCheckedAt = checkedAt;
                     _lastError = null;
                 }
@@ -809,18 +1277,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 return GeminiWatchdogOutcome.Healthy;
             }
 
-            if (probe.Verdict == GeminiProbeVerdict.NetworkError)
-            {
-                lock (_stateLock)
-                {
-                    _lastCheckedAt = checkedAt;
-                }
-
-                onProgress?.Invoke();
-                return GeminiWatchdogOutcome.TransientNetworkError;
-            }
-
-            // ACCESS_DENIED / geo-blocked detected on current active node: instant failover to hot reserve.
+            // GeoBlocked detected on current active node: instant failover to hot reserve without extra reserve probes.
             RecordBlockedNode(currentActiveNode, checkedAt);
 
             if (TryDequeueReserveNode(availableNames, excludeNode: currentActiveNode, out string? nextReserve))
@@ -833,6 +1290,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                     _activeNode = nextReserve;
                     _activeNodePingMs = latency;
                     _status = "ready";
+                    _consecutiveNetworkErrors = 0;
                     _lastCheckedAt = switchedAt;
                     _lastSwitchedAt = switchedAt;
                     _lastError = null;
@@ -843,7 +1301,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
             }
 
             // Hot reserve exhausted: recalibrate and refill the pool.
-            bool ok = await CalibrateInternalAsync(
+            CalibrationRunResult ok = await CalibrateInternalAsync(
                 nodes,
                 prober,
                 applyNodeAsync,
@@ -853,8 +1311,11 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 targetCleanPoolSize,
                 maxCandidates,
                 clearBlockedHistory: false,
+                extraExcludeNode: null,
+                preserveStateOnTotalNetworkOutage: false,
+                fastReturnOnFirstClean: fastReturnOnFirstClean,
                 ct).ConfigureAwait(false);
-            return ok ? GeminiWatchdogOutcome.RefilledPool : GeminiWatchdogOutcome.NoCleanNodesFound;
+            return ok.FoundClean ? GeminiWatchdogOutcome.RefilledPool : GeminiWatchdogOutcome.NoCleanNodesFound;
         }
         finally
         {
@@ -862,7 +1323,9 @@ public sealed partial class GeminiCalibrationService : IDisposable
         }
     }
 
-    private async Task<bool> CalibrateInternalAsync(
+    private sealed record CalibrationRunResult(bool FoundClean, bool AllNetworkErrors);
+
+    private async Task<CalibrationRunResult> CalibrateInternalAsync(
         IReadOnlyList<ServerNode> nodes,
         IGeminiNodeProber prober,
         Func<string, CancellationToken, Task> applyNodeAsync,
@@ -872,46 +1335,66 @@ public sealed partial class GeminiCalibrationService : IDisposable
         int targetCleanPoolSize,
         int maxCandidates,
         bool clearBlockedHistory,
+        string? extraExcludeNode,
+        bool preserveStateOnTotalNetworkOutage,
+        bool fastReturnOnFirstClean,
         CancellationToken ct)
     {
         int clampedPoolTarget = Math.Clamp(targetCleanPoolSize, 1, 8);
         int clampedMaxCandidates = Math.Max(1, maxCandidates);
 
-        HashSet<string>? excludeBlocked = null;
+        HashSet<string>? excludeNodes = null;
         lock (_stateLock)
         {
-            PruneExpiredBlockedLocked(DateTimeOffset.UtcNow);
+            PruneExpiredCooldownsLocked(DateTimeOffset.UtcNow);
             if (clearBlockedHistory)
             {
                 _recentlyBlocked.Clear();
+                _recentlyFailed.Clear();
             }
-            else if (_recentlyBlocked.Count > 0)
+            else if (_recentlyBlocked.Count > 0 || _recentlyFailed.Count > 0)
             {
-                excludeBlocked = new HashSet<string>(_recentlyBlocked.Keys, StringComparer.Ordinal);
+                excludeNodes = new HashSet<string>(_recentlyBlocked.Keys, StringComparer.Ordinal);
+                foreach (string failedKey in _recentlyFailed.Keys)
+                {
+                    excludeNodes.Add(failedKey);
+                }
             }
         }
 
-        List<ServerNode> allCandidates = SelectCandidates(nodes, hotspotLteMode, excludeBlocked);
+        if (!string.IsNullOrWhiteSpace(extraExcludeNode))
+        {
+            excludeNodes ??= new HashSet<string>(StringComparer.Ordinal);
+            excludeNodes.Add(extraExcludeNode);
+        }
+
+        List<ServerNode> allCandidates = SelectCandidates(nodes, hotspotLteMode, excludeNodes);
         List<ServerNode> candidates = [.. allCandidates.Take(clampedMaxCandidates)];
 
         if (candidates.Count == 0)
         {
-            lock (_stateLock)
+            if (!preserveStateOnTotalNetworkOutage)
             {
-                _status = "error";
-                _probedCount = 0;
-                _totalCandidates = 0;
-                _reserveNodes.Clear();
-                _lastCheckedAt = DateTimeOffset.UtcNow;
-                _lastError = "В подписке нет подходящих статичных серверов (кроме RU, мостов и автовыбора).";
+                lock (_stateLock)
+                {
+                    _status = "error";
+                    _probedCount = 0;
+                    _totalCandidates = 0;
+                    _reserveNodes.Clear();
+                    _lastCheckedAt = DateTimeOffset.UtcNow;
+                    _lastError = "В подписке нет подходящих статичных серверов (кроме RU, мостов и автовыбора).";
+                }
+
+                onProgress?.Invoke();
             }
 
-            onProgress?.Invoke();
-            return false;
+            return new CalibrationRunResult(FoundClean: false, AllNetworkErrors: false);
         }
 
+        string previousStatus;
         lock (_stateLock)
         {
+            previousStatus = _status;
             _status = "calibrating";
             _probedCount = 0;
             _totalCandidates = candidates.Count;
@@ -922,85 +1405,185 @@ public sealed partial class GeminiCalibrationService : IDisposable
 
         List<CleanCandidateEntry> cleanPool = [];
         HashSet<string> cleanNames = new(StringComparer.Ordinal);
+        object poolLock = new();
         bool webConfirmedAny = false;
         int probed = 0;
+        int networkErrors = 0;
+        int concurrency = Math.Clamp(prober.MaxConcurrency, 1, MihomoConfigGenerator.DefaultProbeSlotCount);
 
         try
         {
-            foreach (ServerNode candidate in candidates)
+            for (int offset = 0; offset < candidates.Count; offset += concurrency)
             {
                 ct.ThrowIfCancellationRequested();
 
-                Stopwatch probeSw = Stopwatch.StartNew();
-                GeminiProbeResult apiResult = await prober.ProbeApiAsync(candidate.Name, ct).ConfigureAwait(false);
-                probeSw.Stop();
-                int elapsedMs = apiResult.ElapsedMs is > 0
-                    ? apiResult.ElapsedMs.Value
-                    : Math.Max(1, (int)probeSw.ElapsedMilliseconds);
-                probed++;
+                List<ServerNode> wave = [.. candidates.Skip(offset).Take(concurrency)];
+                using CancellationTokenSource waveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-                if (apiResult.Verdict == GeminiProbeVerdict.GeoBlocked)
+                async Task ProbeOneAsync(ServerNode candidate)
                 {
-                    RecordBlockedNode(candidate.Name, DateTimeOffset.UtcNow);
-                }
-                else if (apiResult.Verdict == GeminiProbeVerdict.Clean && cleanNames.Add(candidate.Name))
-                {
-                    bool webRejected = false;
-                    if (confirmFirstCandidateOnWeb && !webConfirmedAny)
+                    if (waveCts.IsCancellationRequested)
                     {
-                        GeminiProbeVerdict webVerdict = await prober.ProbeWebAsync(candidate.Name, ct).ConfigureAwait(false);
-                        if (webVerdict == GeminiProbeVerdict.GeoBlocked)
-                        {
-                            webRejected = true;
-                            cleanNames.Remove(candidate.Name);
-                            RecordBlockedNode(candidate.Name, DateTimeOffset.UtcNow);
-                        }
-                        else
-                        {
-                            webConfirmedAny = true;
-                        }
+                        return;
                     }
 
-                    if (!webRejected)
+                    Stopwatch probeSw = Stopwatch.StartNew();
+                    GeminiProbeResult apiResult;
+                    try
                     {
-                        int scoreMs = ComputeSpeedScoreMs(candidate.PingMs, elapsedMs);
-                        int displayLatencyMs = candidate.PingMs is > 0 ? candidate.PingMs.Value : elapsedMs;
-                        cleanPool.Add(new CleanCandidateEntry(
-                            candidate.Name,
-                            candidate.PingMs,
-                            elapsedMs,
-                            scoreMs,
-                            displayLatencyMs));
+                        apiResult = await prober.ProbeApiAsync(candidate.Name, waveCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
 
-                        List<CleanCandidateEntry> rankedSoFar = RankCleanPool(cleanPool);
-                        lock (_stateLock)
+                    probeSw.Stop();
+                    int elapsedMs = apiResult.ElapsedMs is > 0
+                        ? apiResult.ElapsedMs.Value
+                        : Math.Max(1, (int)probeSw.ElapsedMilliseconds);
+                    int currentProbed = Interlocked.Increment(ref probed);
+
+                    if (apiResult.Verdict == GeminiProbeVerdict.NetworkError)
+                    {
+                        Interlocked.Increment(ref networkErrors);
+                    }
+                    else if (apiResult.Verdict == GeminiProbeVerdict.GeoBlocked)
+                    {
+                        RecordBlockedNode(candidate.Name, DateTimeOffset.UtcNow);
+                    }
+                    else if (apiResult.Verdict == GeminiProbeVerdict.Clean)
+                    {
+                        bool shouldConfirmWeb = false;
+                        bool addedName = false;
+                        lock (poolLock)
                         {
-                            _nodeLatenciesMs[candidate.Name] = displayLatencyMs;
-                            _reserveNodes.Clear();
-                            foreach (CleanCandidateEntry reserveEntry in rankedSoFar.Skip(1))
+                            if (cleanNames.Add(candidate.Name))
                             {
-                                _reserveNodes.Add(reserveEntry.Name);
+                                addedName = true;
+                                if (confirmFirstCandidateOnWeb && !webConfirmedAny)
+                                {
+                                    shouldConfirmWeb = true;
+                                }
                             }
-                            _probedCount = probed;
                         }
 
-                        onProgress?.Invoke();
-
-                        if (cleanPool.Count >= clampedPoolTarget)
+                        if (addedName)
                         {
-                            break;
-                        }
+                            bool webRejected = false;
+                            if (shouldConfirmWeb)
+                            {
+                                GeminiProbeVerdict webVerdict = await prober.ProbeWebAsync(candidate.Name, waveCts.Token)
+                                    .ConfigureAwait(false);
+                                if (webVerdict == GeminiProbeVerdict.GeoBlocked)
+                                {
+                                    webRejected = true;
+                                    lock (poolLock)
+                                    {
+                                        cleanNames.Remove(candidate.Name);
+                                    }
 
-                        continue;
+                                    RecordBlockedNode(candidate.Name, DateTimeOffset.UtcNow);
+                                }
+                                else
+                                {
+                                    lock (poolLock)
+                                    {
+                                        webConfirmedAny = true;
+                                    }
+                                }
+                            }
+
+                            if (!webRejected)
+                            {
+                                int scoreMs = ComputeSpeedScoreMs(candidate.PingMs, elapsedMs);
+                                int displayLatencyMs = candidate.PingMs is > 0 ? candidate.PingMs.Value : elapsedMs;
+                                CleanCandidateEntry entry = new(
+                                    candidate.Name,
+                                    candidate.PingMs,
+                                    elapsedMs,
+                                    scoreMs,
+                                    displayLatencyMs);
+
+                                List<CleanCandidateEntry> rankedSoFar;
+                                bool shouldCancelWave = false;
+                                lock (poolLock)
+                                {
+                                    cleanPool.Add(entry);
+                                    rankedSoFar = RankCleanPool(cleanPool);
+                                    if (fastReturnOnFirstClean && displayLatencyMs < FastCleanPingThresholdMs)
+                                    {
+                                        shouldCancelWave = true;
+                                    }
+                                    else if (!fastReturnOnFirstClean && cleanPool.Count >= clampedPoolTarget)
+                                    {
+                                        shouldCancelWave = true;
+                                    }
+                                }
+
+                                lock (_stateLock)
+                                {
+                                    _nodeLatenciesMs[candidate.Name] = displayLatencyMs;
+                                    _reserveNodes.Clear();
+                                    foreach (CleanCandidateEntry reserveEntry in rankedSoFar.Skip(1))
+                                    {
+                                        _reserveNodes.Add(reserveEntry.Name);
+                                    }
+                                    _probedCount = currentProbed;
+                                }
+
+                                onProgress?.Invoke();
+
+                                if (shouldCancelWave)
+                                {
+                                    try { waveCts.Cancel(); } catch { }
+                                }
+
+                                return;
+                            }
+                        }
+                    }
+
+                    lock (_stateLock)
+                    {
+                        _probedCount = currentProbed;
+                    }
+
+                    onProgress?.Invoke();
+                }
+
+                if (wave.Count == 1)
+                {
+                    await ProbeOneAsync(wave[0]).ConfigureAwait(false);
+                }
+                else
+                {
+                    Task[] waveTasks = [.. wave.Select(ProbeOneAsync)];
+                    try
+                    {
+                        await Task.WhenAll(waveTasks).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        // Wave cancelled early after finding a fast clean node or reaching target pool size.
                     }
                 }
 
-                lock (_stateLock)
+                int cleanCount;
+                lock (poolLock)
                 {
-                    _probedCount = probed;
+                    cleanCount = cleanPool.Count;
                 }
 
-                onProgress?.Invoke();
+                if (fastReturnOnFirstClean && cleanCount > 0)
+                {
+                    break;
+                }
+
+                if (!fastReturnOnFirstClean && cleanCount >= clampedPoolTarget)
+                {
+                    break;
+                }
             }
 
             DateTimeOffset finishedAt = DateTimeOffset.UtcNow;
@@ -1020,13 +1603,28 @@ public sealed partial class GeminiCalibrationService : IDisposable
                     _reserveNodes.Clear();
                     _reserveNodes.AddRange(orderedReserve);
                     _probedCount = probed;
+                    _consecutiveNetworkErrors = 0;
                     _lastCheckedAt = finishedAt;
                     _lastSwitchedAt = finishedAt;
                     _lastError = null;
                 }
 
                 onProgress?.Invoke();
-                return true;
+                return new CalibrationRunResult(FoundClean: true, AllNetworkErrors: false);
+            }
+
+            bool allNetworkErrors = probed > 0 && networkErrors >= probed;
+            if (allNetworkErrors && preserveStateOnTotalNetworkOutage)
+            {
+                lock (_stateLock)
+                {
+                    _status = _activeNode is not null ? "ready" : previousStatus;
+                    _probedCount = probed;
+                    _lastCheckedAt = finishedAt;
+                }
+
+                onProgress?.Invoke();
+                return new CalibrationRunResult(FoundClean: false, AllNetworkErrors: true);
             }
 
             lock (_stateLock)
@@ -1039,7 +1637,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
             }
 
             onProgress?.Invoke();
-            return false;
+            return new CalibrationRunResult(FoundClean: false, AllNetworkErrors: allNetworkErrors);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1065,6 +1663,117 @@ public sealed partial class GeminiCalibrationService : IDisposable
             onProgress?.Invoke();
             throw;
         }
+    }
+
+    private bool HasAvailableReserve(HashSet<string> availableNames, string? excludeNode)
+    {
+        lock (_stateLock)
+        {
+            foreach (string candidate in _reserveNodes)
+            {
+                if (!string.IsNullOrWhiteSpace(excludeNode) &&
+                    string.Equals(candidate, excludeNode, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (availableNames.Contains(candidate))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<(string? NodeName, int? LatencyMs)> TrySelectFasterReserveAsync(
+        HashSet<string> availableNames,
+        string currentActiveNode,
+        int currentMetricMs,
+        bool usingLiveDelay,
+        IReadOnlyList<ServerNode> nodes,
+        Func<string, CancellationToken, Task<int?>>? measureDelayAsync,
+        CancellationToken ct)
+    {
+        List<string> reserveSnapshot;
+        lock (_stateLock)
+        {
+            reserveSnapshot =
+            [
+                .. _reserveNodes.Where(n =>
+                    !string.Equals(n, currentActiveNode, StringComparison.Ordinal) &&
+                    availableNames.Contains(n))
+            ];
+        }
+
+        foreach (string candidate in reserveSnapshot)
+        {
+            int? candidateMs = measureDelayAsync is not null
+                ? await SafeMeasureDelayAsync(measureDelayAsync, candidate, ct).ConfigureAwait(false)
+                : ResolveDisplayLatencyMs(candidate, nodes);
+
+            if (candidateMs is not > 0)
+            {
+                continue;
+            }
+
+            bool isFaster = usingLiveDelay
+                ? candidateMs.Value < currentMetricMs && candidateMs.Value <= WatchdogMaxHealthyDelayMs
+                : candidateMs.Value < currentMetricMs;
+
+            if (isFaster)
+            {
+                lock (_stateLock)
+                {
+                    _reserveNodes.RemoveAll(n => string.Equals(n, candidate, StringComparison.Ordinal));
+                }
+
+                return (candidate, candidateMs);
+            }
+        }
+
+        return (null, null);
+    }
+
+    private static async Task<int?> SafeMeasureDelayAsync(
+        Func<string, CancellationToken, Task<int?>> measureDelayAsync,
+        string nodeName,
+        CancellationToken ct)
+    {
+        try
+        {
+            int? delay = await measureDelayAsync(nodeName, ct).ConfigureAwait(false);
+            return delay is > 0 ? delay : null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void SortReserveNodesLocked(IReadOnlyList<ServerNode> nodes)
+    {
+        Dictionary<string, int?> nodePings = new(StringComparer.Ordinal);
+        foreach (ServerNode n in nodes)
+        {
+            nodePings.TryAdd(n.Name, n.PingMs);
+        }
+
+        _reserveNodes.Sort((a, b) =>
+        {
+            int latA = _nodeLatenciesMs.TryGetValue(a, out int ca) && ca > 0
+                ? ca
+                : (nodePings.TryGetValue(a, out int? pa) && pa is > 0 ? pa.Value : int.MaxValue);
+            int latB = _nodeLatenciesMs.TryGetValue(b, out int cb) && cb > 0
+                ? cb
+                : (nodePings.TryGetValue(b, out int? pb) && pb is > 0 ? pb.Value : int.MaxValue);
+            return latA.CompareTo(latB);
+        });
     }
 
     private bool TryDequeueReserveNode(
@@ -1102,16 +1811,35 @@ public sealed partial class GeminiCalibrationService : IDisposable
         {
             _recentlyBlocked[nodeName] = now;
             _reserveNodes.RemoveAll(n => string.Equals(n, nodeName, StringComparison.Ordinal));
-            PruneExpiredBlockedLocked(now);
+            PruneExpiredCooldownsLocked(now);
         }
     }
 
-    private void PruneExpiredBlockedLocked(DateTimeOffset now)
+    private void RecordFailedNode(string nodeName, DateTimeOffset now)
+    {
+        lock (_stateLock)
+        {
+            _recentlyFailed[nodeName] = now;
+            _reserveNodes.RemoveAll(n => string.Equals(n, nodeName, StringComparison.Ordinal));
+            PruneExpiredCooldownsLocked(now);
+        }
+    }
+
+    private void PruneExpiredCooldownsLocked(DateTimeOffset now)
+    {
+        PruneExpiredMap(_recentlyBlocked, BlockedNodeCooldown, now);
+        PruneExpiredMap(_recentlyFailed, FailedNodeCooldown, now);
+    }
+
+    private static void PruneExpiredMap(
+        Dictionary<string, DateTimeOffset> map,
+        TimeSpan ttl,
+        DateTimeOffset now)
     {
         List<string>? expired = null;
-        foreach (KeyValuePair<string, DateTimeOffset> entry in _recentlyBlocked)
+        foreach (KeyValuePair<string, DateTimeOffset> entry in map)
         {
-            if (now - entry.Value >= BlockedNodeCooldown)
+            if (now - entry.Value >= ttl)
             {
                 expired ??= [];
                 expired.Add(entry.Key);
@@ -1122,7 +1850,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
         {
             foreach (string key in expired)
             {
-                _recentlyBlocked.Remove(key);
+                map.Remove(key);
             }
         }
     }
