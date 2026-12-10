@@ -61,7 +61,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   const [isSavingSub, setIsSavingSub] = useState(false);
 
   const appUpdate = state.appUpdate ?? {
-    currentVersion: '1.0.4',
+    currentVersion: '1.0.5',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',
