@@ -54,6 +54,97 @@ public static class MihomoConfigGenerator
     public const string ProbeSelectGroupName = "PROBE-SELECT";
     public const string ProbeListenerName = "carbonvpn-probe-http";
     public const string SmartGoogleAiGroupName = "SMART_GOOGLE_AI";
+    public const string FaceitServiceProcessName = "faceitservice.exe";
+    public const string FaceitFarUdpGroupName = "FACEIT-FAR-UDP";
+    public const string FaceitMoscowGroupName = "FACEIT-MOSCOW";
+    public const string FaceitDirectTarget = "DIRECT";
+
+    private static readonly HashSet<string> NativeUdpProtocols = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "hysteria2",
+        "hy2",
+        "tuic"
+    };
+
+    private static readonly HashSet<string> FaceitFarUdpPrimaryCountries = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AU", "NZ", "AR", "CL", "BR", "PE"
+    };
+
+    private static readonly HashSet<string> FaceitFarUdpFallbackCountries = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "US", "CA", "SG", "JP"
+    };
+
+    public static readonly string[] FaceitMoscowWhitelistResetDomains =
+    [
+        "ping.faceit.com",
+        "visp.gg"
+    ];
+
+    public static string? NormalizeFaceitMoscowServer(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string trimmed = raw.Trim();
+        return string.Equals(trimmed, FaceitDirectTarget, StringComparison.OrdinalIgnoreCase)
+            ? FaceitDirectTarget
+            : trimmed;
+    }
+
+    public static string? NormalizeFaceitFarServer(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        return raw.Trim();
+    }
+
+    public static List<string> SelectFaceitFarUdpNodeNames(IEnumerable<ServerNode> nodes)
+    {
+        List<ServerNode> udpNodes =
+        [
+            .. nodes.Where(n =>
+                !string.IsNullOrWhiteSpace(n.Name) &&
+                NativeUdpProtocols.Contains(n.Protocol))
+        ];
+
+        List<string> primary =
+        [
+            .. udpNodes
+                .Where(n => FaceitFarUdpPrimaryCountries.Contains(n.CountryCode))
+                .Select(n => n.Name)
+                .Distinct(StringComparer.Ordinal)
+        ];
+        if (primary.Count > 0)
+        {
+            return primary;
+        }
+
+        return
+        [
+            .. udpNodes
+                .Where(n => FaceitFarUdpFallbackCountries.Contains(n.CountryCode))
+                .Select(n => n.Name)
+                .Distinct(StringComparer.Ordinal)
+        ];
+    }
+
+    public static string[] BuildFaceitMoscowWhitelistRules(string moscowTarget, string farTarget) =>
+    [
+        "AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015),(IP-CIDR,92.38.138.0/24,no-resolve)),DIRECT",
+        "AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015),(IP-CIDR,170.168.20.0/24,no-resolve)),DIRECT",
+        "AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015),(IP-CIDR,140.174.177.0/24,no-resolve)),DIRECT",
+        $"AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015)),{farTarget}",
+        $"DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,{moscowTarget}",
+        $"DOMAIN-SUFFIX,ping.faceit.com,{farTarget}",
+        "DOMAIN-SUFFIX,visp.gg,DIRECT"
+    ];
 
     public static string GetProbeSelectGroupName(int slotIndex) =>
         slotIndex <= 0 ? ProbeSelectGroupName : $"{ProbeSelectGroupName}-{slotIndex}";
@@ -176,6 +267,69 @@ public static class MihomoConfigGenerator
                 ["type"] = "select",
                 ["proxies"] = new List<string> { "REJECT" }
             });
+        }
+
+        // 2b. Service FACEIT groups (only emitted while FACEIT routing is enabled)
+        string faceitMoscowTarget = FaceitDirectTarget;
+        string faceitFarTarget = "REJECT";
+        if (config.FaceitMoscowWhitelistEnabled)
+        {
+            string? configuredMoscow = NormalizeFaceitMoscowServer(config.FaceitMoscowServer);
+            if (string.Equals(configuredMoscow, FaceitDirectTarget, StringComparison.Ordinal))
+            {
+                faceitMoscowTarget = FaceitDirectTarget;
+            }
+            else if (!string.IsNullOrWhiteSpace(configuredMoscow) &&
+                     nodesByName.TryGetValue(configuredMoscow, out ServerNode? pinnedMoscowNode))
+            {
+                proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["name"] = FaceitMoscowGroupName,
+                    ["type"] = "select",
+                    ["proxies"] = new List<string> { pinnedMoscowNode.Name }
+                });
+                faceitMoscowTarget = FaceitMoscowGroupName;
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(configuredMoscow))
+                {
+                    warnings.Add($"FACEIT: выбранный сервер для Москвы '{configuredMoscow}' отсутствует в подписке, переключено на авто-режим.");
+                }
+
+                faceitMoscowTarget = cleanMoscowNames.Count > 0 ? "MOSCOW-AUTO" : FaceitDirectTarget;
+            }
+
+            string? configuredFar = NormalizeFaceitFarServer(config.FaceitFarServer);
+            if (!string.IsNullOrWhiteSpace(configuredFar) &&
+                nodesByName.TryGetValue(configuredFar, out ServerNode? pinnedFarNode))
+            {
+                proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["name"] = FaceitFarUdpGroupName,
+                    ["type"] = "select",
+                    ["proxies"] = new List<string> { pinnedFarNode.Name }
+                });
+                faceitFarTarget = FaceitFarUdpGroupName;
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(configuredFar))
+                {
+                    warnings.Add($"FACEIT: выбранный дальний сервер '{configuredFar}' отсутствует в подписке, переключено на авто-режим.");
+                }
+
+                List<string> farUdpNames = SelectFaceitFarUdpNodeNames(nodes);
+                if (farUdpNames.Count > 0)
+                {
+                    proxyGroups.Add(BuildUrlTestGroup(FaceitFarUdpGroupName, farUdpNames));
+                    faceitFarTarget = FaceitFarUdpGroupName;
+                }
+                else
+                {
+                    faceitFarTarget = "REJECT";
+                }
+            }
         }
 
         // 3. MAIN-VPN selector
@@ -329,6 +483,12 @@ public static class MihomoConfigGenerator
             "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
             "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve"
         ];
+        if (config.FaceitMoscowWhitelistEnabled)
+        {
+            // Placed immediately after loopback/link-local rules and strictly above all user tunnels
+            // (including PROCESS-NAME,faceitservice.exe and DOMAIN-SUFFIX,faceit.com).
+            rules.AddRange(BuildFaceitMoscowWhitelistRules(faceitMoscowTarget, faceitFarTarget));
+        }
         Dictionary<string, object?> nameserverPolicy = new(StringComparer.Ordinal)
         {
             ["+.ru"] = new List<string> { "system", "77.88.8.8" },
@@ -578,6 +738,26 @@ public static class MihomoConfigGenerator
             foreach (string domain in SmartGoogleAiDomains)
             {
                 nameserverPolicy[$"+.{domain}"] = smartDns;
+            }
+        }
+
+        // Enforce FACEIT DNS policy at the very end so it always wins over user tunnels.
+        if (config.FaceitMoscowWhitelistEnabled)
+        {
+            nameserverPolicy["+.visp.gg"] = new List<string> { "system", "77.88.8.8" };
+            nameserverPolicy["+.moscow.eu.ping.faceit.com"] = string.Equals(faceitMoscowTarget, FaceitDirectTarget, StringComparison.Ordinal)
+                ? new List<string> { "system", "77.88.8.8" }
+                : new List<string>
+                {
+                    $"https://1.1.1.1/dns-query#{faceitMoscowTarget}",
+                    $"77.88.8.8#{faceitMoscowTarget}"
+                };
+            if (!string.Equals(faceitFarTarget, "REJECT", StringComparison.Ordinal))
+            {
+                nameserverPolicy["+.ping.faceit.com"] = new List<string>
+                {
+                    $"https://1.1.1.1/dns-query#{faceitFarTarget}"
+                };
             }
         }
 

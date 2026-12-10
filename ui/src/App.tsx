@@ -556,6 +556,41 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSetFaceitRoutingSettings = async (
+    enabled: boolean,
+    moscowServer: string | null,
+    farServer: string | null
+  ) => {
+    if (isNative) {
+      await runAction(() =>
+        bridge.setFaceitRoutingSettings(enabled, moscowServer, farServer)
+      );
+    } else {
+      const normalizedMoscow = moscowServer?.trim()
+        ? moscowServer.trim().toUpperCase() === 'DIRECT'
+          ? 'DIRECT'
+          : moscowServer.trim()
+        : null;
+      const normalizedFar = farServer?.trim() ? farServer.trim() : null;
+      const prevEnabled = Boolean(state.faceitMoscowWhitelistEnabled);
+      setState((prev) => ({
+        ...prev,
+        faceitMoscowWhitelistEnabled: enabled,
+        faceitMoscowServer: normalizedMoscow,
+        faceitFarServer: normalizedFar,
+      }));
+      pushToast({
+        kind: 'info',
+        message:
+          prevEnabled !== enabled
+            ? enabled
+              ? 'Игровой роутинг FACEIT включён'
+              : 'Игровой роутинг FACEIT выключен'
+            : 'Настройки игрового роутинга FACEIT обновлены',
+      });
+    }
+  };
+
   const runDemoGeminiCalibration = async () => {
     const eligible = state.servers.filter(
       (s) =>
@@ -884,6 +919,7 @@ export const App: React.FC = () => {
                 onToggleHidden={handleToggleTunnelHidden}
                 onSetAutostart={handleSetAutostart}
                 onSetAutoPing={handleSetAutoPing}
+                onSetFaceitRoutingSettings={handleSetFaceitRoutingSettings}
                 onSetGeminiCalibrationSettings={handleSetGeminiCalibrationSettings}
                 onRunGeminiCalibration={handleRunGeminiCalibration}
                 onSetSubscriptionUrl={handleSetSubscriptionUrl}

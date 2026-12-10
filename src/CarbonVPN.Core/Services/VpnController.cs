@@ -240,6 +240,10 @@ public sealed class VpnController : IDisposable
             AutostartEnabled = _config.AutostartEnabled,
             StartMinimizedToTray = _config.StartMinimizedToTray,
             AutoPingEnabled = _config.AutoPingEnabled,
+            FaceitMoscowWhitelistEnabled = _config.FaceitMoscowWhitelistEnabled,
+            FaceitMoscowServer = _config.FaceitMoscowServer,
+            FaceitFarServer = _config.FaceitFarServer,
+            FaceitHasAutoFarUdpNodes = MihomoConfigGenerator.SelectFaceitFarUdpNodeNames(_nodes).Count > 0,
             Subscription = _config.CachedMeta ?? new SubscriptionMeta
             {
                 HasSourceUrl = !string.IsNullOrWhiteSpace(_config.SubscriptionUrl),
@@ -1391,6 +1395,87 @@ public sealed class VpnController : IDisposable
         }
     }
 
+    public async Task<AppStateSnapshot> SetFaceitRoutingSettingsAsync(
+        bool enabled,
+        string? moscowServer = null,
+        string? farServer = null,
+        CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            string? normalizedMoscow = MihomoConfigGenerator.NormalizeFaceitMoscowServer(moscowServer);
+            string? normalizedFar = MihomoConfigGenerator.NormalizeFaceitFarServer(farServer);
+
+            bool prevEnabled = _config.FaceitMoscowWhitelistEnabled;
+            string? prevMoscow = _config.FaceitMoscowServer;
+            string? prevFar = _config.FaceitFarServer;
+
+            if (prevEnabled == enabled &&
+                string.Equals(prevMoscow, normalizedMoscow, StringComparison.Ordinal) &&
+                string.Equals(prevFar, normalizedFar, StringComparison.Ordinal))
+            {
+                return EmitState();
+            }
+
+            _config.FaceitMoscowWhitelistEnabled = enabled;
+            _config.FaceitMoscowServer = normalizedMoscow;
+            _config.FaceitFarServer = normalizedFar;
+
+            bool hotReloaded = false;
+            try
+            {
+                if (!IsPreviewMode && _supervisor.IsRunning)
+                {
+                    await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
+                    hotReloaded = true;
+                }
+                else
+                {
+                    GeneratedMihomoConfig preview = MihomoConfigGenerator.Generate(
+                        _config,
+                        _nodes,
+                        enableTun: !IsSelfTestMode,
+                        preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
+                    UpdateGeneratedStatus(preview);
+                }
+
+                _configStore.Save(_config);
+            }
+            catch
+            {
+                _config.FaceitMoscowWhitelistEnabled = prevEnabled;
+                _config.FaceitMoscowServer = prevMoscow;
+                _config.FaceitFarServer = prevFar;
+                throw;
+            }
+
+            if (hotReloaded)
+            {
+                await CloseFaceitMoscowWhitelistConnectionsBestEffortAsync(ct).ConfigureAwait(false);
+            }
+
+            if (prevEnabled != enabled)
+            {
+                EmitToast(
+                    "info",
+                    enabled
+                        ? "Игровой роутинг FACEIT включён"
+                        : "Игровой роутинг FACEIT выключен");
+            }
+            else
+            {
+                EmitToast("info", "Настройки игрового роутинга FACEIT обновлены");
+            }
+
+            return EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
     public async Task<AppStateSnapshot> SetGeminiCalibrationSettingsAsync(
         bool enabled,
         CancellationToken ct = default)
@@ -2380,6 +2465,104 @@ public sealed class VpnController : IDisposable
         catch (SocketException)
         {
             return false;
+        }
+    }
+
+    internal static bool IsFaceitMoscowWhitelistConnection(MihomoConnectionItem conn)
+    {
+        if (conn?.Metadata is null)
+        {
+            return false;
+        }
+
+        if (conn.Metadata.DestinationIP.StartsWith("127.", StringComparison.Ordinal) ||
+            conn.Chains.Any(MihomoConfigGenerator.IsProbeSelectGroup))
+        {
+            return false;
+        }
+
+        if (MatchesAnyDomainSuffix(conn.Metadata.Host, MihomoConfigGenerator.FaceitMoscowWhitelistResetDomains) ||
+            MatchesAnyDomainSuffix(conn.Metadata.SniffHost, MihomoConfigGenerator.FaceitMoscowWhitelistResetDomains))
+        {
+            return true;
+        }
+
+        if (!string.Equals(conn.Metadata.Network?.Trim(), "udp", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string connProc = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.Process);
+        if (string.IsNullOrWhiteSpace(connProc) && !string.IsNullOrWhiteSpace(conn.Metadata.ProcessPath))
+        {
+            connProc = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.ProcessPath);
+        }
+
+        return string.Equals(
+            connProc,
+            MihomoConfigGenerator.FaceitServiceProcessName,
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool MatchesAnyDomainSuffix(string? rawHost, IReadOnlyList<string> domains)
+    {
+        string normalizedHost = MihomoConfigGenerator.NormalizeDomain(rawHost ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(normalizedHost))
+        {
+            return false;
+        }
+
+        foreach (string domain in domains)
+        {
+            if (string.Equals(normalizedHost, domain, StringComparison.OrdinalIgnoreCase) ||
+                normalizedHost.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task CloseFaceitMoscowWhitelistConnectionsBestEffortAsync(CancellationToken ct)
+    {
+        MihomoApiClient? api = _supervisor.ApiClient;
+        if (api is null || !_supervisor.IsRunning)
+        {
+            return;
+        }
+
+        try
+        {
+            MihomoConnectionsSnapshot snap = await api.GetConnectionsAsync(ct).ConfigureAwait(false);
+            foreach (MihomoConnectionItem conn in snap.Connections)
+            {
+                if (!IsFaceitMoscowWhitelistConnection(conn))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    await api.CloseConnectionAsync(conn.Id, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Non-fatal if a single connection already closed.
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Non-fatal cleanup of stale FACEIT routing connections.
         }
     }
 

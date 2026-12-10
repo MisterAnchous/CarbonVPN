@@ -948,4 +948,243 @@ public sealed class SafetyAndDetectorTests
             }
         }
     }
+
+    [Fact]
+    public void ConfigStore_PersistsFaceitRoutingSettings_AndNormalizesValues()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_FaceitCfg_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            ConfigStore store = new(tempDir);
+            AppConfig initial = store.Load();
+            Assert.False(initial.FaceitMoscowWhitelistEnabled);
+            Assert.Null(initial.FaceitMoscowServer);
+            Assert.Null(initial.FaceitFarServer);
+
+            initial.FaceitMoscowWhitelistEnabled = true;
+            initial.FaceitMoscowServer = "  direct  ";
+            initial.FaceitFarServer = "  🇦🇺 Австралия | Hysteria2  ";
+            store.Save(initial);
+
+            AppConfig reloaded = store.Load();
+            Assert.True(reloaded.FaceitMoscowWhitelistEnabled);
+            Assert.Equal("DIRECT", reloaded.FaceitMoscowServer);
+            Assert.Equal("🇦🇺 Австралия | Hysteria2", reloaded.FaceitFarServer);
+
+            reloaded.FaceitMoscowServer = "   ";
+            reloaded.FaceitFarServer = "";
+            store.Save(reloaded);
+
+            AppConfig cleared = store.Load();
+            Assert.Null(cleared.FaceitMoscowServer);
+            Assert.Null(cleared.FaceitFarServer);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void IsFaceitMoscowWhitelistConnection_MatchesOnlyFaceitUdpAndPingVispDomains()
+    {
+        // Matches non-loopback UDP faceitservice.exe (by Process and by ProcessPath).
+        Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        {
+            Id = "f1",
+            Chains = ["DIRECT"],
+            Metadata = new MihomoConnectionMetadata
+            {
+                Network = "udp",
+                Process = "faceitservice.exe",
+                DestinationIP = "92.38.138.10",
+                DestinationPort = "27015"
+            }
+        }));
+        Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        {
+            Id = "f2",
+            Chains = ["FACEIT-FAR-UDP"],
+            Metadata = new MihomoConnectionMetadata
+            {
+                Network = "UDP",
+                ProcessPath = @"C:\Program Files\FACEIT AC\faceitservice.exe",
+                DestinationIP = "185.158.113.5",
+                DestinationPort = "27015"
+            }
+        }));
+
+        // Matches Host and SniffHost for ping.faceit.com and visp.gg.
+        Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        {
+            Id = "f3",
+            Chains = ["MOSCOW-AUTO"],
+            Metadata = new MihomoConnectionMetadata
+            {
+                Network = "tcp",
+                Host = "moscow.eu.ping.faceit.com",
+                DestinationIP = "1.2.3.4"
+            }
+        }));
+        Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        {
+            Id = "f4",
+            Chains = ["MAIN-VPN"],
+            Metadata = new MihomoConnectionMetadata
+            {
+                Network = "tcp",
+                SniffHost = "api.visp.gg",
+                DestinationIP = "5.6.7.8"
+            }
+        }));
+
+        // Does NOT match cs2.exe, TCP :443 faceitservice.exe, faceit.com, loopback, or PROBE-SELECT*.
+        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        {
+            Id = "n1",
+            Chains = ["DIRECT"],
+            Metadata = new MihomoConnectionMetadata
+            {
+                Network = "udp",
+                Process = "cs2.exe",
+                DestinationIP = "162.254.199.10",
+                DestinationPort = "27015"
+            }
+        }));
+        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        {
+            Id = "n2",
+            Chains = ["MAIN-VPN"],
+            Metadata = new MihomoConnectionMetadata
+            {
+                Network = "tcp",
+                Process = "faceitservice.exe",
+                Host = "api.faceit.com",
+                DestinationIP = "104.18.20.1",
+                DestinationPort = "443"
+            }
+        }));
+        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        {
+            Id = "n3",
+            Chains = ["DIRECT"],
+            Metadata = new MihomoConnectionMetadata
+            {
+                Network = "udp",
+                Process = "faceitservice.exe",
+                DestinationIP = "127.0.0.1",
+                DestinationPort = "27015"
+            }
+        }));
+        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        {
+            Id = "n4",
+            Chains = ["PROBE-SELECT-1"],
+            Metadata = new MihomoConnectionMetadata
+            {
+                Network = "tcp",
+                Host = "ping.faceit.com",
+                DestinationIP = "1.2.3.4"
+            }
+        }));
+    }
+
+    [Fact]
+    public async Task VpnController_SetFaceitRoutingSettings_SelfTestHotReloadsRulesWithoutDroppingCore()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_FaceitSelfTest_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            const string cacheYaml = """
+                proxies:
+                  - name: "🇩🇪 Германия Тест"
+                    type: socks5
+                    server: 127.0.0.2
+                    port: 1080
+                  - name: "🇷🇺 🎮 ⚡️ Россия, Москва | Hysteria2"
+                    type: hysteria2
+                    server: 198.51.100.30
+                    port: 30443
+                    password: moscow-hy2-password
+                  - name: "🇦🇺 Австралия | Hysteria2"
+                    type: hysteria2
+                    server: 198.51.100.80
+                    port: 30443
+                    password: au-hy2-password
+                """;
+            File.WriteAllText(Path.Combine(tempDir, "subscription_cache.yaml"), cacheYaml);
+
+            int mixedPort = GetFreeLoopbackPort();
+            int apiPort = GetFreeLoopbackPort();
+            int probePort = GetFreeLoopbackPort();
+
+            ConfigStore store = new(tempDir);
+            AppConfig cfg = store.Load();
+            cfg.MixedPort = mixedPort;
+            cfg.ApiPort = apiPort;
+            cfg.ProbePort = probePort;
+            cfg.MainVpnEnabled = false;
+            cfg.FaceitMoscowWhitelistEnabled = false;
+            store.Save(cfg);
+
+            using VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null)
+            {
+                IsSelfTestMode = true
+            };
+            await controller.InitializeAsync();
+            Assert.True(controller.GetSnapshot().FaceitHasAutoFarUdpNodes);
+
+            await controller.StartCoreAsync(bypassForeignCheck: true);
+            using MihomoApiClient api = new(apiPort, cfg.ApiSecret);
+
+            // Initially OFF -> no FACEIT rules.
+            List<MihomoRuleInfo> initialRules = await api.GetRulesAsync();
+            Assert.DoesNotContain(initialRules, r => r.Payload.Contains("ping.faceit.com", StringComparison.OrdinalIgnoreCase));
+
+            // Turn ON in auto mode -> hot-reload emits all 7 FACEIT rules without stopping core.
+            AppStateSnapshot enabledSnap = await controller.SetFaceitRoutingSettingsAsync(true, null, null);
+            Assert.True(enabledSnap.CoreRunning);
+            Assert.True(enabledSnap.FaceitMoscowWhitelistEnabled);
+            List<MihomoRuleInfo> enabledRules = await api.GetRulesAsync();
+            Assert.Contains(enabledRules, r => r.Payload.Equals("moscow.eu.ping.faceit.com", StringComparison.OrdinalIgnoreCase) && r.Proxy == "MOSCOW-AUTO");
+            Assert.Contains(enabledRules, r => r.Payload.Equals("ping.faceit.com", StringComparison.OrdinalIgnoreCase) && r.Proxy == MihomoConfigGenerator.FaceitFarUdpGroupName);
+            Assert.Contains(enabledRules, r => r.Payload.Equals("visp.gg", StringComparison.OrdinalIgnoreCase) && r.Proxy == "DIRECT");
+
+            // Switch Moscow to DIRECT and Far to custom server -> hot-reload updates rules cleanly.
+            AppStateSnapshot customSnap = await controller.SetFaceitRoutingSettingsAsync(true, "DIRECT", "🇩🇪 Германия Тест");
+            Assert.True(customSnap.CoreRunning);
+            Assert.Equal("DIRECT", customSnap.FaceitMoscowServer);
+            Assert.Equal("🇩🇪 Германия Тест", customSnap.FaceitFarServer);
+            List<MihomoRuleInfo> customRules = await api.GetRulesAsync();
+            Assert.Contains(customRules, r => r.Payload.Equals("moscow.eu.ping.faceit.com", StringComparison.OrdinalIgnoreCase) && r.Proxy == "DIRECT");
+            Assert.Contains(customRules, r => r.Payload.Equals("ping.faceit.com", StringComparison.OrdinalIgnoreCase) && r.Proxy == MihomoConfigGenerator.FaceitFarUdpGroupName);
+
+            // Turn OFF -> FACEIT rules removed cleanly without dropping core.
+            AppStateSnapshot disabledSnap = await controller.SetFaceitRoutingSettingsAsync(false, "DIRECT", "🇩🇪 Германия Тест");
+            Assert.True(disabledSnap.CoreRunning);
+            Assert.False(disabledSnap.FaceitMoscowWhitelistEnabled);
+            List<MihomoRuleInfo> disabledRules = await api.GetRulesAsync();
+            Assert.DoesNotContain(disabledRules, r => r.Payload.Contains("ping.faceit.com", StringComparison.OrdinalIgnoreCase));
+
+            await controller.StopCoreAsync();
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private static int GetFreeLoopbackPort()
+    {
+        using System.Net.Sockets.TcpListener listener = new(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    }
 }

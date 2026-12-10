@@ -145,6 +145,10 @@ public sealed class AppStateSnapshot
     public bool AutostartEnabled { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
     public bool AutoPingEnabled { get; set; } = true;
+    public bool FaceitMoscowWhitelistEnabled { get; set; }
+    public string? FaceitMoscowServer { get; set; }
+    public string? FaceitFarServer { get; set; }
+    public bool FaceitHasAutoFarUdpNodes { get; set; }
     public SubscriptionMeta Subscription { get; set; } = new();
     public List<CountrySummary> Countries { get; set; } = [];
     public List<ServerNodeDto> Servers { get; set; } = [];

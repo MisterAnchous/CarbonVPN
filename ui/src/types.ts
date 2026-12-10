@@ -181,6 +181,10 @@ export interface AppStateSnapshot {
   autostartEnabled: boolean;
   startMinimizedToTray: boolean;
   autoPingEnabled: boolean;
+  faceitMoscowWhitelistEnabled?: boolean;
+  faceitMoscowServer?: string | null;
+  faceitFarServer?: string | null;
+  faceitHasAutoFarUdpNodes?: boolean;
   subscription: SubscriptionMeta;
   countries: CountrySummary[];
   servers: ServerNodeDto[];

@@ -128,6 +128,10 @@ export const MOCK_APP_STATE: AppStateSnapshot = {
   autostartEnabled: true,
   startMinimizedToTray: true,
   autoPingEnabled: true,
+  faceitMoscowWhitelistEnabled: false,
+  faceitMoscowServer: null,
+  faceitFarServer: null,
+  faceitHasAutoFarUdpNodes: false,
   subscription: {
     maskedSourceUrl: 'https://sub.example.invalid/********',
     hasSourceUrl: true,

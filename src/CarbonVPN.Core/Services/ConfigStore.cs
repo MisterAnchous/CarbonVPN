@@ -199,6 +199,9 @@ public sealed class ConfigStore
             config.ProbePort = MihomoConfigGenerator.DefaultProbePort;
             config.StartMinimizedToTray = true;
             config.AutoPingEnabled = true;
+            config.FaceitMoscowWhitelistEnabled = false;
+            config.FaceitMoscowServer = null;
+            config.FaceitFarServer = null;
             config.GeminiCalibrationEnabled = false;
             config.GeminiCalibrationActiveNode = null;
             changed = true;
@@ -242,6 +245,20 @@ public sealed class ConfigStore
         if (!string.Equals(config.GeminiCalibrationActiveNode, normalizedGeminiNode, StringComparison.Ordinal))
         {
             config.GeminiCalibrationActiveNode = normalizedGeminiNode;
+            changed = true;
+        }
+
+        string? normalizedFaceitMoscow = MihomoConfigGenerator.NormalizeFaceitMoscowServer(config.FaceitMoscowServer);
+        if (!string.Equals(config.FaceitMoscowServer, normalizedFaceitMoscow, StringComparison.Ordinal))
+        {
+            config.FaceitMoscowServer = normalizedFaceitMoscow;
+            changed = true;
+        }
+
+        string? normalizedFaceitFar = MihomoConfigGenerator.NormalizeFaceitFarServer(config.FaceitFarServer);
+        if (!string.Equals(config.FaceitFarServer, normalizedFaceitFar, StringComparison.Ordinal))
+        {
+            config.FaceitFarServer = normalizedFaceitFar;
             changed = true;
         }
 

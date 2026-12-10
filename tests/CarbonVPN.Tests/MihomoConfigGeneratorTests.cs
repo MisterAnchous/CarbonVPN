@@ -666,6 +666,214 @@ public sealed class MihomoConfigGeneratorTests
         }
     }
 
+    [Fact]
+    public void Generate_FaceitRoutingDisabled_EmitsNoFaceitGroupsRulesOrDnsPolicies()
+    {
+        List<ServerNode> nodes = CreateSampleNodes();
+        AppConfig config = new()
+        {
+            MainVpnEnabled = true,
+            MainCountryCode = "DE",
+            ApiSecret = "test-secret",
+            FaceitMoscowWhitelistEnabled = false,
+            FaceitMoscowServer = SampleMoscowHy2Node,
+            FaceitFarServer = "🇳🇱 ⚡️ ⭐️ Нидерланды"
+        };
+
+        GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(config, nodes, enableTun: true);
+        Assert.DoesNotContain(MihomoConfigGenerator.FaceitFarUdpGroupName, generated.Yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain(MihomoConfigGenerator.FaceitMoscowGroupName, generated.Yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("faceitservice.exe", generated.Yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("ping.faceit.com", generated.Yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("visp.gg", generated.Yaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Generate_FaceitRoutingAutoMode_RoutesMoscowAndFarUdpAndValidatesWithMihomo()
+    {
+        const string extraFarYaml = """
+            proxies:
+              - name: "🇦🇺 Австралия | Hysteria2"
+                type: hysteria2
+                server: 198.51.100.80
+                port: 30443
+                password: au-hy2-password
+              - name: "🇺🇸 США | TUIC"
+                type: tuic
+                server: 198.51.100.81
+                port: 30443
+                uuid: "00000000-0000-0000-0000-000000000081"
+                password: us-tuic-password
+              - name: "🇷🇺 🎮 ⚡️ Россия, Москва | Hysteria2"
+                type: hysteria2
+                server: 198.51.100.30
+                port: 30443
+                password: moscow-hy2-password
+              - name: "🇩🇪 Германия | VLESS"
+                type: vless
+                server: 198.51.100.10
+                port: 443
+                uuid: "00000000-0000-0000-0000-000000000010"
+            """;
+        List<ServerNode> fullNodes = SubscriptionService.ParseSubscriptionYaml(extraFarYaml).Nodes;
+
+        // Primary AU/NZ/AR/CL/BR/PE wins over fallback US/CA/SG/JP.
+        Assert.Equal(["🇦🇺 Австралия | Hysteria2"], MihomoConfigGenerator.SelectFaceitFarUdpNodeNames(fullNodes));
+
+        // Fallback US/CA/SG/JP used when no primary countries exist.
+        List<ServerNode> fallbackNodes = [.. fullNodes.Where(n => n.CountryCode != "AU")];
+        Assert.Equal(["🇺🇸 США | TUIC"], MihomoConfigGenerator.SelectFaceitFarUdpNodeNames(fallbackNodes));
+
+        // Empty list when no far native UDP nodes exist.
+        List<ServerNode> noFarNodes = [.. fullNodes.Where(n => n.CountryCode is "RU" or "DE")];
+        Assert.Empty(MihomoConfigGenerator.SelectFaceitFarUdpNodeNames(noFarNodes));
+
+        AppConfig config = new()
+        {
+            MainVpnEnabled = true,
+            MainCountryCode = "DE",
+            ApiSecret = "test-secret",
+            FaceitMoscowWhitelistEnabled = true,
+            Tunnels =
+            [
+                new TunnelRule
+                {
+                    Id = "faceit_user",
+                    Name = "FACEIT User Tunnel",
+                    Enabled = true,
+                    AlwaysOn = true,
+                    RouteMode = TunnelRouteMode.MainVpn,
+                    Processes = ["faceitservice.exe"],
+                    Domains = ["faceit.com", "visp.gg"]
+                }
+            ]
+        };
+
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            // 1. Auto mode with primary far UDP + clean Moscow nodes (TUN & no-TUN).
+            GeneratedMihomoConfig genAuto = MihomoConfigGenerator.Generate(config, fullNodes, enableTun: true);
+            Assert.Contains($"name: {MihomoConfigGenerator.FaceitFarUdpGroupName}", genAuto.Yaml, StringComparison.Ordinal);
+            Assert.Contains("type: url-test", genAuto.Yaml, StringComparison.Ordinal);
+            int loopbackIdx = genAuto.Yaml.IndexOf("IP-CIDR,255.255.255.255/32,DIRECT,no-resolve", StringComparison.Ordinal);
+            int faceitMoscowCidrIdx = genAuto.Yaml.IndexOf("AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015),(IP-CIDR,92.38.138.0/24,no-resolve)),DIRECT", StringComparison.Ordinal);
+            int faceitFarUdpIdx = genAuto.Yaml.IndexOf($"AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015)),{MihomoConfigGenerator.FaceitFarUdpGroupName}", StringComparison.Ordinal);
+            int faceitMoscowDomainIdx = genAuto.Yaml.IndexOf("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,MOSCOW-AUTO", StringComparison.Ordinal);
+            int faceitPingDomainIdx = genAuto.Yaml.IndexOf($"DOMAIN-SUFFIX,ping.faceit.com,{MihomoConfigGenerator.FaceitFarUdpGroupName}", StringComparison.Ordinal);
+            int faceitVispIdx = genAuto.Yaml.IndexOf("DOMAIN-SUFFIX,visp.gg,DIRECT", StringComparison.Ordinal);
+            int userTunnelProcIdx = genAuto.Yaml.IndexOf("PROCESS-NAME,faceitservice.exe,TUNNEL_faceit_user", StringComparison.Ordinal);
+            int userTunnelDomainIdx = genAuto.Yaml.IndexOf("DOMAIN-SUFFIX,faceit.com,TUNNEL_faceit_user", StringComparison.Ordinal);
+
+            Assert.True(loopbackIdx > 0);
+            Assert.True(faceitMoscowCidrIdx > loopbackIdx);
+            Assert.True(faceitFarUdpIdx > faceitMoscowCidrIdx);
+            Assert.True(faceitMoscowDomainIdx > faceitFarUdpIdx);
+            Assert.True(faceitPingDomainIdx > faceitMoscowDomainIdx);
+            Assert.True(faceitVispIdx > faceitPingDomainIdx);
+            Assert.True(userTunnelProcIdx > faceitVispIdx);
+            Assert.True(userTunnelDomainIdx > faceitVispIdx);
+
+            Assert.Contains("+.visp.gg:", genAuto.Yaml, StringComparison.Ordinal);
+            Assert.Contains("https://1.1.1.1/dns-query#MOSCOW-AUTO", genAuto.Yaml, StringComparison.Ordinal);
+            Assert.Contains("77.88.8.8#MOSCOW-AUTO", genAuto.Yaml, StringComparison.Ordinal);
+            Assert.Contains($"https://1.1.1.1/dns-query#{MihomoConfigGenerator.FaceitFarUdpGroupName}", genAuto.Yaml, StringComparison.Ordinal);
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genAuto.Yaml, workDir);
+            GeneratedMihomoConfig genAutoNoTun = MihomoConfigGenerator.Generate(config, fullNodes, enableTun: false);
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genAutoNoTun.Yaml, workDir);
+
+            // 2. Auto mode with NO far UDP nodes and NO Moscow nodes -> REJECT for far, DIRECT for Moscow, no +.ping.faceit.com DNS policy.
+            List<ServerNode> deOnly = [.. fullNodes.Where(n => n.CountryCode == "DE")];
+            GeneratedMihomoConfig genNoFarNoRu = MihomoConfigGenerator.Generate(config, deOnly, enableTun: true);
+            Assert.DoesNotContain($"name: {MihomoConfigGenerator.FaceitFarUdpGroupName}", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            Assert.Contains("AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015)),REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            Assert.Contains("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,DIRECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            Assert.Contains("DOMAIN-SUFFIX,ping.faceit.com,REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            Assert.DoesNotContain("+.ping.faceit.com", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            Assert.DoesNotContain("#REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genNoFarNoRu.Yaml, workDir);
+        }
+        finally
+        {
+            if (Directory.Exists(workDir))
+            {
+                Directory.Delete(workDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Generate_FaceitRoutingCustomServersAndMissingFallback_ValidatesWithMihomo()
+    {
+        List<ServerNode> nodes = CreateSampleNodes();
+        string workDir = CreateWorkDirWithGeo();
+        try
+        {
+            // 1. Custom Moscow server WITH comma/emoji in name + custom Far server.
+            AppConfig customConfig = new()
+            {
+                MainVpnEnabled = true,
+                MainCountryCode = "DE",
+                ApiSecret = "test-secret",
+                FaceitMoscowWhitelistEnabled = true,
+                FaceitMoscowServer = SampleMoscowHy2Node,
+                FaceitFarServer = "🇳🇱 ⚡️ ⭐️ Нидерланды"
+            };
+
+            GeneratedMihomoConfig genCustom = MihomoConfigGenerator.Generate(customConfig, nodes, enableTun: true);
+            Assert.Contains($"name: {MihomoConfigGenerator.FaceitMoscowGroupName}", genCustom.Yaml, StringComparison.Ordinal);
+            Assert.Contains($"name: {MihomoConfigGenerator.FaceitFarUdpGroupName}", genCustom.Yaml, StringComparison.Ordinal);
+            Assert.Contains($"DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,{MihomoConfigGenerator.FaceitMoscowGroupName}", genCustom.Yaml, StringComparison.Ordinal);
+            Assert.Contains($"DOMAIN-SUFFIX,ping.faceit.com,{MihomoConfigGenerator.FaceitFarUdpGroupName}", genCustom.Yaml, StringComparison.Ordinal);
+            Assert.Contains($"https://1.1.1.1/dns-query#{MihomoConfigGenerator.FaceitMoscowGroupName}", genCustom.Yaml, StringComparison.Ordinal);
+            Assert.Contains($"77.88.8.8#{MihomoConfigGenerator.FaceitMoscowGroupName}", genCustom.Yaml, StringComparison.Ordinal);
+            Assert.Contains($"https://1.1.1.1/dns-query#{MihomoConfigGenerator.FaceitFarUdpGroupName}", genCustom.Yaml, StringComparison.Ordinal);
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genCustom.Yaml, workDir);
+
+            // 2. Explicit DIRECT for Moscow.
+            AppConfig directMoscowConfig = new()
+            {
+                MainVpnEnabled = true,
+                MainCountryCode = "DE",
+                ApiSecret = "test-secret",
+                FaceitMoscowWhitelistEnabled = true,
+                FaceitMoscowServer = "DIRECT",
+                FaceitFarServer = "🇳🇱 ⚡️ ⭐️ Нидерланды"
+            };
+            GeneratedMihomoConfig genDirect = MihomoConfigGenerator.Generate(directMoscowConfig, nodes, enableTun: false);
+            Assert.DoesNotContain($"name: {MihomoConfigGenerator.FaceitMoscowGroupName}", genDirect.Yaml, StringComparison.Ordinal);
+            Assert.Contains("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,DIRECT", genDirect.Yaml, StringComparison.Ordinal);
+            Assert.DoesNotContain("#MOSCOW-AUTO", genDirect.Yaml, StringComparison.Ordinal);
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genDirect.Yaml, workDir);
+
+            // 3. Disappeared servers after subscription update -> safe fallback to auto + warnings + valid YAML.
+            AppConfig missingConfig = new()
+            {
+                MainVpnEnabled = true,
+                MainCountryCode = "DE",
+                ApiSecret = "test-secret",
+                FaceitMoscowWhitelistEnabled = true,
+                FaceitMoscowServer = "Removed Moscow Node",
+                FaceitFarServer = "Removed Far Node"
+            };
+            GeneratedMihomoConfig genMissing = MihomoConfigGenerator.Generate(missingConfig, nodes, enableTun: true);
+            Assert.Contains(genMissing.Warnings, w => w.Contains("Removed Moscow Node", StringComparison.Ordinal));
+            Assert.Contains(genMissing.Warnings, w => w.Contains("Removed Far Node", StringComparison.Ordinal));
+            Assert.Contains("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,MOSCOW-AUTO", genMissing.Yaml, StringComparison.Ordinal);
+            Assert.Contains("DOMAIN-SUFFIX,ping.faceit.com,REJECT", genMissing.Yaml, StringComparison.Ordinal);
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genMissing.Yaml, workDir);
+        }
+        finally
+        {
+            if (Directory.Exists(workDir))
+            {
+                Directory.Delete(workDir, recursive: true);
+            }
+        }
+    }
+
     private static int GetFreePort()
     {
         using TcpListener listener = new(IPAddress.Loopback, 0);

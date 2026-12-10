@@ -663,6 +663,14 @@ public partial class MainWindow : Window
                 return await _controller.SetAutoPingEnabledAsync(enabled);
             }
 
+            case "setFaceitRoutingSettings":
+            {
+                var enabled = GetRequiredBool(payload, "enabled");
+                var moscowServer = GetOptionalString(payload, "moscowServer");
+                var farServer = GetOptionalString(payload, "farServer");
+                return await _controller.SetFaceitRoutingSettingsAsync(enabled, moscowServer, farServer);
+            }
+
             case "setGeminiCalibrationSettings":
             {
                 var enabled = GetRequiredBool(payload, "enabled");

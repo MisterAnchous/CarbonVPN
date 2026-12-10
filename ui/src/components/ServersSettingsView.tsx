@@ -8,6 +8,7 @@ import {
   ChevronDown,
   Download,
   ExternalLink,
+  Gamepad2,
   KeyRound,
   MonitorCog,
   RefreshCw,
@@ -24,6 +25,11 @@ interface ServersSettingsViewProps {
   onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
   onSetAutostart: (enabled: boolean, startMinimized: boolean) => void;
   onSetAutoPing: (enabled: boolean) => void;
+  onSetFaceitRoutingSettings: (
+    enabled: boolean,
+    moscowServer: string | null,
+    farServer: string | null
+  ) => Promise<void> | void;
   onSetGeminiCalibrationSettings: (enabled: boolean) => Promise<void> | void;
   onRunGeminiCalibration: () => Promise<void> | void;
   onSetSubscriptionUrl: (url: string) => Promise<void> | void;
@@ -38,6 +44,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   onToggleHidden,
   onSetAutostart,
   onSetAutoPing,
+  onSetFaceitRoutingSettings,
   onSetGeminiCalibrationSettings,
   onRunGeminiCalibration,
   onSetSubscriptionUrl,
@@ -47,6 +54,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   onOpenReleasePage,
 }) => {
   const [showSmartCalibration, setShowSmartCalibration] = useState(false);
+  const [showFaceitRouting, setShowFaceitRouting] = useState(false);
   const [showArchive, setShowArchive] = useState(false);
   const [showSubEditor, setShowSubEditor] = useState(!state.subscription.hasSourceUrl);
   const [subUrlInput, setSubUrlInput] = useState('');
@@ -83,6 +91,87 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   const conflictingGoogleTunnels = useMemo(
     () => findConflictingActiveTunnels(state.tunnels),
     [state.tunnels]
+  );
+
+  const faceitEnabled = Boolean(state.faceitMoscowWhitelistEnabled);
+  const faceitMoscowServer = state.faceitMoscowServer ?? '';
+  const faceitFarServer = state.faceitFarServer ?? '';
+
+  const faceitServerGroups = useMemo(() => {
+    const groups = new Map<string, typeof state.servers>();
+    for (const s of state.servers) {
+      const label = s.countryNameRu || s.countryCode || 'Другие';
+      const list = groups.get(label);
+      if (list) {
+        list.push(s);
+      } else {
+        groups.set(label, [s]);
+      }
+    }
+    return Array.from(groups.entries()).sort(([a], [b]) => {
+      if (a === 'Россия') return -1;
+      if (b === 'Россия') return 1;
+      return a.localeCompare(b, 'ru');
+    });
+  }, [state.servers]);
+
+  const faceitFarServerGroups = useMemo(() => {
+    const farPrimary = new Set(['AU', 'NZ', 'AR', 'CL', 'BR', 'PE']);
+    const farSecondary = new Set(['US', 'CA', 'SG', 'JP']);
+    const rank = (servers: typeof state.servers): number => {
+      const cc = (servers[0]?.countryCode ?? '').toUpperCase();
+      if (farPrimary.has(cc)) return 0;
+      if (farSecondary.has(cc)) return 1;
+      if (cc === 'RU') return 3;
+      return 2;
+    };
+    return [...faceitServerGroups].sort(([aLabel, aList], [bLabel, bList]) => {
+      const rDiff = rank(aList) - rank(bList);
+      if (rDiff !== 0) return rDiff;
+      return aLabel.localeCompare(bLabel, 'ru');
+    });
+  }, [faceitServerGroups]);
+
+  const faceitHasAutoFarUdpNodes = useMemo(() => {
+    if (typeof state.faceitHasAutoFarUdpNodes === 'boolean') {
+      return state.faceitHasAutoFarUdpNodes;
+    }
+    const udpProtos = new Set(['hysteria2', 'hy2', 'tuic']);
+    const farCountries = new Set([
+      'AU',
+      'NZ',
+      'AR',
+      'CL',
+      'BR',
+      'PE',
+      'US',
+      'CA',
+      'SG',
+      'JP',
+    ]);
+    return state.servers.some(
+      (s) =>
+        udpProtos.has(s.protocol.toLowerCase()) &&
+        farCountries.has(s.countryCode.toUpperCase())
+    );
+  }, [state.faceitHasAutoFarUdpNodes, state.servers]);
+
+  const faceitMoscowServerMissing = useMemo(
+    () =>
+      Boolean(
+        faceitMoscowServer &&
+          faceitMoscowServer.toUpperCase() !== 'DIRECT' &&
+          !state.servers.some((s) => s.name === faceitMoscowServer)
+      ),
+    [faceitMoscowServer, state.servers]
+  );
+
+  const faceitFarServerMissing = useMemo(
+    () =>
+      Boolean(
+        faceitFarServer && !state.servers.some((s) => s.name === faceitFarServer)
+      ),
+    [faceitFarServer, state.servers]
   );
 
   const geminiCalibration = state.geminiCalibration ?? {
@@ -695,6 +784,187 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                     </span>
                   </div>
                 )}
+            </div>
+          )}
+        </div>
+
+        {/* FACEIT Gaming Routing (collapsed by default) */}
+        <div
+          data-testid="faceit-routing-card"
+          className="rounded-2xl bg-[#101013] border border-zinc-800/70 overflow-hidden"
+        >
+          <button
+            type="button"
+            data-testid="faceit-routing-toggle"
+            aria-expanded={showFaceitRouting}
+            onClick={() => setShowFaceitRouting((v) => !v)}
+            className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#15151a] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Gamepad2 className="w-4 h-4 text-zinc-500 shrink-0" />
+              <span className="text-xs font-medium text-zinc-400">
+                Игровой роутинг · FACEIT
+              </span>
+              {faceitEnabled && (
+                <span
+                  data-testid="faceit-routing-badge"
+                  className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-[#18181f] text-zinc-300 border border-zinc-700/70"
+                >
+                  Вкл.
+                </span>
+              )}
+            </div>
+            <ChevronDown
+              className={`w-4 h-4 text-zinc-500 transition-transform shrink-0 ${
+                showFaceitRouting ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {showFaceitRouting && (
+            <div
+              data-testid="faceit-routing-panel"
+              className="px-5 pb-4 pt-3 border-t border-zinc-800/60 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80">
+                <div className="space-y-1 min-w-0">
+                  <div className="text-xs font-semibold text-zinc-100">
+                    Приоритет московских серверов FACEIT
+                  </div>
+                  <div className="text-[11px] text-zinc-400 leading-relaxed">
+                    Пропускает московские пинг-пробы напрямую, а остальные регионы направляет через дальний сервер, не затрагивая cs2.exe
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  data-testid="faceit-routing-switch"
+                  aria-label="Приоритет московских серверов FACEIT"
+                  aria-checked={faceitEnabled}
+                  onClick={() =>
+                    void onSetFaceitRoutingSettings(
+                      !faceitEnabled,
+                      faceitMoscowServer || null,
+                      faceitFarServer || null
+                    )
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
+                    faceitEnabled
+                      ? 'bg-zinc-200 border-zinc-100'
+                      : 'bg-zinc-800 border-zinc-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full shadow transition-transform ${
+                      faceitEnabled
+                        ? 'translate-x-5.5 bg-zinc-950'
+                        : 'translate-x-1 bg-zinc-300'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {faceitEnabled && (
+                <div
+                  data-testid="faceit-routing-selectors"
+                  className="space-y-3 p-3.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80"
+                >
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="faceit-moscow-server-select"
+                      className="block text-[11px] font-semibold text-zinc-300"
+                    >
+                      Сервер для Москвы
+                    </label>
+                    <select
+                      id="faceit-moscow-server-select"
+                      data-testid="faceit-moscow-server-select"
+                      value={faceitMoscowServer}
+                      onChange={(e) =>
+                        void onSetFaceitRoutingSettings(
+                          faceitEnabled,
+                          e.target.value || null,
+                          faceitFarServer || null
+                        )
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs font-medium text-zinc-100 cursor-pointer"
+                    >
+                      <option value="">Авто (Москва / напрямую)</option>
+                      <option value="DIRECT">Напрямую (без VPN)</option>
+                      {faceitMoscowServerMissing && (
+                        <option value={faceitMoscowServer}>
+                          Нет в подписке (авто): {stripFlagEmojis(faceitMoscowServer)}
+                        </option>
+                      )}
+                      {faceitServerGroups.map(([countryLabel, servers]) => (
+                        <optgroup key={countryLabel} label={countryLabel}>
+                          {servers.map((s) => (
+                            <option key={s.name} value={s.name}>
+                              {stripFlagEmojis(s.name)} [{s.protocol.toUpperCase()}]
+                              {s.pingMs != null && s.pingMs > 0
+                                ? ` · ${s.pingMs} мс`
+                                : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="faceit-far-server-select"
+                      className="block text-[11px] font-semibold text-zinc-300"
+                    >
+                      Дальний сервер (остальные регионы)
+                    </label>
+                    <select
+                      id="faceit-far-server-select"
+                      data-testid="faceit-far-server-select"
+                      value={faceitFarServer}
+                      onChange={(e) =>
+                        void onSetFaceitRoutingSettings(
+                          faceitEnabled,
+                          faceitMoscowServer || null,
+                          e.target.value || null
+                        )
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs font-medium text-zinc-100 cursor-pointer"
+                    >
+                      <option value="">Авто (дальний Hysteria2 / TUIC)</option>
+                      {faceitFarServerMissing && (
+                        <option value={faceitFarServer}>
+                          Нет в подписке (авто): {stripFlagEmojis(faceitFarServer)}
+                        </option>
+                      )}
+                      {faceitFarServerGroups.map(([countryLabel, servers]) => (
+                        <optgroup key={countryLabel} label={countryLabel}>
+                          {servers.map((s) => (
+                            <option key={s.name} value={s.name}>
+                              {stripFlagEmojis(s.name)} [{s.protocol.toUpperCase()}]
+                              {s.pingMs != null && s.pingMs > 0
+                                ? ` · ${s.pingMs} мс`
+                                : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </div>
+
+                  {!faceitFarServer && !faceitHasAutoFarUdpNodes && (
+                    <div
+                      data-testid="faceit-no-far-udp-hint"
+                      className="p-3 rounded-xl bg-[#18140d] border border-amber-800/60 flex items-start gap-2 text-[11px] text-amber-200/95 leading-relaxed"
+                    >
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        В текущей подписке нет дальних UDP-узлов (Hysteria2 / TUIC) для автоподбора. Выберите дальний сервер вручную, иначе пробы остальных регионов будут блокироваться.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

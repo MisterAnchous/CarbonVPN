@@ -24,6 +24,9 @@ public sealed class MihomoConnectionMetadata
     [JsonPropertyName("host")]
     public string Host { get; set; } = string.Empty;
 
+    [JsonPropertyName("sniffHost")]
+    public string SniffHost { get; set; } = string.Empty;
+
     [JsonPropertyName("destinationIP")]
     public string DestinationIP { get; set; } = string.Empty;
 

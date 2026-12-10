@@ -188,6 +188,16 @@ class HostBridge {
     this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
   setAutoPing = (enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
+  setFaceitRoutingSettings = (
+    enabled: boolean,
+    moscowServer?: string | null,
+    farServer?: string | null
+  ) =>
+    this.invoke<AppStateSnapshot>('setFaceitRoutingSettings', {
+      enabled,
+      moscowServer: moscowServer ?? null,
+      farServer: farServer ?? null,
+    });
   setGeminiCalibrationSettings = (enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setGeminiCalibrationSettings', { enabled });
   runGeminiCalibration = () =>

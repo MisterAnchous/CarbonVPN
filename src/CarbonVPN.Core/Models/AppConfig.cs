@@ -27,6 +27,9 @@ public sealed class AppConfig
     public bool AutostartEnabled { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
     public bool AutoPingEnabled { get; set; } = true;
+    public bool FaceitMoscowWhitelistEnabled { get; set; }
+    public string? FaceitMoscowServer { get; set; }
+    public string? FaceitFarServer { get; set; }
     public int MixedPort { get; set; } = 28757;
     public int ApiPort { get; set; } = 28756;
     public int ProbePort { get; set; } = 17891;
