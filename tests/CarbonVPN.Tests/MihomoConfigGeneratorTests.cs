@@ -57,6 +57,21 @@ public sealed class MihomoConfigGeneratorTests
         return SubscriptionService.ParseSubscriptionYaml(yaml).Nodes;
     }
 
+    [Theory]
+    [InlineData("CountryAuto")]
+    [InlineData("PinnedServer")]
+    public void MissingMainCountryBlocksTraffic(string mode)
+    {
+        var config = new AppConfig
+        {
+            MainVpnEnabled = true, MainCountryCode = "CA", MainSelectionMode = mode,
+            MainPinnedServer = "missing", Tunnels = []
+        };
+        var generated = MihomoConfigGenerator.Generate(config, CreateSampleNodes(), enableTun: false);
+        Assert.Equal("REJECT", generated.ActiveMainNode);
+        Assert.Contains("MATCH,MAIN-VPN", generated.Yaml);
+    }
+
     private static string CreateWorkDirWithGeo()
     {
         string dir = Path.Combine(Path.GetTempPath(), "CarbonVPN_MihomoTest_" + Guid.NewGuid().ToString("N"));
@@ -783,12 +798,12 @@ public sealed class MihomoConfigGeneratorTests
             GeneratedMihomoConfig genAutoNoTun = MihomoConfigGenerator.Generate(config, fullNodes, enableTun: false);
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genAutoNoTun.Yaml, workDir);
 
-            // 2. Auto mode with NO far UDP nodes and NO Moscow nodes -> REJECT for far, DIRECT for Moscow, no +.ping.faceit.com DNS policy.
+            // 2. Auto mode with NO far UDP nodes and NO Moscow nodes -> REJECT for far, REJECT for Moscow, no +.ping.faceit.com DNS policy.
             List<ServerNode> deOnly = [.. fullNodes.Where(n => n.CountryCode == "DE")];
             GeneratedMihomoConfig genNoFarNoRu = MihomoConfigGenerator.Generate(config, deOnly, enableTun: true);
             Assert.DoesNotContain($"name: {MihomoConfigGenerator.FaceitFarUdpGroupName}", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.Contains("AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015)),REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
-            Assert.Contains("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,DIRECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            Assert.Contains("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN-SUFFIX,ping.faceit.com,REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.DoesNotContain("+.ping.faceit.com", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.DoesNotContain("#REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
@@ -832,7 +847,7 @@ public sealed class MihomoConfigGeneratorTests
             Assert.Contains($"https://1.1.1.1/dns-query#{MihomoConfigGenerator.FaceitFarUdpGroupName}", genCustom.Yaml, StringComparison.Ordinal);
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genCustom.Yaml, workDir);
 
-            // 2. Explicit DIRECT for Moscow.
+            // 2. Explicit REJECT for Moscow.
             AppConfig directMoscowConfig = new()
             {
                 MainVpnEnabled = true,

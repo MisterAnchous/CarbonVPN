@@ -5,6 +5,9 @@ export const SMART_GOOGLE_AI_PROCESSES: readonly string[] = [
   'antigravity.exe',
   'language_server.exe',
   'language_server_windows_x64.exe',
+  'gemini.exe',
+  'geminiapplauncher.exe',
+  'geminiconnector.exe',
 ];
 
 export const SMART_GOOGLE_AI_DOMAINS: readonly string[] = [

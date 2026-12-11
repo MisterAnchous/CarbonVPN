@@ -191,7 +191,11 @@ public sealed class GeminiCalibrationTests
             Assert.Equal("🇺🇸 США #1", enabledCfg.ActiveSmartGoogleAiNode);
             Assert.Contains($"name: {MihomoConfigGenerator.SmartGoogleAiGroupName}", enabledCfg.Yaml);
 
-            // All required processes, domains, Kill-Switch REJECT fallbacks, and DNS nameserver-policy
+            // All required processes (including Google Gemini desktop for Windows), domains, Kill-Switch REJECT fallbacks, and DNS nameserver-policy
+            Assert.Contains("Gemini.exe", MihomoConfigGenerator.SmartGoogleAiProcesses);
+            Assert.Contains("GeminiAppLauncher.exe", MihomoConfigGenerator.SmartGoogleAiProcesses);
+            Assert.Contains("GeminiConnector.exe", MihomoConfigGenerator.SmartGoogleAiProcesses);
+
             foreach (string proc in MihomoConfigGenerator.SmartGoogleAiProcesses)
             {
                 Assert.Contains($"PROCESS-NAME,{proc},{MihomoConfigGenerator.SmartGoogleAiGroupName}", enabledCfg.Yaml);
@@ -215,6 +219,15 @@ public sealed class GeminiCalibrationTests
             Assert.True(smartKillSwitchIdx > smartRuleIdx);
             Assert.True(manualRuleIdx > smartKillSwitchIdx, "SMART_GOOGLE_AI rules and Kill-Switch must precede manual tunnels.");
 
+            foreach (string desktopProc in new[] { "Gemini.exe", "GeminiAppLauncher.exe", "GeminiConnector.exe" })
+            {
+                int procSmartIdx = enabledCfg.Yaml.IndexOf($"PROCESS-NAME,{desktopProc},{MihomoConfigGenerator.SmartGoogleAiGroupName}", StringComparison.Ordinal);
+                int procRejectIdx = enabledCfg.Yaml.IndexOf($"PROCESS-NAME,{desktopProc},REJECT", StringComparison.Ordinal);
+                Assert.True(procSmartIdx > 0);
+                Assert.True(procRejectIdx > procSmartIdx);
+                Assert.True(manualRuleIdx > procRejectIdx, $"{desktopProc} SMART_GOOGLE_AI rule and Kill-Switch must precede manual tunnels.");
+            }
+
             // DNS policy for +.gemini.google.com must point to SMART_GOOGLE_AI, winning over manual_google!
             int dnsEntryIdx = enabledCfg.Yaml.IndexOf("+.gemini.google.com:", StringComparison.Ordinal);
             Assert.True(dnsEntryIdx > 0);
@@ -232,6 +245,9 @@ public sealed class GeminiCalibrationTests
             Assert.Null(disabledCfg.ActiveSmartGoogleAiNode);
             Assert.DoesNotContain(MihomoConfigGenerator.SmartGoogleAiGroupName, disabledCfg.Yaml);
             Assert.DoesNotContain("PROCESS-NAME,Antigravity.exe,", disabledCfg.Yaml);
+            Assert.DoesNotContain("PROCESS-NAME,Gemini.exe,", disabledCfg.Yaml);
+            Assert.DoesNotContain("PROCESS-NAME,GeminiAppLauncher.exe,", disabledCfg.Yaml);
+            Assert.DoesNotContain("PROCESS-NAME,GeminiConnector.exe,", disabledCfg.Yaml);
             Assert.DoesNotContain("DOMAIN-SUFFIX,gstatic.com,", disabledCfg.Yaml);
             Assert.DoesNotContain("DOMAIN-SUFFIX,googleapis.com,", disabledCfg.Yaml);
             Assert.Contains("DOMAIN-SUFFIX,gemini.google.com,TUNNEL_manual_google", disabledCfg.Yaml);

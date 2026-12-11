@@ -161,7 +161,10 @@ public static class MihomoConfigGenerator
     [
         "Antigravity.exe",
         "language_server.exe",
-        "language_server_windows_x64.exe"
+        "language_server_windows_x64.exe",
+        "Gemini.exe",
+        "GeminiAppLauncher.exe",
+        "GeminiConnector.exe"
     ];
 
     public static readonly string[] SmartGoogleAiDomains =
@@ -297,7 +300,7 @@ public static class MihomoConfigGenerator
                     warnings.Add($"FACEIT: выбранный сервер для Москвы '{configuredMoscow}' отсутствует в подписке, переключено на авто-режим.");
                 }
 
-                faceitMoscowTarget = cleanMoscowNames.Count > 0 ? "MOSCOW-AUTO" : FaceitDirectTarget;
+                faceitMoscowTarget = cleanMoscowNames.Count > 0 ? "MOSCOW-AUTO" : "REJECT";
             }
 
             string? configuredFar = NormalizeFaceitFarServer(config.FaceitFarServer);
@@ -362,16 +365,16 @@ public static class MihomoConfigGenerator
             else
             {
                 warnings.Add($"Выбранный основной сервер '{config.MainPinnedServer}' отсутствует в подписке, переключено на авто-выбор {mainCc}.");
-                activeMainTarget = ResolveCountryGroupOrDirect(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
+                activeMainTarget = ResolveCountryGroupOrReject(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
             }
         }
         else
         {
-            activeMainTarget = ResolveCountryGroupOrDirect(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
-            if (activeMainTarget == "DIRECT")
-            {
-                warnings.Add($"Для страны {mainCc} нет доступных серверов в подписке; основной VPN временно направлен в DIRECT.");
-            }
+            activeMainTarget = ResolveCountryGroupOrReject(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
+        }
+        if (activeMainTarget == "REJECT")
+        {
+            warnings.Add($"Для страны {mainCc} нет серверов в подписке. Основной трафик заблокирован.");
         }
 
         List<string> mainOptions = [];
@@ -563,17 +566,11 @@ public static class MihomoConfigGenerator
                             tunnelProxies.Add(mName);
                         }
                     }
-                    else if (tunnel.KillSwitch)
+                    else
                     {
                         tunnelProxies.Add("REJECT");
                         isBlockedKillSwitch = true;
-                        tunnelWarning = $"Туннель '{tunnel.Name}': не найдено чистых серверов Москвы, сработал Kill-Switch (REJECT).";
-                        warnings.Add(tunnelWarning);
-                    }
-                    else
-                    {
-                        tunnelProxies.Add("DIRECT");
-                        tunnelWarning = $"Туннель '{tunnel.Name}': не найдено чистых серверов Москвы, откат в DIRECT.";
+                        tunnelWarning = $"Туннель '{tunnel.Name}': нет серверов Москвы. Трафик заблокирован.";
                         warnings.Add(tunnelWarning);
                     }
                     break;
@@ -594,8 +591,9 @@ public static class MihomoConfigGenerator
                     }
                     else
                     {
-                        string fallback = ResolveCountryGroupOrDirect(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
+                        string fallback = ResolveCountryGroupOrReject(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
                         tunnelProxies.Add(fallback);
+                        isBlockedKillSwitch = fallback == "REJECT";
                         tunnelWarning = $"Туннель '{tunnel.Name}': сервер '{tunnel.TargetKey}' не найден в подписке, переключено на {fallback}.";
                         warnings.Add(tunnelWarning);
                     }
@@ -606,27 +604,17 @@ public static class MihomoConfigGenerator
                         ? mainCc
                         : tunnel.TargetKey.Trim().ToUpperInvariant();
                     routesThroughRussianTunnel = string.Equals(cc, "RU", StringComparison.OrdinalIgnoreCase);
-                    string targetGroup = ResolveCountryGroupOrDirect(
+                    string targetGroup = ResolveCountryGroupOrReject(
                         config.HotspotLteMode,
                         $"COUNTRY_LTE_{cc}",
                         $"COUNTRY_{cc}",
                         countryLteGroupNames,
                         countryGroupNames);
-                    if (targetGroup != "DIRECT")
+                    tunnelProxies.Add(targetGroup);
+                    if (targetGroup == "REJECT")
                     {
-                        tunnelProxies.Add(targetGroup);
-                    }
-                    else if (tunnel.KillSwitch)
-                    {
-                        tunnelProxies.Add("REJECT");
                         isBlockedKillSwitch = true;
-                        tunnelWarning = $"Туннель '{tunnel.Name}': для страны {cc} нет серверов, Kill-Switch заблокировал трафик (REJECT).";
-                        warnings.Add(tunnelWarning);
-                    }
-                    else
-                    {
-                        tunnelProxies.Add("DIRECT");
-                        tunnelWarning = $"Туннель '{tunnel.Name}': для страны {cc} нет серверов, откат в DIRECT.";
+                        tunnelWarning = $"Туннель '{tunnel.Name}': для страны {cc} нет серверов. Трафик заблокирован.";
                         warnings.Add(tunnelWarning);
                     }
                     break;
@@ -745,13 +733,16 @@ public static class MihomoConfigGenerator
         if (config.FaceitMoscowWhitelistEnabled)
         {
             nameserverPolicy["+.visp.gg"] = new List<string> { "system", "77.88.8.8" };
-            nameserverPolicy["+.moscow.eu.ping.faceit.com"] = string.Equals(faceitMoscowTarget, FaceitDirectTarget, StringComparison.Ordinal)
-                ? new List<string> { "system", "77.88.8.8" }
-                : new List<string>
-                {
-                    $"https://1.1.1.1/dns-query#{faceitMoscowTarget}",
-                    $"77.88.8.8#{faceitMoscowTarget}"
-                };
+            if (faceitMoscowTarget != "REJECT")
+            {
+                nameserverPolicy["+.moscow.eu.ping.faceit.com"] = string.Equals(faceitMoscowTarget, FaceitDirectTarget, StringComparison.Ordinal)
+                    ? new List<string> { "system", "77.88.8.8" }
+                    : new List<string>
+                    {
+                        $"https://1.1.1.1/dns-query#{faceitMoscowTarget}",
+                        $"77.88.8.8#{faceitMoscowTarget}"
+                    };
+            }
             if (!string.Equals(faceitFarTarget, "REJECT", StringComparison.Ordinal))
             {
                 nameserverPolicy["+.ping.faceit.com"] = new List<string>
@@ -1100,7 +1091,7 @@ public static class MihomoConfigGenerator
         return ports;
     }
 
-    private static string ResolveCountryGroupOrDirect(
+    private static string ResolveCountryGroupOrReject(
         bool hotspotLteMode,
         string lteGroupName,
         string normalGroupName,
@@ -1122,6 +1113,6 @@ public static class MihomoConfigGenerator
             return lteGroupName;
         }
 
-        return "DIRECT";
+        return "REJECT";
     }
 }

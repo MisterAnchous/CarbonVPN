@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -20,9 +21,8 @@ public sealed record GitHubReleaseAsset(
 public sealed record PreparedAppUpdate(
     string Version,
     string AssetKind,
-    string HelperCmdPath,
-    string WorkingDirectory,
-    bool RequiresElevation);
+    string HelperScriptPath,
+    string WorkingDirectory);
 
 /// <summary>
 /// On-demand (user-initiated) self-updater backed by GitHub Releases.
@@ -247,120 +247,130 @@ public sealed class AppUpdateService
             throw new InvalidOperationException("Нет доступного обновления для установки.");
         }
 
-        string safeVersion = SanitizePathSegment(update.LatestVersion ?? "latest");
+        if (ExtractSha256Hex(update.ExpectedSha256) is null)
+        {
+            throw new InvalidOperationException("В релизе отсутствует корректная контрольная сумма SHA-256.");
+        }
+        if (!IsCurrentProcessElevated())
+        {
+            throw new InvalidOperationException("Для защищённой установки обновления откройте CarbonVPN от имени администратора.");
+        }
+        string safeVersion = update.LatestVersion ?? "latest";
         string safeAssetName = Path.GetFileName(update.AssetName);
         if (string.IsNullOrWhiteSpace(safeAssetName))
         {
             throw new InvalidOperationException("Некорректное имя файла обновления.");
         }
 
-        string workDir = Path.Combine(Path.GetTempPath(), "CarbonVPN-Updates", $"{safeVersion}-{Guid.NewGuid():N}"[..Math.Min(32, safeVersion.Length + 9)]);
-        Directory.CreateDirectory(workDir);
-        string downloadedPath = Path.Combine(workDir, safeAssetName);
-
-        await DownloadFileWithFallbackAsync(
-            update.DownloadUrl,
-            downloadedPath,
-            update.CurrentVersion,
-            update.TotalBytes,
-            localProxyPort,
-            onProgress,
-            ct).ConfigureAwait(false);
-
-        FileInfo downloadedInfo = new(downloadedPath);
-        if (!downloadedInfo.Exists || downloadedInfo.Length < 1024 * 1024)
+        // A fresh directory directly under Program Files has a trusted parent.
+        string workDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            $"CarbonVPN-update-{Guid.NewGuid():N}");
+        var security = new DirectorySecurity();
+        var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        security.SetOwner(admins);
+        security.SetAccessRuleProtection(true, false);
+        foreach (var sid in new[] { admins, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
         {
-            throw new InvalidOperationException("Загруженный файл обновления повреждён или имеет слишком малый размер.");
+            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         }
-
-        if (update.TotalBytes > 0 && downloadedInfo.Length != update.TotalBytes)
+        new DirectoryInfo(workDir).Create(security);
+        try
         {
-            throw new InvalidOperationException(
-                $"Размер загруженного файла ({downloadedInfo.Length} Б) не совпадает с ожидаемым ({update.TotalBytes} Б).");
-        }
+            string downloadedPath = Path.Combine(workDir, safeAssetName);
 
-        if (!string.IsNullOrWhiteSpace(update.ExpectedSha256))
-        {
+            await DownloadFileWithFallbackAsync(
+                update.DownloadUrl,
+                downloadedPath,
+                update.CurrentVersion,
+                update.TotalBytes,
+                localProxyPort,
+                onProgress,
+                ct).ConfigureAwait(false);
+
+            FileInfo downloadedInfo = new(downloadedPath);
+            if (!downloadedInfo.Exists || downloadedInfo.Length < 1024 * 1024)
+            {
+                throw new InvalidOperationException("Загруженный файл обновления повреждён или имеет слишком малый размер.");
+            }
+
+            if (update.TotalBytes > 0 && downloadedInfo.Length != update.TotalBytes)
+            {
+                throw new InvalidOperationException(
+                    $"Размер загруженного файла ({downloadedInfo.Length} Б) не совпадает с ожидаемым ({update.TotalBytes} Б).");
+            }
+
             string actualHash = await ComputeSha256HexAsync(downloadedPath, ct).ConfigureAwait(false);
-            if (!string.Equals(actualHash, update.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(actualHash, ExtractSha256Hex(update.ExpectedSha256), StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidOperationException("Контрольная сумма SHA-256 загруженного файла не совпадает с релизом GitHub.");
             }
-        }
 
-        string installDir = Path.GetFullPath(appBaseDir).TrimEnd('\\', '/');
-        bool isInstaller = string.Equals(update.AssetKind, "installer", StringComparison.OrdinalIgnoreCase) ||
-                           safeAssetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+            string installDir = Path.GetFullPath(appBaseDir).TrimEnd('\\', '/');
+            bool isInstaller = string.Equals(update.AssetKind, "installer", StringComparison.OrdinalIgnoreCase) ||
+                               safeAssetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
 
-        string helperPs1Path = Path.Combine(workDir, "apply-update.ps1");
-        string helperCmdPath = Path.Combine(workDir, "apply-update.cmd");
+            string helperPs1Path = Path.Combine(workDir, "apply-update.ps1");
 
-        if (isInstaller)
-        {
-            string ps1 = BuildInstallerHelperScript(
-                installerPath: downloadedPath,
-                installDir: installDir,
-                parentPid: currentPid,
-                relaunchWithStartOnLaunch: coreWasRunning,
-                workDir: workDir);
-            await File.WriteAllTextAsync(helperPs1Path, ps1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
-                .ConfigureAwait(false);
-        }
-        else
-        {
-            string extractDir = Path.Combine(workDir, "extracted");
-            Directory.CreateDirectory(extractDir);
-            ZipFile.ExtractToDirectory(downloadedPath, extractDir, overwriteFiles: true);
-            string payloadDir = ResolveExtractedPayloadDir(extractDir);
-
-            foreach (string req in RequiredPortableFiles)
+            if (isInstaller)
             {
-                if (!File.Exists(Path.Combine(payloadDir, req)))
+                string ps1 = BuildInstallerHelperScript(
+                    installerPath: downloadedPath,
+                    installDir: installDir,
+                    parentPid: currentPid,
+                    relaunchWithStartOnLaunch: coreWasRunning,
+                    workDir: workDir);
+                await File.WriteAllTextAsync(helperPs1Path, ps1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                string extractDir = Path.Combine(workDir, "extracted");
+                Directory.CreateDirectory(extractDir);
+                ZipFile.ExtractToDirectory(downloadedPath, extractDir, overwriteFiles: true);
+                string payloadDir = ResolveExtractedPayloadDir(extractDir);
+
+                foreach (string req in RequiredPortableFiles)
                 {
-                    throw new InvalidOperationException($"В архиве обновления отсутствует обязательный файл: {req}");
+                    if (!File.Exists(Path.Combine(payloadDir, req)))
+                    {
+                        throw new InvalidOperationException($"В архиве обновления отсутствует обязательный файл: {req}");
+                    }
                 }
+
+                string ps1 = BuildPortableHelperScript(
+                    sourceDir: payloadDir,
+                    installDir: installDir,
+                    parentPid: currentPid,
+                    relaunchWithStartOnLaunch: coreWasRunning,
+                    workDir: workDir);
+                await File.WriteAllTextAsync(helperPs1Path, ps1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
+                    .ConfigureAwait(false);
             }
 
-            string ps1 = BuildPortableHelperScript(
-                sourceDir: payloadDir,
-                installDir: installDir,
-                parentPid: currentPid,
-                relaunchWithStartOnLaunch: coreWasRunning,
-                workDir: workDir);
-            await File.WriteAllTextAsync(helperPs1Path, ps1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
-                .ConfigureAwait(false);
+            return new PreparedAppUpdate(safeVersion, isInstaller ? "installer" : "portable", helperPs1Path, workDir);
         }
-
-        string cmd = BuildHelperCmdWrapper(helperPs1Path);
-        await File.WriteAllTextAsync(helperCmdPath, cmd, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct)
-            .ConfigureAwait(false);
-
-        bool requiresElevation = isInstaller || !CanWriteToDirectory(installDir);
-        return new PreparedAppUpdate(
-            Version: update.LatestVersion ?? safeVersion,
-            AssetKind: isInstaller ? "installer" : "portable",
-            HelperCmdPath: helperCmdPath,
-            WorkingDirectory: workDir,
-            RequiresElevation: requiresElevation);
+        catch
+        {
+            Directory.Delete(workDir, recursive: true);
+            throw;
+        }
     }
 
     public static void LaunchPreparedUpdate(PreparedAppUpdate prepared)
     {
         ArgumentNullException.ThrowIfNull(prepared);
-        if (!File.Exists(prepared.HelperCmdPath))
+        var powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        var psi = new ProcessStartInfo(powershell)
         {
-            throw new FileNotFoundException("Скрипт применения обновления не найден.", prepared.HelperCmdPath);
-        }
-
-        bool needsRunAs = prepared.RequiresElevation && !IsCurrentProcessElevated();
-        ProcessStartInfo psi = new("cmd.exe", $"/c \"\"{prepared.HelperCmdPath}\"\"")
-        {
-            UseShellExecute = true,
-            WindowStyle = ProcessWindowStyle.Hidden,
-            WorkingDirectory = prepared.WorkingDirectory,
-            Verb = needsRunAs ? "runas" : string.Empty
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = prepared.WorkingDirectory
         };
-
+        foreach (string arg in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", prepared.HelperScriptPath })
+        {
+            psi.ArgumentList.Add(arg);
+        }
         Process? proc = Process.Start(psi);
         if (proc is null)
         {
@@ -382,7 +392,7 @@ public sealed class AppUpdateService
 
         return $$"""
             $ErrorActionPreference = 'Stop'
-            $logPath = Join-Path $env:TEMP 'CarbonVPN-SelfUpdate.log'
+            $logPath = Join-Path '{{escWorkDir}}' 'CarbonVPN-SelfUpdate.log'
             $installerPath = '{{escInstaller}}'
             $installDir = '{{escInstallDir}}'
             $workDir = '{{escWorkDir}}'
@@ -406,7 +416,7 @@ public sealed class AppUpdateService
 
                 Start-Sleep -Milliseconds 600
                 Write-Log "Running silent installer: $installerPath"
-                $args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/SP-', "/DIR=$installDir")
+                $args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/SP-', ('/DIR="' + $installDir + '"'))
                 $proc = Start-Process -FilePath $installerPath -ArgumentList $args -Wait -PassThru
                 Write-Log "Installer exited with code $($proc.ExitCode)"
                 if ($proc.ExitCode -ne 0) {
@@ -450,7 +460,7 @@ public sealed class AppUpdateService
 
         return $$"""
             $ErrorActionPreference = 'Stop'
-            $logPath = Join-Path $env:TEMP 'CarbonVPN-SelfUpdate.log'
+            $logPath = Join-Path '{{escWorkDir}}' 'CarbonVPN-SelfUpdate.log'
             $sourceDir = '{{escSource}}'
             $installDir = '{{escInstallDir}}'
             $workDir = '{{escWorkDir}}'
@@ -508,7 +518,7 @@ public sealed class AppUpdateService
                 }
 
                 Write-Log "Mirroring files from $sourceDir to $installDir"
-                & robocopy.exe $sourceDir $installDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview /XF config.json subscription.dat subscription.txt |
+                & "$env:SystemRoot\System32\robocopy.exe" $sourceDir $installDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview /XF config.json subscription.dat subscription.txt |
                     ForEach-Object { if ($_ -and $_.Trim().Length -gt 0) { Write-Log $_ } }
                 if ($LASTEXITCODE -ge 8) {
                     throw "Robocopy failed with code $LASTEXITCODE"
@@ -533,17 +543,6 @@ public sealed class AppUpdateService
             }
             """;
     }
-
-    private static string BuildHelperCmdWrapper(string helperPs1Path) =>
-        $"""
-        @echo off
-        setlocal
-        chcp 65001 >nul
-        "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{helperPs1Path}"
-        set "RC=%ERRORLEVEL%"
-        (goto) 2>nul & del /f /q "%~f0"
-        exit /b %RC%
-        """;
 
     private static string ResolveExtractedPayloadDir(string extractDir)
     {
@@ -732,11 +731,9 @@ public sealed class AppUpdateService
         string trimmed = digest.Trim();
         if (trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
         {
-            string hex = trimmed["sha256:".Length..].Trim();
-            return hex.Length == 64 ? hex : null;
+            trimmed = trimmed["sha256:".Length..].Trim();
         }
-
-        return trimmed.Length == 64 ? trimmed : null;
+        return trimmed.Length == 64 && trimmed.All(Uri.IsHexDigit) ? trimmed : null;
     }
 
     private static async Task<string> ComputeSha256HexAsync(string path, CancellationToken ct)
@@ -744,21 +741,6 @@ public sealed class AppUpdateService
         await using FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
         byte[] hash = await SHA256.HashDataAsync(fs, ct).ConfigureAwait(false);
         return Convert.ToHexString(hash).ToLowerInvariant();
-    }
-
-    private static bool CanWriteToDirectory(string dir)
-    {
-        try
-        {
-            string probe = Path.Combine(dir, $".carbonvpn-write-probe-{Guid.NewGuid():N}.tmp");
-            File.WriteAllText(probe, "ok");
-            File.Delete(probe);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     private static bool IsCurrentProcessElevated()
@@ -773,20 +755,6 @@ public sealed class AppUpdateService
         {
             return false;
         }
-    }
-
-    private static string SanitizePathSegment(string value)
-    {
-        StringBuilder sb = new(value.Length);
-        foreach (char c in value)
-        {
-            if (char.IsLetterOrDigit(c) || c is '.' or '-' or '_')
-            {
-                sb.Append(c);
-            }
-        }
-
-        return sb.Length > 0 ? sb.ToString() : "update";
     }
 
     private static string EscapePsSingleQuoted(string value) => value.Replace("'", "''", StringComparison.Ordinal);
