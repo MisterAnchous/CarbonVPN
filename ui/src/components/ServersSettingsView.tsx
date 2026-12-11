@@ -25,6 +25,7 @@ interface ServersSettingsViewProps {
   onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
   onSetAutostart: (enabled: boolean, startMinimized: boolean) => void;
   onSetAutoPing: (enabled: boolean) => void;
+  onSetAutoUpdateSubscription: (enabled: boolean, intervalHours?: number) => void;
   onSetFaceitRoutingSettings: (
     enabled: boolean,
     moscowServer: string | null,
@@ -44,6 +45,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   onToggleHidden,
   onSetAutostart,
   onSetAutoPing,
+  onSetAutoUpdateSubscription,
   onSetFaceitRoutingSettings,
   onSetGeminiCalibrationSettings,
   onRunGeminiCalibration,
@@ -61,7 +63,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   const [isSavingSub, setIsSavingSub] = useState(false);
 
   const appUpdate = state.appUpdate ?? {
-    currentVersion: '1.0.6',
+    currentVersion: '1.0.7',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',
@@ -416,6 +418,72 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
             >
               {state.subscription.hasSourceUrl ? 'Подключена' : 'Не задана'}
             </span>
+          </div>
+
+          <div className="p-3 rounded-xl bg-[#0c0c0f] border border-zinc-800/80 space-y-3">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-semibold text-zinc-200">
+                  Автообновление подписки
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  Тихо обновляет список серверов в фоне без разрыва DIRECT-соединений
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Автообновление подписки"
+                aria-checked={Boolean(state.autoUpdateSubscriptionEnabled)}
+                onClick={() =>
+                  onSetAutoUpdateSubscription(
+                    !state.autoUpdateSubscriptionEnabled,
+                    state.autoUpdateSubscriptionIntervalHours ?? 12
+                  )
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
+                  state.autoUpdateSubscriptionEnabled
+                    ? 'bg-zinc-200 border-zinc-100'
+                    : 'bg-zinc-800 border-zinc-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full shadow transition-transform ${
+                    state.autoUpdateSubscriptionEnabled
+                      ? 'translate-x-5.5 bg-zinc-950'
+                      : 'translate-x-1 bg-zinc-300'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {state.autoUpdateSubscriptionEnabled && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/70">
+                <span className="text-[11px] text-zinc-400">
+                  Интервал обновления
+                </span>
+                <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#141418] border border-zinc-800">
+                  {[6, 12, 24, 48].map((hours) => {
+                    const active =
+                      (state.autoUpdateSubscriptionIntervalHours ?? 12) === hours;
+                    return (
+                      <button
+                        key={hours}
+                        type="button"
+                        onClick={() => onSetAutoUpdateSubscription(true, hours)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-zinc-100 text-zinc-950'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {hours} ч
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {showSubEditor && (

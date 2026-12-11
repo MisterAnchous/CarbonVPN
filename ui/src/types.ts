@@ -181,6 +181,8 @@ export interface AppStateSnapshot {
   autostartEnabled: boolean;
   startMinimizedToTray: boolean;
   autoPingEnabled: boolean;
+  autoUpdateSubscriptionEnabled?: boolean;
+  autoUpdateSubscriptionIntervalHours?: number;
   faceitMoscowWhitelistEnabled?: boolean;
   faceitMoscowServer?: string | null;
   faceitFarServer?: string | null;

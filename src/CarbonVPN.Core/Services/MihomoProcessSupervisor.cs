@@ -224,7 +224,10 @@ public sealed class MihomoProcessSupervisor : IDisposable
         await api.SelectProxyAsync(group, target, ct).ConfigureAwait(false);
     }
 
-    public async Task HotReloadAsync(string yaml, CancellationToken ct = default)
+    public Task HotReloadAsync(string yaml, CancellationToken ct = default) =>
+        HotReloadAsync(yaml, force: false, ct);
+
+    public async Task HotReloadAsync(string yaml, bool force, CancellationToken ct = default)
     {
         MihomoApiClient? api;
         string? configPath;
@@ -243,7 +246,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
         }
 
         WriteConfigAtomic(configPath, yaml);
-        await api.PutConfigsAsync(configPath, force: true, ct).ConfigureAwait(false);
+        await api.PutConfigsAsync(configPath, force: force, ct).ConfigureAwait(false);
     }
 
     private async Task WaitForApiReadyAsync(Process proc, MihomoApiClient api, CancellationToken ct)

@@ -1181,6 +1181,616 @@ public sealed class SafetyAndDetectorTests
         }
     }
 
+    [Fact]
+    public void GeneratedMihomoConfig_AllSelectorTargets_StaysRawEvenIfInitialStatusesAreMutated()
+    {
+        List<ServerNode> nodes =
+        [
+            new ServerNode
+            {
+                Name = "🇩🇪 Германия #1",
+                CountryCode = "DE",
+                Protocol = "vless",
+                Server = "198.51.100.1",
+                Port = 443,
+                RawProxy = new Dictionary<string, object?>
+                {
+                    ["name"] = "🇩🇪 Германия #1",
+                    ["type"] = "socks5",
+                    ["server"] = "127.0.0.2",
+                    ["port"] = 1080
+                }
+            },
+            new ServerNode
+            {
+                Name = "🇷🇺 Россия, Москва #1",
+                CountryCode = "RU",
+                Protocol = "vless",
+                Server = "198.51.100.2",
+                Port = 443,
+                RawProxy = new Dictionary<string, object?>
+                {
+                    ["name"] = "🇷🇺 Россия, Москва #1",
+                    ["type"] = "socks5",
+                    ["server"] = "127.0.0.3",
+                    ["port"] = 1080
+                }
+            }
+        ];
+
+        AppConfig cfg = new()
+        {
+            MainVpnEnabled = true,
+            MainCountryCode = "DE",
+            Tunnels =
+            [
+                new TunnelRule
+                {
+                    Id = "cs2",
+                    Name = "CS2 Direct",
+                    Enabled = true,
+                    AlwaysOn = true,
+                    RouteMode = TunnelRouteMode.Direct,
+                    Processes = ["cs2.exe", "steam.exe"]
+                },
+                new TunnelRule
+                {
+                    Id = "de_work",
+                    Name = "DE Work",
+                    Enabled = true,
+                    AlwaysOn = false,
+                    RouteMode = TunnelRouteMode.CountryAuto,
+                    TargetKey = "DE",
+                    Domains = ["example.com"]
+                },
+                new TunnelRule
+                {
+                    Id = "ru_bank",
+                    Name = "RU Bank",
+                    Enabled = true,
+                    AlwaysOn = true,
+                    RouteMode = TunnelRouteMode.MoscowAuto,
+                    Domains = ["bank.example"]
+                }
+            ]
+        };
+
+        GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+
+        // Simulate UI humanization mutating InitialTunnelStatuses in place.
+        foreach (TunnelRuntimeStatus st in generated.InitialTunnelStatuses.Values)
+        {
+            st.EffectiveTarget = "Напрямую (без VPN)";
+        }
+
+        Dictionary<string, string> allTargets = generated.AllSelectorTargets(cfg.Tunnels);
+        Assert.Equal("DIRECT", allTargets["TUNNEL_cs2"]);
+        Assert.Equal("COUNTRY_DE", allTargets["TUNNEL_de_work"]);
+        Assert.Equal("MOSCOW-AUTO", allTargets["TUNNEL_ru_bank"]);
+
+        Assert.False(VpnController.UsesPreviousSelection(["DIRECT", "TUNNEL_cs2"], allTargets));
+        Assert.False(VpnController.UsesPreviousSelection(["🇩🇪 Германия #1", "COUNTRY_DE", "TUNNEL_de_work"], allTargets));
+        Assert.False(VpnController.UsesPreviousSelection(["🇷🇺 Россия, Москва #1", "MOSCOW-AUTO", "TUNNEL_ru_bank"], allTargets));
+    }
+
+    [Fact]
+    public void MihomoConfigGenerator_TunSection_StaysIdenticalAcrossSubscriptionRefreshAndTunnelEdits()
+    {
+        static string ExtractTunSection(string yaml)
+        {
+            string[] lines = yaml.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            int start = Array.FindIndex(lines, l => l == "tun:");
+            Assert.True(start >= 0, "Generated YAML must contain tun: section");
+            List<string> section = [lines[start]];
+            for (int i = start + 1; i < lines.Length; i++)
+            {
+                if (lines[i].Length > 0 && !char.IsWhiteSpace(lines[i][0]))
+                {
+                    break;
+                }
+                section.Add(lines[i]);
+            }
+            return string.Join("\n", section);
+        }
+
+        List<ServerNode> v1Nodes =
+        [
+            new ServerNode
+            {
+                Name = "🇩🇪 Германия V1",
+                CountryCode = "DE",
+                Protocol = "socks5",
+                Server = "198.51.100.10",
+                Port = 1080,
+                RawProxy = new Dictionary<string, object?> { ["name"] = "🇩🇪 Германия V1", ["type"] = "socks5", ["server"] = "198.51.100.10", ["port"] = 1080 }
+            }
+        ];
+
+        List<ServerNode> v2Nodes =
+        [
+            new ServerNode
+            {
+                Name = "🇳🇱 Нидерланды V2",
+                CountryCode = "NL",
+                Protocol = "socks5",
+                Server = "198.51.100.20",
+                Port = 1080,
+                RawProxy = new Dictionary<string, object?> { ["name"] = "🇳🇱 Нидерланды V2", ["type"] = "socks5", ["server"] = "198.51.100.20", ["port"] = 1080 }
+            }
+        ];
+
+        AppConfig cfg = new()
+        {
+            MainVpnEnabled = true,
+            MainCountryCode = "DE",
+            HotspotLteMode = false,
+            Tunnels =
+            [
+                new TunnelRule
+                {
+                    Id = "cs2",
+                    Name = "CS2",
+                    Enabled = true,
+                    AlwaysOn = true,
+                    RouteMode = TunnelRouteMode.Direct,
+                    Processes = ["cs2.exe", "steam.exe"]
+                }
+            ]
+        };
+
+        string tunBefore = ExtractTunSection(MihomoConfigGenerator.Generate(cfg, v1Nodes, enableTun: true).Yaml);
+
+        cfg.Tunnels.Add(new TunnelRule
+        {
+            Id = "extra",
+            Name = "Extra",
+            Enabled = true,
+            AlwaysOn = true,
+            RouteMode = TunnelRouteMode.Direct,
+            Domains = ["example.org"]
+        });
+        cfg.FaceitMoscowWhitelistEnabled = true;
+        cfg.GeminiCalibrationEnabled = true;
+
+        string tunAfter = ExtractTunSection(MihomoConfigGenerator.Generate(cfg, v2Nodes, enableTun: true).Yaml);
+        Assert.Equal(tunBefore, tunAfter);
+    }
+
+    [Fact]
+    public async Task VpnController_RefreshSubscriptionAndNonTunEdits_PreserveActiveDirectTcpAndUdpConnections()
+    {
+        System.Net.IPAddress? lanIp = ResolveLocalNonLoopbackIpv4();
+        Assert.NotNull(lanIp);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_DirectSurvive_" + Guid.NewGuid().ToString("N"));
+        using CancellationTokenSource bgCts = new();
+
+        int echoPort = GetFreeLoopbackPort();
+        int subPort = GetFreeLoopbackPort();
+        int mixedPort = GetFreeLoopbackPort();
+        int apiPort = GetFreeLoopbackPort();
+        int probePort = GetFreeLoopbackPort();
+
+        const string subV1 = """
+            proxies:
+              - name: "🇩🇪 Германия V1"
+                type: socks5
+                server: 127.0.0.2
+                port: 1081
+              - name: "🇺🇸 США V1"
+                type: socks5
+                server: 127.0.0.3
+                port: 1082
+            """;
+
+        const string subV2 = """
+            proxies:
+              - name: "🇩🇪 Германия V2"
+                type: socks5
+                server: 127.0.0.4
+                port: 1083
+              - name: "🇳🇱 Нидерланды V2"
+                type: socks5
+                server: 127.0.0.5
+                port: 1084
+            """;
+
+        string currentSubPayload = subV1;
+
+        using System.Net.Sockets.TcpListener tcpEchoServer = new(lanIp!, echoPort);
+        using System.Net.Sockets.UdpClient udpEchoServer = new(new System.Net.IPEndPoint(lanIp!, echoPort));
+        using System.Net.Sockets.TcpListener subServer = new(System.Net.IPAddress.Loopback, subPort);
+
+        tcpEchoServer.Start();
+        subServer.Start();
+
+        Task tcpEchoLoop = Task.Run(async () =>
+        {
+            while (!bgCts.IsCancellationRequested)
+            {
+                try
+                {
+                    System.Net.Sockets.TcpClient accepted = await tcpEchoServer.AcceptTcpClientAsync(bgCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using (accepted)
+                        {
+                            try
+                            {
+                                System.Net.Sockets.NetworkStream ns = accepted.GetStream();
+                                byte[] buf = new byte[1024];
+                                while (!bgCts.IsCancellationRequested)
+                                {
+                                    int read = await ns.ReadAsync(buf, bgCts.Token);
+                                    if (read <= 0) break;
+                                    await ns.WriteAsync(buf.AsMemory(0, read), bgCts.Token);
+                                    await ns.FlushAsync(bgCts.Token);
+                                }
+                            }
+                            catch { }
+                        }
+                    });
+                }
+                catch { break; }
+            }
+        });
+
+        Task udpEchoLoop = Task.Run(async () =>
+        {
+            while (!bgCts.IsCancellationRequested)
+            {
+                try
+                {
+                    System.Net.Sockets.UdpReceiveResult recv = await udpEchoServer.ReceiveAsync(bgCts.Token);
+                    await udpEchoServer.SendAsync(recv.Buffer, recv.RemoteEndPoint, bgCts.Token);
+                }
+                catch { break; }
+            }
+        });
+
+        Task subServerLoop = Task.Run(async () =>
+        {
+            while (!bgCts.IsCancellationRequested)
+            {
+                try
+                {
+                    using System.Net.Sockets.TcpClient client = await subServer.AcceptTcpClientAsync(bgCts.Token);
+                    using System.Net.Sockets.NetworkStream ns = client.GetStream();
+                    byte[] reqBuf = new byte[2048];
+                    _ = await ns.ReadAsync(reqBuf, bgCts.Token);
+                    byte[] bodyBytes = Encoding.UTF8.GetBytes(Volatile.Read(ref currentSubPayload));
+                    string headers = $"HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                    byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
+                    await ns.WriteAsync(headerBytes, bgCts.Token);
+                    await ns.WriteAsync(bodyBytes, bgCts.Token);
+                    await ns.FlushAsync(bgCts.Token);
+                }
+                catch { break; }
+            }
+        });
+
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            File.WriteAllText(Path.Combine(tempDir, "subscription_cache.yaml"), subV1);
+
+            ConfigStore store = new(tempDir);
+            AppConfig cfg = store.Load();
+            cfg.SubscriptionUrl = $"http://127.0.0.1:{subPort}/sub";
+            cfg.MixedPort = mixedPort;
+            cfg.ApiPort = apiPort;
+            cfg.ProbePort = probePort;
+            cfg.MainVpnEnabled = true;
+            cfg.MainCountryCode = "DE";
+            cfg.AutoPingEnabled = false;
+            cfg.Tunnels =
+            [
+                new TunnelRule
+                {
+                    Id = "cs2",
+                    Name = "CS2",
+                    Enabled = true,
+                    AlwaysOn = true,
+                    RouteMode = TunnelRouteMode.Direct,
+                    Processes = ["cs2.exe", "steam.exe"],
+                    IpCidrs = [$"{lanIp}/32"]
+                }
+            ];
+            store.Save(cfg);
+
+            using VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null)
+            {
+                IsSelfTestMode = true
+            };
+            await controller.InitializeAsync();
+            await controller.StartCoreAsync(bypassForeignCheck: true);
+
+            using MihomoApiClient api = new(apiPort, cfg.ApiSecret);
+
+            // 1. Open persistent TCP connection routed through TUNNEL_cs2 -> DIRECT
+            using System.Net.Sockets.TcpClient tcpClient = new();
+            await tcpClient.ConnectAsync(System.Net.IPAddress.Loopback, mixedPort);
+            System.Net.Sockets.NetworkStream tcpStream = tcpClient.GetStream();
+            tcpStream.ReadTimeout = 3000;
+            byte[] connectReq = Encoding.ASCII.GetBytes($"CONNECT {lanIp}:{echoPort} HTTP/1.1\r\nHost: {lanIp}:{echoPort}\r\n\r\n");
+            await tcpStream.WriteAsync(connectReq);
+            await tcpStream.FlushAsync();
+            byte[] respBuf = new byte[1024];
+            int connectRead = await tcpStream.ReadAsync(respBuf);
+            Assert.Contains("200", Encoding.ASCII.GetString(respBuf, 0, connectRead), StringComparison.Ordinal);
+
+            async Task<string> TcpEchoAsync(string text)
+            {
+                byte[] outBytes = Encoding.ASCII.GetBytes(text);
+                await tcpStream.WriteAsync(outBytes);
+                await tcpStream.FlushAsync();
+                using CancellationTokenSource readCts = new(TimeSpan.FromSeconds(3));
+                int n = await tcpStream.ReadAsync(respBuf, readCts.Token);
+                return Encoding.ASCII.GetString(respBuf, 0, n);
+            }
+
+            Assert.Equal("TCP-BEFORE", await TcpEchoAsync("TCP-BEFORE"));
+
+            // 2. Open persistent UDP session via SOCKS5 UDP ASSOCIATE routed through TUNNEL_cs2 -> DIRECT
+            using System.Net.Sockets.TcpClient socksCtrl = new();
+            await socksCtrl.ConnectAsync(System.Net.IPAddress.Loopback, mixedPort);
+            System.Net.Sockets.NetworkStream socksStream = socksCtrl.GetStream();
+            await socksStream.WriteAsync(new byte[] { 0x05, 0x01, 0x00 });
+            byte[] s5Buf = new byte[16];
+            Assert.Equal(2, await socksStream.ReadAsync(s5Buf.AsMemory(0, 2)));
+            Assert.Equal(0x00, s5Buf[1]);
+            await socksStream.WriteAsync(new byte[] { 0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0 });
+            Assert.Equal(10, await socksStream.ReadAsync(s5Buf.AsMemory(0, 10)));
+            int relayPort = (s5Buf[8] << 8) | s5Buf[9];
+
+            using System.Net.Sockets.UdpClient udpClient = new();
+            byte[] lanBytes = lanIp!.GetAddressBytes();
+
+            async Task<string> UdpEchoAsync(string text)
+            {
+                byte[] payload = Encoding.ASCII.GetBytes(text);
+                byte[] pkt = new byte[10 + payload.Length];
+                pkt[3] = 0x01; // IPv4
+                Buffer.BlockCopy(lanBytes, 0, pkt, 4, 4);
+                pkt[8] = (byte)((echoPort >> 8) & 0xFF);
+                pkt[9] = (byte)(echoPort & 0xFF);
+                Buffer.BlockCopy(payload, 0, pkt, 10, payload.Length);
+                await udpClient.SendAsync(pkt, new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, relayPort));
+                using CancellationTokenSource recvCts = new(TimeSpan.FromSeconds(3));
+                System.Net.Sockets.UdpReceiveResult recv = await udpClient.ReceiveAsync(recvCts.Token);
+                return Encoding.ASCII.GetString(recv.Buffer, 10, recv.Buffer.Length - 10);
+            }
+
+            Assert.Equal("UDP-BEFORE", await UdpEchoAsync("UDP-BEFORE"));
+
+            MihomoConnectionsSnapshot snapBefore = await api.GetConnectionsAsync();
+            MihomoConnectionItem? tcpBefore = snapBefore.Connections.FirstOrDefault(c =>
+                c.Metadata.Network.Equals("tcp", StringComparison.OrdinalIgnoreCase) &&
+                c.Metadata.DestinationIP == lanIp.ToString() &&
+                c.Chains.Contains("TUNNEL_cs2", StringComparer.Ordinal) &&
+                c.Chains.Contains("DIRECT", StringComparer.Ordinal));
+            MihomoConnectionItem? udpBefore = snapBefore.Connections.FirstOrDefault(c =>
+                c.Metadata.Network.Equals("udp", StringComparison.OrdinalIgnoreCase) &&
+                c.Metadata.DestinationIP == lanIp.ToString() &&
+                c.Chains.Contains("TUNNEL_cs2", StringComparer.Ordinal) &&
+                c.Chains.Contains("DIRECT", StringComparer.Ordinal));
+
+            Assert.NotNull(tcpBefore);
+            Assert.NotNull(udpBefore);
+
+            // 3. Refresh subscription to v2 (completely new proxy list)
+            Volatile.Write(ref currentSubPayload, subV2);
+            AppStateSnapshot refreshedSnap = await controller.RefreshSubscriptionAsync();
+            Assert.True(refreshedSnap.CoreRunning);
+            Assert.Contains(refreshedSnap.Servers, s => s.Name == "🇩🇪 Германия V2");
+            Assert.Contains(refreshedSnap.Servers, s => s.Name == "🇳🇱 Нидерланды V2");
+
+            Dictionary<string, MihomoProxyInfo> proxiesAfterRefresh = await api.GetProxiesAsync();
+            Assert.True(proxiesAfterRefresh.ContainsKey("🇩🇪 Германия V2"));
+            Assert.True(proxiesAfterRefresh.ContainsKey("🇳🇱 Нидерланды V2"));
+
+            // Both active DIRECT TCP and UDP sessions MUST survive with the exact same IDs!
+            MihomoConnectionsSnapshot snapAfterRefresh = await api.GetConnectionsAsync();
+            Assert.Contains(snapAfterRefresh.Connections, c => c.Id == tcpBefore!.Id);
+            Assert.Contains(snapAfterRefresh.Connections, c => c.Id == udpBefore!.Id);
+            Assert.Equal("TCP-AFTER-REFRESH", await TcpEchoAsync("TCP-AFTER-REFRESH"));
+            Assert.Equal("UDP-AFTER-REFRESH", await UdpEchoAsync("UDP-AFTER-REFRESH"));
+
+            // 4. Add an unrelated tunnel -> active TUNNEL_cs2 DIRECT connections MUST still survive
+            await controller.SaveTunnelAsync(new TunnelRule
+            {
+                Id = "unrelated_direct",
+                Name = "Unrelated",
+                Enabled = true,
+                AlwaysOn = true,
+                RouteMode = TunnelRouteMode.Direct,
+                Domains = ["example.org"]
+            });
+
+            MihomoConnectionsSnapshot snapAfterUnrelated = await api.GetConnectionsAsync();
+            Assert.Contains(snapAfterUnrelated.Connections, c => c.Id == tcpBefore!.Id);
+            Assert.Contains(snapAfterUnrelated.Connections, c => c.Id == udpBefore!.Id);
+            Assert.Equal("TCP-AFTER-OTHER", await TcpEchoAsync("TCP-AFTER-OTHER"));
+            Assert.Equal("UDP-AFTER-OTHER", await UdpEchoAsync("UDP-AFTER-OTHER"));
+
+            // 5. Edit TUNNEL_cs2 without changing its DIRECT route (add extra process) -> MUST still survive
+            await controller.SaveTunnelAsync(new TunnelRule
+            {
+                Id = "cs2",
+                Name = "CS2",
+                Enabled = true,
+                AlwaysOn = true,
+                RouteMode = TunnelRouteMode.Direct,
+                Processes = ["cs2.exe", "steam.exe", "steamwebhelper.exe"],
+                IpCidrs = [$"{lanIp}/32"]
+            });
+
+            MihomoConnectionsSnapshot snapAfterCs2Edit = await api.GetConnectionsAsync();
+            Assert.Contains(snapAfterCs2Edit.Connections, c => c.Id == tcpBefore!.Id);
+            Assert.Contains(snapAfterCs2Edit.Connections, c => c.Id == udpBefore!.Id);
+            Assert.Equal("TCP-AFTER-EDIT", await TcpEchoAsync("TCP-AFTER-EDIT"));
+            Assert.Equal("UDP-AFTER-EDIT", await UdpEchoAsync("UDP-AFTER-EDIT"));
+
+            await controller.StopCoreAsync();
+        }
+        finally
+        {
+            bgCts.Cancel();
+            try { tcpEchoServer.Stop(); } catch { }
+            try { udpEchoServer.Close(); } catch { }
+            try { subServer.Stop(); } catch { }
+            await Task.WhenAll(
+                tcpEchoLoop.ContinueWith(_ => { }),
+                udpEchoLoop.ContinueWith(_ => { }),
+                subServerLoop.ContinueWith(_ => { }));
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task VpnController_AutoUpdateSubscription_PersistsNormalizesAndRefreshesInBackgroundWhenDue()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_AutoSub_" + Guid.NewGuid().ToString("N"));
+        using CancellationTokenSource bgCts = new();
+        int subPort = GetFreeLoopbackPort();
+
+        const string subV1 = """
+            proxies:
+              - name: "🇩🇪 Германия AutoV1"
+                type: socks5
+                server: 127.0.0.2
+                port: 1081
+            """;
+
+        const string subV2 = """
+            proxies:
+              - name: "🇳🇱 Нидерланды AutoV2"
+                type: socks5
+                server: 127.0.0.3
+                port: 1082
+            """;
+
+        string payload = subV2;
+        using System.Net.Sockets.TcpListener subServer = new(System.Net.IPAddress.Loopback, subPort);
+        subServer.Start();
+
+        Task subLoop = Task.Run(async () =>
+        {
+            while (!bgCts.IsCancellationRequested)
+            {
+                try
+                {
+                    using System.Net.Sockets.TcpClient client = await subServer.AcceptTcpClientAsync(bgCts.Token);
+                    using System.Net.Sockets.NetworkStream ns = client.GetStream();
+                    byte[] reqBuf = new byte[1024];
+                    _ = await ns.ReadAsync(reqBuf, bgCts.Token);
+                    byte[] body = Encoding.UTF8.GetBytes(Volatile.Read(ref payload));
+                    byte[] hdr = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                    await ns.WriteAsync(hdr, bgCts.Token);
+                    await ns.WriteAsync(body, bgCts.Token);
+                    await ns.FlushAsync(bgCts.Token);
+                }
+                catch { break; }
+            }
+        });
+
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            File.WriteAllText(Path.Combine(tempDir, "subscription_cache.yaml"), subV1);
+
+            ConfigStore store = new(tempDir);
+            AppConfig cfg = store.Load();
+            cfg.SubscriptionUrl = $"http://127.0.0.1:{subPort}/sub";
+            cfg.CachedMeta = new SubscriptionMeta
+            {
+                HasSourceUrl = true,
+                UpdatedAt = DateTimeOffset.UtcNow.AddHours(-24)
+            };
+            store.Save(cfg);
+
+            using (VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null)
+            {
+                IsSelfTestMode = true,
+                AutoUpdateSubscriptionCheckIntervalOverride = TimeSpan.FromMilliseconds(80),
+                AutoUpdateSubscriptionDueAgeOverride = TimeSpan.FromMilliseconds(10)
+            })
+            {
+                await controller.InitializeAsync();
+                Assert.False(controller.GetSnapshot().AutoUpdateSubscriptionEnabled);
+                Assert.Equal(12, controller.GetSnapshot().AutoUpdateSubscriptionIntervalHours);
+
+                AppStateSnapshot enabledSnap = await controller.SetAutoUpdateSubscriptionAsync(true, 24);
+                Assert.True(enabledSnap.AutoUpdateSubscriptionEnabled);
+                Assert.Equal(24, enabledSnap.AutoUpdateSubscriptionIntervalHours);
+
+                // Wait for background auto-update tick to fetch subV2
+                DateTime deadline = DateTime.UtcNow.AddSeconds(4);
+                while (DateTime.UtcNow < deadline &&
+                       !controller.GetSnapshot().Servers.Any(s => s.Name == "🇳🇱 Нидерланды AutoV2"))
+                {
+                    await Task.Delay(50);
+                }
+
+                Assert.Contains(controller.GetSnapshot().Servers, s => s.Name == "🇳🇱 Нидерланды AutoV2");
+            }
+
+            // Verify persistence & normalization across reload
+            AppConfig reloaded = store.Load();
+            Assert.True(reloaded.AutoUpdateSubscriptionEnabled);
+            Assert.Equal(24, reloaded.AutoUpdateSubscriptionIntervalHours);
+            Assert.Equal(12, VpnController.NormalizeAutoUpdateSubscriptionIntervalHours(0));
+            Assert.Equal(168, VpnController.NormalizeAutoUpdateSubscriptionIntervalHours(999));
+        }
+        finally
+        {
+            bgCts.Cancel();
+            try { subServer.Stop(); } catch { }
+            await subLoop.ContinueWith(_ => { });
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private static System.Net.IPAddress? ResolveLocalNonLoopbackIpv4()
+    {
+        foreach (System.Net.NetworkInformation.NetworkInterface nic in
+                 System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up ||
+                nic.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback ||
+                nic.Name.Contains("TUN", StringComparison.OrdinalIgnoreCase) ||
+                nic.Name.Contains("VPN", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            foreach (System.Net.NetworkInformation.UnicastIPAddressInformation uni in nic.GetIPProperties().UnicastAddresses)
+            {
+                if (uni.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                {
+                    continue;
+                }
+
+                string ipText = uni.Address.ToString();
+                if (!ipText.StartsWith("127.", StringComparison.Ordinal) &&
+                    !ipText.StartsWith("169.254.", StringComparison.Ordinal) &&
+                    !ipText.StartsWith("198.18.", StringComparison.Ordinal))
+                {
+                    return uni.Address;
+                }
+            }
+        }
+
+        return null;
+    }
+
     private static int GetFreeLoopbackPort()
     {
         using System.Net.Sockets.TcpListener listener = new(System.Net.IPAddress.Loopback, 0);

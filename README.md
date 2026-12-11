@@ -18,8 +18,8 @@
 
 ## Установка (Windows 10 / 11 x64)
 
-- **Установщик (рекомендуется):** скачайте `CarbonVPN-Setup-1.0.6-win-x64.exe` со страницы [Releases](https://github.com/MisterAnchous/CarbonVPN/releases/latest) и запустите. Сборка автономная (self-contained) — отдельная установка .NET Runtime не требуется, создаются ярлыки в меню «Пуск» и на Рабочем столе, поддерживается корректное удаление через параметры Windows.
-- **Портативная версия:** скачайте `CarbonVPN-v1.0.6-win-x64.zip`, распакуйте и запустите `CarbonVPN.exe` (требуется [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)).
+- **Установщик (рекомендуется):** скачайте `CarbonVPN-Setup-1.0.7-win-x64.exe` со страницы [Releases](https://github.com/MisterAnchous/CarbonVPN/releases/latest) и запустите. Сборка автономная (self-contained) — отдельная установка .NET Runtime не требуется, создаются ярлыки в меню «Пуск» и на Рабочем столе, поддерживается корректное удаление через параметры Windows.
+- **Портативная версия:** скачайте `CarbonVPN-v1.0.7-win-x64.zip`, распакуйте и запустите `CarbonVPN.exe` (требуется [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)).
 
 ## Требования для сборки
 
@@ -54,10 +54,10 @@ dotnet build CarbonVPN.sln -c Release
 4. *(Опционально)* Соберите автономный Windows-установщик (требуется [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
 
 ```powershell
-.\scripts\Build-Installer.ps1 -Version 1.0.6
+.\scripts\Build-Installer.ps1 -Version 1.0.7
 ```
 
-Готовый файл появится в `out/CarbonVPN-Setup-1.0.6-win-x64.exe`.
+Готовый файл появится в `out/CarbonVPN-Setup-1.0.7-win-x64.exe`.
 
 ## Запуск
 

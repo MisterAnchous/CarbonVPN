@@ -188,6 +188,11 @@ class HostBridge {
     this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
   setAutoPing = (enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
+  setAutoUpdateSubscription = (enabled: boolean, intervalHours?: number) =>
+    this.invoke<AppStateSnapshot>('setAutoUpdateSubscription', {
+      enabled,
+      ...(typeof intervalHours === 'number' ? { intervalHours } : {}),
+    });
   setFaceitRoutingSettings = (
     enabled: boolean,
     moscowServer?: string | null,

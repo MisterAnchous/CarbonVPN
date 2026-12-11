@@ -663,6 +663,18 @@ public partial class MainWindow : Window
                 return await _controller.SetAutoPingEnabledAsync(enabled);
             }
 
+            case "setAutoUpdateSubscription":
+            {
+                var enabled = GetRequiredBool(payload, "enabled");
+                int? intervalHours = payload.ValueKind == JsonValueKind.Object &&
+                                     payload.TryGetProperty("intervalHours", out var intervalProp) &&
+                                     intervalProp.ValueKind == JsonValueKind.Number &&
+                                     intervalProp.TryGetInt32(out var parsedHours)
+                    ? parsedHours
+                    : null;
+                return await _controller.SetAutoUpdateSubscriptionAsync(enabled, intervalHours);
+            }
+
             case "setFaceitRoutingSettings":
             {
                 var enabled = GetRequiredBool(payload, "enabled");

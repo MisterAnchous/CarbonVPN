@@ -199,6 +199,8 @@ public sealed class ConfigStore
             config.ProbePort = MihomoConfigGenerator.DefaultProbePort;
             config.StartMinimizedToTray = true;
             config.AutoPingEnabled = true;
+            config.AutoUpdateSubscriptionEnabled = false;
+            config.AutoUpdateSubscriptionIntervalHours = 12;
             config.FaceitMoscowWhitelistEnabled = false;
             config.FaceitMoscowServer = null;
             config.FaceitFarServer = null;
@@ -245,6 +247,14 @@ public sealed class ConfigStore
         if (!string.Equals(config.GeminiCalibrationActiveNode, normalizedGeminiNode, StringComparison.Ordinal))
         {
             config.GeminiCalibrationActiveNode = normalizedGeminiNode;
+            changed = true;
+        }
+
+        int normalizedAutoSubHours = VpnController.NormalizeAutoUpdateSubscriptionIntervalHours(
+            config.AutoUpdateSubscriptionIntervalHours);
+        if (config.AutoUpdateSubscriptionIntervalHours != normalizedAutoSubHours)
+        {
+            config.AutoUpdateSubscriptionIntervalHours = normalizedAutoSubHours;
             changed = true;
         }
 

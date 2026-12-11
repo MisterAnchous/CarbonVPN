@@ -30,6 +30,16 @@ public sealed class TunnelRuntimeStatus
     public bool IsBlockedKillSwitch { get; set; }
     public string? Warning { get; set; }
     public int ActiveConnectionsCount { get; set; }
+
+    public TunnelRuntimeStatus Clone() => new()
+    {
+        TunnelId = TunnelId,
+        EffectiveTarget = EffectiveTarget,
+        PingMs = PingMs,
+        IsBlockedKillSwitch = IsBlockedKillSwitch,
+        Warning = Warning,
+        ActiveConnectionsCount = ActiveConnectionsCount
+    };
 }
 
 public sealed class RadarItem
@@ -145,6 +155,8 @@ public sealed class AppStateSnapshot
     public bool AutostartEnabled { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
     public bool AutoPingEnabled { get; set; } = true;
+    public bool AutoUpdateSubscriptionEnabled { get; set; }
+    public int AutoUpdateSubscriptionIntervalHours { get; set; } = 12;
     public bool FaceitMoscowWhitelistEnabled { get; set; }
     public string? FaceitMoscowServer { get; set; }
     public string? FaceitFarServer { get; set; }

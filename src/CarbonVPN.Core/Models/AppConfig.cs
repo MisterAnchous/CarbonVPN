@@ -27,6 +27,8 @@ public sealed class AppConfig
     public bool AutostartEnabled { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
     public bool AutoPingEnabled { get; set; } = true;
+    public bool AutoUpdateSubscriptionEnabled { get; set; }
+    public int AutoUpdateSubscriptionIntervalHours { get; set; } = 12;
     public bool FaceitMoscowWhitelistEnabled { get; set; }
     public string? FaceitMoscowServer { get; set; }
     public string? FaceitFarServer { get; set; }

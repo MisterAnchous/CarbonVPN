@@ -210,7 +210,7 @@ public sealed class MihomoApiClient : IDisposable
         }
     }
 
-    public async Task PutConfigsAsync(string configPath, bool force = true, CancellationToken ct = default)
+    public async Task PutConfigsAsync(string configPath, bool force = false, CancellationToken ct = default)
     {
         string payload = JsonSerializer.Serialize(new { path = configPath });
         using StringContent content = new(payload, Encoding.UTF8, "application/json");

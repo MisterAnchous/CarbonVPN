@@ -128,6 +128,8 @@ export const MOCK_APP_STATE: AppStateSnapshot = {
   autostartEnabled: true,
   startMinimizedToTray: true,
   autoPingEnabled: true,
+  autoUpdateSubscriptionEnabled: false,
+  autoUpdateSubscriptionIntervalHours: 12,
   faceitMoscowWhitelistEnabled: false,
   faceitMoscowServer: null,
   faceitFarServer: null,
@@ -485,7 +487,7 @@ export const MOCK_APP_STATE: AppStateSnapshot = {
   uploadSpeedBps: 245_760,
   downloadSpeedBps: 1_820_400,
   appUpdate: {
-    currentVersion: '1.0.6',
+    currentVersion: '1.0.7',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',

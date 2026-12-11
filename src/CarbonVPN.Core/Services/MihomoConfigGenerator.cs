@@ -13,14 +13,30 @@ public sealed record GeneratedMihomoConfig(
     Dictionary<string, TunnelRuntimeStatus> InitialTunnelStatuses,
     int EffectiveProbePort = 0,
     string? ActiveSmartGoogleAiNode = null,
-    IReadOnlyList<int>? EffectiveProbePorts = null)
+    IReadOnlyList<int>? EffectiveProbePorts = null,
+    IReadOnlyDictionary<string, string>? RawTunnelTargets = null)
 {
+    private string? ResolveRawTunnelTarget(string tunnelId)
+    {
+        if (RawTunnelTargets is not null && RawTunnelTargets.TryGetValue(tunnelId, out string? raw))
+        {
+            return raw;
+        }
+
+        return InitialTunnelStatuses.TryGetValue(tunnelId, out TunnelRuntimeStatus? status)
+            ? status.EffectiveTarget
+            : null;
+    }
+
     internal Dictionary<string, string> MainSelectorTargets(IEnumerable<TunnelRule> tunnels)
     {
         Dictionary<string, string> targets = new(StringComparer.Ordinal) { ["MAIN-VPN"] = ActiveMainNode };
         foreach (TunnelRule tunnel in tunnels.Where(t => t.Enabled && !t.AlwaysOn))
         {
-            targets[$"TUNNEL_{tunnel.Id}"] = InitialTunnelStatuses[tunnel.Id].EffectiveTarget;
+            if (ResolveRawTunnelTarget(tunnel.Id) is { } target)
+            {
+                targets[$"TUNNEL_{tunnel.Id}"] = target;
+            }
         }
         return targets;
     }
@@ -34,9 +50,9 @@ public sealed record GeneratedMihomoConfig(
         }
         foreach (TunnelRule tunnel in tunnels.Where(t => t.Enabled))
         {
-            if (InitialTunnelStatuses.TryGetValue(tunnel.Id, out TunnelRuntimeStatus? status))
+            if (ResolveRawTunnelTarget(tunnel.Id) is { } target)
             {
-                targets[$"TUNNEL_{tunnel.Id}"] = status.EffectiveTarget;
+                targets[$"TUNNEL_{tunnel.Id}"] = target;
             }
         }
         return targets;
@@ -885,7 +901,19 @@ public static class MihomoConfigGenerator
         root["rules"] = rules;
 
         string yaml = YamlSerializer.Serialize(root);
-        return new GeneratedMihomoConfig(yaml, warnings, activeMainTarget, tunnelStatuses, effectiveProbePort, activeSmartGoogleAiNode, effectiveProbePorts);
+        Dictionary<string, string> rawTunnelTargets = tunnelStatuses.ToDictionary(
+            kvp => kvp.Key,
+            kvp => kvp.Value.EffectiveTarget,
+            StringComparer.Ordinal);
+        return new GeneratedMihomoConfig(
+            yaml,
+            warnings,
+            activeMainTarget,
+            tunnelStatuses,
+            effectiveProbePort,
+            activeSmartGoogleAiNode,
+            effectiveProbePorts,
+            rawTunnelTargets);
     }
 
     public static async Task ValidateWithMihomoAsync(
