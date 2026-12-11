@@ -731,7 +731,7 @@ export const App: React.FC = () => {
         ...prev,
         appUpdate: {
           ...(prev.appUpdate ?? {
-            currentVersion: '1.0.5',
+            currentVersion: '1.0.6',
             updateAvailable: false,
             downloadedBytes: 0,
             totalBytes: 0,
@@ -745,17 +745,17 @@ export const App: React.FC = () => {
       setState((prev) => ({
         ...prev,
         appUpdate: {
-          currentVersion: prev.appUpdate?.currentVersion ?? '1.0.5',
-          latestVersion: '1.0.5',
+          currentVersion: prev.appUpdate?.currentVersion ?? '1.0.6',
+          latestVersion: '1.0.6',
           updateAvailable: true,
           status: 'available',
           downloadProgress: null,
           downloadedBytes: 0,
           totalBytes: 38_200_000,
-          assetName: 'CarbonVPN-v1.0.5-win-x64.zip',
+          assetName: 'CarbonVPN-v1.0.6-win-x64.zip',
           assetKind: 'portable',
-          downloadUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.0.5',
-          releaseUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.0.5',
+          downloadUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.0.6',
+          releaseUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.0.6',
           releaseNotes: 'Улучшения стабильности и производительности (демо-режим).',
           publishedAt: new Date().toISOString(),
           checkedAt: new Date().toISOString(),
