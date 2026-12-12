@@ -26,6 +26,7 @@ public partial class App : System.Windows.Application
         bool Preview,
         bool StartOnLaunch,
         bool BypassForeignCheck,
+        bool CheckUpdates,
         string? ScreenshotPath,
         string? ReportPath);
 
@@ -47,7 +48,7 @@ public partial class App : System.Windows.Application
 
         if (!options.SelfTest && !options.Preview)
         {
-            if (!TryAcquireSingleInstance(waitForElevationHandoff: options.StartOnLaunch))
+            if (!TryAcquireSingleInstance(waitForElevationHandoff: options.StartOnLaunch || options.CheckUpdates))
             {
                 SignalExistingInstance();
                 Shutdown(0);
@@ -98,6 +99,11 @@ public partial class App : System.Windows.Application
                 _mainWindow.ShowAndActivate();
             }
 
+            if (options.CheckUpdates && !options.Preview && !options.StartOnLaunch)
+            {
+                // Recheck the public release in the elevated process. Never accept a file or URL via CLI.
+                await _controller.CheckForUpdatesAsync(_shutdownCts.Token);
+            }
             if (options.StartOnLaunch && !options.Preview)
             {
                 try
@@ -269,10 +275,6 @@ public partial class App : System.Windows.Application
             return await _controller.StartCoreAsync(bypassForeignCheck, _shutdownCts.Token);
         }
 
-        var exePath = Environment.ProcessPath
-            ?? Process.GetCurrentProcess().MainModule?.FileName
-            ?? throw new InvalidOperationException("Не удалось определить путь к CarbonVPN.exe.");
-
         var args = new List<string> { "--start-on-launch" };
         if (bypassForeignCheck)
         {
@@ -282,6 +284,16 @@ public partial class App : System.Windows.Application
         {
             args.Add("--minimized");
         }
+
+        return RelaunchElevated(args, "Запуск VPN отменён.");
+    }
+
+    private AppStateSnapshot RelaunchElevated(List<string> args, string cancelled)
+    {
+        var controller = _controller ?? throw new InvalidOperationException("Controller is not initialized.");
+        var exePath = Environment.ProcessPath
+            ?? Process.GetCurrentProcess().MainModule?.FileName
+            ?? throw new InvalidOperationException("Не удалось определить путь к CarbonVPN.exe.");
 
         ReleaseSingleInstanceMutex();
 
@@ -304,9 +316,7 @@ public partial class App : System.Windows.Application
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
             TryAcquireSingleInstance(waitForElevationHandoff: false);
-            throw new InvalidOperationException(
-                "Для запуска TUN-адаптера требуются права администратора. Запуск отменён пользователем (UAC).",
-                ex);
+            throw new InvalidOperationException(cancelled, ex);
         }
         catch
         {
@@ -314,7 +324,7 @@ public partial class App : System.Windows.Application
             throw;
         }
 
-        var snapshot = _controller.GetSnapshot();
+        var snapshot = controller.GetSnapshot();
         _ = Dispatcher.BeginInvoke(() => _ = ExitApplicationAsync(stopCore: false, exitCode: 0));
         return snapshot;
     }
@@ -324,6 +334,15 @@ public partial class App : System.Windows.Application
         if (_controller is null)
         {
             throw new InvalidOperationException("Controller is not initialized.");
+        }
+
+        if (!_controller.IsPreviewMode && !_controller.IsSelfTestMode && !IsAdministrator())
+        {
+            var state = _controller.GetSnapshot();
+            if (!state.CoreRunning && state.AppUpdate.UpdateAvailable)
+            {
+                return RelaunchElevated(["--check-updates"], "Обновление отменено.");
+            }
         }
 
         PreparedAppUpdate? prepared = await _controller.PrepareAppUpdateAsync(_shutdownCts.Token);
@@ -624,6 +643,7 @@ public partial class App : System.Windows.Application
         bool preview = false;
         bool startOnLaunch = false;
         bool bypassForeignCheck = false;
+        bool checkUpdates = false;
         string? screenshotPath = null;
         string? reportPath = null;
 
@@ -641,6 +661,10 @@ public partial class App : System.Windows.Application
             else if (string.Equals(arg, "--preview", StringComparison.OrdinalIgnoreCase))
             {
                 preview = true;
+            }
+            else if (string.Equals(arg, "--check-updates", StringComparison.OrdinalIgnoreCase))
+            {
+                checkUpdates = true;
             }
             else if (string.Equals(arg, "--start-on-launch", StringComparison.OrdinalIgnoreCase))
             {
@@ -668,6 +692,6 @@ public partial class App : System.Windows.Application
             }
         }
 
-        return new CliOptions(minimized, selfTest, preview, startOnLaunch, bypassForeignCheck, screenshotPath, reportPath);
+        return new CliOptions(minimized, selfTest, preview, startOnLaunch, bypassForeignCheck, checkUpdates, screenshotPath, reportPath);
     }
 }

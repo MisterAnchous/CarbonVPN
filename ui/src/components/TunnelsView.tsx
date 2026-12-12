@@ -465,6 +465,8 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
             const group = index === 0 || !!filtered[index - 1].isFavorite !== !!rule.isFavorite;
 
             const runtime = state.tunnelStatuses[rule.id];
+            const needsServer =
+              rule.enabled && rule.routeMode === 'MoscowAuto' && !state.hasMoscowServers;
             const isDragging = draggingTunnelId === rule.id;
             const hasGoogleAiOverlap =
               Boolean(state.geminiCalibration?.enabled) && tunnelHasGoogleAiConflict(rule);
@@ -503,7 +505,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                           {targets.slice(0, 2).join(' · ')}
                           {targets.length > 2 ? ' · ещё ' + (targets.length - 2) : ''}
                         </p>
-                        {runtime?.warning && (
+                        {runtime?.warning && !needsServer && (
                           <div className="flex items-center gap-1.5 text-[11px] text-amber-300">
                             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                             <span>{runtime.warning}</span>
@@ -520,7 +522,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                         </span>
                       )}
 
-                      {rule.routeMode !== 'Direct' && rule.routeMode !== 'Block' && (
+                      {!needsServer && rule.routeMode !== 'Direct' && rule.routeMode !== 'Block' && (
                         <button
                           type="button"
                           onClick={() => void handlePingCard(rule)}
@@ -673,9 +675,9 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                             : stripFlagEmojis(runtime?.effectiveTarget).replace(/^⭐\s*/, '') ||
                               ROUTE_MODE_LABELS[rule.routeMode]}
                     </span>
-                    {rule.alwaysOn && (
+                    {rule.alwaysOn && rule.enabled && (
                       <small>
-                        <Lock size={12} /> Всегда включён
+                        <Lock size={12} /> И в режиме «Только туннели»
                       </small>
                     )}
                     {rule.killSwitch && (
@@ -692,6 +694,14 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                       <ChevronDown size={17} className={show ? 'rotate-180' : ''} />
                     </button>
                   </div>
+                  {needsServer && (
+                    <p className="text-xs muted">
+                      {state.coreRunning && runtime?.isBlockedKillSwitch
+                        ? 'Трафик этого правила заблокирован. '
+                        : ''}
+                      В подписке нет серверов Москвы. Выберите другой маршрут ниже.
+                    </p>
+                  )}
                   <div className="quick-route">
                     <div className="relative">
                       <select
@@ -700,7 +710,9 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                         onChange={(e) => handleRouteModeChange(rule, e.target.value as TunnelRouteMode)}
                         className="appearance-none bg-[#0a0a0d] hover:bg-[#15151a] border border-[#2a2a32] focus:border-zinc-500 focus:outline-none rounded-xl pl-3 pr-8 py-2 text-xs font-medium text-zinc-200 cursor-pointer"
                       >
-                        {ROUTE_MODES.map((m) => (
+                        {ROUTE_MODES.filter(
+                          (m) => m !== 'MoscowAuto' || state.hasMoscowServers || rule.routeMode === m,
+                        ).map((m) => (
                           <option key={m} value={m} className="bg-[#121215]">
                             {ROUTE_MODE_LABELS[m]}
                           </option>
@@ -769,7 +781,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                         }`}
                       >
                         <Lock className="w-3.5 h-3.5" />
-                        <span>Всегда включён</span>
+                        <span>И в режиме «Только туннели»</span>
                       </button>
                     </div>
 
@@ -820,6 +832,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
           <TunnelModal
             key={modalRule?.id ?? 'new'}
             initialRule={modalRule}
+            hasMoscowServers={state.hasMoscowServers}
             servers={state.servers}
             countries={state.countries}
             geminiCalibrationEnabled={Boolean(state.geminiCalibration?.enabled)}

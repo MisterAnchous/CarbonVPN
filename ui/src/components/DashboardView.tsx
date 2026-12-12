@@ -34,6 +34,8 @@ interface DashboardViewProps {
   onToggleHotspotLte: (enabled: boolean, interfaceName?: string | null) => void;
   onPingServer: (name: string) => Promise<void>;
   goRadar: () => void;
+  goTunnels: () => void;
+  goFaceit: () => void;
   view: { search: string; limit: number };
   error: string;
   onSetFavoriteServers: (serverNames: string[]) => Promise<void> | void;
@@ -52,7 +54,7 @@ function PingCell({
 }) {
   const row = usePingRow(srv.name);
   const busy = pinging || row === 'active';
-  const value = typeof row === 'number' ? row : srv.pingMs;
+  const value = row === null ? null : typeof row === 'number' ? row : srv.pingMs;
   return (
     <button
       className={'ping-cell ' + getPingTone(value)}
@@ -164,6 +166,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onToggleHotspotLte,
   onPingServer,
   goRadar,
+  goTunnels,
+  goFaceit,
   view,
   error,
   onSetFavoriteServers,
@@ -430,6 +434,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       ? [main.countryNameRu, exit.slice(main.countryNameRu.length + 2)]
       : [exit];
   const routes = state.tunnels.filter((t) => t.enabled && !t.isHidden);
+  const missingMoscow = routes.filter(
+    (t) => t.routeMode === 'MoscowAuto' && state.tunnelStatuses[t.id]?.isBlockedKillSwitch,
+  );
+  const blockedCount = missingMoscow.length + Number(state.faceitWebBlocked);
   const names = useMemo(() => filteredServers.map((s) => s.name), [filteredServers]);
   const intro = state.servers.length === 0 && !state.coreRunning;
   const resetSearch = () => {
@@ -627,7 +635,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {state.coreRunning && (
                   <div className="power-actions">
                     <button onClick={() => setModal('routes')}>
-                      Активные маршруты <ArrowRight size={14} />
+                      Активные маршруты
+                      {blockedCount > 0 && (
+                        <span className="muted text-xs">· заблокировано {blockedCount}</span>
+                      )}
+                      <ArrowRight size={14} />
                     </button>
                     <button disabled={isBusyCore} onClick={() => setModal('stop')}>
                       <Square size={10} /> Остановить ядро
@@ -672,6 +684,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           )}
           {modal === 'routes' && (
             <Dialog title="Активные маршруты" close={() => setModal(null)}>
+              {blockedCount > 0 && (
+                <div className="space-y-2 mb-4 text-xs leading-relaxed">
+                  <p>
+                    В подписке нет серверов Москвы. Блокировка касается только указанных ниже правил.
+                  </p>
+                  {missingMoscow.length > 0 && (
+                    <button className="soft" onClick={goTunnels}>
+                      Изменить маршруты для {missingMoscow.map((t) => t.name).join(', ')}{' '}
+                      <ArrowRight size={14} />
+                    </button>
+                  )}
+                  {state.faceitWebBlocked && (
+                    <button className="soft" onClick={goFaceit}>
+                      Выбрать сервер для сайта и API FACEIT <ArrowRight size={14} />
+                    </button>
+                  )}
+                </div>
+              )}
               <dl className="route-list">
                 <dt>По умолчанию</dt>
                 <dd>

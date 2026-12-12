@@ -51,16 +51,10 @@ export function formatPing(pingMs?: number | null): string {
 }
 
 export function getPingTone(pingMs?: number | null): string {
-  if (pingMs === null || pingMs === undefined || pingMs <= 0) {
-    return 'text-zinc-500 bg-[#17171b] border-[#27272d]';
-  }
-  if (pingMs <= 80) {
-    return 'text-zinc-100 bg-[#1a1a1f] border-[#32323a]';
-  }
-  if (pingMs <= 155) {
-    return 'text-zinc-300 bg-[#17171b] border-[#2c2c33]';
-  }
-  return 'text-amber-400/90 bg-[#1a1814] border-[#383022]';
+  if (!pingMs || pingMs <= 0) return 'ping-neutral';
+  if (pingMs <= 80) return 'ping-good';
+  if (pingMs <= 155) return 'ping-medium';
+  return 'ping-slow';
 }
 
 export function formatExpireDate(unixSeconds?: number | null): string {

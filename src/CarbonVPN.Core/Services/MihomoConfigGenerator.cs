@@ -16,7 +16,9 @@ public sealed record GeneratedMihomoConfig(
     IReadOnlyList<int>? EffectiveProbePorts = null,
     IReadOnlyDictionary<string, string>? RawTunnelTargets = null,
     string? FaceitWeb = null,
-    string? FaceitFar = null)
+    string? FaceitFar = null,
+    bool HasMoscowServers = false,
+    string ChromeUdpTarget = "MAIN-VPN")
 {
     private string? ResolveRawTunnelTarget(string tunnelId)
     {
@@ -32,7 +34,11 @@ public sealed record GeneratedMihomoConfig(
 
     internal Dictionary<string, string> MainSelectorTargets(IEnumerable<TunnelRule> tunnels)
     {
-        Dictionary<string, string> targets = new(StringComparer.Ordinal) { ["MAIN-VPN"] = ActiveMainNode };
+        Dictionary<string, string> targets = new(StringComparer.Ordinal)
+        {
+            ["MAIN-VPN"] = ActiveMainNode,
+            [MihomoConfigGenerator.ChromeUdpGroup] = ChromeUdpTarget
+        };
         foreach (TunnelRule tunnel in tunnels.Where(t => t.Enabled && !t.AlwaysOn))
         {
             if (ResolveRawTunnelTarget(tunnel.Id) is { } target)
@@ -45,7 +51,11 @@ public sealed record GeneratedMihomoConfig(
 
     internal Dictionary<string, string> AllSelectorTargets(IEnumerable<TunnelRule> tunnels)
     {
-        Dictionary<string, string> targets = new(StringComparer.Ordinal) { ["MAIN-VPN"] = ActiveMainNode };
+        Dictionary<string, string> targets = new(StringComparer.Ordinal)
+        {
+            ["MAIN-VPN"] = ActiveMainNode,
+            [MihomoConfigGenerator.ChromeUdpGroup] = ChromeUdpTarget
+        };
         if (!string.IsNullOrWhiteSpace(ActiveSmartGoogleAiNode))
         {
             targets[MihomoConfigGenerator.SmartGoogleAiGroupName] = ActiveSmartGoogleAiNode;
@@ -67,6 +77,10 @@ public sealed record GeneratedMihomoConfig(
 /// </summary>
 public static class MihomoConfigGenerator
 {
+    internal const string ChromeUdpGroup = "CHROME-UDP-443";
+    internal static string ChromeTarget(bool vpnEnabled, bool compatibility) =>
+        vpnEnabled && compatibility ? "REJECT" : "MAIN-VPN";
+
     public const int DefaultProbePort = 17891;
     public const int DefaultProbeSlotCount = 4;
     public const string ProbeSelectGroupName = "PROBE-SELECT";
@@ -326,10 +340,6 @@ public static class MihomoConfigGenerator
                 }
 
                 faceitMoscowTarget = cleanMoscowNames.Count > 0 ? "MOSCOW-AUTO" : "REJECT";
-                if (faceitMoscowTarget == "REJECT")
-                {
-                    warnings.Add("FACEIT: нет московских серверов. Доступ к сайту и API заблокирован.");
-                }
             }
 
             string? configuredFar = NormalizeFaceitFarServer(config.FaceitFarServer);
@@ -599,8 +609,8 @@ public static class MihomoConfigGenerator
                     {
                         tunnelProxies.Add("REJECT");
                         isBlockedKillSwitch = true;
-                        tunnelWarning = $"Туннель '{tunnel.Name}': нет серверов Москвы. Трафик заблокирован.";
-                        warnings.Add(tunnelWarning);
+                        // This condition has a dedicated per-rule status, including when the core is off.
+                        tunnelWarning = "В подписке нет серверов Москвы. Выберите другой маршрут.";
                     }
                     break;
 
@@ -792,6 +802,19 @@ public static class MihomoConfigGenerator
         rules.Add("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
         rules.Add("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve");
         rules.Add("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
+        // Chrome may fail with ERR_QUIC_PROTOCOL_ERROR when the exit cannot carry QUIC.
+        // Leave explicit rules and LAN alone. HTTPS over TCP still follows the normal route.
+        string chromeTarget = ChromeTarget(config.MainVpnEnabled, config.ChromeCompatibilityEnabled);
+        proxyGroups.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["name"] = ChromeUdpGroup,
+            ["type"] = "select",
+            ["hidden"] = true,
+            ["proxies"] = chromeTarget == "REJECT"
+                ? new List<string> { "REJECT", "MAIN-VPN" }
+                : new List<string> { "MAIN-VPN", "REJECT" }
+        });
+        rules.Add($"AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,chrome.exe)),{ChromeUdpGroup}");
         rules.Add("MATCH,MAIN-VPN");
 
         string? effectiveInterfaceName = null;
@@ -935,7 +958,8 @@ public static class MihomoConfigGenerator
             effectiveProbePorts,
             rawTunnelTargets,
             config.FaceitMoscowWhitelistEnabled ? faceitMoscowTarget : null,
-            config.FaceitMoscowWhitelistEnabled ? faceitFarTarget : null);
+            config.FaceitMoscowWhitelistEnabled ? faceitFarTarget : null,
+            cleanMoscowNames.Count > 0, chromeTarget);
     }
 
     public static async Task ValidateWithMihomoAsync(

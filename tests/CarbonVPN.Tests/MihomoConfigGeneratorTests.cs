@@ -160,7 +160,9 @@ public sealed class MihomoConfigGeneratorTests
         config.MainVpnEnabled = true;
         var on = MihomoConfigGenerator.Generate(config, nodes).MainSelectorTargets(config.Tunnels);
 
-        Assert.Equal(2, on.Count);
+        Assert.Equal(3, on.Count);
+        Assert.Equal("REJECT", on[MihomoConfigGenerator.ChromeUdpGroup]);
+        Assert.Equal("MAIN-VPN", off[MihomoConfigGenerator.ChromeUdpGroup]);
         Assert.Equal("DIRECT", off["MAIN-VPN"]);
         Assert.Equal("DIRECT", off["TUNNEL_work"]);
         Assert.Equal("COUNTRY_DE", on["MAIN-VPN"]);
@@ -171,6 +173,33 @@ public sealed class MihomoConfigGeneratorTests
         Assert.False(VpnController.UsesPreviousSelection(["DIRECT", "TUNNEL_direct_app"], on));
         Assert.False(VpnController.UsesPreviousSelection(["node", "MOSCOW-AUTO", "TUNNEL_moscow_web"], on));
         Assert.False(VpnController.UsesPreviousSelection([SampleMoscowHy2Node, "TUNNEL_pinned_ru"], off));
+    }
+
+    [Theory]
+    [InlineData(true, true, "REJECT")]
+    [InlineData(true, false, "MAIN-VPN")]
+    [InlineData(false, true, "MAIN-VPN")]
+    public async Task ChromeCompatibility_OnlyDefaultBrowserUdp443(bool main, bool compat, string expected)
+    {
+        var config = new AppConfig
+        {
+            MainVpnEnabled = main, ChromeCompatibilityEnabled = compat,
+            Tunnels = [new TunnelRule { Id = "custom", RouteMode = TunnelRouteMode.Block, Domains = ["test.invalid"] }]
+        };
+        var generated = MihomoConfigGenerator.Generate(config, CreateSampleNodes(), enableTun: false);
+        var yaml = generated.Yaml;
+        const string rule = "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,chrome.exe)),CHROME-UDP-443";
+        Assert.Contains(rule, yaml);
+        Assert.Contains("DOMAIN-SUFFIX,test.invalid,TUNNEL_custom", yaml);
+        Assert.True(yaml.IndexOf("DOMAIN-SUFFIX,test.invalid,TUNNEL_custom", StringComparison.Ordinal) < yaml.IndexOf(rule, StringComparison.Ordinal));
+        Assert.True(yaml.IndexOf("192.168.0.0/16,DIRECT", StringComparison.Ordinal) < yaml.IndexOf(rule, StringComparison.Ordinal));
+        Assert.True(yaml.IndexOf(rule, StringComparison.Ordinal) < yaml.IndexOf("MATCH,MAIN-VPN", StringComparison.Ordinal));
+        Assert.Equal(expected, generated.AllSelectorTargets(config.Tunnels)[MihomoConfigGenerator.ChromeUdpGroup]);
+        Assert.DoesNotContain("PROCESS-NAME,chrome.exe,REJECT", yaml);
+        Assert.DoesNotContain("DST-PORT,443,REJECT", yaml);
+        string workDir = CreateWorkDirWithGeo();
+        try { await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, yaml, workDir); }
+        finally { Directory.Delete(workDir, recursive: true); }
     }
 
     [Fact]
@@ -378,15 +407,23 @@ public sealed class MihomoConfigGeneratorTests
             AppStateSnapshot started = await controller.StartCoreAsync(bypassForeignCheck: true);
             Assert.True(started.CoreRunning);
             Assert.True(started.IsSelfTestMode);
+            using var isolatedApi = new MihomoApiClient(cfg.ApiPort, cfg.ApiSecret);
+            static string? ChromeTarget(Dictionary<string, MihomoProxyInfo> groups) =>
+                groups[MihomoConfigGenerator.ChromeUdpGroup].Now;
+            Assert.Equal("REJECT", ChromeTarget(await isolatedApi.GetProxiesAsync()));
 
             AppStateSnapshot offSnap = await controller.ToggleMainVpnAsync(false);
             Assert.True(offSnap.CoreRunning);
             Assert.False(offSnap.MainVpnEnabled);
+            Assert.Equal("MAIN-VPN", ChromeTarget(await isolatedApi.GetProxiesAsync()));
             Assert.Equal("Напрямую (без VPN)", offSnap.ActiveMainNode);
 
             AppStateSnapshot deSnap = await controller.SelectMainCountryAsync("DE");
             Assert.True(deSnap.MainVpnEnabled);
             Assert.Equal("DE", deSnap.MainCountryCode);
+            Assert.Equal("REJECT", ChromeTarget(await isolatedApi.GetProxiesAsync()));
+            Assert.False((await controller.SetChromeCompatibilityAsync(false)).ChromeCompatibilityEnabled);
+            Assert.False(store.Load().ChromeCompatibilityEnabled);
 
             AppStateSnapshot stopped = await controller.StopCoreAsync();
             Assert.False(stopped.CoreRunning);
@@ -898,6 +935,31 @@ public sealed class MihomoConfigGeneratorTests
                 Directory.Delete(workDir, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public void MissingMoscow_BlocksOnlyAffectedRoutesAndKeepsPerRuleExplanation()
+    {
+        var nodes = CreateSampleNodes();
+        var config = new AppConfig
+        {
+            MainCountryCode = "DE", FaceitMoscowWhitelistEnabled = true,
+            Tunnels = [new TunnelRule { Id = "game", Name = "Game", RouteMode = TunnelRouteMode.MoscowAuto,
+                Processes = ["game.exe"] }]
+        };
+        var without = MihomoConfigGenerator.Generate(config, nodes.Where(n => n.CountryCode == "DE").ToList(), false);
+        Assert.False(without.HasMoscowServers);
+        Assert.Equal("REJECT", without.FaceitWeb);
+        Assert.NotEqual("REJECT", without.ActiveMainNode);
+        var status = without.InitialTunnelStatuses["game"];
+        Assert.True(status.IsBlockedKillSwitch);
+        Assert.Equal("REJECT", status.EffectiveTarget);
+        Assert.Contains("Выберите другой маршрут", status.Warning);
+        Assert.DoesNotContain(without.Warnings, w => w.Contains("Москв", StringComparison.OrdinalIgnoreCase));
+        var restored = MihomoConfigGenerator.Generate(config, nodes, false);
+        Assert.True(restored.HasMoscowServers);
+        Assert.Equal("MOSCOW-AUTO", restored.FaceitWeb);
+        Assert.False(restored.InitialTunnelStatuses["game"].IsBlockedKillSwitch);
     }
 
     [Fact]

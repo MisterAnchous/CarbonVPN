@@ -553,20 +553,22 @@ export const RadarView: React.FC<RadarViewProps> = ({
                                 : 'origin-top-right top-full mt-1.5'
                             }`}
                           >
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void triggerReassign(item, {
-                                  targetTunnelId: '__new__',
-                                  routeMode: 'MoscowAuto',
-                                  newTunnelName: `${suggestedName} (Москва)`,
-                                })
-                              }
-                              className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-100 hover:bg-[#202026] transition-colors cursor-pointer"
-                            >
-                              <CountryFlag code="RU" size="xs" />
-                              <span>Новое правило через Москву</span>
-                            </button>
+                            {state.hasMoscowServers && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void triggerReassign(item, {
+                                    targetTunnelId: '__new__',
+                                    routeMode: 'MoscowAuto',
+                                    newTunnelName: `${suggestedName} (Москва)`,
+                                  })
+                                }
+                                className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-100 hover:bg-[#202026] transition-colors cursor-pointer"
+                              >
+                                <CountryFlag code="RU" size="xs" />
+                                <span>Новое правило через Москву</span>
+                              </button>
+                            )}
 
                             <button
                               type="button"
@@ -583,21 +585,23 @@ export const RadarView: React.FC<RadarViewProps> = ({
                               <span>Новое правило напрямую</span>
                             </button>
 
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void triggerReassign(item, {
-                                  targetTunnelId: '__new__',
-                                  routeMode: 'CountryAuto',
-                                  targetKey: 'DE',
-                                  newTunnelName: `${suggestedName} (Германия)`,
-                                })
-                              }
-                              className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-100 hover:bg-[#202026] transition-colors cursor-pointer"
-                            >
-                              <CountryFlag code="DE" size="xs" />
-                              <span>Новое правило через Германию</span>
-                            </button>
+                            {state.countries.some((country) => country.countryCode === 'DE') && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void triggerReassign(item, {
+                                    targetTunnelId: '__new__',
+                                    routeMode: 'CountryAuto',
+                                    targetKey: 'DE',
+                                    newTunnelName: `${suggestedName} (Германия)`,
+                                  })
+                                }
+                                className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-100 hover:bg-[#202026] transition-colors cursor-pointer"
+                              >
+                                <CountryFlag code="DE" size="xs" />
+                                <span>Новое правило через Германию</span>
+                              </button>
+                            )}
 
                             {state.tunnels.some((t) => !t.isHidden) && (
                               <>

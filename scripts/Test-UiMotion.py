@@ -54,6 +54,7 @@ def drag(y):
 
 
 page.goto(url)
+loc(".server-type").first.wait_for()
 assert loc("[data-slot]").count() == 10
 check = loc('[data-testid="active-server-indicator"]')
 assert check.count() == 1
@@ -78,6 +79,11 @@ loc("dialog.drawer-shell").wait_for()
 page.keyboard.press("Escape")
 loc("dialog.drawer-shell").wait_for(state="detached")
 nav("settings")
+chrome = page.get_by_role("switch", name="Совместимость с Chrome")
+assert chrome.get_attribute("aria-checked") == "true"
+chrome.click()
+assert chrome.get_attribute("aria-checked") == "false"
+chrome.click()
 loc(".categories button").nth(2).click()
 page.get_by_role("switch", name="Автообновление подписки").click()
 intervals = page.get_by_role("group", name="Интервал обновления")
@@ -317,6 +323,7 @@ page.get_by_text("Пинг найденных",exact=False).click()
 assert ev("run.names.length")==1
 ev("progress(8,3,[],'finished',oldId);progress(1,1,[{name:run.names[0],pingMs:null}],'finished')")
 assert loc(".ping-cell").first.inner_text()=="Нет ответа"
+assert loc(".ping-neutral").first.inner_text()=="Нет ответа"
 assert not loc(".run-panel").count()
 page.get_by_role("button",name="Повторить без ответа").click()
 ev("progress(1,1,[{name:run.names[0],pingMs:23}],'finished')")
@@ -413,6 +420,47 @@ nav("dashboard")
 for patch, expected in [({"mainBlocked":True},"blocked"), ({"mainBlocked":False,"mainDirect":True},"direct"), ({"mainDirect":False,"mainConfirmed":False},"pending"), ({"mainConfirmed":True},"mainOn")]:
     ev("patch=>{Object.assign(s,patch);refreshState()}",patch)
     loc('[data-power="'+expected+'"]').wait_for()
+ev("""() => {
+  s.hasMoscowServers=false;
+  s.faceitWebBlocked=true;
+  s.faceitMoscowWhitelistEnabled=true;
+  s.tunnels=['CS2','MO','Game'].map((name,i)=>({...s.tunnels[0],name,id:'game'+i,
+    enabled:true,isHidden:false,routeMode:'MoscowAuto'}));
+  s.tunnelStatuses=Object.fromEntries(s.tunnels.map(t=>[t.id,{isBlockedKillSwitch:true,
+    effectiveTarget:'Заблокировано',warning:'Выберите другой маршрут'}]));
+  s.servers[0].pingMs=67;s.servers[1].pingMs=120;s.servers[2].pingMs=360;
+  refreshState();
+}""")
+loc(".field input").fill("")
+page.get_by_text("· заблокировано 4").wait_for()
+assert not loc(".warning").count()
+for tone,rgb in [('good','99, 220, 164'),('medium','240, 210, 111'),('slow','255, 133, 141')]:
+    cell=loc(".ping-cell.ping-"+tone).first
+    cell.wait_for()
+    wait(200)
+    assert cell.evaluate("el=>getComputedStyle(el).color")=='rgb('+rgb+')'
+loc(".power-actions button").first.click()
+page.get_by_text("Изменить маршруты для",exact=False).click()
+assert page.get_by_text("В подписке нет серверов Москвы",exact=False).count()==3
+page.get_by_text("Добавить туннель").click()
+assert loc("dialog select").first.input_value()=="MainVpn"
+assert not loc('dialog option[value="MoscowAuto"]').count()
+page.keyboard.press("Escape")
+nav("dashboard")
+loc(".power-actions button").first.click()
+page.get_by_text("Выбрать сервер для сайта",exact=False).click()
+loc("#faceit-moscow-server-select").wait_for()
+assert loc('[data-testid="faceit-routing-switch"]').is_enabled()
+ev("s.faceitMoscowWhitelistEnabled=false;s.faceitWebBlocked=false;refreshState()")
+wait(100)
+assert loc('[data-testid="faceit-routing-switch"]').is_disabled()
+page.get_by_text("Обновления", exact=True).click()
+ev("s.appUpdate={...s.appUpdate,status:'error',error:'Повторите попытку'}; refreshState()")
+page.get_by_text("Открыть GitHub").wait_for()
+ev("s.appUpdate={...s.appUpdate,status:'downloading',error:null,downloadProgress:75,downloadedBytes:753,totalBytes:1000}; refreshState()")
+assert '75%' in loc('[data-testid="app-update-card"]').inner_text()
+nav("dashboard")
+print("Missing Moscow, FACEIT, ping colors and update controls passed")
 ev("s.servers=[];s.subscription.hasSourceUrl=false;s.coreRunning=false;refreshState()")
 loc(".intro").wait_for()
 assert loc(".intro .primary").is_disabled()

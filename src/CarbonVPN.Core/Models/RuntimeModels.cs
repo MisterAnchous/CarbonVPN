@@ -160,12 +160,15 @@ public sealed class AppStateSnapshot
     public bool StartMinimizedToTray { get; set; } = true;
     public DateTimeOffset? LastAutoPingAt { get; set; }
     public int LastAutoPingCount { get; set; }
+    public bool ChromeCompatibilityEnabled { get; set; } = true;
     public bool AutoPingEnabled { get; set; } = true;
     public bool AutoUpdateSubscriptionEnabled { get; set; }
     public int AutoUpdateSubscriptionIntervalHours { get; set; } = 12;
     public bool FaceitMoscowWhitelistEnabled { get; set; }
     public string? FaceitMoscowServer { get; set; }
     public string? FaceitFarServer { get; set; }
+    public bool HasMoscowServers { get; set; }
+    public bool FaceitWebBlocked { get; set; }
     public bool FaceitHasAutoFarUdpNodes { get; set; }
     public SubscriptionMeta Subscription { get; set; } = new();
     public List<CountrySummary> Countries { get; set; } = [];

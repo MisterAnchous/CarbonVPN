@@ -224,6 +224,15 @@ public sealed class MihomoApiClient : IDisposable
         }
     }
 
+    // A provider can reach the internet while filtering the Google connectivity check.
+    public async Task<int?> MeasureServerDelayAsync(string name, CancellationToken ct)
+    {
+        var delay = await MeasureDelayAsync(name, timeoutMs: 3500, ct: ct).ConfigureAwait(false);
+        if (delay.HasValue) return delay;
+        ct.ThrowIfCancellationRequested();
+        return await MeasureDelayAsync(name, "https://cp.cloudflare.com/generate_204", 2000, ct).ConfigureAwait(false);
+    }
+
     public async Task<int?> MeasureDelayAsync(
         string proxyName,
         string url = "https://www.gstatic.com/generate_204",

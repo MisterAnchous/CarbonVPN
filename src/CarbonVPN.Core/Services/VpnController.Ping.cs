@@ -59,7 +59,7 @@ public sealed partial class VpnController
                             {
                                 var node = byName[name];
                                 return api != null
-                                    ? await api.MeasureDelayAsync(name, timeoutMs: 3500, ct: request).ConfigureAwait(false)
+                                    ? await api.MeasureServerDelayAsync(name, request).ConfigureAwait(false)
                                     : await MeasureTcpPingAsync(node.Server, node.Port, bind, 2500, request).ConfigureAwait(false);
                             }
                             finally { _manualSlots.Release(); }
@@ -71,7 +71,7 @@ public sealed partial class VpnController
                         _countries = NodeCatalog.BuildCountries(catalog);
                         SyncTunnelStatusMetadata(_lastSelectors);
                         EmitState();
-                    }).ConfigureAwait(false);
+                    }, timeoutMs: 6200).ConfigureAwait(false);
                 }
                 finally
                 {

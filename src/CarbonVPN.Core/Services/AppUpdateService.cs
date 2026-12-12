@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
@@ -226,10 +227,48 @@ public sealed class AppUpdateService
         int? localProxyPort,
         CancellationToken ct = default)
     {
-        string installMode = DetectInstallMode(appBaseDir);
-        string json = await FetchStringWithFallbackAsync(LatestReleaseApiUrl, currentVersion, localProxyPort, ct)
-            .ConfigureAwait(false);
-        return ParseReleaseJson(json, currentVersion, installMode);
+        string mode = DetectInstallMode(appBaseDir);
+        Exception? lastError = null;
+        bool limited = false;
+        foreach (var proxy in BuildProxyAttempts(localProxyPort))
+        {
+            using var client = CreateClient(proxy, currentVersion);
+            if (!limited)
+            {
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(6));
+                    using var request = new HttpRequestMessage(HttpMethod.Get, LatestReleaseApiUrl);
+                    request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+                    request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+                    using var response = await client.SendAsync(request, timeout.Token).ConfigureAwait(false);
+                    limited = response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests;
+                    response.EnsureSuccessStatusCode();
+                    var info = ParseReleaseJson(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false),
+                        currentVersion, mode);
+                    if (info.Error == null && (!info.UpdateAvailable || info.ExpectedSha256 != null)) return info;
+                }
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    lastError = ex;
+                }
+            }
+
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(12));
+                return await CheckReleasePageAsync(client, currentVersion, mode, timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or InvalidDataException)
+            {
+                ct.ThrowIfCancellationRequested();
+                lastError = ex;
+            }
+        }
+        throw new InvalidOperationException("Не удалось проверить версию. Повторите попытку позже или откройте релизы на GitHub.", lastError);
     }
 
     public async Task<PreparedAppUpdate> DownloadAndPrepareUpdateAsync(
@@ -560,131 +599,145 @@ public sealed class AppUpdateService
         return extractDir;
     }
 
-    private static async Task<string> FetchStringWithFallbackAsync(
-        string url,
-        string currentVersion,
-        int? localProxyPort,
-        CancellationToken ct)
+    private const string Releases = $"https://github.com/{RepositoryOwner}/{RepositoryName}/releases";
+    private readonly Func<IWebProxy?, HttpMessageHandler> _handlerFactory;
+
+    public AppUpdateService() : this(CreateHttpHandler) { }
+    internal AppUpdateService(Func<IWebProxy?, HttpMessageHandler> handlerFactory) => _handlerFactory = handlerFactory;
+
+    private HttpClient CreateClient(IWebProxy? proxy, string version)
     {
-        List<IWebProxy?> proxies = BuildProxyAttempts(localProxyPort);
-        Exception? lastEx = null;
-
-        foreach (IWebProxy? proxy in proxies)
-        {
-            try
-            {
-                using SocketsHttpHandler handler = CreateHttpHandler(proxy);
-                using HttpClient client = new(handler) { Timeout = TimeSpan.FromSeconds(15) };
-                using HttpRequestMessage req = new(HttpMethod.Get, url);
-                req.Headers.UserAgent.Clear();
-                req.Headers.TryAddWithoutValidation("User-Agent", $"CarbonVPN/{NormalizeVersionString(currentVersion)}");
-                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-                req.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
-
-                using HttpResponseMessage resp = await client.SendAsync(req, ct).ConfigureAwait(false);
-                if (!resp.IsSuccessStatusCode)
-                {
-                    throw new HttpRequestException(
-                        $"GitHub API вернул HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}).",
-                        null,
-                        resp.StatusCode);
-                }
-
-                return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                lastEx = ex;
-            }
-        }
-
-        throw new InvalidOperationException(
-            $"Не удалось проверить обновления на GitHub: {lastEx?.Message}",
-            lastEx);
+        var client = new HttpClient(_handlerFactory(proxy)) { Timeout = Timeout.InfiniteTimeSpan };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"CarbonVPN/{NormalizeVersionString(version)}");
+        return client;
     }
 
-    private static async Task DownloadFileWithFallbackAsync(
-        string url,
-        string destinationPath,
-        string currentVersion,
-        long expectedSize,
-        int? localProxyPort,
-        Action<int, long, long>? onProgress,
-        CancellationToken ct)
+    // Public Releases pages are available independently of the REST quota shared by a VPN exit.
+    internal static async Task<AppUpdateInfo> CheckReleasePageAsync(
+        HttpClient client, string current, string mode, CancellationToken ct)
     {
-        List<IWebProxy?> proxies = BuildProxyAttempts(localProxyPort);
-        Exception? lastEx = null;
+        using var latest = await client.GetAsync($"{Releases}/latest", HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+        latest.EnsureSuccessStatusCode();
+        string url = latest.RequestMessage?.RequestUri?.AbsoluteUri ?? "";
+        string prefix = $"{Releases}/tag/";
+        if (!url.StartsWith(prefix, StringComparison.Ordinal) ||
+            !Regex.IsMatch(url[prefix.Length..], @"\Av[0-9]{1,9}(\.[0-9]{1,9}){2}\z"))
+            throw new InvalidDataException("Не удалось определить версию релиза GitHub.");
 
-        foreach (IWebProxy? proxy in proxies)
+        string tag = url[prefix.Length..];
+        string version = tag[1..];
+        bool newer = IsNewerVersion(current, version);
+        var result = new AppUpdateInfo
+        {
+            CurrentVersion = NormalizeVersionString(current), LatestVersion = version,
+            ReleaseUrl = url, CheckedAt = DateTimeOffset.UtcNow, UpdateAvailable = newer,
+            Status = newer ? "available" : "up_to_date"
+        };
+        if (!newer) return result;
+
+        string assetsUrl = $"{Releases}/expanded_assets/{tag}";
+        using var response = await client.GetAsync(assetsUrl, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        if (response.RequestMessage?.RequestUri?.AbsoluteUri != assetsUrl)
+            throw new InvalidDataException("Неожиданный адрес списка файлов GitHub.");
+        string html = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        string name = mode == "installer" ? $"CarbonVPN-Setup-{version}-win-x64.exe" : $"CarbonVPN-{tag}-win-x64.zip";
+        var download = new Uri($"{Releases}/download/{tag}/{name}");
+        // Associate the digest with its exact asset, never with the first hash in the HTML.
+        var hashes = Regex.Matches(html, """<clipboard-copy\s[^>]*>""", RegexOptions.NonBacktracking)
+            .Select(m => m.Value)
+            .Where(el => el.Contains($" aria-label=\"Copy to clipboard digest for {name}\"", StringComparison.Ordinal))
+            .Select(el => Regex.Match(el, "\\svalue=\"sha256:([a-fA-F0-9]{64})\"").Groups[1].Value)
+            .ToArray();
+        if (!html.Contains($"href=\"{download.AbsolutePath}\"", StringComparison.Ordinal) ||
+            hashes.Length != 1 || hashes[0].Length != 64)
+            throw new InvalidDataException("Не удалось подтвердить файл релиза GitHub.");
+
+        result.AssetKind = mode;
+        result.AssetName = name;
+        result.DownloadUrl = download.AbsoluteUri;
+        result.ExpectedSha256 = hashes[0];
+        return result;
+    }
+
+    internal async Task DownloadFileWithFallbackAsync(
+        string url, string destinationPath, string currentVersion, long expectedSize,
+        int? localProxyPort, Action<int, long, long>? onProgress, CancellationToken ct)
+    {
+        var proxies = BuildProxyAttempts(localProxyPort);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromMinutes(10));
+        Exception? lastError = null;
+        long total = expectedSize;
+        for (int attempt = 0; attempt < 4; attempt++)
         {
             try
             {
-                using SocketsHttpHandler handler = CreateHttpHandler(proxy);
-                using HttpClient client = new(handler) { Timeout = TimeSpan.FromMinutes(5) };
-                using HttpRequestMessage req = new(HttpMethod.Get, url);
-                req.Headers.UserAgent.Clear();
-                req.Headers.TryAddWithoutValidation("User-Agent", $"CarbonVPN/{NormalizeVersionString(currentVersion)}");
-
-                using HttpResponseMessage resp = await client
-                    .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+                if (attempt > 0) await Task.Delay(400 * attempt, budget.Token).ConfigureAwait(false);
+                using var client = CreateClient(proxies[attempt % proxies.Count], currentVersion);
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                long offset = attempt > 0 && File.Exists(destinationPath) ? new FileInfo(destinationPath).Length : 0;
+                if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+                idle.CancelAfter(TimeSpan.FromSeconds(20));
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token)
                     .ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
-
-                long totalBytes = resp.Content.Headers.ContentLength ?? expectedSize;
-                long downloaded = 0;
-                int lastReportedPct = -1;
-                DateTimeOffset lastReportAt = DateTimeOffset.MinValue;
-
-                await using Stream netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                await using FileStream fileStream = new(
-                    destinationPath,
-                    FileMode.Create,
-                    FileAccess.Write,
-                    FileShare.None,
-                    bufferSize: 81920,
-                    useAsync: true);
-
-                byte[] buffer = new byte[81920];
-                int read;
-                while ((read = await netStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                response.EnsureSuccessStatusCode();
+                var headers = response.Content.Headers;
+                if (response.StatusCode == HttpStatusCode.PartialContent)
                 {
-                    await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                    downloaded += read;
+                    var range = headers.ContentRange;
+                    if (range == null || range.Unit != "bytes" || range.From != offset || range.Length is not > 0 ||
+                        range.To != range.Length - 1 || (total > 0 && range.Length != total))
+                        throw new HttpRequestException("Некорректный диапазон загрузки.");
+                    total = range.Length.Value;
+                }
+                else if (response.StatusCode == HttpStatusCode.OK)
+                {
+                    offset = 0; // A server ignoring Range sent the entire file.
+                    if (total <= 0) total = headers.ContentLength ?? 0;
+                }
+                else throw new HttpRequestException("Нет файла обновления.");
 
-                    int pct = totalBytes > 0
-                        ? (int)Math.Clamp(downloaded * 100L / totalBytes, 0, 100)
-                        : 0;
-                    DateTimeOffset now = DateTimeOffset.UtcNow;
-                    if (pct != lastReportedPct && (pct == 100 || now - lastReportAt >= TimeSpan.FromMilliseconds(180)))
+                if (total > 0 && headers.ContentLength is long length && length != total - offset)
+                    throw new HttpRequestException("Размер ответа не совпал с размером релиза.");
+
+                await using var input = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
+                await using var output = new FileStream(destinationPath, offset == 0 ? FileMode.Create : FileMode.Append,
+                    FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                byte[] buffer = new byte[81920];
+                long downloaded = offset;
+                long lastReport = Environment.TickCount64 - 250;
+                while (total <= 0 || downloaded < total)
+                {
+                    idle.CancelAfter(TimeSpan.FromSeconds(12));
+                    int count = await input.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
+                    if (count == 0) break;
+                    downloaded += count;
+                    if (total > 0 && downloaded > total) throw new InvalidDataException("Файл больше заявленного размера.");
+                    await output.WriteAsync(buffer.AsMemory(0, count), budget.Token).ConfigureAwait(false);
+                    if (Environment.TickCount64 - lastReport >= 250 && downloaded != total)
                     {
-                        lastReportedPct = pct;
-                        lastReportAt = now;
-                        onProgress?.Invoke(pct, downloaded, totalBytes);
+                        lastReport = Environment.TickCount64;
+                        onProgress?.Invoke(total > 0 ? (int)(downloaded * 100 / total) : 0, downloaded, total);
                     }
                 }
-
-                await fileStream.FlushAsync(ct).ConfigureAwait(false);
-                onProgress?.Invoke(100, downloaded, totalBytes > 0 ? totalBytes : downloaded);
+                if (downloaded == 0 || (total > 0 && downloaded != total))
+                    throw new HttpRequestException("Загрузка прервалась.");
+                await output.FlushAsync(budget.Token).ConfigureAwait(false);
+                onProgress?.Invoke(100, downloaded, downloaded);
                 return;
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                lastEx = ex;
-                try { if (File.Exists(destinationPath)) File.Delete(destinationPath); } catch { }
+                ct.ThrowIfCancellationRequested();
+                lastError = ex;
+                if (budget.IsCancellationRequested) break;
             }
         }
 
-        throw new InvalidOperationException(
-            $"Не удалось скачать обновление с GitHub: {lastEx?.Message}",
-            lastEx);
+        throw new InvalidOperationException("Загрузка прервалась. Повторите попытку или скачайте обновление со страницы релиза.", lastError);
     }
 
     private static List<IWebProxy?> BuildProxyAttempts(int? localProxyPort)

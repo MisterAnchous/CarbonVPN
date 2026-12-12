@@ -739,6 +739,9 @@ public partial class MainWindow : Window
                 return await _controller.SetAutostartAsync(enabled, startMinimized);
             }
 
+            case "setChromeCompatibility":
+                return await _controller.SetChromeCompatibilityAsync(GetRequiredBool(payload, "enabled"));
+
             case "setAutoPing":
             {
                 var enabled = GetRequiredBool(payload, "enabled");

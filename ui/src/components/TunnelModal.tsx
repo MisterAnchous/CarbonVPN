@@ -29,6 +29,7 @@ import { TUNNEL_ICON_OPTIONS, TunnelIcon } from './TunnelIcon';
 
 interface TunnelModalProps {
   initialRule: TunnelRule | null;
+  hasMoscowServers: boolean;
   servers: ServerNodeDto[];
   countries: CountrySummary[];
   geminiCalibrationEnabled?: boolean;
@@ -48,6 +49,7 @@ const ROUTE_MODES: TunnelRouteMode[] = [
 
 export const TunnelModal: React.FC<TunnelModalProps> = ({
   initialRule,
+  hasMoscowServers,
   servers,
   countries,
   geminiCalibrationEnabled = false,
@@ -62,7 +64,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   const [enabled, setEnabled] = useState(initialRule?.enabled ?? true);
   const [alwaysOn, setAlwaysOn] = useState(initialRule?.alwaysOn ?? true);
   const [killSwitch, setKillSwitch] = useState(initialRule?.killSwitch ?? false);
-  const [routeMode, setRouteMode] = useState<TunnelRouteMode>(initialRule?.routeMode ?? 'MoscowAuto');
+  const [routeMode, setRouteMode] = useState<TunnelRouteMode>(
+    initialRule?.routeMode ?? (hasMoscowServers ? 'MoscowAuto' : 'MainVpn'),
+  );
   const [targetKey, setTargetKey] = useState(initialRule?.targetKey ?? '');
   const [processes, setProcesses] = useState<string[]>(initialRule?.processes ?? []);
   const [domains, setDomains] = useState<string[]>(initialRule?.domains ?? []);
@@ -141,7 +145,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
         : (routeMode === 'Block'
             ? 'Соединения будут заблокированы.'
             : routeMode === 'MoscowAuto'
-              ? 'Сервер в Москве выбирается автоматически.'
+              ? hasMoscowServers
+                ? 'Сервер в Москве выбирается автоматически.'
+                : 'Нет серверов Москвы. Выберите другой маршрут, иначе правило заблокирует трафик.'
               : 'Выбранный маршрут — ' + (route || 'сервер') + '.') +
           (alwaysOn
             ? ' Правило действует и в режиме «Только туннели».'
@@ -400,7 +406,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     }}
                     className="w-full px-3 py-2.5 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs font-medium text-zinc-100 cursor-pointer"
                   >
-                    {ROUTE_MODES.map((m) => (
+                    {ROUTE_MODES.filter(
+                      (m) => m !== 'MoscowAuto' || hasMoscowServers || routeMode === m,
+                    ).map((m) => (
                       <option key={m} value={m}>
                         {ROUTE_MODE_LABELS[m]}
                       </option>
@@ -518,7 +526,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                       className="accent-zinc-200 w-4 h-4 rounded"
                     />
                     <Lock className="w-3.5 h-3.5 text-zinc-300" />
-                    <span className="text-xs font-medium text-zinc-200">Всегда включён</span>
+                    <span className="text-xs font-medium text-zinc-200">
+                      И в режиме «Только туннели»
+                    </span>
                   </label>
 
                   <label className="flex items-center gap-2 px-3 py-2 rounded-xl bg-[#141418] border border-[#26262e] cursor-pointer">

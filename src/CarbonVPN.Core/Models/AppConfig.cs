@@ -26,6 +26,7 @@ public sealed class AppConfig
     public string? PreferredHotspotInterface { get; set; }
     public bool AutostartEnabled { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
+    public bool ChromeCompatibilityEnabled { get; set; } = true;
     public bool AutoPingEnabled { get; set; } = true;
     public bool AutoUpdateSubscriptionEnabled { get; set; }
     public int AutoUpdateSubscriptionIntervalHours { get; set; } = 12;

@@ -57,6 +57,8 @@ public sealed partial class VpnController : IDisposable
     private ForeignVpnWarning _foreignVpn = new();
     private Dictionary<string, TunnelRuntimeStatus> _rawTunnelStatuses = new(StringComparer.Ordinal);
     private Dictionary<string, TunnelRuntimeStatus> _tunnelStatuses = new(StringComparer.Ordinal);
+    private bool _hasMoscowServers;
+    private bool _faceitWebBlocked;
     private List<string> _configWarnings = [];
     private string? _activeMainNode;
     private AppUpdateInfo _appUpdate = new() { CurrentVersion = AppUpdateService.GetCurrentVersion() };
@@ -261,6 +263,7 @@ public sealed partial class VpnController : IDisposable
             NetworkAdapters = [.. _adapters],
             AutostartEnabled = _config.AutostartEnabled,
             StartMinimizedToTray = _config.StartMinimizedToTray,
+            ChromeCompatibilityEnabled = _config.ChromeCompatibilityEnabled,
             AutoPingEnabled = _config.AutoPingEnabled,
             LastAutoPingAt = autoPing?.At,
             LastAutoPingCount = autoPing?.Count ?? 0,
@@ -269,6 +272,8 @@ public sealed partial class VpnController : IDisposable
             FaceitMoscowWhitelistEnabled = _config.FaceitMoscowWhitelistEnabled,
             FaceitMoscowServer = _config.FaceitMoscowServer,
             FaceitFarServer = _config.FaceitFarServer,
+            HasMoscowServers = _hasMoscowServers,
+            FaceitWebBlocked = _faceitWebBlocked,
             FaceitHasAutoFarUdpNodes = MihomoConfigGenerator.SelectFaceitFarUdpNodeNames(_nodes).Count > 0,
             Subscription = _config.CachedMeta ?? new SubscriptionMeta
             {
@@ -931,10 +936,10 @@ public sealed partial class VpnController : IDisposable
 
             if (api is not null)
             {
-                delay = await api.MeasureDelayAsync(name, timeoutMs: 3500, ct: ct).ConfigureAwait(false);
+                delay = await api.MeasureServerDelayAsync(name, ct).ConfigureAwait(false);
                 if (!delay.HasValue && !string.IsNullOrWhiteSpace(resolvedNodeName) && resolvedNodeName != name)
                 {
-                    delay = await api.MeasureDelayAsync(resolvedNodeName, timeoutMs: 3500, ct: ct).ConfigureAwait(false);
+                    delay = await api.MeasureServerDelayAsync(resolvedNodeName, ct).ConfigureAwait(false);
                 }
 
                 if (!_supervisor.IsRunning && _probeSupervisor.IsRunning)
@@ -1373,6 +1378,35 @@ public sealed partial class VpnController : IDisposable
         {
             _opLock.Release();
         }
+    }
+
+    public async Task<AppStateSnapshot> SetChromeCompatibilityAsync(bool enabled, CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            bool previous = _config.ChromeCompatibilityEnabled;
+            if (previous == enabled) return EmitState();
+
+            _config.ChromeCompatibilityEnabled = enabled;
+            try
+            {
+                _configStore.Save(_config);
+                if (_supervisor.IsRunning && _config.MainVpnEnabled && !IsPreviewMode && !IsSelfTestMode)
+                {
+                    await _supervisor.SwitchSelectorAsync(MihomoConfigGenerator.ChromeUdpGroup,
+                        MihomoConfigGenerator.ChromeTarget(_config.MainVpnEnabled, enabled), ct).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                _config.ChromeCompatibilityEnabled = previous;
+                _configStore.Save(_config);
+                throw;
+            }
+            return EmitState();
+        }
+        finally { _opLock.Release(); }
     }
 
     public async Task<AppStateSnapshot> SetAutoPingEnabledAsync(bool enabled, CancellationToken ct = default)
@@ -2903,6 +2937,8 @@ public sealed partial class VpnController : IDisposable
     private void UpdateGeneratedStatus(GeneratedMihomoConfig generated)
     {
         _configWarnings = generated.Warnings;
+        _hasMoscowServers = generated.HasMoscowServers;
+        _faceitWebBlocked = generated.FaceitWeb == "REJECT";
         _lastSelectors = null;
         _mainDirect = false;
         _mainConfirmed = false;
@@ -3600,7 +3636,7 @@ public sealed partial class VpnController : IDisposable
             if (targets.Count == 0) return false;
 
             var results = await BackgroundChecks.MeasureAsync(targets, Superseded,
-                (name, token) => api.MeasureDelayAsync(name, timeoutMs: 3500, ct: token), ct).ConfigureAwait(false);
+                api.MeasureServerDelayAsync, ct).ConfigureAwait(false);
             if (results is null || !await _opLock.WaitAsync(0, ct).ConfigureAwait(false)) return false;
             try
             {

@@ -187,6 +187,7 @@ export interface AppStateSnapshot {
   networkAdapters: AdapterCandidate[];
   autostartEnabled: boolean;
   startMinimizedToTray: boolean;
+  chromeCompatibilityEnabled: boolean;
   autoPingEnabled: boolean;
   lastAutoPingAt?: string | null;
   lastAutoPingCount?: number;
@@ -195,6 +196,8 @@ export interface AppStateSnapshot {
   faceitMoscowWhitelistEnabled?: boolean;
   faceitMoscowServer?: string | null;
   faceitFarServer?: string | null;
+  hasMoscowServers: boolean;
+  faceitWebBlocked: boolean;
   faceitHasAutoFarUdpNodes?: boolean;
   subscription: SubscriptionMeta;
   countries: CountrySummary[];

@@ -116,6 +116,10 @@ export const App: React.FC = () => {
       .then((snapshot) => {
         if (active) {
           setState(snapshot);
+          if (snapshot.appUpdate && snapshot.appUpdate.status !== 'idle') {
+            setCategory(4);
+            setActiveTab('settings');
+          }
           setLoaded(true);
         }
       })
@@ -785,7 +789,7 @@ export const App: React.FC = () => {
         ...prev,
         appUpdate: {
           ...(prev.appUpdate ?? {
-            currentVersion: '1.1.0',
+            currentVersion: '1.1.1',
             updateAvailable: false,
             downloadedBytes: 0,
             totalBytes: 0,
@@ -799,17 +803,17 @@ export const App: React.FC = () => {
       setState((prev) => ({
         ...prev,
         appUpdate: {
-          currentVersion: prev.appUpdate?.currentVersion ?? '1.1.0',
-          latestVersion: '1.1.0',
+          currentVersion: prev.appUpdate?.currentVersion ?? '1.1.1',
+          latestVersion: '1.1.1',
           updateAvailable: true,
           status: 'available',
           downloadProgress: null,
           downloadedBytes: 0,
           totalBytes: 38_200_000,
-          assetName: 'CarbonVPN-v1.1.0-win-x64.zip',
+          assetName: 'CarbonVPN-v1.1.1-win-x64.zip',
           assetKind: 'portable',
-          downloadUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.1.0',
-          releaseUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.1.0',
+          downloadUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.1.1',
+          releaseUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.1.1',
           releaseNotes: 'Улучшения стабильности и производительности (демо-режим).',
           publishedAt: new Date().toISOString(),
           checkedAt: new Date().toISOString(),
@@ -973,6 +977,11 @@ export const App: React.FC = () => {
                   onPingServer={handlePingServer}
                   view={dashboardView.current}
                   goRadar={() => navigate('radar')}
+                  goTunnels={() => navigate('tunnels')}
+                  goFaceit={() => {
+                    setCategory(3);
+                    navigate('settings');
+                  }}
                   error={powerMessage || (!state.foreignVpn.hasConflict && state.lastError) || ''}
                   onSetFavoriteServers={handleSetFavoriteServers}
                   onSetSubscriptionUrl={handleSetSubscriptionUrl}
@@ -1011,6 +1020,10 @@ export const App: React.FC = () => {
                   state={state}
                   onToggleHidden={handleToggleTunnelHidden}
                   onSetAutostart={handleSetAutostart}
+                  onSetChromeCompatibility={(enabled) => {
+                    if (isNative) void runAction(() => bridge.setChromeCompatibility(enabled));
+                    else setState((prev) => ({ ...prev, chromeCompatibilityEnabled: enabled }));
+                  }}
                   onSetAutoPing={handleSetAutoPing}
                   onSetAutoUpdateSubscription={handleSetAutoUpdateSubscription}
                   onSetFaceitRoutingSettings={handleSetFaceitRoutingSettings}

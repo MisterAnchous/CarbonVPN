@@ -600,9 +600,24 @@ button.machine:enabled:active {
 .ping-cell {
   font-size: 12px;
   min-height: 29px;
-  padding: 0 7px;
+  padding: 0 3px;
   min-width: 55px;
-  color: #c9d1db;
+  white-space: nowrap;
+}
+button.ping-neutral {
+  color: var(--muted);
+}
+button.ping-good {
+  color: #63dca4;
+}
+button.ping-medium {
+  color: #f0d26f;
+}
+button.ping-slow {
+  color: #ff858d;
+}
+.tunnel-card button[class*='ping-'] {
+  border-color: var(--line);
 }
 .ping-cell:disabled {
   opacity: 0.6;
