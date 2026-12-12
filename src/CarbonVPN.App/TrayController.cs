@@ -95,9 +95,9 @@ public sealed class TrayController : IDisposable
 
     private void ApplySnapshot(AppStateSnapshot snapshot)
     {
-        var nextIconState = !snapshot.CoreRunning
+        var nextIconState = !snapshot.CoreRunning || snapshot.MainBlocked || !snapshot.MainConfirmed
             ? TrayIconState.Stopped
-            : snapshot.MainVpnEnabled
+            : !snapshot.MainDirect && snapshot.MainVpnEnabled
                 ? TrayIconState.MainActive
                 : TrayIconState.CoreOnly;
 
@@ -108,16 +108,17 @@ public sealed class TrayController : IDisposable
             _ => _grayIcon
         };
 
-        var countryLabel = snapshot.Countries
-            .FirstOrDefault(country => string.Equals(
-                country.CountryCode, snapshot.MainCountryCode, StringComparison.OrdinalIgnoreCase))
+        var countryLabel = snapshot.Servers.FirstOrDefault(node => node.Name == snapshot.ActiveMainNode)
             ?.CountryNameRu ?? snapshot.MainCountryCode;
 
         var statusText = !snapshot.CoreRunning
             ? "CarbonVPN: Ядро остановлено"
+            : snapshot.MainBlocked ? "CarbonVPN: Основной трафик заблокирован"
+            : !snapshot.MainConfirmed ? "CarbonVPN: Проверяем выход"
+            : snapshot.MainDirect && snapshot.MainVpnEnabled ? "CarbonVPN: Основной трафик идёт напрямую"
             : snapshot.MainVpnEnabled
                 ? $"CarbonVPN: Активен • {countryLabel}"
-                : "CarbonVPN: Только закреплённые туннели";
+                : "CarbonVPN: Только туннели";
 
         _notifyIcon.Update(icon, statusText);
     }

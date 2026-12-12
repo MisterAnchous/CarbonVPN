@@ -4,6 +4,7 @@ using System.Text;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Xunit;
+using YamlDotNet.RepresentationModel;
 
 namespace CarbonVPN.Tests;
 
@@ -682,6 +683,77 @@ public sealed class MihomoConfigGeneratorTests
     }
 
     [Fact]
+    public async Task FaceitRouting_UsesMoscowWithDisabledManualTunnel_AndLeavesMainConnectionsAlone()
+    {
+        using FakeSocks5Proxy germany = new();
+        using FakeSocks5Proxy moscow = new();
+        germany.Start();
+        moscow.Start();
+        string dir = Directory.CreateTempSubdirectory("CarbonVPN_FaceitRoutes_").FullName;
+        using VpnController controller = new(dir, RuntimeDir, seedSubscriptionFile: null) { IsSelfTestMode = true };
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "subscription_cache.yaml"), $"""
+                proxies:
+                  - name: "🇩🇪 Германия Тест"
+                    type: socks5
+                    server: 127.0.0.2
+                    port: {germany.Port}
+                  - name: "🇷🇺 Москва Тест"
+                    type: socks5
+                    server: 127.0.0.2
+                    port: {moscow.Port}
+                """);
+            ConfigStore store = new(dir);
+            AppConfig cfg = store.Load();
+            cfg.MainVpnEnabled = true;
+            cfg.MainCountryCode = "DE";
+            cfg.MixedPort = GetFreePort();
+            cfg.ApiPort = GetFreePort();
+            cfg.ProbePort = GetFreePort();
+            cfg.Tunnels = [new TunnelRule
+            {
+                Id = "manual", Name = "Faceit", Enabled = false,
+                Domains = ["faceit.com"], RouteMode = TunnelRouteMode.MoscowAuto
+            }];
+            store.Save(cfg);
+            await controller.InitializeAsync();
+            await controller.StartCoreAsync(bypassForeignCheck: true);
+            using MihomoApiClient api = new(cfg.ApiPort, cfg.ApiSecret);
+
+            async Task<TcpClient> ConnectAsync(string host, string group)
+            {
+                TcpClient client = await OpenHttpConnectTunnelAsync(cfg.MixedPort, host, 443);
+                Assert.True(await EchoPingAsync(client));
+                var snapshot = await api.GetConnectionsAsync();
+                Assert.Contains(snapshot.Connections, c => c.Metadata.Host == host && c.Chains.Contains(group));
+                return client;
+            }
+
+            using TcpClient before = await ConnectAsync("www.faceit.com", "COUNTRY_DE");
+            using TcpClient other = await ConnectAsync("notfaceit.com", "COUNTRY_DE");
+            await controller.SetFaceitRoutingSettingsAsync(true);
+            await AssertClientClosedAsync(before);
+            using TcpClient root = await ConnectAsync("faceit.com", "MOSCOW-AUTO");
+            using TcpClient site = await ConnectAsync("www.faceit.com", "MOSCOW-AUTO");
+            using TcpClient backend = await ConnectAsync("api.faceit.com", "MOSCOW-AUTO");
+            await controller.SetFaceitRoutingSettingsAsync(true, null, "🇩🇪 Германия Тест");
+            Assert.True(await EchoPingAsync(site));
+            using TcpClient probe = await ConnectAsync("fr.ping.faceit.com", "FACEIT-FAR-UDP");
+            using TcpClient localProbe = await ConnectAsync("moscow.eu.ping.faceit.com", "MOSCOW-AUTO");
+            await controller.SetFaceitRoutingSettingsAsync(false);
+            await AssertClientClosedAsync(site);
+            using TcpClient after = await ConnectAsync("www.faceit.com", "COUNTRY_DE");
+            Assert.True(await EchoPingAsync(other));
+        }
+        finally
+        {
+            await controller.StopCoreAsync();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Generate_FaceitRoutingDisabled_EmitsNoFaceitGroupsRulesOrDnsPolicies()
     {
         List<ServerNode> nodes = CreateSampleNodes();
@@ -699,7 +771,7 @@ public sealed class MihomoConfigGeneratorTests
         Assert.DoesNotContain(MihomoConfigGenerator.FaceitFarUdpGroupName, generated.Yaml, StringComparison.Ordinal);
         Assert.DoesNotContain(MihomoConfigGenerator.FaceitMoscowGroupName, generated.Yaml, StringComparison.Ordinal);
         Assert.DoesNotContain("faceitservice.exe", generated.Yaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("ping.faceit.com", generated.Yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("faceit.com", generated.Yaml, StringComparison.Ordinal);
         Assert.DoesNotContain("visp.gg", generated.Yaml, StringComparison.Ordinal);
     }
 
@@ -759,7 +831,7 @@ public sealed class MihomoConfigGeneratorTests
                     AlwaysOn = true,
                     RouteMode = TunnelRouteMode.MainVpn,
                     Processes = ["faceitservice.exe"],
-                    Domains = ["faceit.com", "visp.gg"]
+                    Domains = ["faceit.com", "api.faceit.com", "visp.gg"]
                 }
             ]
         };
@@ -777,6 +849,7 @@ public sealed class MihomoConfigGeneratorTests
             int faceitMoscowDomainIdx = genAuto.Yaml.IndexOf("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,MOSCOW-AUTO", StringComparison.Ordinal);
             int faceitPingDomainIdx = genAuto.Yaml.IndexOf($"DOMAIN-SUFFIX,ping.faceit.com,{MihomoConfigGenerator.FaceitFarUdpGroupName}", StringComparison.Ordinal);
             int faceitVispIdx = genAuto.Yaml.IndexOf("DOMAIN-SUFFIX,visp.gg,DIRECT", StringComparison.Ordinal);
+            int faceitSiteIdx = genAuto.Yaml.IndexOf("DOMAIN-SUFFIX,faceit.com,MOSCOW-AUTO", StringComparison.Ordinal);
             int userTunnelProcIdx = genAuto.Yaml.IndexOf("PROCESS-NAME,faceitservice.exe,TUNNEL_faceit_user", StringComparison.Ordinal);
             int userTunnelDomainIdx = genAuto.Yaml.IndexOf("DOMAIN-SUFFIX,faceit.com,TUNNEL_faceit_user", StringComparison.Ordinal);
 
@@ -788,11 +861,17 @@ public sealed class MihomoConfigGeneratorTests
             Assert.True(faceitVispIdx > faceitPingDomainIdx);
             Assert.True(userTunnelProcIdx > faceitVispIdx);
             Assert.True(userTunnelDomainIdx > faceitVispIdx);
+            Assert.True(faceitSiteIdx > faceitPingDomainIdx && faceitSiteIdx < userTunnelProcIdx);
 
-            Assert.Contains("+.visp.gg:", genAuto.Yaml, StringComparison.Ordinal);
-            Assert.Contains("https://1.1.1.1/dns-query#MOSCOW-AUTO", genAuto.Yaml, StringComparison.Ordinal);
-            Assert.Contains("77.88.8.8#MOSCOW-AUTO", genAuto.Yaml, StringComparison.Ordinal);
-            Assert.Contains($"https://1.1.1.1/dns-query#{MihomoConfigGenerator.FaceitFarUdpGroupName}", genAuto.Yaml, StringComparison.Ordinal);
+            YamlStream yaml = new();
+            yaml.Load(new StringReader(genAuto.Yaml));
+            var policy = (YamlMappingNode)yaml.Documents[0].RootNode["dns"]["nameserver-policy"];
+            Assert.False(policy.Children.ContainsKey("+.api.faceit.com"));
+            Assert.Equal("https://1.1.1.1/dns-query#MOSCOW-AUTO", policy["+.faceit.com"][0].ToString());
+            Assert.Equal("77.88.8.8#MOSCOW-AUTO", policy["+.faceit.com"][1].ToString());
+            Assert.Equal(policy["+.faceit.com"], policy["+.moscow.eu.ping.faceit.com"]);
+            Assert.Equal("https://1.1.1.1/dns-query#FACEIT-FAR-UDP", policy["+.ping.faceit.com"][0].ToString());
+            Assert.Equal("system", policy["+.visp.gg"][0].ToString());
 
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genAuto.Yaml, workDir);
             GeneratedMihomoConfig genAutoNoTun = MihomoConfigGenerator.Generate(config, fullNodes, enableTun: false);
@@ -804,6 +883,8 @@ public sealed class MihomoConfigGeneratorTests
             Assert.DoesNotContain($"name: {MihomoConfigGenerator.FaceitFarUdpGroupName}", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.Contains("AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015)),REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            Assert.Contains("DOMAIN-SUFFIX,faceit.com,REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            Assert.DoesNotContain("+.faceit.com:", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN-SUFFIX,ping.faceit.com,REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.DoesNotContain("+.ping.faceit.com", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.DoesNotContain("#REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
@@ -841,13 +922,14 @@ public sealed class MihomoConfigGeneratorTests
             Assert.Contains($"name: {MihomoConfigGenerator.FaceitMoscowGroupName}", genCustom.Yaml, StringComparison.Ordinal);
             Assert.Contains($"name: {MihomoConfigGenerator.FaceitFarUdpGroupName}", genCustom.Yaml, StringComparison.Ordinal);
             Assert.Contains($"DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,{MihomoConfigGenerator.FaceitMoscowGroupName}", genCustom.Yaml, StringComparison.Ordinal);
+            Assert.Contains("DOMAIN-SUFFIX,faceit.com,FACEIT-MOSCOW", genCustom.Yaml, StringComparison.Ordinal);
             Assert.Contains($"DOMAIN-SUFFIX,ping.faceit.com,{MihomoConfigGenerator.FaceitFarUdpGroupName}", genCustom.Yaml, StringComparison.Ordinal);
             Assert.Contains($"https://1.1.1.1/dns-query#{MihomoConfigGenerator.FaceitMoscowGroupName}", genCustom.Yaml, StringComparison.Ordinal);
             Assert.Contains($"77.88.8.8#{MihomoConfigGenerator.FaceitMoscowGroupName}", genCustom.Yaml, StringComparison.Ordinal);
             Assert.Contains($"https://1.1.1.1/dns-query#{MihomoConfigGenerator.FaceitFarUdpGroupName}", genCustom.Yaml, StringComparison.Ordinal);
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genCustom.Yaml, workDir);
 
-            // 2. Explicit REJECT for Moscow.
+            // 2. Explicit DIRECT for Moscow.
             AppConfig directMoscowConfig = new()
             {
                 MainVpnEnabled = true,
@@ -860,6 +942,7 @@ public sealed class MihomoConfigGeneratorTests
             GeneratedMihomoConfig genDirect = MihomoConfigGenerator.Generate(directMoscowConfig, nodes, enableTun: false);
             Assert.DoesNotContain($"name: {MihomoConfigGenerator.FaceitMoscowGroupName}", genDirect.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,DIRECT", genDirect.Yaml, StringComparison.Ordinal);
+            Assert.Contains("DOMAIN-SUFFIX,faceit.com,DIRECT", genDirect.Yaml, StringComparison.Ordinal);
             Assert.DoesNotContain("#MOSCOW-AUTO", genDirect.Yaml, StringComparison.Ordinal);
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genDirect.Yaml, workDir);
 
@@ -877,6 +960,7 @@ public sealed class MihomoConfigGeneratorTests
             Assert.Contains(genMissing.Warnings, w => w.Contains("Removed Moscow Node", StringComparison.Ordinal));
             Assert.Contains(genMissing.Warnings, w => w.Contains("Removed Far Node", StringComparison.Ordinal));
             Assert.Contains("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,MOSCOW-AUTO", genMissing.Yaml, StringComparison.Ordinal);
+            Assert.Contains("DOMAIN-SUFFIX,faceit.com,MOSCOW-AUTO", genMissing.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN-SUFFIX,ping.faceit.com,REJECT", genMissing.Yaml, StringComparison.Ordinal);
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genMissing.Yaml, workDir);
         }

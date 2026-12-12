@@ -1,0 +1,430 @@
+"""Run after npm run build in ui. Requires Node 24 and Python Playwright with Chromium.
+All requests resolve to the built UI in memory. No real WebView, VPN or profile.
+"""
+
+from pathlib import Path
+import json
+import subprocess
+from playwright.sync_api import sync_playwright
+
+repo = Path(__file__).resolve().parents[1]
+root = repo / "src/CarbonVPN.App/wwwroot"
+pw = sync_playwright().start()
+browser = pw.chromium.launch()
+page = browser.new_page(viewport={"width": 1220, "height": 780})
+page.set_default_timeout(4000)
+errors = []
+page.on("pageerror", lambda e: errors.append(str(e)))
+page.on("console", lambda e: errors.append(e.text) if e.type == "error" else None)
+url = "https://demo.carbonvpn.test/index.html"
+assets = {url: root / "index.html"}
+assets.update(
+    {
+        "https://demo.carbonvpn.test/assets/" + f.name: f
+        for f in (root / "assets").iterdir()
+    }
+)
+page.route(
+    "**/*",
+    lambda r: (
+        r.fulfill(path=assets[r.request.url]) if r.request.url in assets else r.abort()
+    ),
+)
+loc = page.locator
+wait = page.wait_for_timeout
+ev = page.evaluate
+
+
+def nav(tab):
+    loc('[data-nav="' + tab + '"]').click()
+
+
+def drag(y):
+    handle = loc("[data-slot] button[aria-pressed]").first.bounding_box()
+    x, top = handle["x"] + 16, handle["y"] + 16
+    first = loc("[data-slot]").first.get_attribute("data-slot")
+    page.mouse.move(x, top)
+    page.mouse.down()
+    page.mouse.move(x, top + y, steps=6)
+    loc("[data-moving=true]").first.wait_for()
+    page.mouse.up()
+    wait(380)
+    assert loc("[data-slot]").nth(1).get_attribute("data-slot") == first
+    assert not loc("[data-moving=true]").count()
+
+
+page.goto(url)
+assert loc("[data-slot]").count() == 10
+check = loc('[data-testid="active-server-indicator"]')
+assert check.count() == 1
+assert loc(".server-type").first.inner_text().replace("\n","")=="VLESSTCPREALITYYAML"
+assert "Активные маршруты" in loc(".power-actions").inner_text()
+assert "VPN включён" not in loc("body").inner_text()
+assert check.evaluate("el => el.nextElementSibling.title.includes('пинг')")
+page.get_by_role("switch", name="Раздача с телефона (LTE)").click()
+assert loc(".lte-active").count() == 2
+assert "Выберите Wi-Fi" not in loc(".lte-strip").inner_text()
+assert "Раздача с телефона" in loc(".lte-strip").inner_text()
+for i in [3, 2]:
+    loc("[data-slot] button[aria-pressed]").nth(i).click()
+    wait(410)
+assert loc("[data-slot] button[aria-pressed=true]").count() == 2
+drag(76)
+nav("tunnels")
+wait(390)
+drag(246)
+page.get_by_text("Добавить туннель").click()
+loc("dialog.drawer-shell").wait_for()
+page.keyboard.press("Escape")
+loc("dialog.drawer-shell").wait_for(state="detached")
+nav("settings")
+loc(".categories button").nth(2).click()
+page.get_by_role("switch", name="Автообновление подписки").click()
+intervals = page.get_by_role("group", name="Интервал обновления")
+assert intervals.locator("button").all_text_contents() == [
+    "1 ч",
+    "3 ч",
+    "6 ч",
+    "12 ч",
+    "24 ч",
+    "48 ч",
+]
+for hours in ["1 ч", "3 ч"]:
+    intervals.get_by_role("button", name=hours, exact=True).click()
+    assert intervals.locator('[aria-pressed="true"]').inner_text() == hours
+for button in loc("button[aria-expanded]").all():
+    button.click()
+    wait(320)
+    assert button.get_attribute("aria-expanded") == "true"
+    button.click()
+    wait(280)
+
+loc(".categories button").nth(3).click()
+for button in loc(".settings-group button[aria-expanded]").all():
+    button.click()
+    wait(330)
+    assert button.get_attribute("aria-expanded") == "true"
+    button.click()
+    wait(250)
+loc(".categories button").nth(1).click()
+assert loc(".swatch").count()==8
+assert "Анимации интерфейса" not in loc("body").inner_text()
+for i in range(8):
+    loc(".swatch").nth(i).click()
+    wait(320)
+    assert loc(".swatch").nth(i).get_attribute("aria-pressed")=="true"
+    ratio=ev("""() => {
+        const luminance=rgb=>rgb.map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4)
+                                  .reduce((a,v,i)=>a+v*[.2126,.7152,.0722][i],0)
+        const rgb=getComputedStyle(document.documentElement).getPropertyValue('--accent').match(/[0-9.]+/g).map(Number)
+        return (luminance(rgb)+.05)/(luminance([32,38,45])+.05)
+    }""")
+    assert ratio>=4.5, (i,ratio)
+ev("localStorage.setItem('carbon.motion','off')")
+page.reload()
+nav("settings")
+loc(".categories button").nth(1).click()
+assert loc(".swatch").nth(7).get_attribute("aria-pressed")=="true"
+assert ev("document.documentElement.dataset.motion")== "on"
+for width,height in [(980,640),(1220,780),(860,600)]:
+    page.set_viewport_size(dict(width=width,height=height))
+    for tab in ["dashboard","tunnels","radar","settings"]:
+        nav(tab)
+        assert ev("document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth")
+nav("dashboard")
+loc(".power-actions button").first.click()
+assert loc("dialog").is_visible()
+page.keyboard.press("Escape")
+nav("tunnels")
+page.get_by_text("Добавить туннель").click()
+loc(".drawer input[required]").fill("Тестовое правило")
+page.keyboard.press("Escape")
+page.get_by_text("Продолжить").click()
+loc('input[placeholder*="Вручную"]').fill("editor.exe")
+loc(".drawer footer .primary").click()
+wait(490)
+assert "Тестовое правило" in loc("main").inner_text()
+loc(".field input").fill("editor.exe")
+wait(300)
+assert loc("[data-tunnel-card]").count()==1
+loc('[aria-label^="Действия"]').click()
+page.get_by_text("Редактировать",exact=True).click()
+loc(".drawer input[required]").fill("Проверка архива")
+loc(".drawer footer .primary").click()
+wait(490)
+loc(".field input").fill("editor.exe")
+wait(320)
+page.get_by_role("button", name="Действия · Проверка архива").click()
+page.get_by_text("В архив",exact=True).click()
+loc(".dialog .danger").click()
+wait(400)
+assert not loc("[data-tunnel-card]").count()
+nav("settings")
+loc(".categories button").nth(3).click()
+page.get_by_text("Архив туннелей").click()
+page.get_by_text("Проверка архива",exact=True).locator("..").locator("..").get_by_text("Вернуть").click()
+nav("tunnels")
+loc(".field input").fill("editor.exe")
+wait(300)
+assert page.get_by_role("switch", name="Проверка архива").get_attribute("aria-checked")=="false"
+loc('[aria-label^="Действия"]').click()
+page.get_by_text("Удалить",exact=True).click()
+loc(".dialog .danger").click()
+wait(400)
+assert not loc("[data-tunnel-card]").count()
+page.emulate_media(reduced_motion="reduce")
+page.wait_for_function("document.documentElement.dataset.motion==='off'")
+assert ev("document.getAnimations().length")==0
+page.emulate_media(reduced_motion="no-preference")
+page.wait_for_function("document.documentElement.dataset.motion==='on'")
+assert not errors, errors
+print("Demo, drag, modal, settings, layouts, persistence and reduced motion passed")
+
+mock = subprocess.check_output(
+    [
+        "node",
+        "--experimental-strip-types",
+        "--input-type=module",
+        "-e",
+        "import { MOCK_APP_STATE as s, MOCK_RADAR_ITEMS as r } from './ui/src/mockState.ts'; console.log(JSON.stringify({s,r}))",
+    ],
+    cwd=repo,
+    encoding="utf-8",
+)
+page.add_init_script(
+    """(() => {
+ const {s,r} = """
+    + mock
+    + """;
+ let handler, waiting;
+ const options={accent:"carbon",systemAllowed:true,visible:true};
+ s.servers = Array.from({length:663},(_,i)=>({...s.servers[i%10], name:'Test server '+i}));
+ s.activeMainNode=s.servers[0].name;
+ window.all=s.servers;window.s=s;
+ window.progress=(sequence,done,results,phase='running',runId=window.run.runId)=>hostEvent(phase==='running'?'pingRunProgress':'pingRunFinished',{runId,sequence,done,results,total:run.names.length,answered:done-results.filter(x=>x.pingMs===null).length,active:phase==='running'?[run.names[1]]:[],phase});
+
+ const radar=Array.from({length:150},(_,i)=>({...r[0],key:'row'+i,processName:'app'+i}));
+ radar[0]={...radar[0],processName:'VeryLongProcessName'.repeat(12),host:'subdomain.'.repeat(18)+'example.test',
+    destinationIp:'2001:db8:ffff:ffff:ffff:ffff:ffff:ffff',matchedTunnelId:'discord',
+    currentChain:'TUNNEL_discord -> MOSCOW-AUTO -> '+'test'.repeat(55),matchedRule:'ProcessName:'+'a'.repeat(200)};
+ window.radarBase=radar;window.hostEvent=(event,data)=>handler({data:{type:'event',event,data:structuredClone(data)}});
+ window.resume=ok=>waiting(ok);
+ window.refreshState=()=>hostEvent('state',s);
+ window.present=patch=>hostEvent('presentation',Object.assign(options, patch));
+ window.chrome ??= {};
+ window.chrome.webview={
+   addEventListener:(_,fn)=>handler=fn,
+   postMessage:msg=>{
+     const {action,id,payload}=JSON.parse(msg)
+     const send=(data,ok=true)=>handler({data:{type:'response',id,ok,data:structuredClone(data),error:'Simulated error'}});
+     switch(action){
+       case 'getUiPreferences': return send(options)
+       case 'setAccent': options.accent=payload.accent;return send(options)
+       case 'getPingRunStatus': return send(null)
+       case 'startPingRun': window.run=payload;return send(payload.runId)
+       case 'cancelPingRun':window.stopId=payload.runId;return send({})
+       case 'setSubscriptionUrl':return send(s)
+       case 'refreshSubscription':if(payload?.subscriptionUrl?.includes('fail.invalid'))return send(null,false);s.servers=window.all;return send(s)
+       case 'getState':return send(s)
+       case 'uiReady':window.ready=true;return send({})
+       case 'getRadar':return send(radar)
+       case 'stopCore':case 'startCore':case 'toggleMainVpn':
+         waiting=ok=>{
+           if(ok) {
+             if(action==='toggleMainVpn') s.mainVpnEnabled=payload.enabled
+             else s.coreRunning=action==='startCore'
+           }
+           send(s,ok)
+         }
+         return;
+       default: throw Error('Unsupported mock '+action)
+     }
+   }
+ };
+})();"""
+)
+page.goto(url)
+page.wait_for_function("window.ready")
+wait(450)
+assert loc("[data-slot]").count() == 80
+btn = loc("[data-power]")
+ev("""s.hotspotLteMode=true;s.configWarnings=["Режим LTE активен: выбранный узел test","Выбранный адаптер test отключён — используется автоопределение интерфейса.","Трафик заблокирован"];refreshState()""")
+loc(".lte-active").first.wait_for()
+assert loc(".warning").all_text_contents()==["Трафик заблокирован"]
+ev("s.hotspotLteMode=false;s.configWarnings=[];refreshState()")
+
+
+def command(button, ok, mode):
+    button.click()
+    wait(90)
+    assert (
+        btn.get_attribute("aria-busy") == "true"
+        and btn.get_attribute("data-power") == mode
+    )
+    assert not ev(
+        "document.querySelector('[data-shield-check]').getAnimations().length"
+    )
+    ev("resume(" + json.dumps(ok) + ")")
+    wait(80)
+
+
+command(btn, True, "mainOn")
+assert btn.get_attribute("data-power") == "tunnelsOnly"
+wait(700)
+command(btn, False, "tunnelsOnly")
+assert loc("[role=alert]").count() == 1 and ev(
+    "document.querySelector('.power-wave').getAnimations().length"
+)
+assert btn.get_attribute("data-power") == "tunnelsOnly"
+wait(500)
+command(btn, True, "tunnelsOnly")
+assert btn.get_attribute("data-power") == "mainOn"
+assert ev("document.querySelector('[data-shield-check]').getAnimations().length")
+ev("present({visible:false})")
+wait(190)
+assert ev(
+    "[document.documentElement.dataset.motion,document.getAnimations().length]"
+) == ["off", 0]
+ev("present({visible:true})")
+wait(600)
+page.get_by_text("Остановить ядро").click()
+command(loc(".dialog .danger"), True, "mainOn")
+assert btn.get_attribute("data-power") == "stopped"
+wait(450)
+command(btn, True, "stopped")
+assert btn.get_attribute("data-power") == "mainOn"
+wait(760)
+ev("refreshState()")
+wait(70)
+assert not ev("document.getAnimations().some(a=>a.id==='power')")
+loc("main input").first.fill("Test server 422")
+assert loc("[data-slot]").count() == 1
+loc("main input").first.fill("")
+page.get_by_text("Пинг всех",exact=False).click()
+assert ev("run.names.length")==663
+assert not loc(".ping-badge").count()
+ev("window.oldId=run.runId; progress(1,1,[{name:run.names[0],pingMs:18}])")
+assert loc(".ping-cell").first.inner_text()=="18 мс"
+assert loc(".run-track[role=progressbar]").get_attribute("aria-valuenow")=="1"
+loc(".field input").fill("Test server 422")
+nav("settings")
+loc(".ping-badge").click()
+assert loc(".field input").input_value()=="Test server 422"
+page.get_by_text("Отменить",exact=True).click()
+assert ev("stopId===oldId")
+ev("progress(2,1,[],'cancelled')")
+page.get_by_text("Пинг найденных",exact=False).click()
+assert ev("run.names.length")==1
+ev("progress(8,3,[],'finished',oldId);progress(1,1,[{name:run.names[0],pingMs:null}],'finished')")
+assert loc(".ping-cell").first.inner_text()=="Нет ответа"
+assert not loc(".run-panel").count()
+page.get_by_role("button",name="Повторить без ответа").click()
+ev("progress(1,1,[{name:run.names[0],pingMs:23}],'finished')")
+assert loc(".ping-cell").first.inner_text()=="23 мс"
+ev("""() => {let t=Date.now(); for(let i=0;i<8;i++)hostEvent('telemetry',{sampledAt:t-(7-i)*2000,uploadSpeedBps:0,downloadSpeedBps:i*100000})}""")
+loc(".traffic.down").focus()
+page.keyboard.press("ArrowLeft")
+assert "586" in loc(".traffic.down output").inner_text()
+nav("radar")
+wait(380)
+assert loc("[data-radar-row]").count() == 20
+loc("main input").first.fill("app149")
+assert loc("[data-radar-row]").count()==1
+loc("main input").first.fill("")
+loc("[data-radar-row]").nth(19).wait_for(state="attached")
+for count in [50,80,110,140,150]:
+    loc("[data-radar-row]").last.scroll_into_view_if_needed()
+    page.wait_for_function("n=>document.querySelectorAll('[data-radar-row]').length>=n",arg=count)
+ev("document.querySelector('main').scrollTop=0")
+wait(100)
+assert loc("[data-radar-row]").count()==150
+ev("""() => {
+ window.scroller=document.querySelector('main');
+ window.bottom=()=>scroller.scrollHeight-scroller.clientHeight;
+ window.reorder=n=>hostEvent('radar', radarBase.slice(n).concat(radarBase.slice(0,n)));
+ scroller.scrollTop=bottom()
+}""")
+wait(120)
+for offset in (140, 62, 18, 0):
+    ev(f"reorder({offset})")
+    wait(120)
+    assert ev("Math.abs(scroller.scrollTop-bottom())<2 && bottom()>500")
+ev("scroller.scrollTop=1710")
+wait(90)
+ev("reorder(24)")
+wait(150)
+assert ev("Math.abs(scroller.scrollTop-1710)<2")
+ev("reorder(0);scroller.scrollTop=0")
+wait(240)
+row = loc("[data-radar-row]").first
+assert row.get_by_text("Discord", exact=True).is_visible()
+for width, height in [(1220, 780), (980, 640), (860, 600)]:
+    page.set_viewport_size(dict(width=width, height=height))
+    assert row.evaluate("""row => {
+      const grid=row.querySelector('.radar-grid');
+      const cells=[...grid.children].map(c=>c.getBoundingClientRect());
+      return grid.scrollWidth<=grid.clientWidth && cells.every((a,i)=>cells.slice(i+1).every(b=>
+        a.right<=b.left || b.right<=a.left || a.bottom<=b.top || b.bottom<=a.top));
+    }""")
+row.locator("button").nth(1).click()
+wait(320)
+assert "TUNNEL_discord -> MOSCOW-AUTO" in row.locator("dl").inner_text()
+assert ev(
+    "document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth"
+)
+row.locator("button").nth(1).click()
+page.set_viewport_size(dict(width=1220, height=780))
+wait(330)
+row.locator("button").first.click()
+assert loc(".menu-surface").is_visible()
+ev("reorder(50)")
+wait(100)
+assert row.get_by_title("Discord",exact=True).is_visible()
+ev("reorder(0)")
+page.keyboard.press("ArrowDown")
+assert loc(".menu-surface button").nth(1).evaluate("el=>el===document.activeElement")
+page.keyboard.press("Escape")
+loc(".menu-surface").wait_for(state="detached")
+loc("[data-frozen]").click()
+ev("reorder(60)")
+wait(120)
+assert row.get_by_title("Discord",exact=True).is_visible()
+ev("reorder(0)")
+loc("[data-frozen]").click()
+page.mouse.move(640, 420)
+page.keyboard.down("Control")
+page.mouse.wheel(0, 360)
+wait(190)
+print(
+    "frozen",
+    loc("[data-frozen]").inner_text(),
+    ev('document.querySelector("main").scrollTop'),
+)
+assert loc("[data-frozen]").get_attribute("data-frozen") == "true"
+assert ev('document.querySelector("main").scrollTop') > 0
+page.keyboard.up("Control")
+nav("settings")
+assert ev('document.querySelector("main").scrollTop') == 0
+assert not errors, errors
+print(
+    "Mock IPC, pending, failure, success, hide/restore, 663 servers and 150 connections passed"
+)
+nav("dashboard")
+for patch, expected in [({"mainBlocked":True},"blocked"), ({"mainBlocked":False,"mainDirect":True},"direct"), ({"mainDirect":False,"mainConfirmed":False},"pending"), ({"mainConfirmed":True},"mainOn")]:
+    ev("patch=>{Object.assign(s,patch);refreshState()}",patch)
+    loc('[data-power="'+expected+'"]').wait_for()
+ev("s.servers=[];s.subscription.hasSourceUrl=false;s.coreRunning=false;refreshState()")
+loc(".intro").wait_for()
+assert loc(".intro .primary").is_disabled()
+loc(".intro input").fill("https://fail.invalid/test")
+loc(".intro .primary").click()
+loc(".intro [role=alert]").wait_for()
+assert loc(".intro input").get_attribute("type")=="password"
+loc(".intro input").fill("https://example.invalid/test")
+loc(".intro .primary").click()
+wait(350)
+assert loc(".hero").is_visible()
+assert not errors,errors
+print("Ping events, telemetry, stale replies and first launch passed")
+browser.close()
+pw.stop()

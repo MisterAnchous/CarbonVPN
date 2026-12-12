@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./carbon.css";
 
 @layer base {
   :root {
@@ -17,27 +18,6 @@
   select {
     user-select: text;
   }
-}
-
-/* Subtle machined carbon weave surface */
-.carbon-surface {
-  background-color: #121215;
-  background-image:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.022) 0%, rgba(255, 255, 255, 0) 45%),
-    repeating-linear-gradient(
-      135deg,
-      rgba(255, 255, 255, 0.015) 0px,
-      rgba(255, 255, 255, 0.015) 1px,
-      transparent 1px,
-      transparent 6px
-    );
-}
-
-.carbon-dial {
-  background: radial-gradient(circle at 50% 25%, #1c1c21 0%, #111114 68%, #0c0c0f 100%);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 12px 28px rgba(0, 0, 0, 0.55);
 }
 
 /* WebView2 / frameless window drag regions */
@@ -68,4 +48,159 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(161, 161, 170, 0.34);
+}
+
+/* Shared timing and lighting. Keep native controls and drag targets stationary. */
+:root {
+  --snap: cubic-bezier(.2,.82,.22,1.22);
+  --settle: cubic-bezier(.2,.76,.25,1);
+  --press-time: 270ms;
+  --light-time: 135ms;
+}
+
+[data-motion="on"] {
+  button:enabled:not([data-caption], [data-nav], [role="switch"], .carbon-dial) {
+    transition-property: background-color, border-color, color, box-shadow, translate;
+    transition-duration: var(--light-time);
+    transition-timing-function: var(--settle);
+    &:hover {
+      translate: 0 -1px;
+      background-image: radial-gradient(75px 40px at var(--beam-x,50%) var(--beam-y,50%), #ffffff12, transparent);
+      box-shadow: inset 0 1px #ffffff12, 0 3px 7px #0002;
+    }
+    &:active {
+      translate: 0 0;
+      box-shadow: inset 0 2px 5px #0004;
+      transition-duration: 55ms;
+    }
+  }
+  button[aria-expanded] { translate: none !important; }
+  button .lucide-plus, button .lucide-settings, button .lucide-arrow-right,
+  button .lucide-chevron-down { transition: rotate var(--press-time) var(--snap), translate 180ms var(--settle); }
+  button:hover .lucide-plus { rotate: 90deg; }
+  button:hover .lucide-settings { rotate: 24deg; }
+  button:hover .lucide-arrow-right { translate: 2px 0; }
+  button:hover .lucide-chevron-down { translate: 0 1px; }
+  [role="switch"] {
+    transition: background-color 190ms, border-color 190ms, box-shadow var(--light-time);
+    &:hover { box-shadow: 0 0 0 3px #ffffff09; }
+    & > span {
+      transition: translate var(--press-time) var(--snap), background-color 150ms, scale 180ms var(--snap);
+      transform-origin: left center;
+    }
+    &[aria-checked="true"] > span { transform-origin: right center; }
+    &:active > span { scale: 1.21 .94; transition-duration: 65ms; }
+  }
+  input:not([type="checkbox"]), textarea, select {
+    transition: box-shadow var(--light-time), border-color var(--light-time);
+    &:focus { box-shadow: 0 0 0 3px #d4d4d80b, inset 0 1px 2px #0003; }
+    &[aria-invalid="true"], &:user-invalid { animation: nudge 240ms ease-out; border-color: #b65b62; }
+  }
+  [data-nav][aria-current] svg,
+  [data-frozen="true"] svg, .draw-check { animation: pop 290ms var(--settle); }
+  [data-moving="true"] > div {
+    position: relative; z-index: 20;
+    box-shadow: 0 12px 32px #0007, 0 0 0 1px #fbbf2438;
+    cursor: grabbing;
+  }
+  [data-slot] > div { transition: background-color 135ms, border-color 135ms, box-shadow 225ms; }
+  .menu-surface { animation: open-menu 180ms var(--settle); }
+  .power-wait { animation: sweep 890ms linear infinite; }
+
+}
+
+.row-wave,.power-wave,.pending-ring {position:absolute;pointer-events:none}
+.power-wave {inset:-1px;opacity:0;border:1px solid currentColor;border-radius:inherit}
+.pending-ring {inset:0;width:100%;height:100%;fill:none;rotate:-90deg;stroke-linecap:round}
+.power-wait { stroke: #e4e4e7; stroke-dasharray: .22 .78; }
+.row-wave {
+  inset: 0; opacity: 0;
+  background: linear-gradient(100deg, transparent 25%, #f4f4f513 50%, transparent 75%);
+}
+.gold-spark {
+  position: absolute; pointer-events: none; top: 50%; left: 50%; margin: -1px;
+  width: 2px; height: 2px; background: #facc58; border-radius: 50%;
+}
+
+.page-content { --enter: 8px; }
+.page-content[data-direction="-1"] { --enter: -8px; }
+[data-motion="on"] .page-content[data-enter] > div:last-child > :nth-child(-n+3):not(.fixed, :has(.fixed)) {
+  animation: arrive 205ms var(--settle) backwards;
+  &:nth-child(2) { animation-delay: 22ms; }
+  &:nth-child(3) { animation-delay: 40ms; }
+}
+@keyframes arrive {
+  from { opacity: .14; translate: 0 var(--enter); }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes pop {
+  0% { scale: .82; }
+  46% { scale: 1.15; }
+  100% { scale: 1; }
+}
+@keyframes nudge {
+  25% { translate: -3px 0; }
+  50% { translate: 2px 0; }
+  75% { translate: -1px 0; }
+}
+@keyframes open-menu {
+  from { opacity: 0; scale: .96; translate: 0 -3px; }
+  to { opacity: 1; scale: 1; translate: 0 0; }
+}
+@keyframes sweep { to { stroke-dashoffset: -1; } }
+html:not([data-motion="on"]),html:not([data-motion="on"]) * {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  .group:hover .group-hover\:rotate-45 { rotate: none; }
+}
+
+.lte-active {
+  background: #10191f;
+  border-color: #244254;
+}
+
+/* Size columns against the available panel, independent of long host and rule names. */
+.radar-panel { container-type: inline-size; }
+.radar-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr) 8.5rem 4rem;
+  align-items: center;
+  gap: 1rem;
+  padding-inline: 1rem;
+}
+.radar-grid > * { min-width: 0; }
+.radar-ip { flex: 0 0 auto; max-width: 43%; font-variant-numeric: tabular-nums; }
+.radar-details {
+  display: grid;
+  grid-template-columns: 6rem minmax(0, 1fr);
+  gap: .375rem .75rem;
+  padding: .875rem 1rem;
+  margin: 0 1rem .875rem;
+  border-radius: .75rem;
+  background: #0c0c0f;
+  font-size: .75rem;
+  line-height: 1.55;
+}
+.radar-details dt { color: #a1a1aa; }
+.radar-details dd { overflow-wrap: anywhere; user-select: text; }
+@container (max-width: 770px) {
+  .radar-ip, .radar-rule { display: none; }
+  .radar-grid { gap: .75rem; padding-inline: .75rem; }
+}
+
+@container (max-width: 580px) {
+  .radar-grid { grid-template-columns: minmax(0, 1fr) 8.5rem 4rem; gap: .5rem; }
+  .radar-route-heading { display: none; }
+  .radar-route {
+    grid-area: 2 / 1 / 3 / -1;
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    padding-left: 3rem;
+  }
+  .radar-route > :first-child { min-width: 0; max-width: 55%; }
+  .radar-exit { margin-top: 0; }
 }

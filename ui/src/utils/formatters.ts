@@ -103,11 +103,11 @@ export function cleanDomainInput(raw: string): string {
 }
 
 export const ROUTE_MODE_LABELS: Record<TunnelRouteMode, string> = {
-  PinnedServer: 'Конкретный сервер...',
-  MoscowAuto: 'Авто-Москва (лучший пинг)',
-  CountryAuto: 'Авто-страна...',
-  MainVpn: 'Как общий VPN',
-  Direct: 'Напрямую мимо VPN',
+  PinnedServer: 'Конкретный сервер',
+  MoscowAuto: 'Москва · автовыбор',
+  CountryAuto: 'Автовыбор по стране',
+  MainVpn: 'Основной маршрут',
+  Direct: 'Напрямую',
   Block: 'Заблокировать',
 };
 

@@ -11,7 +11,7 @@ namespace CarbonVPN.Core.Services;
 /// Central orchestrator for CarbonVPN core lifecycle, subscription catalog,
 /// instant selector switching, split-tunneling rules, live radar, and diagnostics.
 /// </summary>
-public sealed class VpnController : IDisposable
+public sealed partial class VpnController : IDisposable
 {
     private static readonly string[] GeoAssets =
     [
@@ -33,7 +33,6 @@ public sealed class VpnController : IDisposable
     private static readonly TimeSpan AutoUpdateSubscriptionCheckInterval = TimeSpan.FromMinutes(15);
     private const int AutoPingFullThreshold = 60;
     private const int AutoPingFallbackTopCount = 40;
-    private const int AutoPingBatchSize = 16;
 
     private readonly string _baseDataDir;
     private readonly string _runtimeDir;
@@ -93,6 +92,9 @@ public sealed class VpnController : IDisposable
     private List<int> _activeProbePorts = [];
     private int ActivePrimaryProbePort => _activeProbePorts.Count > 0 ? _activeProbePorts[0] : 0;
     private int _manualPingInFlight;
+    private int _manualPingVersion;
+    private sealed record AutoPingSummary(DateTimeOffset At, int Count);
+    private volatile AutoPingSummary? _autoPingSummary;
     private DateTimeOffset? _connectedSinceUtc;
     private readonly object _probeTimerLock = new();
     private CancellationTokenSource? _probeIdleCts;
@@ -103,7 +105,6 @@ public sealed class VpnController : IDisposable
 
     internal TimeSpan AutoPingInterval { get; set; } = DefaultAutoPingInterval;
     internal TimeSpan? AutoUpdateSubscriptionCheckIntervalOverride { get; set; }
-    internal TimeSpan? AutoUpdateSubscriptionDueAgeOverride { get; set; }
     internal TimeSpan GeminiWatchdogInterval { get; set; } = GeminiCalibrationService.DefaultWatchdogInterval;
     internal TimeSpan GeminiStartupReserveDelay { get; set; } = TimeSpan.FromSeconds(25);
     internal TimeSpan GeminiWatchdogRetryDelay
@@ -136,6 +137,13 @@ public sealed class VpnController : IDisposable
         _supervisor.UnexpectedExit += OnSupervisorUnexpectedExit;
     }
 
+    private Dictionary<string, MihomoProxyInfo>? _lastSelectors;
+    private Dictionary<string, string> _specialRoutes = [];
+    private bool _mainBlocked;
+    private bool _mainDirect;
+    private bool _mainConfirmed;
+    private bool _hasTrafficSample;
+    public event Action<object>? TelemetryUpdated;
     public event Action<AppStateSnapshot>? StateChanged;
     public event Action<List<RadarItem>>? RadarUpdated;
     public event Action<string, string>? ToastEmitted;
@@ -231,6 +239,7 @@ public sealed class VpnController : IDisposable
     public AppStateSnapshot GetSnapshot()
     {
         bool coreRunning = IsCoreEffectivelyRunning;
+        var autoPing = _autoPingSummary;
         return new AppStateSnapshot
         {
             CoreRunning = coreRunning,
@@ -243,12 +252,18 @@ public sealed class VpnController : IDisposable
             MainCountryCode = _config.MainCountryCode,
             MainPinnedServer = _config.MainPinnedServer,
             ActiveMainNode = _activeMainNode,
+            MainBlocked = _mainBlocked,
+            MainConfirmed = IsPreviewMode || _mainConfirmed,
+            MainDirect = _mainDirect,
+            SpecialRoutes = SpecialRoutes(),
             HotspotLteMode = _config.HotspotLteMode,
             PreferredHotspotInterface = _config.PreferredHotspotInterface,
             NetworkAdapters = [.. _adapters],
             AutostartEnabled = _config.AutostartEnabled,
             StartMinimizedToTray = _config.StartMinimizedToTray,
             AutoPingEnabled = _config.AutoPingEnabled,
+            LastAutoPingAt = autoPing?.At,
+            LastAutoPingCount = autoPing?.Count ?? 0,
             AutoUpdateSubscriptionEnabled = _config.AutoUpdateSubscriptionEnabled,
             AutoUpdateSubscriptionIntervalHours = NormalizeAutoUpdateSubscriptionIntervalHours(_config.AutoUpdateSubscriptionIntervalHours),
             FaceitMoscowWhitelistEnabled = _config.FaceitMoscowWhitelistEnabled,
@@ -315,6 +330,7 @@ public sealed class VpnController : IDisposable
                 return EmitState();
             }
 
+            await EndPingAsync("Запуск основного ядра").ConfigureAwait(false);
             await StopProbeSupervisorAsync().ConfigureAwait(false);
             CleanupOrphanedOwnMihomoProcesses();
 
@@ -439,6 +455,7 @@ public sealed class VpnController : IDisposable
                 return EmitState();
             }
 
+            await EndPingAsync("Ядро остановлено").ConfigureAwait(false);
             StopGeminiWatchdogLoop();
             CancelGeminiReserveRefill();
             CancelActiveGeminiCalibration();
@@ -534,6 +551,7 @@ public sealed class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            await EndPingAsync("Изменился сетевой адаптер").ConfigureAwait(false);
             bool wasEnabled = _config.HotspotLteMode;
             _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
             _config.HotspotLteMode = enabled;
@@ -597,6 +615,8 @@ public sealed class VpnController : IDisposable
                 .RefreshAsync(_config.SubscriptionUrl, localPort, _config.CachedMeta, ct)
                 .ConfigureAwait(false);
 
+            await EndPingAsync("Список серверов обновлён").ConfigureAwait(false);
+            _pingRun = null;
             _nodes = result.Nodes;
             _countries = NodeCatalog.BuildCountries(_nodes);
             _geminiCalibration.PruneUnavailableNodes(_nodes);
@@ -889,7 +909,18 @@ public sealed class VpnController : IDisposable
             return null;
         }
 
+        if (_pingRun?.Join(name) is { } pending) return await pending.WaitAsync(ct).ConfigureAwait(false);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        try { return await MeasureSingleAsync(name, deadline.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+    }
+
+    private async Task<int?> MeasureSingleAsync(string name, CancellationToken ct)
+    {
+        await _manualSlots.WaitAsync(ct).ConfigureAwait(false);
         Interlocked.Increment(ref _manualPingInFlight);
+        Interlocked.Increment(ref _manualPingVersion);
         try
         {
             int? delay;
@@ -930,7 +961,7 @@ public sealed class VpnController : IDisposable
             {
                 target.PingMs = delay;
                 _countries = NodeCatalog.BuildCountries(_nodes);
-                SyncTunnelStatusMetadata();
+                SyncTunnelStatusMetadata(_lastSelectors);
                 EmitState();
             }
 
@@ -938,6 +969,7 @@ public sealed class VpnController : IDisposable
         }
         finally
         {
+            _manualSlots.Release();
             Interlocked.Decrement(ref _manualPingInFlight);
         }
     }
@@ -1000,49 +1032,11 @@ public sealed class VpnController : IDisposable
             return GetSnapshot();
         }
 
-        Interlocked.Increment(ref _manualPingInFlight);
-        try
-        {
-            MihomoApiClient? api = _supervisor.IsRunning && _supervisor.ApiClient is { } liveApi
-                ? liveApi
-                : await EnsureProbeApiAsync(ct).ConfigureAwait(false);
-
-            string? localBindIp = api is null
-                ? await GetBestPhysicalIpv4Async(ct).ConfigureAwait(false)
-                : null;
-
-            using SemaphoreSlim gate = new(10, 10);
-            IEnumerable<Task> tasks = targets.Select(async node =>
-            {
-                await gate.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    int? delay = api is not null
-                        ? await api.MeasureDelayAsync(node.Name, timeoutMs: 3500, ct: ct).ConfigureAwait(false)
-                        : await MeasureTcpPingAsync(node.Server, node.Port, localBindIp, 2500, ct).ConfigureAwait(false);
-                    node.PingMs = delay;
-                }
-                finally
-                {
-                    gate.Release();
-                }
-            });
-
-            await Task.WhenAll(tasks).ConfigureAwait(false);
-
-            if (api is not null && !_supervisor.IsRunning && _probeSupervisor.IsRunning)
-            {
-                ResetProbeIdleTimer();
-            }
-
-            _countries = NodeCatalog.BuildCountries(_nodes);
-            SyncTunnelStatusMetadata();
-            return EmitState();
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _manualPingInFlight);
-        }
+        var run = await BeginPingAsync(Guid.NewGuid().ToString("N"), targets.Select(n => n.Name).ToArray(), ct).ConfigureAwait(false);
+        using var reg = ct.Register(() => run.Cancel("Проверка отменена"));
+        await run.Completion.ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return GetSnapshot();
     }
 
     public Task<List<RunningAppInfo>> GetRunningAppsAsync(CancellationToken ct = default)
@@ -1129,7 +1123,8 @@ public sealed class VpnController : IDisposable
                 ? 0
                 : Math.Max(0.2, (now - _lastRadarSampleAt).TotalSeconds);
 
-            if (elapsedSec > 0)
+            _hasTrafficSample = elapsedSec > 0 && elapsedSec < 6 && snap.UploadTotal >= _prevTotalUpload && snap.DownloadTotal >= _prevTotalDownload;
+            if (_hasTrafficSample)
             {
                 _uploadSpeedBps = Math.Max(0, (long)((snap.UploadTotal - _prevTotalUpload) / elapsedSec));
                 _downloadSpeedBps = Math.Max(0, (long)((snap.DownloadTotal - _prevTotalDownload) / elapsedSec));
@@ -1522,7 +1517,9 @@ public sealed class VpnController : IDisposable
 
             if (hotReloaded)
             {
-                await CloseFaceitMoscowWhitelistConnectionsBestEffortAsync(ct).ConfigureAwait(false);
+                bool siteRouteChanged = prevEnabled != enabled ||
+                    (enabled && !string.Equals(prevMoscow, normalizedMoscow, StringComparison.Ordinal));
+                await CloseFaceitMoscowWhitelistConnectionsBestEffortAsync(siteRouteChanged, ct).ConfigureAwait(false);
             }
 
             if (prevEnabled != enabled)
@@ -2538,7 +2535,7 @@ public sealed class VpnController : IDisposable
         }
     }
 
-    internal static bool IsFaceitMoscowWhitelistConnection(MihomoConnectionItem conn)
+    internal static bool IsFaceitMoscowWhitelistConnection(MihomoConnectionItem conn, bool siteRouteChanged)
     {
         if (conn?.Metadata is null)
         {
@@ -2557,21 +2554,21 @@ public sealed class VpnController : IDisposable
             return true;
         }
 
-        if (!string.Equals(conn.Metadata.Network?.Trim(), "udp", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
         string connProc = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.Process);
         if (string.IsNullOrWhiteSpace(connProc) && !string.IsNullOrWhiteSpace(conn.Metadata.ProcessPath))
         {
             connProc = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.ProcessPath);
         }
 
-        return string.Equals(
-            connProc,
-            MihomoConfigGenerator.FaceitServiceProcessName,
-            StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(connProc, MihomoConfigGenerator.FaceitServiceProcessName, StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Equals(conn.Metadata.Network?.Trim(), "udp", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Refresh pooled HTTP/2 and QUIC connections only when the site's route changes.
+        return siteRouteChanged && !string.Equals(connProc, "cs2.exe", StringComparison.OrdinalIgnoreCase) &&
+            (MihomoConfigGenerator.IsFaceitDomain(MihomoConfigGenerator.NormalizeDomain(conn.Metadata.Host)) ||
+             MihomoConfigGenerator.IsFaceitDomain(MihomoConfigGenerator.NormalizeDomain(conn.Metadata.SniffHost)));
     }
 
     private static bool MatchesAnyDomainSuffix(string? rawHost, IReadOnlyList<string> domains)
@@ -2594,7 +2591,7 @@ public sealed class VpnController : IDisposable
         return false;
     }
 
-    private async Task CloseFaceitMoscowWhitelistConnectionsBestEffortAsync(CancellationToken ct)
+    private async Task CloseFaceitMoscowWhitelistConnectionsBestEffortAsync(bool siteRouteChanged, CancellationToken ct)
     {
         MihomoApiClient? api = _supervisor.ApiClient;
         if (api is null || !_supervisor.IsRunning)
@@ -2607,7 +2604,7 @@ public sealed class VpnController : IDisposable
             MihomoConnectionsSnapshot snap = await api.GetConnectionsAsync(ct).ConfigureAwait(false);
             foreach (MihomoConnectionItem conn in snap.Connections)
             {
-                if (!IsFaceitMoscowWhitelistConnection(conn))
+                if (!IsFaceitMoscowWhitelistConnection(conn, siteRouteChanged))
                 {
                     continue;
                 }
@@ -2906,6 +2903,15 @@ public sealed class VpnController : IDisposable
     private void UpdateGeneratedStatus(GeneratedMihomoConfig generated)
     {
         _configWarnings = generated.Warnings;
+        _lastSelectors = null;
+        _mainDirect = false;
+        _mainConfirmed = false;
+        _mainBlocked = generated.ActiveMainNode == "REJECT";
+        var special = new Dictionary<string, string>();
+        if (generated.FaceitWeb != null) special["FACEIT · сайт и Москва"] = generated.FaceitWeb;
+        if (generated.FaceitFar != null) special["FACEIT · остальные пробы"] = generated.FaceitFar;
+        if (generated.ActiveSmartGoogleAiNode != null) special["Google AI"] = generated.ActiveSmartGoogleAiNode;
+        _specialRoutes = special;
         _activeMainNode = HumanizeTargetName(generated.ActiveMainNode);
         _rawTunnelStatuses = CloneTunnelStatuses(generated.InitialTunnelStatuses);
         _tunnelStatuses = CloneTunnelStatuses(generated.InitialTunnelStatuses);
@@ -2994,6 +3000,33 @@ public sealed class VpnController : IDisposable
         }
     }
 
+    // A selector may reference another selector, e.g. tunnel -> MAIN-VPN -> country.
+    private static string ResolveLiveSelector(string name, Dictionary<string, MihomoProxyInfo>? selectors)
+    {
+        if (selectors == null) return name;
+        for (int i = 0; i < 8 && selectors.TryGetValue(name, out var group); i++)
+        {
+            if (string.IsNullOrWhiteSpace(group.Now) || group.Now == name) break;
+            name = group.Now;
+        }
+        return name;
+    }
+
+    private Dictionary<string, string> SpecialRoutes()
+    {
+        var selectors = _lastSelectors;
+        return _specialRoutes.ToDictionary(pair => pair.Key, pair =>
+        {
+            var name = ResolveLiveSelector(pair.Value, selectors);
+            return name switch
+            {
+                "FACEIT-FAR-UDP" => "Автовыбор",
+                "FACEIT-MOSCOW" => _config.FaceitMoscowServer ?? "Москва",
+                _ => HumanizeTargetName(name)
+            };
+        });
+    }
+
     private async Task RefreshActiveNodeFromApiAsync(CancellationToken ct)
     {
         MihomoApiClient? api = _supervisor.ApiClient;
@@ -3007,17 +3040,12 @@ public sealed class VpnController : IDisposable
             Dictionary<string, MihomoProxyInfo> proxies = await api.GetProxiesAsync(ct).ConfigureAwait(false);
             if (proxies.TryGetValue("MAIN-VPN", out MihomoProxyInfo? mainInfo) && !string.IsNullOrWhiteSpace(mainInfo.Now))
             {
-                string resolved = mainInfo.Now;
-                if (proxies.TryGetValue(resolved, out MihomoProxyInfo? subGroup) && !string.IsNullOrWhiteSpace(subGroup.Now))
-                {
-                    resolved = subGroup.Now;
-                }
-                else
-                {
-                    resolved = HumanizeTargetName(resolved);
-                }
-
-                _activeMainNode = resolved;
+                _lastSelectors = proxies;
+                string resolved = ResolveLiveSelector(mainInfo.Now, proxies);
+                _mainBlocked = resolved == "REJECT";
+                _mainDirect = resolved == "DIRECT";
+                _mainConfirmed = _mainBlocked || _mainDirect || _nodes.Any(n => n.Name == resolved);
+                _activeMainNode = HumanizeTargetName(resolved);
             }
 
             SyncTunnelStatusMetadata(proxies);
@@ -3128,15 +3156,7 @@ public sealed class VpnController : IDisposable
             string rawGroup = $"TUNNEL_{tunnel.Id}";
             if (liveProxies is not null && liveProxies.TryGetValue(rawGroup, out MihomoProxyInfo? liveGroup) && !string.IsNullOrWhiteSpace(liveGroup.Now))
             {
-                string inner = liveGroup.Now;
-                if (liveProxies.TryGetValue(inner, out MihomoProxyInfo? innerGroup) && !string.IsNullOrWhiteSpace(innerGroup.Now))
-                {
-                    status.EffectiveTarget = innerGroup.Now;
-                }
-                else
-                {
-                    status.EffectiveTarget = HumanizeTargetName(inner);
-                }
+                status.EffectiveTarget = HumanizeTargetName(ResolveLiveSelector(liveGroup.Now, liveProxies));
             }
             else
             {
@@ -3151,6 +3171,12 @@ public sealed class VpnController : IDisposable
                     _ => status.EffectiveTarget
                 };
                 status.EffectiveTarget = HumanizeTargetName(rawTarget);
+            }
+
+            if (byName.TryGetValue(status.EffectiveTarget, out var active))
+            {
+                status.PingMs = active.PingMs;
+                continue;
             }
 
             status.PingMs = tunnel.RouteMode switch
@@ -3169,11 +3195,17 @@ public sealed class VpnController : IDisposable
     private void StartRadarPolling()
     {
         StopRadarPolling();
+        lock (_radarLock)
+        {
+            _lastRadarSampleAt = DateTimeOffset.MinValue;
+            _hasTrafficSample = false;
+        }
         _radarPollingCts = new CancellationTokenSource();
         CancellationToken token = _radarPollingCts.Token;
 
         _radarPollingTask = Task.Run(async () =>
         {
+            int ticks = 0;
             using PeriodicTimer timer = new(TimeSpan.FromSeconds(2));
             try
             {
@@ -3188,7 +3220,29 @@ public sealed class VpnController : IDisposable
                     {
                         List<RadarItem> items = await GetRadarAsync(token).ConfigureAwait(false);
                         RadarUpdated?.Invoke(items);
-                        EmitState();
+                        if ((++ticks % 5 == 0 || !_mainConfirmed) && await _opLock.WaitAsync(0, token).ConfigureAwait(false))
+                        {
+                            try
+                            {
+                                using var refresh = CancellationTokenSource.CreateLinkedTokenSource(token);
+                                refresh.CancelAfter(900);
+                                var previous = (_mainConfirmed, _mainBlocked, _mainDirect, _activeMainNode);
+                                await RefreshActiveNodeFromApiAsync(refresh.Token).ConfigureAwait(false);
+                                if (previous != (_mainConfirmed, _mainBlocked, _mainDirect, _activeMainNode))
+                                    EmitState(); // Also refresh the native tray when an automatic selector switches.
+                            }
+                            finally { _opLock.Release(); }
+                        }
+                        token.ThrowIfCancellationRequested();
+                        TelemetryUpdated?.Invoke(new
+                        {
+                            sampledAt = _hasTrafficSample ? _lastRadarSampleAt.ToUnixTimeMilliseconds() : (long?)null,
+                            uploadSpeedBps = _uploadSpeedBps, downloadSpeedBps = _downloadSpeedBps,
+                            totalUploadBytes = _totalUploadBytes, totalDownloadBytes = _totalDownloadBytes,
+                            activeMainNode = _activeMainNode, mainBlocked = _mainBlocked,
+                            mainConfirmed = _mainConfirmed, mainDirect = _mainDirect, specialRoutes = SpecialRoutes(),
+                            tunnelStatuses = CloneTunnelStatuses(_tunnelStatuses)
+                        });
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
                     {
@@ -3315,39 +3369,15 @@ public sealed class VpnController : IDisposable
             }
 
             _autoPingCts = cts;
-            _autoPingTask = Task.Run(async () =>
-            {
-                using PeriodicTimer timer = new(interval);
-                try
-                {
-                    while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
-                    {
-                        if (_disposed || !_supervisor.IsRunning || !_config.AutoPingEnabled)
-                        {
-                            break;
-                        }
-
-                        try
-                        {
-                            await RunAutoPingTickAsync(token).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException) when (token.IsCancellationRequested)
-                        {
-                            break;
-                        }
-                        catch
-                        {
-                            // Background auto-ping is best-effort and must stay silent on transient errors.
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    // Expected on stop or disable.
-                }
-            }, token);
+            _autoPingSummary = null;
+            _autoPingTask = Task.Run(() => BackgroundChecks.RunPingLoopAsync(interval,
+                () => !_disposed && _supervisor.IsRunning && _config.AutoPingEnabled,
+                RunAutoPingTickAsync, token), token);
         }
     }
+
+    private TimeSpan SubscriptionInterval =>
+        TimeSpan.FromHours(NormalizeAutoUpdateSubscriptionIntervalHours(_config.AutoUpdateSubscriptionIntervalHours));
 
     private void StartAutoUpdateSubscriptionLoop()
     {
@@ -3374,11 +3404,16 @@ public sealed class VpnController : IDisposable
             _autoSubUpdateCts = cts;
             _autoSubUpdateTask = Task.Run(async () =>
             {
-                using PeriodicTimer timer = new(checkInterval);
+                bool first = true;
                 try
                 {
-                    while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+                    while (!token.IsCancellationRequested)
                     {
+                        var delay = BackgroundChecks.SubscriptionDelay(DateTimeOffset.UtcNow,
+                            _config.CachedMeta?.UpdatedAt, SubscriptionInterval, checkInterval, first);
+                        first = false;
+                        await Task.Delay(delay < TimeSpan.FromMilliseconds(1) ? TimeSpan.FromMilliseconds(1) : delay, token)
+                            .ConfigureAwait(false);
                         if (_disposed || !_config.AutoUpdateSubscriptionEnabled)
                         {
                             break;
@@ -3448,10 +3483,7 @@ public sealed class VpnController : IDisposable
             return;
         }
 
-        TimeSpan dueAge = AutoUpdateSubscriptionDueAgeOverride is { } ov && ov > TimeSpan.Zero
-            ? ov
-            : TimeSpan.FromHours(NormalizeAutoUpdateSubscriptionIntervalHours(_config.AutoUpdateSubscriptionIntervalHours));
-
+        TimeSpan dueAge = SubscriptionInterval;
         DateTimeOffset? lastUpdated = _config.CachedMeta?.UpdatedAt;
         if (lastUpdated.HasValue && (DateTimeOffset.UtcNow - lastUpdated.Value) < dueAge)
         {
@@ -3480,6 +3512,8 @@ public sealed class VpnController : IDisposable
                 .RefreshAsync(_config.SubscriptionUrl, localPort, _config.CachedMeta, ct)
                 .ConfigureAwait(false);
 
+            await EndPingAsync("Список серверов обновлён").ConfigureAwait(false);
+            _pingRun = null;
             _nodes = result.Nodes;
             _countries = NodeCatalog.BuildCountries(_nodes);
             _geminiCalibration.PruneUnavailableNodes(_nodes);
@@ -3549,102 +3583,38 @@ public sealed class VpnController : IDisposable
         }
     }
 
-    private async Task RunAutoPingTickAsync(CancellationToken ct)
+    private async Task<bool> RunAutoPingTickAsync(CancellationToken ct)
     {
-        if (_disposed ||
-            !_config.AutoPingEnabled ||
-            !_supervisor.IsRunning ||
-            _supervisor.ApiClient is not { } api ||
-            Volatile.Read(ref _manualPingInFlight) > 0)
-        {
-            return;
-        }
-
-        if (!await _autoPingRunLock.WaitAsync(0, ct).ConfigureAwait(false))
-        {
-            return;
-        }
-
+        if (_supervisor.ApiClient is not { } api || !await _autoPingRunLock.WaitAsync(0, ct).ConfigureAwait(false))
+            return false;
         try
         {
-            List<ServerNode> nodesSnapshot = [.. _nodes];
-            if (nodesSnapshot.Count == 0)
+            var catalog = _nodes;
+            var version = Volatile.Read(ref _manualPingVersion);
+            bool Superseded() => _disposed || ct.IsCancellationRequested || !_config.AutoPingEnabled ||
+                !_supervisor.IsRunning || catalog != _nodes || Volatile.Read(ref _manualPingInFlight) > 0 ||
+                Volatile.Read(ref _manualPingVersion) != version;
+
+            if (Superseded()) return false;
+            var targets = SelectAutoPingTargets(catalog, [.. _config.FavoriteServers], _activeMainNode, _config.MainPinnedServer);
+            if (targets.Count == 0) return false;
+
+            var results = await BackgroundChecks.MeasureAsync(targets, Superseded,
+                (name, token) => api.MeasureDelayAsync(name, timeoutMs: 3500, ct: token), ct).ConfigureAwait(false);
+            if (results is null || !await _opLock.WaitAsync(0, ct).ConfigureAwait(false)) return false;
+            try
             {
-                return;
-            }
-
-            List<string> favoritesSnapshot = [.. _config.FavoriteServers];
-            List<ServerNode> targets = SelectAutoPingTargets(
-                nodesSnapshot,
-                favoritesSnapshot,
-                _activeMainNode,
-                _config.MainPinnedServer);
-
-            if (targets.Count == 0)
-            {
-                return;
-            }
-
-            bool anyMeasured = false;
-            using SemaphoreSlim gate = new(6, 6);
-
-            for (int offset = 0; offset < targets.Count; offset += AutoPingBatchSize)
-            {
-                if (ct.IsCancellationRequested ||
-                    _disposed ||
-                    !_config.AutoPingEnabled ||
-                    !_supervisor.IsRunning ||
-                    Volatile.Read(ref _manualPingInFlight) > 0)
-                {
-                    break;
-                }
-
-                List<ServerNode> batch = [.. targets.Skip(offset).Take(AutoPingBatchSize)];
-                IEnumerable<Task> tasks = batch.Select(async node =>
-                {
-                    await gate.WaitAsync(ct).ConfigureAwait(false);
-                    try
-                    {
-                        if (ct.IsCancellationRequested ||
-                            !_supervisor.IsRunning ||
-                            Volatile.Read(ref _manualPingInFlight) > 0)
-                        {
-                            return;
-                        }
-
-                        int? delay = await api.MeasureDelayAsync(node.Name, timeoutMs: 3500, ct: ct)
-                            .ConfigureAwait(false);
-                        node.PingMs = delay;
-                        anyMeasured = true;
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch
-                    {
-                        // Ignore individual node timeout during background auto-ping.
-                    }
-                    finally
-                    {
-                        gate.Release();
-                    }
-                });
-
-                await Task.WhenAll(tasks).ConfigureAwait(false);
-            }
-
-            if (anyMeasured && !_disposed && _supervisor.IsRunning)
-            {
-                _countries = NodeCatalog.BuildCountries(_nodes);
-                SyncTunnelStatusMetadata();
+                if (Superseded()) return false;
+                for (int i = 0; i < targets.Count; i++) targets[i].PingMs = results[i];
+                _countries = NodeCatalog.BuildCountries(catalog);
+                SyncTunnelStatusMetadata(_lastSelectors);
+                _autoPingSummary = new(DateTimeOffset.UtcNow, targets.Count);
                 EmitState();
+                return true;
             }
+            finally { _opLock.Release(); }
         }
-        finally
-        {
-            _autoPingRunLock.Release();
-        }
+        finally { _autoPingRunLock.Release(); }
     }
 
     private static string ResolveMatchedTunnelId(List<string> chains)
@@ -3713,6 +3683,7 @@ public sealed class VpnController : IDisposable
             return;
         }
 
+        _pingRun?.Cancel("Ядро остановлено");
         StopGeminiWatchdogLoop();
         CancelGeminiReserveRefill();
         CancelActiveGeminiCalibration();
@@ -4206,6 +4177,7 @@ public sealed class VpnController : IDisposable
             ResetProbeIdleTimer();
             return _probeSupervisor.ApiClient;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             return null;
@@ -4255,7 +4227,10 @@ public sealed class VpnController : IDisposable
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(60), token).ConfigureAwait(false);
+                do
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(60), token).ConfigureAwait(false);
+                } while (Volatile.Read(ref _manualPingInFlight) > 0);
                 if (!token.IsCancellationRequested && !_disposed)
                 {
                     await StopProbeSupervisorAsync().ConfigureAwait(false);
@@ -4518,6 +4493,7 @@ public sealed class VpnController : IDisposable
         }
 
         _disposed = true;
+        EndPingAsync("Приложение закрывается").GetAwaiter().GetResult();
         _supervisor.UnexpectedExit -= OnSupervisorUnexpectedExit;
         CancelProbeIdleTimer();
         StopGeminiWatchdogLoop();

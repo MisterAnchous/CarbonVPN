@@ -82,7 +82,7 @@ public static partial class NodeCatalog
     [GeneratedRegex(@"(?:^|[\s\-|])(0\.1X|0\.5X|1X)(?:$|[\s\-|])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex LteMultiplierRegex();
 
-    public static List<ServerNode> ParseNodes(IEnumerable<Dictionary<string, object?>> rawProxies)
+    public static List<ServerNode> ParseNodes(IEnumerable<Dictionary<string, object?>> rawProxies, string? sourceFormat = null)
     {
         List<ServerNode> result = [];
         HashSet<string> seenNames = new(StringComparer.Ordinal);
@@ -142,6 +142,7 @@ public static partial class NodeCatalog
                 CountryCode = countryCode,
                 CountryNameRu = countryNameRu,
                 Protocol = protocol,
+                SourceFormat = sourceFormat,
                 Server = server,
                 Port = port,
                 IsGaming = name.Contains("🎮", StringComparison.Ordinal),

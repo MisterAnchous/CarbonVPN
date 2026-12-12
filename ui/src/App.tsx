@@ -1,4 +1,8 @@
+import { usePingEvents } from './ping';
+import { recordTraffic, useTrafficSession } from './components/Traffic';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { PresentationContext, usePresentation, usePressFeedback } from './motion';
+import { usePowerFeedback } from './power';
 import { bridge } from './bridge';
 import { DashboardView } from './components/DashboardView';
 import { RadarView } from './components/RadarView';
@@ -7,11 +11,7 @@ import { Sidebar } from './components/Sidebar';
 import { ToastStack, type ToastItem } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
 import { TunnelsView } from './components/TunnelsView';
-import {
-  MOCK_APP_STATE,
-  MOCK_RADAR_ITEMS,
-  MOCK_RUNNING_APPS,
-} from './mockState';
+import { MOCK_APP_STATE, MOCK_RADAR_ITEMS, MOCK_RUNNING_APPS } from './mockState';
 import type {
   AppStateSnapshot,
   NavTabId,
@@ -24,14 +24,22 @@ import type {
 
 export const App: React.FC = () => {
   const isNative = bridge.isNativeHost;
+  const mainRef = useRef<HTMLElement>(null);
+  const dashboardView = useRef({ search: '', limit: 80 });
+  const scroll = useRef(0);
+  const [category, setCategory] = useState(0);
+  const [powerMessage, setPowerMessage] = useState('');
+  const [loaded, setLoaded] = useState(!isNative);
   const uiReadySentRef = useRef(false);
 
   const [state, setState] = useState<AppStateSnapshot>(MOCK_APP_STATE);
-  const [radarItems, setRadarItems] = useState<RadarItem[]>(
-    isNative ? [] : MOCK_RADAR_ITEMS
-  );
+  const [radarItems, setRadarItems] = useState<RadarItem[]>(isNative ? [] : MOCK_RADAR_ITEMS);
   const [activeTab, setActiveTab] = useState<NavTabId>('dashboard');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const pageRef = useRef<HTMLDivElement>(null);
+  const [direction, setDirection] = useState(1);
+  const [refreshDone, setRefreshDone] = useState(0);
+  const [powerError, setPowerError] = useState(0);
   const [isBusyCore, setIsBusyCore] = useState(false);
   const [isRefreshingSub, setIsRefreshingSub] = useState(false);
   const [isInitialLoading, setIsInitialLoading] = useState(isNative);
@@ -39,11 +47,48 @@ export const App: React.FC = () => {
   const pushToast = useCallback((toast: ToastMessage) => {
     if (toast.kind !== 'error') return;
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
+    setToasts((prev) => [
+      ...prev.filter((t) => t.message !== toast.message).slice(-2),
+      { ...toast, id },
+    ]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((item) => item.id !== id));
     }, 4500);
   }, []);
+
+  React.useLayoutEffect(() => {
+    const page = pageRef.current;
+    if (!page) return;
+    page.dataset.enter = 'true';
+    const timer = window.setTimeout(() => delete page.dataset.enter, 270);
+    return () => window.clearTimeout(timer);
+  }, [activeTab]);
+
+  const showError = useCallback((message: string) => pushToast({ kind: 'error', message }), [pushToast]);
+  const presentation = usePresentation(showError);
+  usePingEvents(state.servers, state.subscription.updatedAt);
+  useTrafficSession(loaded && state.coreRunning);
+  usePressFeedback(presentation.enabled);
+  const navigate = (tab: NavTabId) => {
+    if (tab === activeTab) return;
+    if (activeTab === 'dashboard') scroll.current = mainRef.current?.scrollTop ?? 0;
+    const order = ['dashboard', 'tunnels', 'radar', 'settings'];
+    setDirection(order.indexOf(tab) > order.indexOf(activeTab) ? 1 : -1);
+    setActiveTab(tab);
+  };
+  React.useLayoutEffect(() => {
+    mainRef.current?.scrollTo(0, activeTab === 'dashboard' ? scroll.current : 0);
+  }, [activeTab]);
+  useEffect(
+    () =>
+      bridge.onTelemetry((packet) => {
+        recordTraffic(packet);
+        setState((prev) => (prev.coreRunning ? { ...prev, ...packet } : prev));
+      }),
+    [],
+  );
+
+  usePowerFeedback(state, presentation.enabled && !isInitialLoading, powerError);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -54,7 +99,10 @@ export const App: React.FC = () => {
 
     let active = true;
     const unsubState = bridge.onState((snapshot) => {
-      if (active) setState(snapshot);
+      if (active) {
+        setState(snapshot);
+        setLoaded(true);
+      }
     });
     const unsubRadar = bridge.onRadar((items) => {
       if (active) setRadarItems(items);
@@ -66,23 +114,17 @@ export const App: React.FC = () => {
     bridge
       .getState()
       .then((snapshot) => {
-        if (active) setState(snapshot);
+        if (active) {
+          setState(snapshot);
+          setLoaded(true);
+        }
       })
       .catch((err: unknown) => {
-        const msg =
-          err instanceof Error ? err.message : 'Не удалось загрузить состояние';
+        const msg = err instanceof Error ? err.message : 'Не удалось загрузить состояние';
         pushToast({ kind: 'error', message: msg });
       })
       .finally(() => {
         if (active) setIsInitialLoading(false);
-        if (!uiReadySentRef.current) {
-          uiReadySentRef.current = true;
-          window.requestAnimationFrame(() => {
-            window.requestAnimationFrame(() => {
-              void bridge.notifyUiReady();
-            });
-          });
-        }
       });
 
     return () => {
@@ -92,6 +134,13 @@ export const App: React.FC = () => {
       unsubToast();
     };
   }, [isNative, pushToast]);
+
+  // Keep the native splash until the first painted frame uses the saved accent.
+  useEffect(() => {
+    if (!isNative || isInitialLoading || !presentation.ready || uiReadySentRef.current) return;
+    uiReadySentRef.current = true;
+    requestAnimationFrame(() => requestAnimationFrame(() => void bridge.notifyUiReady()));
+  }, [isNative, isInitialLoading, presentation.ready]);
 
   const runAction = useCallback(
     async (fn: () => Promise<AppStateSnapshot>): Promise<boolean> => {
@@ -105,14 +154,31 @@ export const App: React.FC = () => {
         return false;
       }
     },
-    [pushToast]
+    [pushToast],
   );
+
+  const runPower = async (command: () => Promise<AppStateSnapshot>) => {
+    setPowerMessage('');
+    try {
+      const next = await command();
+      setState(next);
+      if (next.lastError) {
+        setPowerError((n) => n + 1);
+        return false;
+      }
+      return true;
+    } catch (error) {
+      setPowerMessage(error instanceof Error ? error.message : 'Не удалось переключить VPN');
+      setPowerError((n) => n + 1);
+      return false;
+    }
+  };
 
   const handleStartCore = async (bypassForeignCheck = false) => {
     setIsBusyCore(true);
     try {
       if (isNative) {
-        await runAction(() => bridge.startCore(bypassForeignCheck));
+        await runPower(() => bridge.startCore(bypassForeignCheck));
       } else {
         setState((prev) => ({
           ...prev,
@@ -120,9 +186,7 @@ export const App: React.FC = () => {
           connectedSinceUtc: prev.mainVpnEnabled
             ? (prev.connectedSinceUtc ?? new Date().toISOString())
             : null,
-          foreignVpn: bypassForeignCheck
-            ? { ...prev.foreignVpn, hasConflict: false }
-            : prev.foreignVpn,
+          foreignVpn: bypassForeignCheck ? { ...prev.foreignVpn, hasConflict: false } : prev.foreignVpn,
         }));
         pushToast({ kind: 'success', message: 'Ядро CarbonVPN запущено (демо)' });
       }
@@ -135,7 +199,7 @@ export const App: React.FC = () => {
     setIsBusyCore(true);
     try {
       if (isNative) {
-        await runAction(() => bridge.stopCore());
+        await runPower(() => bridge.stopCore());
       } else {
         setState((prev) => ({
           ...prev,
@@ -168,15 +232,18 @@ export const App: React.FC = () => {
 
   const handleToggleMainVpn = async (enabled: boolean) => {
     if (isNative) {
-      await runAction(() => bridge.toggleMainVpn(enabled));
+      setIsBusyCore(true);
+      try {
+        await runPower(() => bridge.toggleMainVpn(enabled));
+      } finally {
+        setIsBusyCore(false);
+      }
     } else {
       setState((prev) => ({
         ...prev,
         mainVpnEnabled: enabled,
         connectedSinceUtc:
-          prev.coreRunning && enabled
-            ? (prev.connectedSinceUtc ?? new Date().toISOString())
-            : null,
+          prev.coreRunning && enabled ? (prev.connectedSinceUtc ?? new Date().toISOString()) : null,
       }));
       pushToast({
         kind: enabled ? 'success' : 'info',
@@ -187,15 +254,16 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSelectAndConnectServer = async (
-    countryCode: string,
-    serverName: string
-  ) => {
+  const handleSelectAndConnectServer = async (countryCode: string, serverName: string) => {
     const normalizedCode = countryCode.toUpperCase();
     if (isNative) {
-      const ok = await runAction(() =>
-        bridge.selectMainCountry(normalizedCode, serverName)
-      );
+      setIsBusyCore(true);
+      let ok;
+      try {
+        ok = await runPower(() => bridge.selectMainCountry(normalizedCode, serverName));
+      } finally {
+        setIsBusyCore(false);
+      }
       if (ok && !state.coreRunning && !isBusyCore) {
         await handleStartCore(false);
       }
@@ -220,10 +288,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleToggleHotspotLte = async (
-    enabled: boolean,
-    interfaceName?: string | null
-  ) => {
+  const handleToggleHotspotLte = async (enabled: boolean, interfaceName?: string | null) => {
     if (isNative) {
       await runAction(() => bridge.toggleHotspotLte(enabled, interfaceName));
     } else {
@@ -231,15 +296,11 @@ export const App: React.FC = () => {
         ...prev,
         hotspotLteMode: enabled,
         preferredHotspotInterface:
-          interfaceName !== undefined
-            ? interfaceName
-            : prev.preferredHotspotInterface,
+          interfaceName !== undefined ? interfaceName : prev.preferredHotspotInterface,
       }));
       pushToast({
         kind: enabled ? 'warning' : 'info',
-        message: enabled
-          ? 'Режим LTE-обхода включён'
-          : 'Режим LTE-обхода выключен',
+        message: enabled ? 'Режим LTE-обхода включён' : 'Режим LTE-обхода выключен',
       });
     }
   };
@@ -250,7 +311,9 @@ export const App: React.FC = () => {
     setIsRefreshingSub(true);
     try {
       if (isNative) {
-        await runAction(() => bridge.refreshSubscription(cleanUrl));
+        const result = await bridge.refreshSubscription(cleanUrl);
+        setState(result);
+        if (result.subscription.lastError) return;
       } else {
         setState((prev) => ({
           ...prev,
@@ -261,6 +324,9 @@ export const App: React.FC = () => {
         }));
         pushToast({ kind: 'success', message: 'Подписка обновлена (демо)' });
       }
+      setRefreshDone((n) => n + 1);
+    } catch (error) {
+      showError(error instanceof Error ? error.message : 'Ошибка обновления');
     } finally {
       setIsRefreshingSub(false);
     }
@@ -270,10 +336,13 @@ export const App: React.FC = () => {
     if (isNative) {
       setIsRefreshingSub(true);
       try {
-        await runAction(async () => {
-          await bridge.setSubscriptionUrl(url);
-          return bridge.refreshSubscription(url);
-        });
+        await bridge.setSubscriptionUrl(url);
+        const result = await bridge.refreshSubscription(url);
+        setState(result);
+        if (result.subscription.lastError) return false;
+      } catch (error) {
+        showError(error instanceof Error ? error.message : 'Ошибка сохранения');
+        return false;
       } finally {
         setIsRefreshingSub(false);
       }
@@ -289,6 +358,8 @@ export const App: React.FC = () => {
       }));
       pushToast({ kind: 'success', message: 'Ссылка подписки сохранена и обновлена (демо)' });
     }
+    setRefreshDone((n) => n + 1);
+    return true;
   };
 
   const handlePingServer = async (name: string) => {
@@ -297,9 +368,7 @@ export const App: React.FC = () => {
         const res = await bridge.pingServer(name);
         setState((prev) => ({
           ...prev,
-          servers: prev.servers.map((s) =>
-            s.name === res.name ? { ...s, pingMs: res.pingMs } : s
-          ),
+          servers: prev.servers.map((s) => (s.name === res.name ? { ...s, pingMs: res.pingMs } : s)),
         }));
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Ошибка замера пинга';
@@ -309,34 +378,14 @@ export const App: React.FC = () => {
       const mockPing = 25 + Math.floor(Math.random() * 65);
       setState((prev) => ({
         ...prev,
-        servers: prev.servers.map((s) =>
-          s.name === name ? { ...s, pingMs: mockPing } : s
-        ),
+        servers: prev.servers.map((s) => (s.name === name ? { ...s, pingMs: mockPing } : s)),
       }));
     }
   };
 
-  const handlePingServersBatch = async (names: string[]): Promise<boolean> => {
-    if (names.length === 0) return true;
-    if (isNative) {
-      return runAction(() => bridge.pingServersBatch(names));
-    }
-    await new Promise((resolve) => window.setTimeout(resolve, 60));
-    const nameSet = new Set(names);
-    setState((prev) => ({
-      ...prev,
-      servers: prev.servers.map((s) =>
-        nameSet.has(s.name)
-          ? { ...s, pingMs: 25 + Math.floor(Math.random() * 65) }
-          : s
-      ),
-    }));
-    return true;
-  };
-
   const handleSaveTunnel = async (rule: TunnelRule) => {
     if (isNative) {
-      await runAction(() => bridge.saveTunnel(rule));
+      return runAction(() => bridge.saveTunnel(rule));
     } else {
       setState((prev) => {
         const exists = prev.tunnels.some((t) => t.id === rule.id);
@@ -352,9 +401,7 @@ export const App: React.FC = () => {
               tunnelId: rule.id,
               effectiveTarget:
                 rule.targetKey ||
-                (rule.routeMode === 'MoscowAuto'
-                  ? 'Москва | Hysteria2'
-                  : rule.routeMode),
+                (rule.routeMode === 'MoscowAuto' ? 'Москва | Hysteria2' : rule.routeMode),
               pingMs: rule.routeMode === 'Direct' ? null : 46,
               isBlockedKillSwitch: false,
               warning: null,
@@ -365,6 +412,7 @@ export const App: React.FC = () => {
       });
       pushToast({ kind: 'success', message: `Туннель «${rule.name}» сохранён` });
     }
+    return true;
   };
 
   const handleDeleteTunnel = async (id: string) => {
@@ -386,9 +434,7 @@ export const App: React.FC = () => {
     } else {
       setState((prev) => ({
         ...prev,
-        tunnels: prev.tunnels.map((t) =>
-          t.id === rule.id ? { ...t, isFavorite: nextFavorite } : t
-        ),
+        tunnels: prev.tunnels.map((t) => (t.id === rule.id ? { ...t, isFavorite: nextFavorite } : t)),
       }));
     }
   };
@@ -435,9 +481,7 @@ export const App: React.FC = () => {
       setState((prev) => ({
         ...prev,
         tunnels: prev.tunnels.map((t) =>
-          t.id === rule.id
-            ? { ...t, isHidden: nextHidden, enabled: nextHidden ? false : t.enabled }
-            : t
+          t.id === rule.id ? { ...t, isHidden: nextHidden, enabled: nextHidden ? false : t.enabled } : t,
         ),
       }));
       pushToast({
@@ -454,8 +498,7 @@ export const App: React.FC = () => {
       try {
         return await bridge.getRunningApps();
       } catch (err: unknown) {
-        const msg =
-          err instanceof Error ? err.message : 'Не удалось получить список программ';
+        const msg = err instanceof Error ? err.message : 'Не удалось получить список программ';
         pushToast({ kind: 'error', message: msg });
         return [];
       }
@@ -483,7 +526,7 @@ export const App: React.FC = () => {
     newTunnelName?: string;
   }) => {
     if (isNative) {
-      await runAction(() => bridge.reassignRadarItem(params));
+      return runAction(() => bridge.reassignRadarItem(params));
     } else {
       if (params.targetTunnelId === '__new__') {
         const id = `custom_${Date.now().toString(36)}`;
@@ -526,10 +569,11 @@ export const App: React.FC = () => {
                       ? 'TUNNEL_DE'
                       : 'TUNNEL_moscow',
               }
-            : it
-        )
+            : it,
+        ),
       );
     }
+    return true;
   };
 
   const handleSetAutostart = (enabled: boolean, startMinimized: boolean) => {
@@ -556,14 +600,9 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSetAutoUpdateSubscription = (
-    enabled: boolean,
-    intervalHours?: number
-  ) => {
+  const handleSetAutoUpdateSubscription = (enabled: boolean, intervalHours?: number) => {
     if (isNative) {
-      void runAction(() =>
-        bridge.setAutoUpdateSubscription(enabled, intervalHours)
-      );
+      void runAction(() => bridge.setAutoUpdateSubscription(enabled, intervalHours));
     } else {
       setState((prev) => ({
         ...prev,
@@ -577,12 +616,10 @@ export const App: React.FC = () => {
   const handleSetFaceitRoutingSettings = async (
     enabled: boolean,
     moscowServer: string | null,
-    farServer: string | null
+    farServer: string | null,
   ) => {
     if (isNative) {
-      await runAction(() =>
-        bridge.setFaceitRoutingSettings(enabled, moscowServer, farServer)
-      );
+      await runAction(() => bridge.setFaceitRoutingSettings(enabled, moscowServer, farServer));
     } else {
       const normalizedMoscow = moscowServer?.trim()
         ? moscowServer.trim().toUpperCase() === 'DIRECT'
@@ -615,7 +652,7 @@ export const App: React.FC = () => {
         s.countryCode.toUpperCase() !== 'RU' &&
         !s.isBridge &&
         !s.isAuto &&
-        !/мост|bridge|авто|auto|balancer|балансир/i.test(s.name)
+        !/мост|bridge|авто|auto|balancer|балансир/i.test(s.name),
     );
 
     setState((prev) => ({
@@ -651,8 +688,7 @@ export const App: React.FC = () => {
           probedCount: 0,
           totalCandidates: 0,
           lastCheckedAt: nowIso,
-          lastError:
-            'Чистые серверы для Google Gemini не найдены. Попробуйте обновить подписку.',
+          lastError: 'Чистые серверы для Google Gemini не найдены. Попробуйте обновить подписку.',
         },
       }));
       return;
@@ -749,7 +785,7 @@ export const App: React.FC = () => {
         ...prev,
         appUpdate: {
           ...(prev.appUpdate ?? {
-            currentVersion: '1.0.7',
+            currentVersion: '1.1.0',
             updateAvailable: false,
             downloadedBytes: 0,
             totalBytes: 0,
@@ -763,17 +799,17 @@ export const App: React.FC = () => {
       setState((prev) => ({
         ...prev,
         appUpdate: {
-          currentVersion: prev.appUpdate?.currentVersion ?? '1.0.7',
-          latestVersion: '1.0.7',
+          currentVersion: prev.appUpdate?.currentVersion ?? '1.1.0',
+          latestVersion: '1.1.0',
           updateAvailable: true,
           status: 'available',
           downloadProgress: null,
           downloadedBytes: 0,
           totalBytes: 38_200_000,
-          assetName: 'CarbonVPN-v1.0.7-win-x64.zip',
+          assetName: 'CarbonVPN-v1.1.0-win-x64.zip',
           assetKind: 'portable',
-          downloadUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.0.7',
-          releaseUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.0.7',
+          downloadUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.1.0',
+          releaseUrl: 'https://github.com/MisterAnchous/CarbonVPN/releases/tag/v1.1.0',
           releaseNotes: 'Улучшения стабильности и производительности (демо-режим).',
           publishedAt: new Date().toISOString(),
           checkedAt: new Date().toISOString(),
@@ -841,9 +877,7 @@ export const App: React.FC = () => {
     await handlePingServer(target);
   };
 
-  const handleWindowAction = (
-    action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag'
-  ) => {
+  const handleWindowAction = (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') => {
     if (isNative) {
       void bridge.windowAction(action);
     } else if (action !== 'drag') {
@@ -854,106 +888,154 @@ export const App: React.FC = () => {
     }
   };
 
-  const activeRadarCount = radarItems.reduce(
-    (acc, it) => acc + Math.max(1, it.connectionCount || 1),
-    0
-  );
+  if (!loaded)
+    return (
+      <div className="loading">
+        <div className="flex items-center justify-between">
+          <strong>CarbonVPN</strong>
+          <button className="icon-btn" onClick={() => handleWindowAction('close')} aria-label="Закрыть">
+            ×
+          </button>
+        </div>
+        {isInitialLoading ? (
+          <>
+            <div />
+            <div />
+            <div />
+          </>
+        ) : (
+          <div role="alert">
+            Не удалось загрузить состояние.{' '}
+            <button className="soft" onClick={() => location.reload()}>
+              Повторить
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  const activeRadarCount = radarItems.reduce((acc, it) => acc + Math.max(1, it.connectionCount || 1), 0);
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#09090b] text-zinc-100 overflow-hidden">
-      <TopBar
-        state={state}
-        isNativeHost={isNative}
-        isRefreshingSub={isRefreshingSub}
-        onRefreshSubscription={() => void handleRefreshSubscription()}
-        onWindowAction={handleWindowAction}
-      />
-
-      <div className="flex-1 flex min-h-0">
-        <Sidebar
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
+    <PresentationContext.Provider value={presentation}>
+      <div className="h-screen w-screen flex flex-col shell text-zinc-100 overflow-hidden">
+        <TopBar
           state={state}
-          activeRadarCount={activeRadarCount}
+          showMode={activeTab !== 'dashboard'}
+          isNativeHost={isNative}
+          refreshDone={refreshDone}
+          isRefreshingSub={isRefreshingSub}
+          onRefreshSubscription={() => void handleRefreshSubscription()}
+          onWindowAction={handleWindowAction}
         />
 
-        <main className="flex-1 overflow-y-auto px-5 py-5 sm:px-7 sm:py-6">
-          <div className="max-w-5xl mx-auto space-y-4">
-            {isInitialLoading && (
-              <div className="px-4 py-2.5 rounded-xl bg-[#121215] border border-zinc-800/80 text-xs text-zinc-400">
-                Подключение к ядру CarbonVPN...
-              </div>
-            )}
+        <div className="flex-1 flex min-h-0">
+          <Sidebar
+            activeTab={activeTab}
+            onSelectTab={navigate}
+            openSubscription={() => {
+              setCategory(2);
+              navigate('settings');
+              mainRef.current?.scrollTo(0, 0);
+            }}
+            showPing={() => {
+              navigate('dashboard');
+              requestAnimationFrame(() =>
+                document.querySelector('.server-tools')?.scrollIntoView({ block: 'start' }),
+              );
+            }}
+            state={state}
+            activeRadarCount={activeRadarCount}
+          />
 
-            {state.lastError && (
-              <div className="px-4 py-3 rounded-2xl bg-[#1c1012] border border-red-900/50 text-xs text-red-200">
-                {state.lastError}
-              </div>
-            )}
+          <main ref={mainRef} className="flex-1 overflow-y-auto px-5 py-5 sm:px-7 sm:py-6">
+            <div
+              className="max-w-5xl mx-auto space-y-4 page-content"
+              data-direction={direction}
+              ref={pageRef}
+            >
+              {state.lastError &&
+                activeTab !== 'dashboard' &&
+                state.lastError !== state.subscription.lastError && (
+                  <p className="error-box" role="alert">
+                    {state.lastError}
+                  </p>
+                )}
+              {activeTab === 'dashboard' && (
+                <DashboardView
+                  state={state}
+                  isBusyCore={isBusyCore}
+                  onStartCore={handleStartCore}
+                  onStopCore={handleStopCore}
+                  onRecheckForeignVpn={handleRecheckForeignVpn}
+                  onToggleMainVpn={handleToggleMainVpn}
+                  onSelectAndConnectServer={handleSelectAndConnectServer}
+                  onToggleHotspotLte={handleToggleHotspotLte}
+                  onPingServer={handlePingServer}
+                  view={dashboardView.current}
+                  goRadar={() => navigate('radar')}
+                  error={powerMessage || (!state.foreignVpn.hasConflict && state.lastError) || ''}
+                  onSetFavoriteServers={handleSetFavoriteServers}
+                  onSetSubscriptionUrl={handleSetSubscriptionUrl}
+                  onRefreshSubscription={() => handleRefreshSubscription()}
+                />
+              )}
 
-            {activeTab === 'dashboard' && (
-              <DashboardView
-                state={state}
-                isBusyCore={isBusyCore}
-                onStartCore={handleStartCore}
-                onStopCore={handleStopCore}
-                onRecheckForeignVpn={handleRecheckForeignVpn}
-                onToggleMainVpn={handleToggleMainVpn}
-                onSelectAndConnectServer={handleSelectAndConnectServer}
-                onToggleHotspotLte={handleToggleHotspotLte}
-                onPingServer={handlePingServer}
-                onPingServersBatch={handlePingServersBatch}
-                onSetFavoriteServers={handleSetFavoriteServers}
-                onSetSubscriptionUrl={handleSetSubscriptionUrl}
-                onRefreshSubscription={() => handleRefreshSubscription()}
-              />
-            )}
+              {activeTab === 'tunnels' && (
+                <TunnelsView
+                  state={state}
+                  onSaveTunnel={handleSaveTunnel}
+                  onToggleFavorite={handleToggleTunnelFavorite}
+                  onToggleHidden={handleToggleTunnelHidden}
+                  onReorderTunnels={handleReorderTunnels}
+                  onDeleteTunnel={handleDeleteTunnel}
+                  onLoadRunningApps={handleLoadRunningApps}
+                  onPingTunnelTarget={handlePingTunnelTarget}
+                />
+              )}
 
-            {activeTab === 'tunnels' && (
-              <TunnelsView
-                state={state}
-                onSaveTunnel={handleSaveTunnel}
-                onToggleFavorite={handleToggleTunnelFavorite}
-                onToggleHidden={handleToggleTunnelHidden}
-                onReorderTunnels={handleReorderTunnels}
-                onDeleteTunnel={handleDeleteTunnel}
-                onLoadRunningApps={handleLoadRunningApps}
-                onPingTunnelTarget={handlePingTunnelTarget}
-              />
-            )}
+              {activeTab === 'radar' && (
+                <RadarView
+                  state={state}
+                  items={radarItems}
+                  onRefreshRadar={handleRefreshRadar}
+                  onReassignRadarItem={handleReassignRadarItem}
+                />
+              )}
 
-            {activeTab === 'radar' && (
-              <RadarView
-                state={state}
-                items={radarItems}
-                onRefreshRadar={handleRefreshRadar}
-                onReassignRadarItem={handleReassignRadarItem}
-              />
-            )}
+              {activeTab === 'settings' && (
+                <ServersSettingsView
+                  category={category}
+                  onCategory={setCategory}
+                  refreshDone={refreshDone}
+                  isRefreshingSub={isRefreshingSub}
+                  state={state}
+                  onToggleHidden={handleToggleTunnelHidden}
+                  onSetAutostart={handleSetAutostart}
+                  onSetAutoPing={handleSetAutoPing}
+                  onSetAutoUpdateSubscription={handleSetAutoUpdateSubscription}
+                  onSetFaceitRoutingSettings={handleSetFaceitRoutingSettings}
+                  onSetGeminiCalibrationSettings={handleSetGeminiCalibrationSettings}
+                  onRunGeminiCalibration={handleRunGeminiCalibration}
+                  onSetSubscriptionUrl={handleSetSubscriptionUrl}
+                  onRefreshSubscription={() => handleRefreshSubscription()}
+                  onCheckAppUpdate={handleCheckAppUpdate}
+                  onInstallAppUpdate={handleInstallAppUpdate}
+                  onOpenReleasePage={handleOpenReleasePage}
+                />
+              )}
+            </div>
+          </main>
+        </div>
 
-            {activeTab === 'settings' && (
-              <ServersSettingsView
-                state={state}
-                onToggleHidden={handleToggleTunnelHidden}
-                onSetAutostart={handleSetAutostart}
-                onSetAutoPing={handleSetAutoPing}
-                onSetAutoUpdateSubscription={handleSetAutoUpdateSubscription}
-                onSetFaceitRoutingSettings={handleSetFaceitRoutingSettings}
-                onSetGeminiCalibrationSettings={handleSetGeminiCalibrationSettings}
-                onRunGeminiCalibration={handleRunGeminiCalibration}
-                onSetSubscriptionUrl={handleSetSubscriptionUrl}
-                onRefreshSubscription={() => handleRefreshSubscription()}
-                onCheckAppUpdate={handleCheckAppUpdate}
-                onInstallAppUpdate={handleInstallAppUpdate}
-                onOpenReleasePage={handleOpenReleasePage}
-              />
-            )}
-          </div>
-        </main>
+        <ToastStack
+          toasts={toasts.filter(
+            (t) =>
+              !(state.lastError && t.message.includes(state.lastError)) && t.message !== powerMessage,
+          )}
+          onDismiss={dismissToast}
+        />
       </div>
-
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
-    </div>
+    </PresentationContext.Provider>
   );
 };
 

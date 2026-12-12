@@ -1,3 +1,5 @@
+import { AnimatePresence, motion } from 'motion/react';
+import { usePresentationState } from '../motion';
 import React from 'react';
 import {
   AlertTriangle,
@@ -18,10 +20,11 @@ interface ToastStackProps {
 }
 
 export const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => {
-  if (toasts.length === 0) return null;
+  const { enabled } = usePresentationState();
 
   return (
     <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">
+      <AnimatePresence mode="popLayout">
       {toasts.map((t) => {
         const tone =
           t.kind === 'warning'
@@ -42,7 +45,13 @@ export const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => 
           );
 
         return (
-          <div
+          <motion.div
+            layout={enabled ? 'position' : false}
+            initial={enabled && { y: 16, opacity: 0, scale: 0.97 }}
+            animate={{ y: 0, opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, x: 10, transition: { duration: enabled ? 0.13 : 0 } }}
+            transition={enabled ? { type: 'spring', stiffness: 490, damping: 29 } : { duration: 0 }}
+            role="alert"
             key={t.id}
             className={`pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl border shadow-2xl ${tone}`}
           >
@@ -55,9 +64,10 @@ export const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => 
             >
               <X className="w-3.5 h-3.5" />
             </button>
-          </div>
+          </motion.div>
         );
       })}
+      </AnimatePresence>
     </div>
   );
 };

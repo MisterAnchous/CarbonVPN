@@ -1,15 +1,22 @@
-import React, { useMemo, useRef, useState } from 'react';
+import { menuKeys, Confirm } from './Controls';
+import { SwitchThumb, PingResult, Disclosure, usePresentationState } from '../motion';
+import { AnimatePresence, motion } from 'motion/react';
+import { Favorite, useMovingRows } from '../rows';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   EyeOff,
+  MoreHorizontal,
+  ArrowUp,
+  ArrowDown,
   Globe,
   Lock,
   Pencil,
   Plus,
   Search,
   ShieldAlert,
-  Star,
   Terminal,
   Trash2,
 } from 'lucide-react';
@@ -35,7 +42,7 @@ import { TunnelModal } from './TunnelModal';
 
 interface TunnelsViewProps {
   state: AppStateSnapshot;
-  onSaveTunnel: (rule: TunnelRule) => Promise<void> | void;
+  onSaveTunnel: (rule: TunnelRule) => Promise<boolean>;
   onToggleFavorite: (rule: TunnelRule) => Promise<void> | void;
   onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
   onReorderTunnels: (tunnelIds: string[]) => Promise<void> | void;
@@ -59,18 +66,14 @@ interface InlineServerPickerProps {
   onChange: (serverName: string) => void;
 }
 
-const InlineServerPicker: React.FC<InlineServerPickerProps> = ({
-  value,
-  servers,
-  onChange,
-}) => {
+const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers, onChange }) => {
   const [open, setOpen] = useState(false);
+  const [above, setAbove] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+
   const [search, setSearch] = useState('');
 
-  const selectedServer = useMemo(
-    () => servers.find((s) => s.name === value) ?? null,
-    [servers, value]
-  );
+  const selectedServer = useMemo(() => servers.find((s) => s.name === value) ?? null, [servers, value]);
 
   // Preserve exact subscription order, grouped into original subscription sections
   const filteredServers = useMemo(() => {
@@ -81,20 +84,32 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({
             stripFlagEmojis(s.name).toLowerCase().includes(q) ||
             s.countryNameRu.toLowerCase().includes(q) ||
             s.countryCode.toLowerCase().includes(q) ||
-            (s.section ?? '').toLowerCase().includes(q)
+            (s.section ?? '').toLowerCase().includes(q),
         )
       : servers;
-    return list.slice(0, 250);
+    return list;
   }, [servers, search]);
 
-  const flagCode =
-    selectedServer?.countryCode || inferCountryCodeFromName(value);
+  const flagCode = selectedServer?.countryCode || inferCountryCodeFromName(value);
 
   return (
-    <div className="relative flex-1 min-w-[230px]">
+    <div
+      className="relative flex-1 min-w-[180px]"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          setOpen(false);
+          trigger.current?.focus();
+        }
+      }}
+    >
       <button
         type="button"
-        onClick={() => setOpen((o) => !o)}
+        ref={trigger}
+        aria-expanded={open}
+        onClick={(e) => {
+          setAbove(e.currentTarget.getBoundingClientRect().bottom > innerHeight * 0.56);
+          setOpen(!open);
+        }}
         className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#0a0a0d] hover:bg-[#15151a] border border-[#2a2a32] hover:border-[#3e3e48] text-xs text-zinc-200 transition-colors cursor-pointer"
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -108,11 +123,12 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({
 
       {open && (
         <>
+          <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
           <div
-            className="fixed inset-0 z-30"
-            onClick={() => setOpen(false)}
-          />
-          <div className="absolute left-0 right-0 mt-1.5 z-40 rounded-xl bg-[#131317] border border-[#303038] shadow-2xl overflow-hidden">
+            style={{ bottom: above ? '110%' : undefined }}
+            onKeyDown={menuKeys}
+            className="menu-surface server-menu origin-top-left absolute left-0 right-0 mt-1.5 z-40 rounded-xl bg-[#131317] border border-[#303038] shadow-2xl overflow-hidden"
+          >
             <div className="p-2 border-b border-[#24242a]">
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -128,9 +144,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({
             </div>
             <div className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
               {filteredServers.length === 0 ? (
-                <div className="py-4 text-center text-xs text-zinc-500">
-                  Ничего не найдено
-                </div>
+                <div className="py-4 text-center text-xs text-zinc-500">Ничего не найдено</div>
               ) : (
                 filteredServers.map((srv, idx) => {
                   const prevSection = idx > 0 ? filteredServers[idx - 1].section : null;
@@ -188,23 +202,24 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
   onLoadRunningApps,
   onPingTunnelTarget,
 }) => {
-  const [modalRule, setModalRule] = useState<TunnelRule | null | undefined>(
-    undefined
-  );
+  const [modalRule, setModalRule] = useState<TunnelRule | null | undefined>(undefined);
   const [pingingTunnelIds, setPingingTunnelIds] = useState<Record<string, boolean>>({});
   const [draggingTunnelId, setDraggingTunnelId] = useState<string | null>(null);
   const [dragTunnelOrder, setDragTunnelOrder] = useState<string[] | null>(null);
   const tunnelRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const suppressStarClickRef = useRef<string | null>(null);
 
+  const [query, setQuery] = useState('');
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ id: string; above: boolean } | null>(null);
+  const [confirm, setConfirm] = useState<{ rule: TunnelRule; remove: boolean } | null>(null);
+  const { enabled: animate } = usePresentationState();
   // Visual-only ordering: hidden tunnels are excluded; favorites stay grouped at the top without mutating routing rule priority.
   const orderedTunnels = useMemo(() => {
     const byId = new Map(state.tunnels.map((t) => [t.id, t]));
     const sourceRules: TunnelRule[] = dragTunnelOrder
       ? [
-          ...dragTunnelOrder
-            .map((id) => byId.get(id))
-            .filter((r): r is TunnelRule => Boolean(r)),
+          ...dragTunnelOrder.map((id) => byId.get(id)).filter((r): r is TunnelRule => Boolean(r)),
           ...state.tunnels.filter((t) => !dragTunnelOrder.includes(t.id)),
         ]
       : state.tunnels;
@@ -222,6 +237,31 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
     return [...favorites, ...regular];
   }, [state.tunnels, dragTunnelOrder]);
 
+  const filtered = orderedTunnels.filter((t) =>
+    [t.name, ...t.processes, ...t.domains, ...t.ipCidrs, t.targetKey]
+      .join(' ')
+      .toLowerCase()
+      .includes(query.trim().toLowerCase()),
+  );
+  const rows = useMovingRows(
+    filtered.map((t) => t.id),
+    draggingTunnelId,
+    query,
+  );
+  const move = (rule: TunnelRule, step: number) => {
+    const ids = orderedTunnels.map((t) => t.id),
+      i = ids.indexOf(rule.id),
+      other = filtered[filtered.indexOf(rule) + step];
+    if (other && !!other.isFavorite === !!rule.isFavorite) {
+      const j = ids.indexOf(other.id);
+      ids.splice(j, 0, ...ids.splice(i, 1));
+      void onReorderTunnels([...ids, ...state.tunnels.filter((t) => t.isHidden).map((t) => t.id)]);
+    }
+  };
+  const saveQuick = async (rule: TunnelRule) => {
+    if (await onSaveTunnel(rule)) setConfirmed({ id: rule.id });
+  };
+
   const handleStarClick = (rule: TunnelRule) => {
     if (suppressStarClickRef.current === rule.id) {
       suppressStarClickRef.current = null;
@@ -230,13 +270,11 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
     void onToggleFavorite(rule);
   };
 
-  const handleStarPointerDown = (
-    e: React.PointerEvent<HTMLButtonElement>,
-    rule: TunnelRule
-  ) => {
+  const handleStarPointerDown = (e: React.PointerEvent<HTMLButtonElement>, rule: TunnelRule) => {
     if (e.button !== 0) return;
     e.preventDefault();
 
+    rows.start(e);
     const startY = e.clientY;
     let isDragging = false;
     const isFavGroup = Boolean(rule.isFavorite);
@@ -248,9 +286,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
       const otherVisibleIds = orderedTunnels
         .filter((t) => Boolean(t.isFavorite) !== isFavGroup)
         .map((t) => t.id);
-      const hiddenIds = state.tunnels
-        .filter((t) => t.isHidden)
-        .map((t) => t.id);
+      const hiddenIds = state.tunnels.filter((t) => t.isHidden).map((t) => t.id);
       return isFavGroup
         ? [...groupIds, ...otherVisibleIds, ...hiddenIds]
         : [...otherVisibleIds, ...groupIds, ...hiddenIds];
@@ -264,6 +300,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
         setDragTunnelOrder(buildFullOrder(currentGroupIds));
       }
 
+      rows.follow(ev.clientY);
       const fromIdx = currentGroupIds.indexOf(rule.id);
       if (fromIdx === -1) return;
 
@@ -333,16 +370,20 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
     }
   };
 
+  const [confirmed, setConfirmed] = useState<{ id?: string } | null>(null);
+  useEffect(() => {
+    if (!confirmed) return;
+    const timeout = setTimeout(() => setConfirmed(null), 1050);
+    return () => clearTimeout(timeout);
+  }, [confirmed]);
+
   const openCreateModal = () => setModalRule(null);
 
-  const handleRouteModeChange = (
-    rule: TunnelRule,
-    nextMode: TunnelRouteMode
-  ) => {
+  const handleRouteModeChange = (rule: TunnelRule, nextMode: TunnelRouteMode) => {
     let nextTarget = rule.targetKey;
     if (nextMode === 'CountryAuto') {
       const exists = state.countries.some(
-        (c) => c.countryCode.toUpperCase() === nextTarget.toUpperCase()
+        (c) => c.countryCode.toUpperCase() === nextTarget.toUpperCase(),
       );
       if (!exists) nextTarget = state.countries[0]?.countryCode ?? 'DE';
     } else if (nextMode === 'PinnedServer') {
@@ -355,7 +396,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
       nextTarget = '';
     }
 
-    void onSaveTunnel({
+    void saveQuick({
       ...rule,
       routeMode: nextMode,
       targetKey: nextTarget,
@@ -368,325 +409,433 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
       <div className="flex items-center justify-between gap-4">
         <h1 className="text-lg font-bold text-zinc-100">Мои туннели</h1>
 
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold bg-zinc-100 hover:bg-white text-zinc-950 transition-colors cursor-pointer shrink-0"
-        >
-          <Plus className="w-4 h-4" />
+        <button type="button" onClick={openCreateModal} className="primary">
+          {confirmed && !confirmed.id ? (
+            <Check className="draw-check w-4 h-4" />
+          ) : (
+            <Plus className="w-4 h-4" />
+          )}
           <span>Добавить туннель</span>
         </button>
       </div>
 
-      {/* Tunnels List */}
-      <div className="space-y-3.5">
+      <div className="field w-full">
+        <Search size={16} />
+        <input
+          aria-label="Поиск туннелей"
+          placeholder="Найти туннель, приложение или сайт"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setQuery('');
+          }}
+        />
+      </div>
+      {query && filtered.length === 0 && <p className="muted">По запросу ничего не найдено</p>}
+      {confirm && (
+        <Confirm
+          title={confirm.remove ? 'Удалить туннель?' : 'Убрать в архив?'}
+          body={
+            confirm.remove
+              ? 'Правило «' + confirm.rule.name + '» будет удалено без возможности восстановления.'
+              : 'Правило «' +
+                confirm.rule.name +
+                '» будет отключено. Вернуть его можно в настройках маршрутов.'
+          }
+          action={confirm.remove ? 'Удалить' : 'В архив'}
+          accept={() => {
+            if (confirm.remove) void onDeleteTunnel(confirm.rule.id);
+            else void onToggleHidden(confirm.rule);
+          }}
+          close={() => setConfirm(null)}
+        />
+      )}
+
+      <div ref={rows.list} className="relative space-y-3.5">
         {orderedTunnels.length === 0 && (
           <div className="rounded-2xl border border-[#24242a] bg-[#121215] p-6 text-center text-xs text-zinc-400">
-            Нет активных туннелей. Создайте правило кнопкой выше или верните скрытые в разделе «Настройки».
+            Нет активных туннелей. Создайте правило кнопкой выше или верните скрытые в разделе
+            «Настройки».
           </div>
         )}
-        {orderedTunnels.map((rule) => {
-          const runtime = state.tunnelStatuses[rule.id];
-          const isDragging = draggingTunnelId === rule.id;
-          const hasGoogleAiOverlap =
-            Boolean(state.geminiCalibration?.enabled) &&
-            tunnelHasGoogleAiConflict(rule);
+        <AnimatePresence initial={false}>
+          {filtered.map((rule, index) => {
+            const show = expanded === rule.id;
+            const targets = [...rule.processes, ...rule.domains, ...rule.ipCidrs];
+            const group = index === 0 || !!filtered[index - 1].isFavorite !== !!rule.isFavorite;
 
-          return (
-            <div
-              key={rule.id}
-              data-tunnel-card={rule.id}
-              ref={(el) => {
-                tunnelRowRefs.current[rule.id] = el;
-              }}
-              className={`rounded-2xl border p-4 sm:p-5 transition-colors space-y-4 ${
-                isDragging
-                  ? 'bg-[#1a1917] border-amber-400/60 ring-1 ring-amber-400/40 shadow-lg relative z-10'
-                  : rule.enabled
-                    ? 'bg-[#121215] border-[#25252b] hover:border-[#34343c]'
-                    : 'bg-[#0e0e11] border-[#1f1f24] opacity-70'
-              }`}
-            >
-              {/* Card Header */}
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border bg-[#19191e] text-zinc-200 border-[#2d2d35]">
-                    <TunnelIcon icon={rule.icon} className="w-5 h-5" />
+            const runtime = state.tunnelStatuses[rule.id];
+            const isDragging = draggingTunnelId === rule.id;
+            const hasGoogleAiOverlap =
+              Boolean(state.geminiCalibration?.enabled) && tunnelHasGoogleAiConflict(rule);
+
+            return (
+              <motion.div
+                exit={{
+                  opacity: 0,
+                  height: 0,
+                  transition: { duration: animate && !query.trim() ? 0.18 : 0 },
+                }}
+                key={rule.id}
+                data-slot={rule.id}
+                data-moving={isDragging}
+                ref={(el) => {
+                  tunnelRowRefs.current[rule.id] = el;
+                }}
+              >
+                <div
+                  data-tunnel-card={rule.id}
+                  data-saved={confirmed?.id === rule.id || undefined}
+                  data-light={isDragging || undefined}
+                  className={'tunnel-card ' + (rule.enabled ? '' : 'inactive')}
+                >
+                  {group && (
+                    <div className="group-name">{rule.isFavorite ? 'Избранное' : 'Мои правила'}</div>
+                  )}
+                  {/* Card Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-1 items-center gap-3 min-w-0">
+                      <TunnelIcon icon={rule.icon} framed />
+                      <div className="min-w-0 space-y-1">
+                        <h3 className="text-sm font-bold text-zinc-100 truncate">{rule.name}</h3>
+
+                        <p className="truncate muted" title={targets.join(', ')}>
+                          {targets.slice(0, 2).join(' · ')}
+                          {targets.length > 2 ? ' · ещё ' + (targets.length - 2) : ''}
+                        </p>
+                        {runtime?.warning && (
+                          <div className="flex items-center gap-1.5 text-[11px] text-amber-300">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>{runtime.warning}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right stats & action buttons */}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {state.coreRunning && runtime && runtime.activeConnectionsCount > 0 && (
+                        <span className="px-2 py-1 rounded-lg text-[11px] font-medium bg-[#1b1b20] text-zinc-200 border border-[#2f2f37] tabular-nums">
+                          {runtime.activeConnectionsCount} соед.
+                        </span>
+                      )}
+
+                      {rule.routeMode !== 'Direct' && rule.routeMode !== 'Block' && (
+                        <button
+                          type="button"
+                          onClick={() => void handlePingCard(rule)}
+                          disabled={Boolean(pingingTunnelIds[rule.id])}
+                          title="Нажмите, чтобы измерить пинг до выбранного сервера туннеля"
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border tabular-nums transition-colors cursor-pointer ${getPingTone(
+                            runtime?.pingMs,
+                          )}`}
+                        >
+                          <PingResult>
+                            {pingingTunnelIds[rule.id]
+                              ? '...'
+                              : runtime?.pingMs
+                                ? formatPing(runtime.pingMs)
+                                : 'Пинг'}
+                          </PingResult>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleStarClick(rule)}
+                        onPointerDown={(e) => handleStarPointerDown(e, rule)}
+                        aria-pressed={Boolean(rule.isFavorite)}
+                        aria-label={'Избранное · ' + rule.name}
+                        onKeyDown={(e) => {
+                          if (e.altKey && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
+                            e.preventDefault();
+                            move(rule, e.key === 'ArrowUp' ? -1 : 1);
+                          }
+                        }}
+                        title={
+                          rule.isFavorite
+                            ? 'Открепить туннель от верха списка (или потяните для смены порядка)'
+                            : 'Закрепить туннель вверху списка (или потяните для смены порядка)'
+                        }
+                        className={`w-8 h-8 rounded-lg border flex items-center justify-center transition-colors select-none touch-none cursor-grab active:cursor-grabbing ${
+                          rule.isFavorite
+                            ? 'bg-[#221d14] text-amber-300 border-[#453924] hover:bg-[#2a2318]'
+                            : 'bg-transparent border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-[#1c1c22]'
+                        }`}
+                      >
+                        <Favorite active={Boolean(rule.isFavorite)} />
+                      </button>
+
+                      <div
+                        className="relative"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            setMenu(null);
+                            e.currentTarget.querySelector('button')?.focus();
+                          }
+                        }}
+                      >
+                        <button
+                          className="icon-btn"
+                          aria-label={'Действия · ' + rule.name}
+                          aria-expanded={menu?.id === rule.id}
+                          onClick={(e) =>
+                            setMenu({
+                              id: rule.id,
+                              above: e.currentTarget.getBoundingClientRect().bottom > innerHeight - 245,
+                            })
+                          }
+                        >
+                          <MoreHorizontal size={19} />
+                        </button>
+                        {menu?.id === rule.id && (
+                          <>
+                            <div className="fixed inset-0 z-30" onClick={() => setMenu(null)} />
+                            <div
+                              onKeyDown={menuKeys}
+                              className="menu-surface tunnel-actions"
+                              style={menu.above ? { bottom: '100%' } : { top: '100%' }}
+                              onClick={(e) => {
+                                e.currentTarget.parentElement?.querySelector('button')?.focus();
+                                setMenu(null);
+                              }}
+                            >
+                              <button autoFocus onClick={() => setModalRule(rule)}>
+                                <Pencil />
+                                Редактировать
+                              </button>
+                              <button onClick={() => move(rule, -1)} disabled={!index || group}>
+                                <ArrowUp />
+                                Выше
+                              </button>
+                              <button
+                                onClick={() => move(rule, 1)}
+                                disabled={
+                                  !filtered[index + 1] ||
+                                  !!filtered[index + 1].isFavorite !== !!rule.isFavorite
+                                }
+                              >
+                                <ArrowDown />
+                                Ниже
+                              </button>
+                              <button onClick={() => setConfirm({ rule, remove: false })}>
+                                <EyeOff />В архив
+                              </button>
+                              <button
+                                className="danger"
+                                onClick={() => setConfirm({ rule, remove: true })}
+                              >
+                                <Trash2 />
+                                Удалить
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                      {/* Enable switch */}
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label={rule.name}
+                        aria-checked={rule.enabled}
+                        onClick={() => void saveQuick({ ...rule, enabled: !rule.enabled })}
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
+                          rule.enabled ? 'bg-zinc-200 border-zinc-200' : 'bg-[#1b1b20] border-[#2e2e36]'
+                        }`}
+                      >
+                        <SwitchThumb checked={rule.enabled} muted />
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="min-w-0 space-y-1">
-                    <h3 className="text-sm font-bold text-zinc-100 truncate">
-                      {rule.name}
-                    </h3>
+                  {/* Smart Google AI conflict notice */}
+                  {hasGoogleAiOverlap && (
+                    <div
+                      data-testid="tunnel-google-ai-conflict"
+                      className="px-3.5 py-2.5 rounded-xl bg-[#18140d] border border-amber-800/60 flex items-start gap-2 text-xs text-amber-200/95 leading-relaxed"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        Для доменов Google AI действует отдельный маршрут. Изменить его можно в разделе
+                        «Настройки → Маршруты».
+                      </span>
+                    </div>
+                  )}
 
-                    {runtime?.warning && (
-                      <div className="flex items-center gap-1.5 text-[11px] text-amber-300">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                        <span>{runtime.warning}</span>
+                  <div className="effective">
+                    <span className="truncate" title={runtime?.effectiveTarget}>
+                      {!rule.enabled
+                        ? 'Выключен'
+                        : !state.coreRunning
+                          ? 'Ядро остановлено'
+                          : rule.routeMode === 'Direct'
+                            ? 'Напрямую'
+                            : stripFlagEmojis(runtime?.effectiveTarget).replace(/^⭐\s*/, '') ||
+                              ROUTE_MODE_LABELS[rule.routeMode]}
+                    </span>
+                    {rule.alwaysOn && (
+                      <small>
+                        <Lock size={12} /> Всегда включён
+                      </small>
+                    )}
+                    {rule.killSwitch && (
+                      <small>
+                        <ShieldAlert size={13} /> Kill-Switch
+                      </small>
+                    )}
+                    <button
+                      className="icon-btn"
+                      aria-label="Подробности туннеля"
+                      aria-expanded={show}
+                      onClick={() => setExpanded(show ? null : rule.id)}
+                    >
+                      <ChevronDown size={17} className={show ? 'rotate-180' : ''} />
+                    </button>
+                  </div>
+                  <div className="quick-route">
+                    <div className="relative">
+                      <select
+                        aria-label={`Маршрут · ${rule.name}`}
+                        value={rule.routeMode}
+                        onChange={(e) => handleRouteModeChange(rule, e.target.value as TunnelRouteMode)}
+                        className="appearance-none bg-[#0a0a0d] hover:bg-[#15151a] border border-[#2a2a32] focus:border-zinc-500 focus:outline-none rounded-xl pl-3 pr-8 py-2 text-xs font-medium text-zinc-200 cursor-pointer"
+                      >
+                        {ROUTE_MODES.map((m) => (
+                          <option key={m} value={m} className="bg-[#121215]">
+                            {ROUTE_MODE_LABELS[m]}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown className="w-3.5 h-3.5 text-zinc-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
+                    </div>
+
+                    {rule.routeMode === 'PinnedServer' && (
+                      <InlineServerPicker
+                        value={rule.targetKey}
+                        servers={state.servers}
+                        onChange={(srvName) => void saveQuick({ ...rule, targetKey: srvName })}
+                      />
+                    )}
+
+                    {rule.routeMode === 'CountryAuto' && (
+                      <div className="relative min-w-[200px]">
+                        <select
+                          aria-label={`Страна · ${rule.name}`}
+                          value={rule.targetKey}
+                          onChange={(e) =>
+                            void saveQuick({
+                              ...rule,
+                              targetKey: e.target.value,
+                            })
+                          }
+                          className="w-full appearance-none bg-[#0a0a0d] hover:bg-[#15151a] border border-[#2a2a32] focus:border-zinc-500 focus:outline-none rounded-xl pl-3 pr-8 py-2 text-xs font-medium text-zinc-200 cursor-pointer"
+                        >
+                          {state.countries.map((c: CountrySummary) => (
+                            <option key={c.countryCode} value={c.countryCode} className="bg-[#121215]">
+                              {c.countryNameRu} ({c.countryCode})
+                              {c.bestPingMs ? ` · ${Math.round(c.bestPingMs)} мс` : ''}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown className="w-3.5 h-3.5 text-zinc-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
                       </div>
                     )}
                   </div>
+                  <Disclosure open={show}>
+                    <div className="flex flex-wrap gap-2 pt-3 pb-2">
+                      {/* Matte Platinum / Graphite Pill Toggles */}
+                      <button
+                        type="button"
+                        title="Не пускать трафик мимо VPN, даже если целевой сервер недоступен"
+                        onClick={() => void saveQuick({ ...rule, killSwitch: !rule.killSwitch })}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
+                          rule.killSwitch
+                            ? 'bg-zinc-200 text-zinc-950 border-zinc-200'
+                            : 'bg-[#16161a] text-zinc-400 border-[#27272e] hover:text-zinc-200 hover:border-[#363640]'
+                        }`}
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5" />
+                        <span>Kill-Switch</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        title="Правило действует и в режиме «Только туннели»"
+                        onClick={() => void saveQuick({ ...rule, alwaysOn: !rule.alwaysOn })}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
+                          rule.alwaysOn
+                            ? 'bg-zinc-200 text-zinc-950 border-zinc-200'
+                            : 'bg-[#16161a] text-zinc-400 border-[#27272e] hover:text-zinc-200 hover:border-[#363640]'
+                        }`}
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>Всегда включён</span>
+                      </button>
+                    </div>
+
+                    {/* Matched Processes & Domains Chips */}
+                    {(rule.processes.length > 0 ||
+                      rule.domains.length > 0 ||
+                      rule.ipCidrs.length > 0) && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {rule.processes.map((proc) => (
+                          <span
+                            key={`p_${proc}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#18181d] text-zinc-300 border border-[#282830]"
+                          >
+                            <Terminal className="w-3 h-3 text-zinc-400" />
+                            <span>{proc}</span>
+                          </span>
+                        ))}
+                        {rule.domains.map((dom) => (
+                          <span
+                            key={`d_${dom}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#18181d] text-zinc-300 border border-[#282830]"
+                          >
+                            <Globe className="w-3 h-3 text-zinc-400" />
+                            <span>{dom}</span>
+                          </span>
+                        ))}
+                        {rule.ipCidrs.map((cidr) => (
+                          <span
+                            key={`c_${cidr}`}
+                            className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono bg-[#18181d] text-zinc-400 border border-[#282830]"
+                          >
+                            {cidr}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </Disclosure>
                 </div>
-
-                {/* Right stats & action buttons */}
-                <div className="flex items-center gap-2 shrink-0">
-                  {runtime && runtime.activeConnectionsCount > 0 && (
-                    <span className="px-2 py-1 rounded-lg text-[11px] font-medium bg-[#1b1b20] text-zinc-200 border border-[#2f2f37] tabular-nums">
-                      {runtime.activeConnectionsCount} соед.
-                    </span>
-                  )}
-
-                  {rule.routeMode !== 'Direct' && rule.routeMode !== 'Block' && (
-                    <button
-                      type="button"
-                      onClick={() => void handlePingCard(rule)}
-                      disabled={Boolean(pingingTunnelIds[rule.id])}
-                      title="Нажмите, чтобы измерить пинг до выбранного сервера туннеля"
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border tabular-nums transition-colors cursor-pointer ${getPingTone(
-                        runtime?.pingMs
-                      )}`}
-                    >
-                      {pingingTunnelIds[rule.id]
-                        ? '...'
-                        : runtime?.pingMs
-                          ? formatPing(runtime.pingMs)
-                          : 'Пинг'}
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => handleStarClick(rule)}
-                    onPointerDown={(e) => handleStarPointerDown(e, rule)}
-                    aria-pressed={Boolean(rule.isFavorite)}
-                    title={
-                      rule.isFavorite
-                        ? 'Открепить туннель от верха списка (или потяните для смены порядка)'
-                        : 'Закрепить туннель вверху списка (или потяните для смены порядка)'
-                    }
-                    className={`w-8 h-8 rounded-lg border flex items-center justify-center transition-colors select-none touch-none cursor-grab active:cursor-grabbing ${
-                      rule.isFavorite
-                        ? 'bg-[#221d14] text-amber-300 border-[#453924] hover:bg-[#2a2318]'
-                        : 'bg-transparent border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-[#1c1c22]'
-                    }`}
-                  >
-                    <Star
-                      className={`w-3.5 h-3.5 ${
-                        rule.isFavorite ? 'fill-amber-300' : ''
-                      }`}
-                    />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void onToggleHidden(rule)}
-                    title="Скрыть туннель в архив"
-                    aria-label="Скрыть"
-                    className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#1c1c22] transition-colors cursor-pointer"
-                  >
-                    <EyeOff className="w-3.5 h-3.5" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setModalRule(rule)}
-                    title="Редактировать процессы, домены и имя"
-                    className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#1c1c22] transition-colors cursor-pointer"
-                  >
-                    <Pencil className="w-3.5 h-3.5" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void onDeleteTunnel(rule.id)}
-                    title="Удалить туннель"
-                    className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-red-300 hover:bg-[#23191b] transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-
-                  {/* Enable switch */}
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={rule.enabled}
-                    onClick={() =>
-                      void onSaveTunnel({ ...rule, enabled: !rule.enabled })
-                    }
-                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
-                      rule.enabled
-                        ? 'bg-zinc-200 border-zinc-200'
-                        : 'bg-[#1b1b20] border-[#2e2e36]'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-4 w-4 transform rounded-full shadow transition-transform ${
-                        rule.enabled
-                          ? 'translate-x-5.5 bg-zinc-950'
-                          : 'translate-x-1 bg-zinc-400'
-                      }`}
-                    />
-                  </button>
-                </div>
-              </div>
-
-              {/* Smart Google AI conflict notice */}
-              {hasGoogleAiOverlap && (
-                <div
-                  data-testid="tunnel-google-ai-conflict"
-                  className="px-3.5 py-2.5 rounded-xl bg-[#18140d] border border-amber-800/60 flex items-start gap-2 text-xs text-amber-200/95 leading-relaxed"
-                >
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                  <span>
-                    Включена Умная калибровка Google AI — трафик Google перехватывается ею. Чтобы задать свой сервер для Google, выключите её в Настройках.
-                  </span>
-                </div>
-              )}
-
-              {/* Inline Quick Controls */}
-              <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-[#212127]">
-                <div className="relative">
-                  <select
-                    value={rule.routeMode}
-                    onChange={(e) =>
-                      handleRouteModeChange(
-                        rule,
-                        e.target.value as TunnelRouteMode
-                      )
-                    }
-                    className="appearance-none bg-[#0a0a0d] hover:bg-[#15151a] border border-[#2a2a32] focus:border-zinc-500 focus:outline-none rounded-xl pl-3 pr-8 py-2 text-xs font-medium text-zinc-200 cursor-pointer"
-                  >
-                    {ROUTE_MODES.map((m) => (
-                      <option key={m} value={m} className="bg-[#121215]">
-                        {ROUTE_MODE_LABELS[m]}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="w-3.5 h-3.5 text-zinc-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
-                </div>
-
-                {rule.routeMode === 'PinnedServer' && (
-                  <InlineServerPicker
-                    value={rule.targetKey}
-                    servers={state.servers}
-                    onChange={(srvName) =>
-                      void onSaveTunnel({ ...rule, targetKey: srvName })
-                    }
-                  />
-                )}
-
-                {rule.routeMode === 'CountryAuto' && (
-                  <div className="relative min-w-[200px]">
-                    <select
-                      value={rule.targetKey}
-                      onChange={(e) =>
-                        void onSaveTunnel({
-                          ...rule,
-                          targetKey: e.target.value,
-                        })
-                      }
-                      className="w-full appearance-none bg-[#0a0a0d] hover:bg-[#15151a] border border-[#2a2a32] focus:border-zinc-500 focus:outline-none rounded-xl pl-3 pr-8 py-2 text-xs font-medium text-zinc-200 cursor-pointer"
-                    >
-                      {state.countries.map((c: CountrySummary) => (
-                        <option
-                          key={c.countryCode}
-                          value={c.countryCode}
-                          className="bg-[#121215]"
-                        >
-                          {c.countryNameRu} ({c.countryCode})
-                          {c.bestPingMs ? ` · ${Math.round(c.bestPingMs)} мс` : ''}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown className="w-3.5 h-3.5 text-zinc-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
-                  </div>
-                )}
-
-                {/* Matte Platinum / Graphite Pill Toggles */}
-                <button
-                  type="button"
-                  title="Не пускать трафик мимо VPN, даже если целевой сервер недоступен"
-                  onClick={() =>
-                    void onSaveTunnel({ ...rule, killSwitch: !rule.killSwitch })
-                  }
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
-                    rule.killSwitch
-                      ? 'bg-zinc-200 text-zinc-950 border-zinc-200'
-                      : 'bg-[#16161a] text-zinc-400 border-[#27272e] hover:text-zinc-200 hover:border-[#363640]'
-                  }`}
-                >
-                  <ShieldAlert className="w-3.5 h-3.5" />
-                  <span>Kill-Switch</span>
-                </button>
-
-                <button
-                  type="button"
-                  title="Туннель работает постоянно, даже когда Общий VPN выключен"
-                  onClick={() =>
-                    void onSaveTunnel({ ...rule, alwaysOn: !rule.alwaysOn })
-                  }
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
-                    rule.alwaysOn
-                      ? 'bg-zinc-200 text-zinc-950 border-zinc-200'
-                      : 'bg-[#16161a] text-zinc-400 border-[#27272e] hover:text-zinc-200 hover:border-[#363640]'
-                  }`}
-                >
-                  <Lock className="w-3.5 h-3.5" />
-                  <span>Всегда включён</span>
-                </button>
-              </div>
-
-              {/* Matched Processes & Domains Chips */}
-              {(rule.processes.length > 0 ||
-                rule.domains.length > 0 ||
-                rule.ipCidrs.length > 0) && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {rule.processes.map((proc) => (
-                    <span
-                      key={`p_${proc}`}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#18181d] text-zinc-300 border border-[#282830]"
-                    >
-                      <Terminal className="w-3 h-3 text-zinc-400" />
-                      <span>{proc}</span>
-                    </span>
-                  ))}
-                  {rule.domains.map((dom) => (
-                    <span
-                      key={`d_${dom}`}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#18181d] text-zinc-300 border border-[#282830]"
-                    >
-                      <Globe className="w-3 h-3 text-zinc-400" />
-                      <span>{dom}</span>
-                    </span>
-                  ))}
-                  {rule.ipCidrs.map((cidr) => (
-                    <span
-                      key={`c_${cidr}`}
-                      className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono bg-[#18181d] text-zinc-400 border border-[#282830]"
-                    >
-                      {cidr}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })}
+              </motion.div>
+            );
+          })}
+        </AnimatePresence>
       </div>
 
       {/* Add / Edit Modal */}
-      {modalRule !== undefined && (
-        <TunnelModal
-          initialRule={modalRule}
-          servers={state.servers}
-          countries={state.countries}
-          geminiCalibrationEnabled={Boolean(state.geminiCalibration?.enabled)}
-          onLoadRunningApps={onLoadRunningApps}
-          onSave={onSaveTunnel}
-          onToggleHidden={onToggleHidden}
-          onClose={() => setModalRule(undefined)}
-        />
-      )}
+      <AnimatePresence>
+        {modalRule !== undefined && (
+          <TunnelModal
+            key={modalRule?.id ?? 'new'}
+            initialRule={modalRule}
+            servers={state.servers}
+            countries={state.countries}
+            geminiCalibrationEnabled={Boolean(state.geminiCalibration?.enabled)}
+            onLoadRunningApps={onLoadRunningApps}
+            onSave={async (rule) => {
+              const success = await onSaveTunnel(rule);
+              if (success) {
+                setConfirmed({ id: rule.id });
+                setQuery('');
+              }
+              return success;
+            }}
+            onClose={() => setModalRule(undefined)}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 };

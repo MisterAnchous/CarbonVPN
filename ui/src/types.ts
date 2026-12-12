@@ -30,6 +30,9 @@ export interface ServerNodeDto {
   countryCode: string;
   countryNameRu: string;
   protocol: string;
+  transport?: string | null;
+  security?: string | null;
+  sourceFormat?: string | null;
   port: number;
   isGaming: boolean;
   isAiReady: boolean;
@@ -174,6 +177,10 @@ export interface AppStateSnapshot {
   mainSelectionMode: 'CountryAuto' | 'PinnedServer' | string;
   mainCountryCode: string;
   mainPinnedServer?: string | null;
+  mainConfirmed?: boolean;
+  mainBlocked?: boolean;
+  mainDirect?: boolean;
+  specialRoutes?: Record<string, string>;
   activeMainNode?: string | null;
   hotspotLteMode: boolean;
   preferredHotspotInterface?: string | null;
@@ -181,6 +188,8 @@ export interface AppStateSnapshot {
   autostartEnabled: boolean;
   startMinimizedToTray: boolean;
   autoPingEnabled: boolean;
+  lastAutoPingAt?: string | null;
+  lastAutoPingCount?: number;
   autoUpdateSubscriptionEnabled?: boolean;
   autoUpdateSubscriptionIntervalHours?: number;
   faceitMoscowWhitelistEnabled?: boolean;
@@ -209,3 +218,29 @@ export interface ToastMessage {
   kind: 'info' | 'success' | 'warning' | 'error';
   message: string;
 }
+
+export type Telemetry = Pick<
+  AppStateSnapshot,
+  | 'activeMainNode'
+  | 'mainConfirmed'
+  | 'mainBlocked'
+  | 'mainDirect'
+  | 'specialRoutes'
+  | 'tunnelStatuses'
+  | 'totalUploadBytes'
+  | 'totalDownloadBytes'
+  | 'uploadSpeedBps'
+  | 'downloadSpeedBps'
+> & { sampledAt: number | null };
+export type PingProgress = {
+  runId: string;
+  sequence: number;
+  phase: 'preparing' | 'running' | 'cancelling' | 'cancelled' | 'finished' | 'failed';
+  active: string[];
+  total: number;
+  done: number;
+  answered: number;
+  reason?: string;
+  targets?: string[];
+  results: { name: string; pingMs: number | null }[];
+};

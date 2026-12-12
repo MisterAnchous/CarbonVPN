@@ -254,7 +254,7 @@ public sealed partial class SubscriptionService
             }
         }
 
-        List<ServerNode> nodes = NodeCatalog.ParseNodes(rawProxies);
+        List<ServerNode> nodes = NodeCatalog.ParseNodes(rawProxies, "YAML");
         return (nodes, title, announce);
     }
 
@@ -351,7 +351,7 @@ public sealed partial class SubscriptionService
             }
         }
 
-        return rawProxies.Count > 0 ? NodeCatalog.ParseNodes(rawProxies) : [];
+        return rawProxies.Count > 0 ? NodeCatalog.ParseNodes(rawProxies, "URI") : [];
     }
 
     private static Dictionary<string, object?>? TryParseProxyUri(string line)

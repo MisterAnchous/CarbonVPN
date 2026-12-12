@@ -1,5 +1,7 @@
 import type {
   AppStateSnapshot,
+  PingProgress,
+  Telemetry,
   RadarItem,
   RunningAppInfo,
   ToastMessage,
@@ -15,9 +17,23 @@ interface IpcResponse<T = unknown> {
   error?: string;
 }
 
+export interface Presentation {
+  accent: string;
+  systemAllowed: boolean;
+  visible: boolean;
+}
+
 interface IpcEvent {
   type: 'event';
-  event: 'state' | 'radar' | 'runningApps' | 'toast';
+  event:
+    | 'state'
+    | 'radar'
+    | 'runningApps'
+    | 'toast'
+    | 'presentation'
+    | 'telemetry'
+    | 'pingRunProgress'
+    | 'pingRunFinished';
   data: unknown;
 }
 
@@ -32,14 +48,8 @@ declare global {
     chrome?: {
       webview?: {
         postMessage: (message: string) => void;
-        addEventListener: (
-          type: 'message',
-          listener: (ev: { data: unknown }) => void
-        ) => void;
-        removeEventListener: (
-          type: 'message',
-          listener: (ev: { data: unknown }) => void
-        ) => void;
+        addEventListener: (type: 'message', listener: (ev: { data: unknown }) => void) => void;
+        removeEventListener: (type: 'message', listener: (ev: { data: unknown }) => void) => void;
       };
     };
   }
@@ -50,6 +60,21 @@ class HostBridge {
   private stateListeners = new Set<(state: AppStateSnapshot) => void>();
   private radarListeners = new Set<(items: RadarItem[]) => void>();
   private toastListeners = new Set<(toast: ToastMessage) => void>();
+  private presentationListeners = new Set<(prefs: Presentation) => void>();
+  private pingListeners = new Set<(value: PingProgress) => void>();
+  private telemetryListeners = new Set<(value: Telemetry) => void>();
+  onPing(cb: (value: PingProgress) => void) {
+    this.pingListeners.add(cb);
+    return () => {
+      this.pingListeners.delete(cb);
+    };
+  }
+  onTelemetry(cb: (value: Telemetry) => void) {
+    this.telemetryListeners.add(cb);
+    return () => {
+      this.telemetryListeners.delete(cb);
+    };
+  }
   private seq = 0;
 
   constructor() {
@@ -83,7 +108,13 @@ class HostBridge {
           call.reject(new Error(msg.error || 'Неизвестная ошибка хоста'));
         }
       } else if (msg.type === 'event') {
-        if (msg.event === 'state') {
+        if (msg.event === 'pingRunProgress' || msg.event === 'pingRunFinished')
+          this.pingListeners.forEach((cb) => cb(msg.data as PingProgress));
+        else if (msg.event === 'telemetry')
+          this.telemetryListeners.forEach((cb) => cb(msg.data as Telemetry));
+        else if (msg.event === 'presentation') {
+          this.presentationListeners.forEach((cb) => cb(msg.data as Presentation));
+        } else if (msg.event === 'state') {
           const snapshot = msg.data as AppStateSnapshot;
           this.stateListeners.forEach((cb) => cb(snapshot));
         } else if (msg.event === 'radar') {
@@ -130,15 +161,27 @@ class HostBridge {
     return () => this.toastListeners.delete(cb);
   }
 
+  onPresentation(cb: (prefs: Presentation) => void) {
+    this.presentationListeners.add(cb);
+    return () => {
+      this.presentationListeners.delete(cb);
+    };
+  }
+
+  getUiPreferences = () => this.invoke<Presentation>('getUiPreferences');
+  setAccent = (accent: string) => this.invoke<Presentation>('setAccent', { accent });
+  startPingRun = (runId: string, names: string[]) =>
+    this.invoke<string>('startPingRun', { runId, names });
+  cancelPingRun = (runId: string) => this.invoke('cancelPingRun', { runId });
+  getPingRunStatus = () => this.invoke<PingProgress | null>('getPingRunStatus');
+
   // Typed API methods
   getState = () => this.invoke<AppStateSnapshot>('getState');
   startCore = (bypassForeignCheck = false) =>
     this.invoke<AppStateSnapshot>('startCore', { bypassForeignCheck });
   stopCore = () => this.invoke<AppStateSnapshot>('stopCore');
-  recheckForeignVpn = () =>
-    this.invoke<AppStateSnapshot>('recheckForeignVpn');
-  toggleMainVpn = (enabled: boolean) =>
-    this.invoke<AppStateSnapshot>('toggleMainVpn', { enabled });
+  recheckForeignVpn = () => this.invoke<AppStateSnapshot>('recheckForeignVpn');
+  toggleMainVpn = (enabled: boolean) => this.invoke<AppStateSnapshot>('toggleMainVpn', { enabled });
   selectMainCountry = (countryCode: string, pinnedServer?: string | null) =>
     this.invoke<AppStateSnapshot>('selectMainCountry', {
       countryCode,
@@ -150,11 +193,14 @@ class HostBridge {
       interfaceName: interfaceName ?? null,
     });
   refreshSubscription = (subscriptionUrl?: string) =>
-    this.invoke<AppStateSnapshot>('refreshSubscription', {
-      subscriptionUrl: subscriptionUrl ?? null,
-    }, 60000);
-  saveTunnel = (tunnel: TunnelRule) =>
-    this.invoke<AppStateSnapshot>('saveTunnel', tunnel);
+    this.invoke<AppStateSnapshot>(
+      'refreshSubscription',
+      {
+        subscriptionUrl: subscriptionUrl ?? null,
+      },
+      60000,
+    );
+  saveTunnel = (tunnel: TunnelRule) => this.invoke<AppStateSnapshot>('saveTunnel', tunnel);
   setTunnelFavorite = (id: string, isFavorite: boolean) =>
     this.invoke<AppStateSnapshot>('setTunnelFavorite', { id, isFavorite });
   setFavoriteServers = (serverNames: string[]) =>
@@ -163,18 +209,18 @@ class HostBridge {
     this.invoke<AppStateSnapshot>('reorderTunnels', { tunnelIds });
   setTunnelHidden = (id: string, isHidden: boolean) =>
     this.invoke<AppStateSnapshot>('setTunnelHidden', { id, isHidden });
-  deleteTunnel = (id: string) =>
-    this.invoke<AppStateSnapshot>('deleteTunnel', { id });
+  deleteTunnel = (id: string) => this.invoke<AppStateSnapshot>('deleteTunnel', { id });
   pingServer = (name: string) =>
     this.invoke<{ name: string; pingMs: number | null }>('pingServer', { name });
   pingCountryServers = (countryCode?: string | null) =>
-    this.invoke<AppStateSnapshot>('pingCountryServers', {
-      countryCode: countryCode ?? null,
-    }, 60000);
-  pingServersBatch = (names: string[]) =>
-    this.invoke<AppStateSnapshot>('pingServersBatch', { names }, 60000);
-  getRunningApps = () =>
-    this.invoke<RunningAppInfo[]>('getRunningApps');
+    this.invoke<AppStateSnapshot>(
+      'pingCountryServers',
+      {
+        countryCode: countryCode ?? null,
+      },
+      60000,
+    );
+  getRunningApps = () => this.invoke<RunningAppInfo[]>('getRunningApps');
   getRadar = () => this.invoke<RadarItem[]>('getRadar');
   reassignRadarItem = (params: {
     processName: string;
@@ -186,8 +232,7 @@ class HostBridge {
   }) => this.invoke<AppStateSnapshot>('reassignRadarItem', params);
   setAutostart = (enabled: boolean, startMinimized: boolean) =>
     this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
-  setAutoPing = (enabled: boolean) =>
-    this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
+  setAutoPing = (enabled: boolean) => this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
   setAutoUpdateSubscription = (enabled: boolean, intervalHours?: number) =>
     this.invoke<AppStateSnapshot>('setAutoUpdateSubscription', {
       enabled,
@@ -196,7 +241,7 @@ class HostBridge {
   setFaceitRoutingSettings = (
     enabled: boolean,
     moscowServer?: string | null,
-    farServer?: string | null
+    farServer?: string | null,
   ) =>
     this.invoke<AppStateSnapshot>('setFaceitRoutingSettings', {
       enabled,
@@ -205,16 +250,11 @@ class HostBridge {
     });
   setGeminiCalibrationSettings = (enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setGeminiCalibrationSettings', { enabled });
-  runGeminiCalibration = () =>
-    this.invoke<AppStateSnapshot>('runGeminiCalibration', {}, 120000);
-  setSubscriptionUrl = (url: string) =>
-    this.invoke<AppStateSnapshot>('setSubscriptionUrl', { url });
-  checkAppUpdate = () =>
-    this.invoke<AppStateSnapshot>('checkAppUpdate', {}, 30000);
-  installAppUpdate = () =>
-    this.invoke<AppStateSnapshot>('installAppUpdate', {}, 300000);
-  openReleasePage = (url: string) =>
-    this.invoke<{ ok: boolean }>('openReleasePage', { url }, 5000);
+  runGeminiCalibration = () => this.invoke<AppStateSnapshot>('runGeminiCalibration', {}, 120000);
+  setSubscriptionUrl = (url: string) => this.invoke<AppStateSnapshot>('setSubscriptionUrl', { url });
+  checkAppUpdate = () => this.invoke<AppStateSnapshot>('checkAppUpdate', {}, 30000);
+  installAppUpdate = () => this.invoke<AppStateSnapshot>('installAppUpdate', {}, 300000);
+  openReleasePage = (url: string) => this.invoke<{ ok: boolean }>('openReleasePage', { url }, 5000);
   windowAction = (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') =>
     this.invoke<{ ok: boolean }>('windowAction', { action });
   notifyUiReady = async (): Promise<void> => {

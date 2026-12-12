@@ -1,0 +1,205 @@
+import { Check, Power, X } from 'lucide-react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { accents, usePresentationState, type Accent } from '../motion';
+
+export function Dialog({
+  title,
+  children,
+  close,
+}: {
+  title: string;
+  children: ReactNode;
+  close: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = ref.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+  return (
+    <dialog
+      className="dialog material"
+      ref={ref}
+      aria-label={title}
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
+      onClick={(e) => {
+        if (e.target === ref.current) close();
+      }}
+    >
+      <section>
+        <div className="flex items-center justify-between mb-4">
+          <h2>{title}</h2>
+          <button className="icon-btn" onClick={close} aria-label="Закрыть">
+            <X size={18} />
+          </button>
+        </div>
+        {children}
+      </section>
+    </dialog>
+  );
+}
+
+export function Confirm({
+  title,
+  body,
+  action,
+  accept,
+  close,
+}: {
+  title: string;
+  body: string;
+  action: string;
+  accept: () => void;
+  close: () => void;
+}) {
+  return (
+    <Dialog title={title} close={close}>
+      <p className="muted">{body}</p>
+      <div className="mt-6 flex justify-end gap-3">
+        <button className="soft" onClick={close}>
+          Отмена
+        </button>
+        <button
+          className="soft danger"
+          onClick={() => {
+            close();
+            accept();
+          }}
+        >
+          {action}
+        </button>
+      </div>
+    </Dialog>
+  );
+}
+
+export function Dial({
+  mode,
+  busy = false,
+  action,
+  onClick,
+}: {
+  mode: string;
+  busy?: boolean;
+  action?: string;
+  onClick?: () => void;
+}) {
+  const inner = (
+    <>
+      {action && <span aria-hidden className="power-wave" />}
+      <Power strokeWidth={1.7} size="39%" />
+      {busy && (
+        <svg className="pending-ring" viewBox="0 0 100 100" aria-hidden>
+          <circle cx="50" cy="50" r="48" strokeWidth="1.5" pathLength="1" className="power-wait" />
+        </svg>
+      )}
+    </>
+  );
+  return action ? (
+    <button
+      type="button"
+      className="machine carbon-dial"
+      data-power={mode}
+      aria-label={action}
+      aria-busy={busy}
+      disabled={busy}
+      onClick={onClick}
+      title={action}
+    >
+      {inner}
+    </button>
+  ) : (
+    <div className="machine" data-power={mode} aria-hidden>
+      {inner}
+    </div>
+  );
+}
+
+export function Appearance() {
+  const { accent, setAccent, saving } = usePresentationState();
+  const [preview, setPreview] = useState<Accent | null>(null);
+  const selected = preview ?? accent;
+  const [name, label, color] = accents[selected];
+  return (
+    <div className="appearance">
+      <div
+        className="material carbon-surface preview"
+        data-light
+        style={{ '--accent': color } as CSSProperties}
+      >
+        <Dial mode="mainOn" />
+        <div>
+          <small>ПРЕДПРОСМОТР</small>
+          <h2>{name}</h2>
+          <p>{label} акцент</p>
+        </div>
+        <div className="preview-controls" aria-hidden>
+          <span className="primary">Подключиться</span>
+          <i />
+          <Check size={18} />
+        </div>
+      </div>
+      <h2>Цвет акцента</h2>
+      <div
+        className="swatches"
+        role="group"
+        aria-label="Цвет акцента"
+        onMouseLeave={() => setPreview(null)}
+      >
+        {(Object.keys(accents) as Accent[]).map((key) => (
+          <button
+            key={key}
+            style={{ '--sample': accents[key][2] } as CSSProperties}
+            className="swatch"
+            aria-pressed={key === accent}
+            aria-disabled={saving}
+            onClick={() => void setAccent(key)}
+            onFocus={() => setPreview(key)}
+            onBlur={() => setPreview(null)}
+            onMouseEnter={() => setPreview(key)}
+            onKeyDown={(e) => {
+              const step = (
+                { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -1, ArrowDown: 1 } as Record<string, number>
+              )[e.key];
+              if (step) {
+                e.preventDefault();
+                const els = Array.from(e.currentTarget.parentElement!.querySelectorAll('button'));
+                els[(els.indexOf(e.currentTarget) + step + els.length) % els.length].focus();
+              }
+            }}
+          >
+            <i />
+            {key === accent && <Check size={18} />}
+            <strong>{accents[key][0]}</strong>
+            <span>{accents[key][1]}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function menuKeys(event: React.KeyboardEvent<HTMLDivElement>) {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+  if (event.target instanceof HTMLInputElement && ['Home', 'End'].includes(event.key)) return;
+  const items = Array.from(
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'),
+  );
+  if (!items.length) return;
+  event.preventDefault();
+  const i = items.indexOf(document.activeElement as HTMLButtonElement);
+  const next =
+    event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? items.length - 1
+        : ((i < 0 && event.key === 'ArrowUp' ? 0 : i) +
+            (event.key === 'ArrowDown' ? 1 : -1) +
+            items.length) %
+          items.length;
+  items[next].focus();
+}

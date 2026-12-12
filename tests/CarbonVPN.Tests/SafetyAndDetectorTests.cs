@@ -989,7 +989,7 @@ public sealed class SafetyAndDetectorTests
     }
 
     [Fact]
-    public void IsFaceitMoscowWhitelistConnection_MatchesOnlyFaceitUdpAndPingVispDomains()
+    public void IsFaceitMoscowWhitelistConnection_MatchesProbesAndProtectsGameAndServiceConnections()
     {
         // Matches non-loopback UDP faceitservice.exe (by Process and by ProcessPath).
         Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
@@ -1003,7 +1003,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationIP = "92.38.138.10",
                 DestinationPort = "27015"
             }
-        }));
+        }, siteRouteChanged: true));
         Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "f2",
@@ -1015,7 +1015,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationIP = "185.158.113.5",
                 DestinationPort = "27015"
             }
-        }));
+        }, siteRouteChanged: true));
 
         // Matches Host and SniffHost for ping.faceit.com and visp.gg.
         Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
@@ -1028,7 +1028,7 @@ public sealed class SafetyAndDetectorTests
                 Host = "moscow.eu.ping.faceit.com",
                 DestinationIP = "1.2.3.4"
             }
-        }));
+        }, siteRouteChanged: true));
         Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "f4",
@@ -1039,9 +1039,9 @@ public sealed class SafetyAndDetectorTests
                 SniffHost = "api.visp.gg",
                 DestinationIP = "5.6.7.8"
             }
-        }));
+        }, siteRouteChanged: true));
 
-        // Does NOT match cs2.exe, TCP :443 faceitservice.exe, faceit.com, loopback, or PROBE-SELECT*.
+        // Does NOT match cs2.exe, TCP :443 faceitservice.exe, loopback, or PROBE-SELECT*.
         Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "n1",
@@ -1053,7 +1053,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationIP = "162.254.199.10",
                 DestinationPort = "27015"
             }
-        }));
+        }, siteRouteChanged: true));
         Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "n2",
@@ -1066,7 +1066,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationIP = "104.18.20.1",
                 DestinationPort = "443"
             }
-        }));
+        }, siteRouteChanged: true));
         Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "n3",
@@ -1078,7 +1078,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationIP = "127.0.0.1",
                 DestinationPort = "27015"
             }
-        }));
+        }, siteRouteChanged: true));
         Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "n4",
@@ -1089,7 +1089,28 @@ public sealed class SafetyAndDetectorTests
                 Host = "ping.faceit.com",
                 DestinationIP = "1.2.3.4"
             }
-        }));
+        }, siteRouteChanged: true));
+    }
+
+    [Theory]
+    [InlineData("faceit.com", "", "chrome.exe", true)]
+    [InlineData("", "API.FACEIT.COM.", "msedge.exe", true)]
+    [InlineData("www.faceit.com", "", "cs2.exe", false)]
+    [InlineData("notfaceit.com", "", "chrome.exe", false)]
+    [InlineData("faceit.com.example.org", "", "chrome.exe", false)]
+    public void FaceitSiteConnections_ResetOnlyWhenSiteRouteChanges(string host, string sniffHost, string process, bool expected)
+    {
+        MihomoConnectionItem conn = new()
+        {
+            Chains = ["MAIN-VPN"],
+            Metadata = new MihomoConnectionMetadata
+            {
+                Network = "udp", Process = process, Host = host, SniffHost = sniffHost,
+                DestinationIP = "192.0.2.1", DestinationPort = "443"
+            }
+        };
+        Assert.Equal(expected, VpnController.IsFaceitMoscowWhitelistConnection(conn, siteRouteChanged: true));
+        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(conn, siteRouteChanged: false));
     }
 
     [Fact]
@@ -1143,13 +1164,14 @@ public sealed class SafetyAndDetectorTests
 
             // Initially OFF -> no FACEIT rules.
             List<MihomoRuleInfo> initialRules = await api.GetRulesAsync();
-            Assert.DoesNotContain(initialRules, r => r.Payload.Contains("ping.faceit.com", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(initialRules, r => r.Payload.Contains("faceit.com", StringComparison.OrdinalIgnoreCase));
 
-            // Turn ON in auto mode -> hot-reload emits all 7 FACEIT rules without stopping core.
+            // Turn ON in auto mode without a manual tunnel.
             AppStateSnapshot enabledSnap = await controller.SetFaceitRoutingSettingsAsync(true, null, null);
             Assert.True(enabledSnap.CoreRunning);
             Assert.True(enabledSnap.FaceitMoscowWhitelistEnabled);
             List<MihomoRuleInfo> enabledRules = await api.GetRulesAsync();
+            Assert.Contains(enabledRules, r => r.Payload == "faceit.com" && r.Proxy == "MOSCOW-AUTO");
             Assert.Contains(enabledRules, r => r.Payload.Equals("moscow.eu.ping.faceit.com", StringComparison.OrdinalIgnoreCase) && r.Proxy == "MOSCOW-AUTO");
             Assert.Contains(enabledRules, r => r.Payload.Equals("ping.faceit.com", StringComparison.OrdinalIgnoreCase) && r.Proxy == MihomoConfigGenerator.FaceitFarUdpGroupName);
             Assert.Contains(enabledRules, r => r.Payload.Equals("visp.gg", StringComparison.OrdinalIgnoreCase) && r.Proxy == "DIRECT");
@@ -1160,6 +1182,7 @@ public sealed class SafetyAndDetectorTests
             Assert.Equal("DIRECT", customSnap.FaceitMoscowServer);
             Assert.Equal("🇩🇪 Германия Тест", customSnap.FaceitFarServer);
             List<MihomoRuleInfo> customRules = await api.GetRulesAsync();
+            Assert.Contains(customRules, r => r.Payload == "faceit.com" && r.Proxy == "DIRECT");
             Assert.Contains(customRules, r => r.Payload.Equals("moscow.eu.ping.faceit.com", StringComparison.OrdinalIgnoreCase) && r.Proxy == "DIRECT");
             Assert.Contains(customRules, r => r.Payload.Equals("ping.faceit.com", StringComparison.OrdinalIgnoreCase) && r.Proxy == MihomoConfigGenerator.FaceitFarUdpGroupName);
 
@@ -1168,7 +1191,7 @@ public sealed class SafetyAndDetectorTests
             Assert.True(disabledSnap.CoreRunning);
             Assert.False(disabledSnap.FaceitMoscowWhitelistEnabled);
             List<MihomoRuleInfo> disabledRules = await api.GetRulesAsync();
-            Assert.DoesNotContain(disabledRules, r => r.Payload.Contains("ping.faceit.com", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(disabledRules, r => r.Payload.Contains("faceit.com", StringComparison.OrdinalIgnoreCase));
 
             await controller.StopCoreAsync();
         }
@@ -1650,8 +1673,10 @@ public sealed class SafetyAndDetectorTests
         }
     }
 
-    [Fact]
-    public async Task VpnController_AutoUpdateSubscription_PersistsNormalizesAndRefreshesInBackgroundWhenDue()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(24)]
+    public async Task VpnController_AutoUpdateSubscription_PersistsNormalizesAndRefreshesInBackgroundWhenDue(int hours)
     {
         string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_AutoSub_" + Guid.NewGuid().ToString("N"));
         using CancellationTokenSource bgCts = new();
@@ -1709,24 +1734,23 @@ public sealed class SafetyAndDetectorTests
             cfg.CachedMeta = new SubscriptionMeta
             {
                 HasSourceUrl = true,
-                UpdatedAt = DateTimeOffset.UtcNow.AddHours(-24)
+                UpdatedAt = DateTimeOffset.UtcNow.AddHours(-hours)
             };
             store.Save(cfg);
 
             using (VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null)
             {
                 IsSelfTestMode = true,
-                AutoUpdateSubscriptionCheckIntervalOverride = TimeSpan.FromMilliseconds(80),
-                AutoUpdateSubscriptionDueAgeOverride = TimeSpan.FromMilliseconds(10)
+                AutoUpdateSubscriptionCheckIntervalOverride = TimeSpan.FromMilliseconds(80)
             })
             {
                 await controller.InitializeAsync();
                 Assert.False(controller.GetSnapshot().AutoUpdateSubscriptionEnabled);
                 Assert.Equal(12, controller.GetSnapshot().AutoUpdateSubscriptionIntervalHours);
 
-                AppStateSnapshot enabledSnap = await controller.SetAutoUpdateSubscriptionAsync(true, 24);
+                AppStateSnapshot enabledSnap = await controller.SetAutoUpdateSubscriptionAsync(true, hours);
                 Assert.True(enabledSnap.AutoUpdateSubscriptionEnabled);
-                Assert.Equal(24, enabledSnap.AutoUpdateSubscriptionIntervalHours);
+                Assert.Equal(hours, enabledSnap.AutoUpdateSubscriptionIntervalHours);
 
                 // Wait for background auto-update tick to fetch subV2
                 DateTime deadline = DateTime.UtcNow.AddSeconds(4);
@@ -1742,7 +1766,7 @@ public sealed class SafetyAndDetectorTests
             // Verify persistence & normalization across reload
             AppConfig reloaded = store.Load();
             Assert.True(reloaded.AutoUpdateSubscriptionEnabled);
-            Assert.Equal(24, reloaded.AutoUpdateSubscriptionIntervalHours);
+            Assert.Equal(hours, reloaded.AutoUpdateSubscriptionIntervalHours);
             Assert.Equal(12, VpnController.NormalizeAutoUpdateSubscriptionIntervalHours(0));
             Assert.Equal(168, VpnController.NormalizeAutoUpdateSubscriptionIntervalHours(999));
         }

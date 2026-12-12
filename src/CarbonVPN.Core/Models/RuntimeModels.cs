@@ -148,12 +148,18 @@ public sealed class AppStateSnapshot
     public string MainSelectionMode { get; set; } = "CountryAuto";
     public string MainCountryCode { get; set; } = "DE";
     public string? MainPinnedServer { get; set; }
+    public bool MainDirect { get; set; }
+    public bool MainBlocked { get; set; }
+    public bool MainConfirmed { get; set; }
+    public Dictionary<string, string> SpecialRoutes { get; set; } = [];
     public string? ActiveMainNode { get; set; }
     public bool HotspotLteMode { get; set; }
     public string? PreferredHotspotInterface { get; set; }
     public List<AdapterCandidate> NetworkAdapters { get; set; } = [];
     public bool AutostartEnabled { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
+    public DateTimeOffset? LastAutoPingAt { get; set; }
+    public int LastAutoPingCount { get; set; }
     public bool AutoPingEnabled { get; set; } = true;
     public bool AutoUpdateSubscriptionEnabled { get; set; }
     public int AutoUpdateSubscriptionIntervalHours { get; set; } = 12;

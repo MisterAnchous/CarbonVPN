@@ -14,7 +14,7 @@
     <Authors>MisterAnchous</Authors>
     <Company>MisterAnchous</Company>
     <Copyright>Copyright (c) 2026 MisterAnchous</Copyright>
-    <Version>1.0.7</Version>
+    <Version>1.1.0</Version>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>

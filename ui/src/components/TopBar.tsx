@@ -1,17 +1,16 @@
+import { connection } from '../power';
+import { ActionIcon } from '../motion';
 import React from 'react';
-import {
-  Maximize2,
-  Minus,
-  RefreshCw,
-  X,
-} from 'lucide-react';
+import { Maximize2, Minus, X } from 'lucide-react';
 import type { AppStateSnapshot } from '../types';
 import { formatUpdatedTime } from '../utils/formatters';
 
 interface TopBarProps {
   state: AppStateSnapshot;
+  showMode: boolean;
   isNativeHost: boolean;
   isRefreshingSub: boolean;
+  refreshDone: number;
   onRefreshSubscription: () => void;
   onWindowAction: (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') => void;
 }
@@ -19,10 +18,13 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = ({
   state,
   isNativeHost,
+  showMode,
   isRefreshingSub,
+  refreshDone,
   onRefreshSubscription,
   onWindowAction,
 }) => {
+  const { mode, label } = connection(state);
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
@@ -48,17 +50,20 @@ export const TopBar: React.FC<TopBarProps> = ({
           <svg
             viewBox="0 0 32 32"
             fill="none"
-            className={`w-6 h-6 shrink-0 transition-all ${
-              state.coreRunning
-                ? state.mainVpnEnabled
-                  ? 'text-[#10b981] drop-shadow-[0_0_7px_rgba(16,185,129,0.65)]'
-                  : 'text-[#a855f7] drop-shadow-[0_0_7px_rgba(168,85,247,0.65)]'
-                : 'text-[#e4e4e7]'
-            }`}
-            aria-hidden="true"
+            className="brand-icon"
+            data-mode={mode}
+            aria-label={label}
+            role="img"
           >
             <defs>
-              <linearGradient id="carbonShieldGrad" x1="16" y1="2" x2="16" y2="30" gradientUnits="userSpaceOnUse">
+              <linearGradient
+                id="carbonShieldGrad"
+                x1="16"
+                y1="2"
+                x2="16"
+                y2="30"
+                gradientUnits="userSpaceOnUse"
+              >
                 <stop offset="0%" stopColor="#222228" />
                 <stop offset="100%" stopColor="#111115" />
               </linearGradient>
@@ -71,7 +76,17 @@ export const TopBar: React.FC<TopBarProps> = ({
               strokeLinejoin="miter"
             />
             <polyline
-              points="10,16 14.2,20.2 22,11.5"
+              data-shield-check
+              pathLength="1"
+              points={
+                mode === 'mainOn'
+                  ? '10,16 14.2,20.2 22,11.5'
+                  : mode === 'tunnelsOnly'
+                    ? '10,19 10,13 22,13 22,9'
+                    : mode === 'blocked'
+                      ? '10,16 22,16'
+                      : ''
+              }
               fill="none"
               stroke="currentColor"
               strokeWidth="2.8"
@@ -80,9 +95,12 @@ export const TopBar: React.FC<TopBarProps> = ({
             />
           </svg>
           <div className="flex items-baseline gap-2">
-            <span className="text-sm font-semibold tracking-tight text-zinc-100">
-              CarbonVPN
-            </span>
+            <span className="text-sm font-semibold tracking-tight text-zinc-100">CarbonVPN</span>
+            {showMode && mode !== 'mainOn' && state.coreRunning && (
+              <span className="title-mode" data-mode={mode}>
+                {label}
+              </span>
+            )}
             {!isNativeHost && (
               <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[#18181c] text-zinc-400 border border-[#2a2a31]">
                 DEMO
@@ -121,15 +139,11 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           onClick={onRefreshSubscription}
-          disabled={isRefreshingSub}
+          disabled={isRefreshingSub || !state.subscription.hasSourceUrl}
           className="group flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#141418] hover:bg-[#1c1c22] text-zinc-200 border border-[#292931] hover:border-[#3c3c47] transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait"
           title="Обновить список серверов и квоту подписки"
         >
-          <RefreshCw
-            className={`w-3.5 h-3.5 text-zinc-300 transition-transform ${
-              isRefreshingSub ? 'animate-spin' : 'group-hover:rotate-45'
-            }`}
-          />
+          <ActionIcon busy={isRefreshingSub} done={refreshDone} />
           <span>{isRefreshingSub ? 'Обновление...' : 'Обновить подписку'}</span>
           <span className="hidden sm:inline text-[11px] text-zinc-500 border-l border-[#2a2a32] pl-2 tabular-nums">
             {formatUpdatedTime(state.subscription.updatedAt)}
@@ -141,6 +155,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div className="flex items-center gap-1">
           <button
             type="button"
+            data-caption
             onClick={() => onWindowAction('minimize')}
             title="Свернуть"
             className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#1b1b20] transition-colors cursor-pointer"
@@ -149,6 +164,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
           <button
             type="button"
+            data-caption
             onClick={() => onWindowAction('maximize')}
             title="Развернуть / Восстановить"
             className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#1b1b20] transition-colors cursor-pointer"
@@ -157,6 +173,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
           <button
             type="button"
+            data-caption
             onClick={() => onWindowAction('close')}
             title="Закрыть в трей"
             className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#272024] transition-colors cursor-pointer"

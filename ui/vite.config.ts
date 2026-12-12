@@ -9,5 +9,10 @@ export default defineConfig({
   build: {
     outDir: path.resolve(__dirname, '../src/CarbonVPN.App/wwwroot'),
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: { motion: ['motion/react'] },
+      },
+    },
   },
 });

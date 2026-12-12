@@ -7,6 +7,7 @@ public sealed class ServerNode
     public string Name { get; set; } = string.Empty;
     public string CountryCode { get; set; } = "OTHER";
     public string CountryNameRu { get; set; } = "Другие";
+    public string? SourceFormat { get; set; }
     public string Protocol { get; set; } = string.Empty;
     public string Server { get; set; } = string.Empty;
     public int Port { get; set; }
@@ -31,6 +32,7 @@ public sealed class ServerNodeDto
     public string Name { get; set; } = string.Empty;
     public string CountryCode { get; set; } = "OTHER";
     public string CountryNameRu { get; set; } = "Другие";
+    public string? SourceFormat { get; set; }
     public string Protocol { get; set; } = string.Empty;
     public int Port { get; set; }
     public bool IsGaming { get; set; }
@@ -45,12 +47,39 @@ public sealed class ServerNodeDto
     public string? Section { get; set; }
     public int? PingMs { get; set; }
 
+    public string? Transport { get; set; }
+    public string? Security { get; set; }
+
+    // Only public, recognised labels cross IPC. Never expose the proxy dictionary.
+    private static string? TransportOf(ServerNode node)
+    {
+        if (node.Protocol is "hysteria2" or "hy2" or "tuic") return "QUIC";
+        return node.RawProxy.GetValueOrDefault("network")?.ToString()?.ToLowerInvariant() switch
+        {
+            "grpc" => "gRPC", "ws" => "WS", "http" => "HTTP", "h2" => "H2",
+            "tcp" => "TCP", "quic" => "QUIC", "httpupgrade" => "HTTPUpgrade",
+            null or "" when node.Protocol is "vless" or "vmess" or "trojan" => "TCP",
+            _ => null
+        };
+    }
+
+    private static string? SecurityOf(ServerNode node)
+    {
+        if (node.RawProxy.GetValueOrDefault("reality-opts") is not null) return "REALITY";
+        if (node.Protocol is "hysteria2" or "hy2" or "tuic" or "trojan" ||
+            bool.TryParse(node.RawProxy.GetValueOrDefault("tls")?.ToString(), out var tls) && tls) return "TLS";
+        return null;
+    }
+
     public static ServerNodeDto FromNode(ServerNode node) => new()
     {
         Name = node.Name,
         CountryCode = node.CountryCode,
         CountryNameRu = node.CountryNameRu,
         Protocol = node.Protocol,
+        Transport = TransportOf(node),
+        Security = SecurityOf(node),
+        SourceFormat = node.SourceFormat is "YAML" or "URI" ? node.SourceFormat : null,
         Port = node.Port,
         IsGaming = node.IsGaming,
         IsAiReady = node.IsAiReady,

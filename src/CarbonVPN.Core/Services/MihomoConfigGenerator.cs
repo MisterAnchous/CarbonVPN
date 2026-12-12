@@ -14,7 +14,9 @@ public sealed record GeneratedMihomoConfig(
     int EffectiveProbePort = 0,
     string? ActiveSmartGoogleAiNode = null,
     IReadOnlyList<int>? EffectiveProbePorts = null,
-    IReadOnlyDictionary<string, string>? RawTunnelTargets = null)
+    IReadOnlyDictionary<string, string>? RawTunnelTargets = null,
+    string? FaceitWeb = null,
+    string? FaceitFar = null)
 {
     private string? ResolveRawTunnelTarget(string tunnelId)
     {
@@ -71,6 +73,7 @@ public static class MihomoConfigGenerator
     public const string ProbeListenerName = "carbonvpn-probe-http";
     public const string SmartGoogleAiGroupName = "SMART_GOOGLE_AI";
     public const string FaceitServiceProcessName = "faceitservice.exe";
+    public const string FaceitDomain = "faceit.com";
     public const string FaceitFarUdpGroupName = "FACEIT-FAR-UDP";
     public const string FaceitMoscowGroupName = "FACEIT-MOSCOW";
     public const string FaceitDirectTarget = "DIRECT";
@@ -97,6 +100,10 @@ public static class MihomoConfigGenerator
         "ping.faceit.com",
         "visp.gg"
     ];
+
+    internal static bool IsFaceitDomain(string domain) =>
+        domain.Equals(FaceitDomain, StringComparison.OrdinalIgnoreCase) ||
+        domain.EndsWith("." + FaceitDomain, StringComparison.OrdinalIgnoreCase);
 
     public static string? NormalizeFaceitMoscowServer(string? raw)
     {
@@ -159,6 +166,8 @@ public static class MihomoConfigGenerator
         $"AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015)),{farTarget}",
         $"DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,{moscowTarget}",
         $"DOMAIN-SUFFIX,ping.faceit.com,{farTarget}",
+        // Keep the site and API below the more specific regional probe rules.
+        $"DOMAIN-SUFFIX,{FaceitDomain},{moscowTarget}",
         "DOMAIN-SUFFIX,visp.gg,DIRECT"
     ];
 
@@ -317,6 +326,10 @@ public static class MihomoConfigGenerator
                 }
 
                 faceitMoscowTarget = cleanMoscowNames.Count > 0 ? "MOSCOW-AUTO" : "REJECT";
+                if (faceitMoscowTarget == "REJECT")
+                {
+                    warnings.Add("FACEIT: нет московских серверов. Доступ к сайту и API заблокирован.");
+                }
             }
 
             string? configuredFar = NormalizeFaceitFarServer(config.FaceitFarServer);
@@ -729,6 +742,11 @@ public static class MihomoConfigGenerator
                 {
                     foreach (string domain in normalizedDomains)
                     {
+                        // A more specific user DNS suffix would override the built-in site policy.
+                        if (config.FaceitMoscowWhitelistEnabled && IsFaceitDomain(domain))
+                        {
+                            continue;
+                        }
                         nameserverPolicy[$"+.{domain}"] = dnsServers;
                     }
                 }
@@ -751,13 +769,15 @@ public static class MihomoConfigGenerator
             nameserverPolicy["+.visp.gg"] = new List<string> { "system", "77.88.8.8" };
             if (faceitMoscowTarget != "REJECT")
             {
-                nameserverPolicy["+.moscow.eu.ping.faceit.com"] = string.Equals(faceitMoscowTarget, FaceitDirectTarget, StringComparison.Ordinal)
+                List<string> moscowDns = string.Equals(faceitMoscowTarget, FaceitDirectTarget, StringComparison.Ordinal)
                     ? new List<string> { "system", "77.88.8.8" }
                     : new List<string>
                     {
                         $"https://1.1.1.1/dns-query#{faceitMoscowTarget}",
                         $"77.88.8.8#{faceitMoscowTarget}"
                     };
+                nameserverPolicy[$"+.{FaceitDomain}"] = moscowDns;
+                nameserverPolicy["+.moscow.eu.ping.faceit.com"] = moscowDns;
             }
             if (!string.Equals(faceitFarTarget, "REJECT", StringComparison.Ordinal))
             {
@@ -913,7 +933,9 @@ public static class MihomoConfigGenerator
             effectiveProbePort,
             activeSmartGoogleAiNode,
             effectiveProbePorts,
-            rawTunnelTargets);
+            rawTunnelTargets,
+            config.FaceitMoscowWhitelistEnabled ? faceitMoscowTarget : null,
+            config.FaceitMoscowWhitelistEnabled ? faceitFarTarget : null);
     }
 
     public static async Task ValidateWithMihomoAsync(

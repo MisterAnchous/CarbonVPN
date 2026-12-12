@@ -43,6 +43,10 @@ public partial class MainWindow : Window
 
     private DispatcherTimer? _splashFallbackTimer;
     private Task? _webViewInitTask;
+    private readonly UiPreferencesStore _preferencesStore = new(ConfigStore.ResolveDefaultDataDirectory());
+    private UiPreferences _preferences;
+    private bool MotionAllowed => SystemParameters.ClientAreaAnimation;
+    private bool WindowActive => IsVisible && WindowState != WindowState.Minimized;
     private bool _uiRevealed;
     private bool _closingDisposed;
 
@@ -69,8 +73,16 @@ public partial class MainWindow : Window
 
         InitializeComponent();
         TryLoadWindowIcon();
-        WebView.DefaultBackgroundColor = Drawing.Color.FromArgb(255, 9, 9, 11);
-        StartSplashLoadingAnimation();
+        WebView.DefaultBackgroundColor = Drawing.Color.FromArgb(255, 11, 13, 16);
+        _preferences = _preferencesStore.Read();
+        ApplyAccent(UiPreferences.ColorOf(_preferences.Accent)!);
+        var work = SystemParameters.WorkArea;
+        MinWidth = Math.Min(MinWidth, work.Width);
+        MinHeight = Math.Min(MinHeight, work.Height);
+        Width = Math.Min(Width, work.Width);
+        Height = Math.Min(Height, work.Height);
+        IsVisibleChanged += (_, _) => UpdatePresentation();
+        SystemParameters.StaticPropertyChanged += OnSystemPreferenceChanged;
 
         StateChanged += OnWindowStateChanged;
         Loaded += OnWindowLoaded;
@@ -78,6 +90,8 @@ public partial class MainWindow : Window
 
         _controller.StateChanged += OnControllerStateChanged;
         _controller.RadarUpdated += OnControllerRadarUpdated;
+        _controller.PingUpdated += OnPingUpdated;
+        _controller.TelemetryUpdated += OnTelemetryUpdated;
         _controller.ToastEmitted += OnControllerToastEmitted;
     }
 
@@ -117,7 +131,7 @@ public partial class MainWindow : Window
 
         await WebView.EnsureCoreWebView2Async(env);
 
-        WebView.DefaultBackgroundColor = Drawing.Color.FromArgb(255, 9, 9, 11);
+        WebView.DefaultBackgroundColor = Drawing.Color.FromArgb(255, 11, 13, 16);
 
         var core = WebView.CoreWebView2;
         core.Settings.IsStatusBarEnabled = false;
@@ -265,6 +279,7 @@ public partial class MainWindow : Window
 
     private void OnWindowStateChanged(object? sender, EventArgs e)
     {
+        UpdatePresentation();
         RootGrid.Margin = WindowState == WindowState.Maximized
             ? new Thickness(7)
             : new Thickness(0);
@@ -284,6 +299,7 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        SystemParameters.StaticPropertyChanged -= OnSystemPreferenceChanged;
         _closingDisposed = true;
         _splashFallbackTimer?.Stop();
         StopSplashLoadingAnimation();
@@ -295,6 +311,8 @@ public partial class MainWindow : Window
 
         _controller.StateChanged -= OnControllerStateChanged;
         _controller.RadarUpdated -= OnControllerRadarUpdated;
+        _controller.PingUpdated -= OnPingUpdated;
+        _controller.TelemetryUpdated -= OnTelemetryUpdated;
         _controller.ToastEmitted -= OnControllerToastEmitted;
 
         if (WebView.CoreWebView2 is not null)
@@ -324,8 +342,47 @@ public partial class MainWindow : Window
         ArmSplashFallbackTimer(TimeSpan.FromSeconds(5.5));
     }
 
+    private void ApplyAccent(string value)
+    {
+        var color = (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(value);
+        Resources["BrandColor"] = color;
+        Resources["BrandTransparent"] = System.Windows.Media.Color.FromArgb(0, color.R, color.G, color.B);
+    }
+
+    private object PresentationState() => new
+    {
+        _preferences.Accent,
+        systemAllowed = SystemParameters.ClientAreaAnimation,
+        visible = WindowActive
+    };
+
+    private void OnSystemPreferenceChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SystemParameters.ClientAreaAnimation))
+            Dispatcher.BeginInvoke(UpdatePresentation);
+    }
+
+    private void UpdatePresentation()
+    {
+        if (_closingDisposed) return;
+        if (!_uiRevealed)
+        {
+            if (WindowActive && MotionAllowed) StartSplashLoadingAnimation();
+            else StopSplashLoadingAnimation();
+        }
+        PostIpcEvent("presentation", PresentationState());
+    }
+
     private void StartSplashLoadingAnimation()
     {
+        if (SplashProgressThumb.HasAnimatedProperties) return;
+        SplashShield.BeginAnimation(System.Windows.Shapes.Shape.StrokeDashOffsetProperty,
+            new DoubleAnimation(60, 0, TimeSpan.FromMilliseconds(520))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            });
+        SplashGlint.BeginAnimation(System.Windows.Media.TranslateTransform.XProperty,
+            new DoubleAnimation(-900, 900, TimeSpan.FromMilliseconds(770)) { FillBehavior = FillBehavior.Stop });
         var slideAnimation = new DoubleAnimation
         {
             From = -64,
@@ -340,6 +397,8 @@ public partial class MainWindow : Window
     private void StopSplashLoadingAnimation()
     {
         SplashProgressThumb.BeginAnimation(Canvas.LeftProperty, null);
+        SplashShield.BeginAnimation(System.Windows.Shapes.Shape.StrokeDashOffsetProperty, null);
+        SplashGlint.BeginAnimation(System.Windows.Media.TranslateTransform.XProperty, null);
     }
 
     private void ArmSplashFallbackTimer(TimeSpan delay)
@@ -383,8 +442,9 @@ public partial class MainWindow : Window
         WebView.Margin = new Thickness(0);
         WebView.Visibility = Visibility.Visible;
 
-        if (SplashOverlay.Visibility != Visibility.Visible)
+        if (!MotionAllowed || !WindowActive || SplashOverlay.Visibility != Visibility.Visible)
         {
+            SplashOverlay.Visibility = Visibility.Collapsed;
             StopSplashLoadingAnimation();
             _splashHiddenTcs.TrySetResult(true);
             return;
@@ -473,6 +533,20 @@ public partial class MainWindow : Window
     {
         switch (action)
         {
+            case "getUiPreferences":
+                return PresentationState();
+
+            case "setAccent":
+            {
+                var accent = GetRequiredString(payload, "accent");
+                var color = UiPreferences.ColorOf(accent) ?? throw new ArgumentException("Неизвестный цвет");
+                var next = new UiPreferences(accent);
+                _preferencesStore.Save(next);
+                _preferences = next;
+                ApplyAccent(color);
+                return PresentationState();
+            }
+
             case "getState":
             {
                 var snapshot = _controller.GetSnapshot();
@@ -589,6 +663,11 @@ public partial class MainWindow : Window
                 return await _controller.DeleteTunnelAsync(tunnelId);
             }
 
+            case "cancelPingRun":
+                _controller.CancelPingRun(GetRequiredString(payload, "runId"));
+                return new { ok = true };
+            case "getPingRunStatus":
+                return _controller.GetPingRunStatus();
             case "pingServer":
             {
                 var name = GetRequiredString(payload, "name");
@@ -602,6 +681,7 @@ public partial class MainWindow : Window
                 return await _controller.PingCountryServersAsync(countryCode);
             }
 
+            case "startPingRun":
             case "pingServersBatch":
             {
                 List<string> names = [];
@@ -617,6 +697,8 @@ public partial class MainWindow : Window
                         }
                     }
                 }
+                if (action == "startPingRun")
+                    return await _controller.StartPingRunAsync(GetRequiredString(payload, "runId"), names.ToArray());
                 return await _controller.PingServersBatchAsync(names);
             }
 
@@ -777,6 +859,10 @@ public partial class MainWindow : Window
                 throw new NotSupportedException($"Unknown window action: {action}");
         }
     }
+
+    private void OnTelemetryUpdated(object value) => PostIpcEvent("telemetry", value);
+    private void OnPingUpdated(PingProgress value) =>
+        PostIpcEvent(value.Phase is "finished" or "cancelled" or "failed" ? "pingRunFinished" : "pingRunProgress", value);
 
     private void OnControllerStateChanged(AppStateSnapshot snapshot)
     {
