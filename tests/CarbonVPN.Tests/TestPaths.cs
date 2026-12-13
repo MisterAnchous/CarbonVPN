@@ -4,6 +4,13 @@ internal static class TestPaths
 {
     public static string ResolveRuntimeDir()
     {
+        string? selected = Environment.GetEnvironmentVariable("CARBONVPN_TEST_RUNTIME_DIR");
+        if (!string.IsNullOrWhiteSpace(selected))
+        {
+            string path = Path.GetFullPath(selected);
+            if (!File.Exists(Path.Combine(path, "mihomo.exe"))) throw new DirectoryNotFoundException(path);
+            return path;
+        }
         DirectoryInfo? dir = new(AppContext.BaseDirectory);
         for (int i = 0; i < 8 && dir is not null; i++)
         {

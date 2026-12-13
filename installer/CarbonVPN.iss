@@ -1,7 +1,7 @@
 ; CarbonVPN Windows 10/11 (x64) Installer Script for Inno Setup 6
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.2.0"
 #endif
 
 #ifndef SourceDir
@@ -85,10 +85,53 @@ Type: filesandordirs; Name: "{app}\_work"
 Type: filesandordirs; Name: "{app}\probe_work"
 
 [Code]
+var
+  ResumeGuard: Boolean;
+
+function HasGuard: Boolean;
+begin
+  Result := (CompareText(ExpandConstant('{app}'), ExpandConstant('{pf64}\CarbonVPN')) = 0)
+    and RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\CarbonVPNGuard');
+end;
+
+function RunGuard(Mode: String): Boolean;
+var
+  ExitCode: Integer;
+begin
+  Result := Exec(ExpandConstant('{app}\guard\CarbonVPN.Guard.exe'), Mode, ExpandConstant('{app}'),
+    SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if HasGuard then
+  begin
+    ResumeGuard := RunGuard('--prepare-update');
+    if not ResumeGuard then Result := 'CarbonVPN Guard could not be prepared for an update.';
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and ResumeGuard then
+  begin
+    if not RunGuard('--resume') then RaiseException('Could not restart CarbonVPN Guard.');
+    ResumeGuard := False;
+  end;
+end;
+
+procedure DeinitializeSetup();
+begin
+  if ResumeGuard then RunGuard('--resume');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   UserDataDir: String;
 begin
+  if (CurUninstallStep = usUninstall) and HasGuard then
+    if not RunGuard('--unlock') then RaiseException('Could not remove CarbonVPN Guard. Run Unlock-CarbonVPN.bat and try again.');
   if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'CarbonVPN');

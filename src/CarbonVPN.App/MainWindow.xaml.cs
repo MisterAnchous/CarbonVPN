@@ -60,6 +60,43 @@ public partial class MainWindow : Window
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowRgnBox(IntPtr hwnd, out Drawing.Rectangle bounds);
+
+    internal string GetFrameMode()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        var region = GetWindowRgnBox(hwnd, out _);
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) && region == 0 &&
+            DwmGetWindowAttribute(hwnd, 33, out int preference, sizeof(int)) >= 0 && preference == 2)
+            return "dwm-round";
+        return region == 3 ? "rounded-region" : "system";
+    }
+
+    private void ApplyWindowCorners()
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) || WindowState == WindowState.Minimized)
+            return;
+
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        const int cornerPreference = 33; // DWMWA_WINDOW_CORNER_PREFERENCE
+        int preference = WindowState == WindowState.Normal ? 2 : 1;
+        // A non-zero glass margin keeps WindowChrome from setting a rectangular
+        // region that would prevent DWM from rounding the native WebView2 host.
+        // On older systems WindowChrome supplies the DPI-aware region instead.
+        var chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
+        if (chrome is not null)
+            chrome.GlassFrameThickness = DwmSetWindowAttribute(hwnd, cornerPreference, ref preference, sizeof(int)) >= 0
+                ? new Thickness(1) : new Thickness(0);
+    }
+
     public MainWindow(
         VpnController controller,
         Func<bool, Task<AppStateSnapshot>> startCoreHandler,
@@ -84,6 +121,7 @@ public partial class MainWindow : Window
         IsVisibleChanged += (_, _) => UpdatePresentation();
         SystemParameters.StaticPropertyChanged += OnSystemPreferenceChanged;
 
+        SourceInitialized += (_, _) => ApplyWindowCorners();
         StateChanged += OnWindowStateChanged;
         Loaded += OnWindowLoaded;
         Closed += OnWindowClosed;
@@ -135,6 +173,8 @@ public partial class MainWindow : Window
 
         var core = WebView.CoreWebView2;
         core.Settings.IsStatusBarEnabled = false;
+        core.Settings.IsPasswordAutosaveEnabled = false;
+        core.Settings.IsGeneralAutofillEnabled = false;
         core.Settings.IsZoomControlEnabled = false;
         core.Settings.AreBrowserAcceleratorKeysEnabled = false;
         core.Settings.AreDefaultContextMenusEnabled = false;
@@ -151,6 +191,11 @@ public partial class MainWindow : Window
             CoreWebView2HostResourceAccessKind.Allow);
 
         core.WebMessageReceived += OnWebMessageReceived;
+        core.NavigationStarting += (_, args) =>
+        {
+            if (!string.Equals(args.Uri, EntryUrl, StringComparison.OrdinalIgnoreCase)) args.Cancel = true;
+        };
+        core.PermissionRequested += OnPermissionRequested;
         core.NavigationCompleted += OnNavigationCompleted;
         core.NewWindowRequested += (_, args) =>
         {
@@ -279,6 +324,7 @@ public partial class MainWindow : Window
 
     private void OnWindowStateChanged(object? sender, EventArgs e)
     {
+        ApplyWindowCorners();
         UpdatePresentation();
         RootGrid.Margin = WindowState == WindowState.Maximized
             ? new Thickness(7)
@@ -506,6 +552,7 @@ public partial class MainWindow : Window
 
     private async void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        if (!string.Equals(e.Source, EntryUrl, StringComparison.OrdinalIgnoreCase)) return;
         string id = string.Empty;
         try
         {
@@ -592,6 +639,31 @@ public partial class MainWindow : Window
                 var enabled = GetRequiredBool(payload, "enabled");
                 var interfaceName = GetOptionalString(payload, "interfaceName");
                 return await _controller.ToggleHotspotLteAsync(enabled, interfaceName);
+            }
+
+            case "exportBackup": return await ExportBackupAsync();
+            case "canUndoBackup": return _controller.CanUndoRestore;
+            case "previewBackup": return PreviewBackup(GetOptionalBool(payload, "undo") ?? false);
+            case "restoreBackup": return await ApplyBackupAsync();
+            case "cancelRestore":
+                _pendingRestore = null;
+                return true;
+            case "beginCamera":
+                _cameraPermitUntil = DateTimeOffset.UtcNow.AddSeconds(12);
+                return true;
+            case "scanQr": return await ScanQrAsync(payload);
+            case "forgetQr":
+                _cameraPermitUntil = default;
+                _qrImport.Forget();
+                return true;
+            case "manageSubscription":
+            {
+                var change = payload.Deserialize<SubscriptionChange>(JsonOptions)
+                    ?? throw new InvalidDataException("Проверьте параметры подписки.");
+                if (change.ImportToken != null) change = change with { Source = _qrImport.Resolve(change.ImportToken) };
+                var result = await _controller.ManageSubscriptionAsync(change);
+                _qrImport.Forget();
+                return result;
             }
 
             case "refreshSubscription":
@@ -708,6 +780,20 @@ public partial class MainWindow : Window
             case "getRadar":
                 return await _controller.GetRadarAsync();
 
+            case "getTraffic":
+                return await _controller.GetTrafficAsync(payload.TryGetProperty("year", out var year) && year.GetBoolean());
+            case "clearTraffic":
+                await _controller.ClearTrafficAsync();
+                return true;
+            case "startDns":
+                return await _controller.StartDnsAsync();
+            case "getDns":
+                return await _controller.GetDnsAsync(Guid.Parse(GetRequiredString(payload, "watch")),
+                    payload.GetProperty("after").GetInt64());
+            case "stopDns":
+                await _controller.StopDnsAsync(Guid.Parse(GetRequiredString(payload, "watch")));
+                return true;
+
             case "reassignRadarItem":
             {
                 var processName = GetOptionalString(payload, "processName") ?? string.Empty;
@@ -739,6 +825,8 @@ public partial class MainWindow : Window
                 return await _controller.SetAutostartAsync(enabled, startMinimized);
             }
 
+            case "setGuard":
+                return await _controller.SetGuardAsync(GetRequiredBool(payload, "enabled"));
             case "setChromeCompatibility":
                 return await _controller.SetChromeCompatibilityAsync(GetRequiredBool(payload, "enabled"));
 

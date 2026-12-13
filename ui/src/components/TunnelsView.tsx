@@ -1,3 +1,4 @@
+import { serverId, serverLabel, targetLabel } from '../utils/servers';
 import { menuKeys, Confirm } from './Controls';
 import { SwitchThumb, PingResult, Disclosure, usePresentationState } from '../motion';
 import { AnimatePresence, motion } from 'motion/react';
@@ -73,7 +74,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
 
   const [search, setSearch] = useState('');
 
-  const selectedServer = useMemo(() => servers.find((s) => s.name === value) ?? null, [servers, value]);
+  const selectedServer = useMemo(() => servers.find((s) => serverId(s) === value) ?? null, [servers, value]);
 
   // Preserve exact subscription order, grouped into original subscription sections
   const filteredServers = useMemo(() => {
@@ -81,7 +82,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
     const list = q
       ? servers.filter(
           (s) =>
-            stripFlagEmojis(s.name).toLowerCase().includes(q) ||
+            stripFlagEmojis(serverLabel(s)).toLowerCase().includes(q) ||
             s.countryNameRu.toLowerCase().includes(q) ||
             s.countryCode.toLowerCase().includes(q) ||
             (s.section ?? '').toLowerCase().includes(q),
@@ -115,7 +116,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
         <div className="flex items-center gap-2 min-w-0">
           <CountryFlag code={flagCode} size="xs" />
           <span className="truncate font-medium">
-            {value ? stripFlagEmojis(value) : 'Выбрать сервер...'}
+            {value ? stripFlagEmojis(targetLabel(servers, value)) : 'Выбрать сервер...'}
           </span>
         </div>
         <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
@@ -150,7 +151,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
                   const prevSection = idx > 0 ? filteredServers[idx - 1].section : null;
                   const showSection = Boolean(srv.section && srv.section !== prevSection);
                   return (
-                    <React.Fragment key={srv.name}>
+                    <React.Fragment key={serverId(srv)}>
                       {showSection && (
                         <div className="px-2 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 border-b border-[#222228] mb-0.5">
                           {srv.section}
@@ -159,22 +160,22 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
                       <button
                         type="button"
                         onClick={() => {
-                          onChange(srv.name);
+                          onChange(serverId(srv));
                           setOpen(false);
                         }}
                         className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors cursor-pointer ${
-                          srv.name === value
+                          serverId(srv) === value
                             ? 'bg-zinc-200 text-zinc-950 font-semibold'
                             : 'text-zinc-300 hover:bg-[#1c1c22]'
                         }`}
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <CountryFlag code={srv.countryCode} size="xs" />
-                          <span className="truncate">{stripFlagEmojis(srv.name)}</span>
+                          <span className="truncate">{stripFlagEmojis(serverLabel(srv))}</span>
                         </div>
                         <span
                           className={`text-[11px] shrink-0 tabular-nums ${
-                            srv.name === value ? 'text-zinc-800' : 'text-zinc-500'
+                            serverId(srv) === value ? 'text-zinc-800' : 'text-zinc-500'
                           }`}
                         >
                           {formatPing(srv.pingMs)}
@@ -238,7 +239,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
   }, [state.tunnels, dragTunnelOrder]);
 
   const filtered = orderedTunnels.filter((t) =>
-    [t.name, ...t.processes, ...t.domains, ...t.ipCidrs, t.targetKey]
+    [t.name, ...t.processes, ...t.domains, ...t.ipCidrs, targetLabel(state.servers, t.targetKey)]
       .join(' ')
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
@@ -387,10 +388,10 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
       );
       if (!exists) nextTarget = state.countries[0]?.countryCode ?? 'DE';
     } else if (nextMode === 'PinnedServer') {
-      const exists = state.servers.some((s) => s.name === nextTarget);
+      const exists = state.servers.some((s) => serverId(s) === nextTarget);
       if (!exists) {
         const moscow = state.servers.find((s) => s.countryCode === 'RU');
-        nextTarget = moscow?.name ?? state.servers[0]?.name ?? '';
+        nextTarget = moscow ? serverId(moscow) : state.servers.length ? serverId(state.servers[0]) : '';
       }
     } else {
       nextTarget = '';
@@ -665,14 +666,14 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                   )}
 
                   <div className="effective">
-                    <span className="truncate" title={runtime?.effectiveTarget}>
+                    <span className="truncate" title={targetLabel(state.servers, runtime?.effectiveTarget)}>
                       {!rule.enabled
                         ? 'Выключен'
                         : !state.coreRunning
                           ? 'Ядро остановлено'
                           : rule.routeMode === 'Direct'
                             ? 'Напрямую'
-                            : stripFlagEmojis(runtime?.effectiveTarget).replace(/^⭐\s*/, '') ||
+                            : stripFlagEmojis(targetLabel(state.servers, runtime?.effectiveTarget)).replace(/^⭐\s*/, '') ||
                               ROUTE_MODE_LABELS[rule.routeMode]}
                     </span>
                     {rule.alwaysOn && rule.enabled && (

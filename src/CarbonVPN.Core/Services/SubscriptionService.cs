@@ -129,6 +129,14 @@ public sealed partial class SubscriptionService
         SubscriptionMeta? existingMeta = null,
         CancellationToken ct = default)
     {
+        var (body, result) = await DownloadAsync(subscriptionUrl, localProxyPort, existingMeta, ct).ConfigureAwait(false);
+        SaveCacheAtomic(body);
+        return result;
+    }
+
+    internal static async Task<(string Body, SubscriptionLoadResult Result)> DownloadAsync(
+        string subscriptionUrl, int? localProxyPort, SubscriptionMeta? existingMeta, CancellationToken ct)
+    {
         if (string.IsNullOrWhiteSpace(subscriptionUrl))
         {
             throw new ArgumentException("Subscription URL is empty.", nameof(subscriptionUrl));
@@ -139,8 +147,6 @@ public sealed partial class SubscriptionService
             HttpResponseHeaders headers, HttpContentHeaders contentHeaders) =
             await FetchAndParseWithFallbackAsync(trimmedUrl, localProxyPort, ct).ConfigureAwait(false);
 
-        SaveCacheAtomic(rawBody);
-
         SubscriptionMeta meta = CloneMeta(existingMeta, trimmedUrl);
         meta.UpdatedAt = DateTimeOffset.UtcNow;
         meta.NodeCount = nodes.Count;
@@ -148,7 +154,7 @@ public sealed partial class SubscriptionService
 
         ApplyHeadersToMeta(headers, contentHeaders, meta, parsedTitle, parsedAnnounce);
 
-        return new SubscriptionLoadResult(nodes, meta);
+        return (rawBody, new SubscriptionLoadResult(nodes, meta));
     }
 
     public static (List<ServerNode> Nodes, string? Title, string? Announce) ParseSubscriptionYaml(string yaml)
@@ -1235,11 +1241,12 @@ public sealed partial class SubscriptionService
             CancellationToken ct)
     {
         List<FetchStrategy> attempts = [];
+        bool loopback = Uri.TryCreate(url, UriKind.Absolute, out var sourceUri) && sourceUri.IsLoopback;
 
         // Strategy 1: Bind directly to physical uplink IPv4(s) to bypass any foreign VPN TUN that strict CDNs/WAFs may drop.
         try
         {
-            List<AdapterCandidate> adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
+            List<AdapterCandidate> adapters = loopback ? [] : await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
             foreach (AdapterCandidate ad in adapters.Where(a => a.IsUp && a.HasDefaultGateway && !string.IsNullOrWhiteSpace(a.IpAddress)))
             {
                 attempts.Add(new FetchStrategy(ad.IpAddress, null));
@@ -1254,12 +1261,12 @@ public sealed partial class SubscriptionService
         attempts.Add(new FetchStrategy(null, null));
 
         // Strategy 3: Local proxy fallback (own CarbonVPN mixedPort or existing local mixedPort).
-        if (localProxyPort is > 0 and <= 65535)
+        if (!loopback && localProxyPort is > 0 and <= 65535)
         {
             attempts.Add(new FetchStrategy(null, localProxyPort));
         }
 
-        if (await IsLocalPortOpenAsync(16757, ct).ConfigureAwait(false))
+        if (!loopback && await IsLocalPortOpenAsync(16757, ct).ConfigureAwait(false))
         {
             attempts.Add(new FetchStrategy(null, 16757));
         }
@@ -1273,7 +1280,8 @@ public sealed partial class SubscriptionService
             using SocketsHttpHandler handler = CreateHandlerForStrategy(strategy);
             using HttpClient client = new(handler)
             {
-                Timeout = TimeSpan.FromSeconds(15)
+                Timeout = TimeSpan.FromSeconds(15),
+                MaxResponseContentBufferSize = 16 * 1024 * 1024
             };
 
             bool transportFailed = false;

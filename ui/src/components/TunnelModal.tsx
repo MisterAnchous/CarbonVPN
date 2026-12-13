@@ -1,3 +1,5 @@
+import { serverId, serverLabel, targetLabel } from '../utils/servers';
+import { RefreshGlyph } from '../motion';
 import { Dialog } from './Controls';
 import { createPortal } from 'react-dom';
 import { motion, useIsPresent } from 'motion/react';
@@ -10,7 +12,6 @@ import {
   Globe,
   Lock,
   Plus,
-  RefreshCw,
   Search,
   ShieldAlert,
   X,
@@ -134,7 +135,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
     routeMode === 'CountryAuto'
       ? countries.find((c) => c.countryCode === targetKey)?.countryNameRu
       : routeMode === 'PinnedServer'
-        ? stripFlagEmojis(targetKey)
+        ? stripFlagEmojis(targetLabel(servers, targetKey))
         : 'Москва · авто';
   const description = !enabled
     ? 'Правило выключено.'
@@ -161,9 +162,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
         setTargetKey(countries[0]?.countryCode ?? 'DE');
       }
     } else if (routeMode === 'PinnedServer') {
-      const exists = servers.some((s) => s.name === targetKey);
+      const exists = servers.some((s) => serverId(s) === targetKey);
       if (!exists && !targetKey && servers.length > 0) {
-        setTargetKey(servers[0].name);
+        setTargetKey(serverId(servers[0]));
       }
     }
   }, [routeMode, countries, servers, targetKey]);
@@ -174,7 +175,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
     const filtered = q
       ? servers.filter(
           (s) =>
-            stripFlagEmojis(s.name).toLowerCase().includes(q) ||
+            stripFlagEmojis(serverLabel(s)).toLowerCase().includes(q) ||
             s.countryNameRu.toLowerCase().includes(q) ||
             s.countryCode.toLowerCase().includes(q) ||
             (s.section ?? '').toLowerCase().includes(q),
@@ -465,9 +466,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                       orderedServers.map((srv, idx) => {
                         const prevSection = idx > 0 ? orderedServers[idx - 1].section : null;
                         const showSection = Boolean(srv.section && srv.section !== prevSection);
-                        const selected = targetKey === srv.name;
+                        const selected = targetKey === serverId(srv);
                         return (
-                          <React.Fragment key={srv.name}>
+                          <React.Fragment key={serverId(srv)}>
                             {showSection && (
                               <div className="px-2 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 border-b border-[#222228] mb-0.5">
                                 {srv.section}
@@ -475,7 +476,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                             )}
                             <button
                               type="button"
-                              onClick={() => setTargetKey(srv.name)}
+                              onClick={() => setTargetKey(serverId(srv))}
                               className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors cursor-pointer ${
                                 selected
                                   ? 'bg-zinc-200 text-zinc-950 font-semibold'
@@ -484,7 +485,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                             >
                               <div className="flex items-center gap-2 min-w-0">
                                 <CountryFlag code={srv.countryCode} size="xs" />
-                                <span className="truncate">{stripFlagEmojis(srv.name)}</span>
+                                <span className="truncate">{stripFlagEmojis(serverLabel(srv))}</span>
                               </div>
                               <span
                                 className={`text-[11px] shrink-0 tabular-nums ${
@@ -640,7 +641,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                         title="Обновить список запущенных программ"
                         className="px-2.5 py-2 rounded-xl bg-[#141418] hover:bg-[#1c1c22] border border-[#2b2b33] text-zinc-300 cursor-pointer"
                       >
-                        <RefreshCw className={`w-3.5 h-3.5 ${isLoadingApps ? 'animate-spin' : ''}`} />
+                        <RefreshGlyph busy={isLoadingApps} size={15} />
                       </button>
                     </div>
                   </div>

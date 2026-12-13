@@ -1,3 +1,7 @@
+import { serverId, serverLabel, targetLabel } from '../utils/servers';
+import { SourceDialog } from './SourceDialog';
+import { profilesOf } from '../subscriptions';
+import { RefreshGlyph } from '../motion';
 import { Dial, Confirm, Dialog } from './Controls';
 import { Traffic } from './Traffic';
 import { PingPanel, PingButton, usePingRow, clearPing } from '../ping';
@@ -9,17 +13,17 @@ import {
   AlertTriangle,
   X,
   LockKeyhole,
+  ScanQrCode,
   ArrowRight,
   Shield,
   Check,
   ChevronDown,
-  RefreshCw,
   Search,
   RadioTower,
   Square,
   Wifi,
 } from 'lucide-react';
-import type { AppStateSnapshot, ServerNodeDto } from '../types';
+import type { AppStateSnapshot, EditSubscription, ServerNodeDto } from '../types';
 import { formatDuration, formatPing, getPingTone, stripFlagEmojis } from '../utils/formatters';
 import { CountryFlag } from './CountryFlag';
 
@@ -34,9 +38,12 @@ interface DashboardViewProps {
   onToggleHotspotLte: (enabled: boolean, interfaceName?: string | null) => void;
   onPingServer: (name: string) => Promise<void>;
   goRadar: () => void;
+  goStatistics: () => void;
   goTunnels: () => void;
   goFaceit: () => void;
-  view: { search: string; limit: number };
+  view: { search: string; limit: number; provider?: string };
+  editSubscription: EditSubscription;
+  openProfiles: () => void;
   error: string;
   onSetFavoriteServers: (serverNames: string[]) => Promise<void> | void;
   onSetSubscriptionUrl: (url: string) => Promise<boolean>;
@@ -52,7 +59,7 @@ function PingCell({
   pinging: boolean;
   onClick: () => void;
 }) {
-  const row = usePingRow(srv.name);
+  const row = usePingRow(serverId(srv));
   const busy = pinging || row === 'active';
   const value = row === null ? null : typeof row === 'number' ? row : srv.pingMs;
   return (
@@ -62,12 +69,12 @@ function PingCell({
       disabled={busy || row === 'queued'}
       onClick={(e) => {
         e.stopPropagation();
-        clearPing(srv.name);
+        clearPing(serverId(srv));
         onClick();
       }}
     >
       {busy ? (
-        <RefreshCw className="animate-spin" size={14} />
+        <RefreshGlyph busy size={14} />
       ) : (
         <PingResult>
           {row === null ? 'Нет ответа' : value ? formatPing(value) : row === 'queued' ? '—' : 'Пинг'}
@@ -166,6 +173,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onToggleHotspotLte,
   onPingServer,
   goRadar,
+  goStatistics,
   goTunnels,
   goFaceit,
   view,
@@ -173,10 +181,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onSetFavoriteServers,
   onSetSubscriptionUrl,
   onRefreshSubscription,
+  editSubscription,
+  openProfiles,
 }) => {
+  const [importing, setImporting] = useState(false);
+  const providers = profilesOf(state).filter(p => p.enabled && !p.needsSource);
+  const [provider, setProvider] = useState(view.provider ?? '');
+  const selectedProvider = providers.some(p => p.id === provider) ? provider : '';
   const [isRecheckingEnv, setIsRecheckingEnv] = useState(false);
   const [search, setSearch] = useState(view.search);
-  const [modal, setModal] = useState<'stop' | 'routes' | null>(null);
+  const [modal, setModal] = useState<'stop' | 'routes' | 'lock' | null>(null);
   const [compact, setCompact] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const hero = useRef<HTMLElement>(null);
@@ -193,7 +207,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   useEffect(() => {
     view.search = search;
     view.limit = visibleLimit;
-  }, [search, visibleLimit, view]);
+    view.provider = selectedProvider;
+  }, [search, visibleLimit, selectedProvider, view]);
   const [pingingNames, setPingingNames] = useState<Record<string, boolean>>({});
   const [draggingServer, setDraggingServer] = useState<string | null>(null);
   const [dragFavoriteOrder, setDragFavoriteOrder] = useState<string[] | null>(null);
@@ -237,7 +252,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const activeFavoriteNames = dragFavoriteOrder ?? state.favoriteServers ?? [];
 
   const { orderedServers, favoriteNameSet } = useMemo(() => {
-    const byName = new Map(state.servers.map((s) => [s.name, s]));
+    const byName = new Map(state.servers.map((s) => [serverId(s), s]));
     const favSet = new Set<string>();
     const favServers: ServerNodeDto[] = [];
     for (const name of activeFavoriteNames) {
@@ -247,7 +262,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         favServers.push(srv);
       }
     }
-    const regularServers = state.servers.filter((s) => !favSet.has(s.name));
+    const regularServers = state.servers.filter((s) => !favSet.has(serverId(s)));
     return {
       orderedServers: [...favServers, ...regularServers],
       favoriteNameSet: favSet,
@@ -257,10 +272,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // Preserve exact favorite order + subscription order
   const filteredServers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return orderedServers;
-    return orderedServers.filter(
+    const list = selectedProvider ? orderedServers.filter(s => s.providerId === selectedProvider) : orderedServers;
+    if (!q) return list;
+    return list.filter(
       (srv) =>
-        stripFlagEmojis(srv.name).toLowerCase().includes(q) ||
+        stripFlagEmojis(serverLabel(srv)).toLowerCase().includes(q) ||
         srv.countryNameRu.toLowerCase().includes(q) ||
         srv.countryCode.toLowerCase().includes(q) ||
         [srv.protocol, srv.transport, srv.security, srv.sourceFormat].some((value) =>
@@ -268,7 +284,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         ) ||
         (srv.section ?? '').toLowerCase().includes(q),
     );
-  }, [orderedServers, search]);
+  }, [orderedServers, search, selectedProvider]);
 
   const visibleServers = useMemo(
     () => filteredServers.slice(0, visibleLimit),
@@ -277,14 +293,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const { enabled: motionEnabled } = usePresentationState();
   const rows = useMovingRows(
-    visibleServers.map((s) => s.name),
+    visibleServers.map(serverId),
     draggingServer,
     search,
   );
 
   const handlePowerClick = () => {
     if (isBusyCore) return;
-    if (state.coreRunning && (state.mainBlocked || mode === 'direct')) {
+    if (state.coreRunning && state.guardEnabled && state.mainVpnEnabled && mode === 'mainOn') {
+      setModal('lock');
+      return;
+    }
+    if (state.coreRunning && (state.mainBlocked || mode === 'direct' ||
+        (state.guardEnabled && state.mainVpnEnabled))) {
       inputRef.current?.focus();
       return;
     }
@@ -315,9 +336,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       state.coreRunning &&
       state.mainVpnEnabled &&
       state.mainSelectionMode === 'PinnedServer' &&
-      state.mainPinnedServer === srv.name;
+      state.mainPinnedServer === serverId(srv);
     if (isAlreadyConnectedToPinned && mode === 'mainOn') return;
-    void onSelectAndConnectServer(srv.countryCode, srv.name);
+    void onSelectAndConnectServer(srv.countryCode, serverId(srv));
   };
 
   const handleToggleFavoriteServer = (serverName: string) => {
@@ -425,10 +446,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   const { mode, label, action } = connection(state);
-  const main = state.servers.find((s) => s.name === state.activeMainNode);
-  const mainPing = usePingRow(main?.name || '');
+  const main = state.servers.find((s) => serverId(s) === state.activeMainNode);
+  const mainPing = usePingRow(main ? serverId(main) : '');
   const latency = mainPing === null ? null : typeof mainPing === 'number' ? mainPing : main?.pingMs;
-  const exit = main ? cleanName(main) : stripFlagEmojis(state.activeMainNode);
+  const exit = main ? cleanName(main) : stripFlagEmojis(targetLabel(state.servers, state.activeMainNode));
   const split =
     main && exit.startsWith(main.countryNameRu + ', ')
       ? [main.countryNameRu, exit.slice(main.countryNameRu.length + 2)]
@@ -438,7 +459,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     (t) => t.routeMode === 'MoscowAuto' && state.tunnelStatuses[t.id]?.isBlockedKillSwitch,
   );
   const blockedCount = missingMoscow.length + Number(state.faceitWebBlocked);
-  const names = useMemo(() => filteredServers.map((s) => s.name), [filteredServers]);
+  const names = useMemo(() => filteredServers.map(serverId), [filteredServers]);
   const intro = state.servers.length === 0 && !state.coreRunning;
   const resetSearch = () => {
     setSearch('');
@@ -446,7 +467,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     inputRef.current?.focus();
   };
   const explanation =
-    mode === 'mainOn'
+    state.guardEnabled && state.guardState !== 'connected'
+      ? 'Доступ к интернету вернётся после подключения VPN или выключения защиты.'
+      : mode === 'mainOn'
       ? !state.hotspotLteMode &&
         state.mainSelectionMode === 'PinnedServer' &&
         state.mainPinnedServer &&
@@ -510,7 +533,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               disabled={isRecheckingEnv}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-[#1d1a14] hover:bg-[#272219] text-zinc-200 border border-[#3a3122] transition-colors cursor-pointer disabled:opacity-60"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRecheckingEnv ? 'animate-spin' : ''}`} />
+              <RefreshGlyph busy={isRecheckingEnv} size={15} />
               <span>Перепроверить</span>
             </button>
 
@@ -593,6 +616,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <small>
               <LockKeyhole size={13} /> Ссылка хранится на этом компьютере в зашифрованном виде.
             </small>
+            <div className="intro-methods">
+              <button className="soft" onClick={() => setImporting(true)}><ScanQrCode size={16} />Считать QR-код</button>
+              {!!state.subscriptions?.length && <button className="soft" onClick={openProfiles}>Подписки</button>}
+            </div>
+            {importing && <SourceDialog edit={editSubscription} close={() => setImporting(false)} />}
           </section>
         </div>
       ) : (
@@ -649,8 +677,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             </div>
             <div className="meters">
-              <Traffic state={state} />
-              <Traffic state={state} upload />
+              <Traffic state={state} open={goStatistics} />
+              <Traffic state={state} open={goStatistics} upload />
             </div>
           </section>
           {error && (
@@ -673,10 +701,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {w}
               </p>
             ))}
+          {modal === 'lock' && (
+            <Confirm title="Отключить VPN?"
+              body="Усиленная защита заблокирует интернет для всех приложений. Доступ вернётся после подключения VPN или выключения защиты."
+              action="Отключить VPN" close={() => setModal(null)} accept={() => onToggleMainVpn(false)} />
+          )}
           {modal === 'stop' && (
             <Confirm
               title="Остановить ядро?"
-              body="Все правила CarbonVPN, включая отдельные туннели и блокировки, перестанут работать. Активные соединения могут прерваться."
+              body={state.guardEnabled
+                ? 'Усиленная защита останется включённой. Интернет будет заблокирован для всего компьютера.'
+                : 'Все правила CarbonVPN, включая отдельные туннели и блокировки, перестанут работать. Активные соединения могут прерваться.'}
               action="Остановить"
               close={() => setModal(null)}
               accept={onStopCore}
@@ -716,14 +751,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {Object.entries(state.specialRoutes ?? {}).map(([name, value]) => (
                   <React.Fragment key={name}>
                     <dt>{name}</dt>
-                    <dd>{stripFlagEmojis(value)}</dd>
+                    <dd>{stripFlagEmojis(targetLabel(state.servers, value))}</dd>
                   </React.Fragment>
                 ))}
                 {routes.map((t) => (
                   <React.Fragment key={t.id}>
                     <dt>{t.name}</dt>
                     <dd>
-                      {stripFlagEmojis(state.tunnelStatuses[t.id]?.effectiveTarget) || 'Уточняем…'}
+                      {stripFlagEmojis(targetLabel(state.servers, state.tunnelStatuses[t.id]?.effectiveTarget)) || 'Уточняем…'}
                     </dd>
                   </React.Fragment>
                 ))}
@@ -840,7 +875,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </>
                   )}
                 </div>
-                <PingButton names={names} filtered={!!search.trim()} />
+                {providers.length > 1 && <select className="provider-filter" value={selectedProvider}
+                  aria-label="Фильтр подписок" onChange={e => { setProvider(e.target.value); setVisibleLimit(80); }}>
+                  <option value="">Все подписки</option>
+                  {providers.map(p => <option key={p.id} value={p.id}>{p.title}</option>)}
+                </select>}
+                <PingButton names={names} filtered={!!search.trim() || !!selectedProvider} />
               </div>
               <PingPanel />
             </div>
@@ -852,26 +892,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </div>
               ) : (
                 visibleServers.map((srv, idx) => {
-                  const isFavorite = favoriteNameSet.has(srv.name);
+                  const isFavorite = favoriteNameSet.has(serverId(srv));
                   const sectionTitle = isFavorite ? 'Избранное' : srv.section?.trim() || '';
                   const prevSrv = idx > 0 ? visibleServers[idx - 1] : null;
                   const prevSectionTitle = prevSrv
-                    ? favoriteNameSet.has(prevSrv.name)
+                    ? favoriteNameSet.has(serverId(prevSrv))
                       ? 'Избранное'
                       : prevSrv.section?.trim() || ''
                     : '';
                   const showSectionHeader =
                     Boolean(sectionTitle) && (idx === 0 || sectionTitle !== prevSectionTitle);
 
-                  const isCurrentMain = mode === 'mainOn' && state.activeMainNode === srv.name;
+                  const isCurrentMain = mode === 'mainOn' && state.activeMainNode === serverId(srv);
                   const isSelected =
                     isCurrentMain ||
-                    (state.mainSelectionMode === 'PinnedServer' && state.mainPinnedServer === srv.name);
-                  const isPinging = Boolean(pingingNames[srv.name]);
-                  const isDragging = draggingServer === srv.name;
+                    (state.mainSelectionMode === 'PinnedServer' && state.mainPinnedServer === serverId(srv));
+                  const isPinging = Boolean(pingingNames[serverId(srv)]);
+                  const isDragging = draggingServer === serverId(srv);
 
                   return (
-                    <React.Fragment key={srv.name}>
+                    <React.Fragment key={serverId(srv)}>
                       {showSectionHeader && (
                         <div className="pt-2.5 pb-1 px-1 flex items-center gap-2.5">
                           <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -881,20 +921,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         </div>
                       )}
                       <div
-                        data-slot={srv.name}
+                        data-slot={serverId(srv)}
                         data-moving={isDragging}
                         ref={(el) => {
                           if (isFavorite) {
-                            favoriteRowRefs.current[srv.name] = el;
+                            favoriteRowRefs.current[serverId(srv)] = el;
                           } else {
-                            delete favoriteRowRefs.current[srv.name];
+                            delete favoriteRowRefs.current[serverId(srv)];
                           }
                         }}
                       >
                         <div
                           role="button"
                           tabIndex={0}
-                          data-server-row={srv.name}
+                          data-server-row={serverId(srv)}
                           data-light={isDragging || undefined}
                           data-active-server={isCurrentMain ? 'true' : undefined}
                           aria-current={isCurrentMain ? 'true' : undefined}
@@ -935,10 +975,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             <div className="min-w-0 server-name">
                               <span
                                 className="block text-xs sm:text-sm font-semibold text-zinc-100 truncate"
-                                title={srv.name}
+                                title={serverLabel(srv)}
                               >
                                 <Match text={cleanName(srv)} query={search} />
                               </span>
+                              {srv.providerTitle && !selectedProvider && <span title={srv.providerTitle}
+                                className="node-provider">{srv.providerTitle}</span>}
                               <ServerDetails srv={srv} query={search} />
                             </div>
                           </div>
@@ -956,21 +998,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             <PingCell
                               srv={srv}
                               pinging={isPinging}
-                              onClick={() => void handlePingSingle(srv.name)}
+                              onClick={() => void handlePingSingle(serverId(srv))}
                             />
                             {/* Favorite star (click to pin/unpin, drag when active) */}
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleToggleFavoriteServer(srv.name);
+                                handleToggleFavoriteServer(serverId(srv));
                               }}
                               onPointerDown={(e) => {
                                 e.stopPropagation();
-                                handleFavoritePointerDown(e, srv.name);
+                                handleFavoritePointerDown(e, serverId(srv));
                               }}
                               aria-pressed={isFavorite}
-                              aria-label={'Избранное · ' + srv.name}
+                              aria-label={'Избранное · ' + serverLabel(srv)}
                               aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
                               onKeyDown={(e) => {
                                 if (
@@ -981,7 +1023,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                                   return;
                                 e.preventDefault();
                                 const next = [...activeFavoriteNames],
-                                  i = next.indexOf(srv.name),
+                                  i = next.indexOf(serverId(srv)),
                                   j = i + (e.key === 'ArrowUp' ? -1 : 1);
                                 if (j >= 0 && j < next.length) {
                                   next.splice(j, 0, ...next.splice(i, 1));

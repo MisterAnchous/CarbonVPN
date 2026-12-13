@@ -1,3 +1,4 @@
+import { serverId } from './utils/servers';
 import { useEffect, useSyncExternalStore } from 'react';
 import { Radar, X, LoaderCircle, RotateCcw } from 'lucide-react';
 import { bridge } from './bridge';
@@ -60,10 +61,10 @@ export function usePingEvents(servers: ServerNodeDto[], updatedAt?: string | nul
   useEffect(() => {
     if (!bridge.isNativeHost || busy(current)) return;
     for (const node of servers) {
-      const result = rows.get(node.name);
+      const result = rows.get(serverId(node));
       if (typeof result === 'number' || (result === null && node.pingMs)) {
-        rows.delete(node.name);
-        notify(node.name);
+        rows.delete(serverId(node));
+        notify(serverId(node));
       }
     }
   }, [servers]);

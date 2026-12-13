@@ -1,5 +1,10 @@
+import { Profiles } from './Profiles';
+import { BackupCard } from './BackupCard';
+import { GuardCard } from './GuardCard';
+import { serverId, serverLabel, targetLabel } from '../utils/servers';
+import { RefreshGlyph } from '../motion';
 import { Appearance } from './Controls';
-import { SwitchThumb, SaveLabel, Disclosure, ActionIcon } from '../motion';
+import { SwitchThumb, Disclosure } from '../motion';
 import React, { useMemo, useState } from 'react';
 import {
   Timer,
@@ -11,13 +16,11 @@ import {
   Download,
   ExternalLink,
   Gamepad2,
-  KeyRound,
   MonitorCog,
-  RefreshCw,
   RotateCcw,
   Orbit,
 } from 'lucide-react';
-import type { AppStateSnapshot, TunnelRule } from '../types';
+import type { AppStateSnapshot, EditSubscription, TunnelRule } from '../types';
 import { formatBytes, formatUpdatedTime, stripFlagEmojis } from '../utils/formatters';
 import { findConflictingActiveTunnels } from '../utils/googleAiConflicts';
 import { TunnelIcon } from './TunnelIcon';
@@ -27,12 +30,14 @@ interface ServersSettingsViewProps {
   category: number;
   onCategory: (n: number) => void;
   refreshDone: number;
-  isRefreshingSub: boolean;
+  profileBusy: string | null;
+  lastRefresh?: string;
+  editSubscription: EditSubscription;
+  onSnapshot: (state: AppStateSnapshot) => void;
   onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
   onSetAutostart: (enabled: boolean, startMinimized: boolean) => void;
   onSetChromeCompatibility: (enabled: boolean) => void;
   onSetAutoPing: (enabled: boolean) => void;
-  onSetAutoUpdateSubscription: (enabled: boolean, intervalHours?: number) => void;
   onSetFaceitRoutingSettings: (
     enabled: boolean,
     moscowServer: string | null,
@@ -40,8 +45,6 @@ interface ServersSettingsViewProps {
   ) => Promise<void> | void;
   onSetGeminiCalibrationSettings: (enabled: boolean) => Promise<void> | void;
   onRunGeminiCalibration: () => Promise<void> | void;
-  onSetSubscriptionUrl: (url: string) => Promise<boolean>;
-  onRefreshSubscription: () => Promise<void> | void;
   onCheckAppUpdate: () => Promise<void> | void;
   onInstallAppUpdate: () => Promise<void> | void;
   onOpenReleasePage: (url: string) => void;
@@ -52,17 +55,17 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   category,
   onCategory,
   refreshDone,
-  isRefreshingSub,
+  profileBusy,
+  lastRefresh,
+  editSubscription,
+  onSnapshot,
   onToggleHidden,
   onSetAutostart,
   onSetChromeCompatibility,
   onSetAutoPing,
-  onSetAutoUpdateSubscription,
   onSetFaceitRoutingSettings,
   onSetGeminiCalibrationSettings,
   onRunGeminiCalibration,
-  onSetSubscriptionUrl,
-  onRefreshSubscription,
   onCheckAppUpdate,
   onInstallAppUpdate,
   onOpenReleasePage,
@@ -70,13 +73,8 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
   const [showSmartCalibration, setShowSmartCalibration] = useState(false);
   const [showFaceitRouting, setShowFaceitRouting] = useState(state.faceitWebBlocked);
   const [showArchive, setShowArchive] = useState(false);
-  const [showSubEditor, setShowSubEditor] = useState(!state.subscription.hasSourceUrl);
-  const [subUrlInput, setSubUrlInput] = useState('');
-  const [subError, setSubError] = useState(false);
-  const [isSavingSub, setIsSavingSub] = useState(false);
-
   const appUpdate = state.appUpdate ?? {
-    currentVersion: '1.1.1',
+    currentVersion: '1.2.0',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',
@@ -168,13 +166,13 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
       Boolean(
         faceitMoscowServer &&
           faceitMoscowServer.toUpperCase() !== 'DIRECT' &&
-          !state.servers.some((s) => s.name === faceitMoscowServer),
+          !state.servers.some((s) => serverId(s) === faceitMoscowServer),
       ),
     [faceitMoscowServer, state.servers],
   );
 
   const faceitFarServerMissing = useMemo(
-    () => Boolean(faceitFarServer && !state.servers.some((s) => s.name === faceitFarServer)),
+    () => Boolean(faceitFarServer && !state.servers.some((s) => serverId(s) === faceitFarServer)),
     [faceitFarServer, state.servers],
   );
 
@@ -204,24 +202,6 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
     geminiCalibration.enabled ||
     Boolean(geminiCalibration.activeNode);
 
-  const handleSaveSubscriptionUrl = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = subUrlInput.trim();
-    if (!trimmed || isSavingSub) return;
-    setIsSavingSub(true);
-    try {
-      setSubError(false);
-      if (!(await onSetSubscriptionUrl(trimmed))) {
-        setSubError(true);
-        return;
-      }
-      setSubUrlInput('');
-      setShowSubEditor(false);
-    } finally {
-      setIsSavingSub(false);
-    }
-  };
-
   return (
     <div className="space-y-5 pb-8">
       {/* Header */}
@@ -230,7 +210,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
       </div>
 
       <nav className="categories">
-        {['Общие', 'Внешний вид', 'Подписка', 'Маршруты', 'Обновления'].map((name, i) => (
+        {['Общие', 'Внешний вид', 'Подписки', 'Маршруты', 'Обновления'].map((name, i) => (
           <button
             key={i}
             aria-current={category === i ? 'page' : undefined}
@@ -305,6 +285,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
               </div>
             </div>
 
+            <GuardCard state={state} onSnapshot={onSnapshot} />
             {/* Background Auto-Ping Card */}
             <div className="p-5 rounded-2xl bg-[#121215] border border-zinc-800/80 space-y-4">
               <div className="flex items-center gap-2.5">
@@ -370,176 +351,12 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                 <SwitchThumb checked={state.chromeCompatibilityEnabled} />
               </button>
             </div>
+            <BackupCard onSnapshot={onSnapshot} />
           </>
         )}
         {category === 2 && (
-          <>
-            {/* Subscription URL Card */}
-            <div className="p-5 rounded-2xl bg-[#121215] border border-zinc-800/80 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-9 h-9 rounded-xl bg-[#1a1a1f] border border-zinc-700/80 flex items-center justify-center text-zinc-200">
-                    <KeyRound className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h2 className="text-sm font-bold text-zinc-100">
-                      {state.subscription.title || 'Подписка VPN'}
-                    </h2>
-                    <p className="text-xs text-zinc-400">
-                      {state.subscription.updatedAt
-                        ? 'Обновлено в ' + formatUpdatedTime(state.subscription.updatedAt)
-                        : 'Ещё не обновлялась'}{' '}
-                      · {state.subscription.nodeCount} серверов
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={isRefreshingSub}
-                    onClick={() => void onRefreshSubscription()}
-                    className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#18181c] hover:bg-[#222228] text-zinc-200 border border-zinc-700/80 cursor-pointer"
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <ActionIcon busy={isRefreshingSub} done={refreshDone} /> Обновить сейчас
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowSubEditor((v) => !v)}
-                    className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#1f1f25] hover:bg-[#282830] text-zinc-100 border border-zinc-600/70 cursor-pointer"
-                  >
-                    {showSubEditor ? 'Скрыть' : 'Изменить ссылку'}
-                  </button>
-                </div>
-              </div>
-
-              <div className="px-3.5 py-2.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80 flex items-center justify-between gap-3">
-                <span className="text-xs font-mono text-zinc-400 truncate">
-                  {state.subscription.hasSourceUrl
-                    ? state.subscription.maskedSourceUrl || 'https://*** (скрыто)'
-                    : 'Ссылка подписки не задана'}
-                </span>
-                <span
-                  className={`text-[11px] font-semibold shrink-0 ${
-                    state.subscription.hasSourceUrl ? 'text-zinc-200' : 'text-amber-300'
-                  }`}
-                >
-                  {state.subscription.hasSourceUrl ? 'Подключена' : 'Не задана'}
-                </span>
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#0c0c0f] border border-zinc-800/80 space-y-3">
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-xs font-semibold text-zinc-200">Автообновление подписки</div>
-                    <div className="text-[11px] text-zinc-400">
-                      Обновляет список серверов по расписанию, пока CarbonVPN запущен.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-label="Автообновление подписки"
-                    aria-checked={Boolean(state.autoUpdateSubscriptionEnabled)}
-                    onClick={() =>
-                      onSetAutoUpdateSubscription(
-                        !state.autoUpdateSubscriptionEnabled,
-                        state.autoUpdateSubscriptionIntervalHours ?? 12,
-                      )
-                    }
-                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
-                      state.autoUpdateSubscriptionEnabled
-                        ? 'bg-zinc-200 border-zinc-100'
-                        : 'bg-zinc-800 border-zinc-700'
-                    }`}
-                  >
-                    <SwitchThumb checked={Boolean(state.autoUpdateSubscriptionEnabled)} />
-                  </button>
-                </div>
-
-                {state.autoUpdateSubscriptionEnabled && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/70">
-                    <span className="text-[11px] text-zinc-400">Интервал обновления</span>
-                    <div
-                      role="group"
-                      aria-label="Интервал обновления"
-                      className="inline-flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[#141418] border border-zinc-800"
-                    >
-                      {[1, 3, 6, 12, 24, 48].map((hours) => {
-                        const active = (state.autoUpdateSubscriptionIntervalHours ?? 12) === hours;
-                        return (
-                          <button
-                            key={hours}
-                            aria-pressed={active}
-                            type="button"
-                            onClick={() => onSetAutoUpdateSubscription(true, hours)}
-                            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                              active ? 'bg-zinc-100 text-zinc-950' : 'text-zinc-400 hover:text-zinc-200'
-                            }`}
-                          >
-                            {hours} ч
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <p className="muted">
-                {formatBytes(state.subscription.uploadBytes + state.subscription.downloadBytes)}{' '}
-                использовано{' '}
-                {state.subscription.totalBytes > 0
-                  ? 'из ' + formatBytes(state.subscription.totalBytes)
-                  : ''}{' '}
-                {state.subscription.expireUnix > 0
-                  ? ' · До ' + new Date(state.subscription.expireUnix * 1000).toLocaleDateString('ru-RU')
-                  : ''}
-              </p>
-              <Disclosure open={showSubEditor}>
-                <form
-                  onSubmit={handleSaveSubscriptionUrl}
-                  className="flex flex-col sm:flex-row gap-2 pt-1"
-                >
-                  <input
-                    type="password"
-                    aria-invalid={subError}
-                    value={subUrlInput}
-                    onChange={(e) => {
-                      setSubError(false);
-                      setSubUrlInput(e.target.value);
-                    }}
-                    autoComplete="off"
-                    placeholder="Вставьте новую ссылку подписки (https://...)"
-                    className="flex-1 px-3.5 py-2 rounded-xl bg-[#09090b] border border-zinc-700 focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
-                  />
-                  <button
-                    type="submit"
-                    disabled={isSavingSub || !subUrlInput.trim()}
-                    className="px-4 py-2 rounded-xl text-xs font-semibold bg-zinc-100 hover:bg-white text-zinc-950 cursor-pointer disabled:opacity-50"
-                  >
-                    <SaveLabel busy={isSavingSub}>
-                      {isSavingSub ? 'Сохранение...' : 'Сохранить и загрузить'}
-                    </SaveLabel>
-                  </button>
-                </form>
-              </Disclosure>
-
-              {state.subscription.announceText && (
-                <div className="p-3 rounded-xl bg-[#16161b] border border-zinc-800 text-xs text-zinc-300 leading-relaxed">
-                  {state.subscription.announceText}
-                </div>
-              )}
-
-              {state.subscription.lastError && (
-                <div className="p-3 rounded-xl bg-[#1c1012] border border-red-900/50 text-xs text-red-200">
-                  Ошибка подписки: {state.subscription.lastError}
-                </div>
-              )}
-            </div>
-          </>
+          <Profiles state={state} edit={editSubscription} busy={profileBusy}
+            done={refreshDone} lastRefresh={lastRefresh} />
         )}
         {category === 4 && (
           <>
@@ -570,7 +387,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                   disabled={isUpdateBusy}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#18181c] hover:bg-[#222228] text-zinc-200 border border-zinc-700/80 transition-colors cursor-pointer disabled:opacity-50"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isCheckingUpdate ? 'animate-spin' : ''}`} />
+                  <RefreshGlyph busy={isCheckingUpdate} size={15} />
                   <span>{isCheckingUpdate ? 'Проверка...' : 'Проверить обновления'}</span>
                 </button>
               </div>
@@ -665,7 +482,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
 
               {isInstallingUpdate && (
                 <div className="px-3.5 py-2.5 rounded-xl bg-[#0c0c0f] border border-zinc-700/80 flex items-center gap-2 text-xs text-zinc-200">
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-zinc-300 shrink-0" />
+                  <RefreshGlyph busy size={14} />
                   <span>
                     Обновление загружено. CarbonVPN перезапустится для установки новой версии...
                   </span>
@@ -769,7 +586,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                         <div className="flex items-center gap-2 text-xs text-zinc-300 min-w-0 flex-1">
                           {isCalibratingGemini ? (
                             <>
-                              <RefreshCw className="w-3.5 h-3.5 animate-spin text-zinc-300 shrink-0" />
+                              <RefreshGlyph busy size={14} />
                               <span className="text-zinc-200 tabular-nums">
                                 Проверка доступности · проверено {geminiCalibration.probedCount}
                               </span>
@@ -790,7 +607,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                               <div
                                 className="truncate tabular-nums"
-                                title={geminiCalibration.activeNode}
+                                title={targetLabel(state.servers, geminiCalibration.activeNode)}
                               >
                                 <span className="text-zinc-200 font-medium">Работает</span>
                                 <span className="text-zinc-500"> · </span>
@@ -798,7 +615,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                                   data-testid="gemini-active-node"
                                   className="text-zinc-100 font-medium"
                                 >
-                                  {stripFlagEmojis(geminiCalibration.activeNode)}
+                                  {stripFlagEmojis(targetLabel(state.servers, geminiCalibration.activeNode))}
                                 </span>
                                 {geminiCalibration.activeNodePingMs != null &&
                                   geminiCalibration.activeNodePingMs > 0 && (
@@ -833,7 +650,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                             <span className="text-zinc-400 truncate tabular-nums">
                               Выключено · сохранён сервер{' '}
                               <span className="text-zinc-300">
-                                {stripFlagEmojis(geminiCalibration.activeNode)}
+                                {stripFlagEmojis(targetLabel(state.servers, geminiCalibration.activeNode))}
                               </span>{' '}
                               (резерв: {geminiCalibration.reserveCount})
                             </span>
@@ -848,9 +665,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                             onClick={() => void onRunGeminiCalibration()}
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#18181c] hover:bg-[#222228] text-zinc-100 border border-zinc-700/80 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
                           >
-                            <RefreshCw
-                              className={`w-3.5 h-3.5 ${isCalibratingGemini ? 'animate-spin' : ''}`}
-                            />
+                            <RefreshGlyph busy={isCalibratingGemini} size={15} />
                             <span>{isCalibratingGemini ? 'Поиск...' : 'Проверить серверы'}</span>
                           </button>
                         )}
@@ -986,14 +801,14 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                           <option value="DIRECT">Напрямую (без VPN)</option>
                           {faceitMoscowServerMissing && (
                             <option value={faceitMoscowServer}>
-                              Нет в подписке (авто): {stripFlagEmojis(faceitMoscowServer)}
+                              Нет в подписке (авто): {stripFlagEmojis(targetLabel(state.servers, faceitMoscowServer))}
                             </option>
                           )}
                           {faceitServerGroups.map(([countryLabel, servers]) => (
                             <optgroup key={countryLabel} label={countryLabel}>
                               {servers.map((s) => (
-                                <option key={s.name} value={s.name}>
-                                  {stripFlagEmojis(s.name)} [{s.protocol.toUpperCase()}]
+                                <option key={serverId(s)} value={serverId(s)}>
+                                  {stripFlagEmojis(serverLabel(s))} [{s.protocol.toUpperCase()}]
                                   {s.pingMs != null && s.pingMs > 0 ? ` · ${s.pingMs} мс` : ''}
                                 </option>
                               ))}
@@ -1025,14 +840,14 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = ({
                           <option value="">Автовыбор · Hysteria2 или TUIC</option>
                           {faceitFarServerMissing && (
                             <option value={faceitFarServer}>
-                              Нет в подписке (авто): {stripFlagEmojis(faceitFarServer)}
+                              Нет в подписке (авто): {stripFlagEmojis(targetLabel(state.servers, faceitFarServer))}
                             </option>
                           )}
                           {faceitFarServerGroups.map(([countryLabel, servers]) => (
                             <optgroup key={countryLabel} label={countryLabel}>
                               {servers.map((s) => (
-                                <option key={s.name} value={s.name}>
-                                  {stripFlagEmojis(s.name)} [{s.protocol.toUpperCase()}]
+                                <option key={serverId(s)} value={serverId(s)}>
+                                  {stripFlagEmojis(serverLabel(s))} [{s.protocol.toUpperCase()}]
                                   {s.pingMs != null && s.pingMs > 0 ? ` · ${s.pingMs} мс` : ''}
                                 </option>
                               ))}

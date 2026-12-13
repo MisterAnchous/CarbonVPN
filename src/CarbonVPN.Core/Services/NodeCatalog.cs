@@ -431,14 +431,14 @@ public static partial class NodeCatalog
         [
             .. nodes.Where(n =>
             {
-                if (n.CountryCode != "RU" && !n.Name.Contains("москва", StringComparison.OrdinalIgnoreCase) && !n.Name.Contains("moscow", StringComparison.OrdinalIgnoreCase))
+                if (n.CountryCode != "RU" && !n.DisplayName.Contains("москва", StringComparison.OrdinalIgnoreCase) && !n.DisplayName.Contains("moscow", StringComparison.OrdinalIgnoreCase))
                 {
                     return false;
                 }
 
-                bool hasMoscow = n.Name.Contains("москва", StringComparison.OrdinalIgnoreCase)
-                              || n.Name.Contains("moscow", StringComparison.OrdinalIgnoreCase)
-                              || n.Name.Contains("мск", StringComparison.OrdinalIgnoreCase);
+                bool hasMoscow = n.DisplayName.Contains("москва", StringComparison.OrdinalIgnoreCase)
+                              || n.DisplayName.Contains("moscow", StringComparison.OrdinalIgnoreCase)
+                              || n.DisplayName.Contains("мск", StringComparison.OrdinalIgnoreCase);
                 if (!hasMoscow)
                 {
                     return false;
@@ -446,7 +446,7 @@ public static partial class NodeCatalog
 
                 foreach (string excluded in ExcludedMoscowCities)
                 {
-                    if (n.Name.Contains(excluded, StringComparison.OrdinalIgnoreCase))
+                    if (n.DisplayName.Contains(excluded, StringComparison.OrdinalIgnoreCase))
                     {
                         return false;
                     }

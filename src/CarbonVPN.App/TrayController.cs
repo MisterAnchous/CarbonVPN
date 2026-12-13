@@ -55,6 +55,10 @@ public sealed class TrayController : IDisposable
                     _ = RunTrayActionAsync(() => _controller.RefreshSubscriptionAsync());
                     break;
                 case TrayMenu.Exit:
+                    if (_controller.GetSnapshot().GuardEnabled && System.Windows.MessageBox.Show(
+                        "После выхода усиленная защита заблокирует интернет на всём компьютере. Выйти из CarbonVPN?",
+                        "CarbonVPN", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Warning,
+                        System.Windows.MessageBoxResult.No) != System.Windows.MessageBoxResult.Yes) break;
                     _ = RunTrayActionAsync(exitApplicationAction);
                     break;
             }
@@ -95,7 +99,8 @@ public sealed class TrayController : IDisposable
 
     private void ApplySnapshot(AppStateSnapshot snapshot)
     {
-        var nextIconState = !snapshot.CoreRunning || snapshot.MainBlocked || !snapshot.MainConfirmed
+        bool guardLocked = snapshot.GuardEnabled && snapshot.GuardState != "connected";
+        var nextIconState = guardLocked || !snapshot.CoreRunning || snapshot.MainBlocked || !snapshot.MainConfirmed
             ? TrayIconState.Stopped
             : !snapshot.MainDirect && snapshot.MainVpnEnabled
                 ? TrayIconState.MainActive
@@ -108,10 +113,12 @@ public sealed class TrayController : IDisposable
             _ => _grayIcon
         };
 
-        var countryLabel = snapshot.Servers.FirstOrDefault(node => node.Name == snapshot.ActiveMainNode)
+        var countryLabel = snapshot.Servers.FirstOrDefault(node => node.Id == snapshot.ActiveMainNode)
             ?.CountryNameRu ?? snapshot.MainCountryCode;
 
-        var statusText = !snapshot.CoreRunning
+        var statusText = guardLocked
+            ? snapshot.GuardState == "error" ? "CarbonVPN · Проверьте службу защиты" : "CarbonVPN · Интернет заблокирован защитой"
+            : !snapshot.CoreRunning
             ? "CarbonVPN: Ядро остановлено"
             : snapshot.MainBlocked ? "CarbonVPN: Основной трафик заблокирован"
             : !snapshot.MainConfirmed ? "CarbonVPN: Проверяем выход"

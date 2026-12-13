@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.2.0",
     [string]$OutputDir = "",
     [switch]$SkipUiBuild,
     [switch]$FrameworkDependent
@@ -47,11 +47,17 @@ if (-not $SkipUiBuild) {
 
 # 2. Verify runtime assets
 $runtimeDir = Join-Path $repoRoot "runtime"
-$requiredRuntime = @("mihomo.exe", "geoip.dat", "geosite.dat", "Country.mmdb", "ASN.mmdb")
+$requiredRuntime = @("geoip.dat", "geosite.dat", "Country.mmdb", "ASN.mmdb")
 foreach ($file in $requiredRuntime) {
     $path = Join-Path $runtimeDir $file
     if (-not (Test-Path -LiteralPath $path)) {
         throw "Missing required runtime asset: $path"
+    }
+}
+
+foreach ($file in 'mihomo.exe','mihomo-LICENSE.txt','mihomo-carbon-source.zip') {
+    if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "artifacts\core\$file") -PathType Leaf)) {
+        throw 'Build the instrumented core and its sources with scripts/Build-CarbonCore.ps1 -SourcePackage first.'
     }
 }
 
@@ -66,6 +72,7 @@ try {
     $csproj = Join-Path $repoRoot "src\CarbonVPN.App\CarbonVPN.App.csproj"
     Write-Host "Publishing CarbonVPN ($Version, win-x64, self-contained=$selfContained)..."
     dotnet publish $csproj `
+        --artifacts-path (Join-Path $stageRoot "artifacts") `
         -c Release `
         -r win-x64 `
         --self-contained $selfContained `
@@ -86,7 +93,8 @@ try {
     }
 
     # Sanity-check critical files
-    foreach ($check in @("CarbonVPN.exe", "wwwroot\index.html", "runtime\mihomo.exe", "runtime\geoip.dat", "runtime\geosite.dat")) {
+    foreach ($check in @("CarbonVPN.exe", "wwwroot\index.html", "runtime\mihomo.exe", "runtime\geoip.dat", "runtime\geosite.dat",
+        "guard\CarbonVPN.Guard.exe", "guard\CarbonVPN.Guard.dll", "Unlock-CarbonVPN.bat", "runtime\mihomo-carbon-source.zip", "runtime\mihomo-LICENSE.txt")) {
         $p = Join-Path $publishDir $check
         if (-not (Test-Path -LiteralPath $p)) {
             throw "Published staging folder is missing expected file: $check"

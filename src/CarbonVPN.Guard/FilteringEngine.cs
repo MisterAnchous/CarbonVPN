@@ -1,0 +1,258 @@
+using System.Buffers.Binary;
+using System.ComponentModel;
+using CarbonVPN.Protection;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.NetworkManagement.WindowsFilteringPlatform;
+using static Windows.Win32.PInvoke;
+using static Windows.Win32.NetworkManagement.WindowsFilteringPlatform.FWP_DATA_TYPE;
+using static Windows.Win32.NetworkManagement.WindowsFilteringPlatform.FWP_MATCH_TYPE;
+
+namespace CarbonVPN.Guard;
+
+// Never use or reset another provider's sublayer. All base filters are
+// independent of service lifetime. Only the service can own temporary permits.
+internal sealed unsafe class FilteringEngine : IDisposable
+{
+    private FWPM_ENGINE_HANDLE _handle;
+    private Rule[] _active = [];
+    private readonly bool _dynamic;
+
+    internal FilteringEngine(bool temporary)
+    {
+        _dynamic = temporary;
+        FWPM_SESSION0 session = new()
+        {
+            flags = temporary ? FWPM_SESSION_FLAG_DYNAMIC : 0,
+            txnWaitTimeoutInMSec = 1200
+        };
+        FWPM_ENGINE_HANDLE handle = default;
+        Check(FwpmEngineOpen0(default, RPC_C_AUTHN_WINNT, null, &session, &handle));
+        _handle = handle;
+    }
+
+    private static void Check(uint code, HRESULT? ignore = null)
+    {
+        if (code != 0 && (ignore == null || unchecked((int)code) != ignore.Value.Value))
+            throw new Win32Exception(unchecked((int)code));
+    }
+
+    private void Transaction(Action edit)
+    {
+        Check(FwpmTransactionBegin0(_handle, 0));
+        try
+        {
+            edit();
+            Check(FwpmTransactionCommit0(_handle));
+        }
+        catch
+        {
+            FwpmTransactionAbort0(_handle);
+            throw;
+        }
+    }
+
+    internal bool Installed()
+    {
+        Guid provider = Policy.Provider;
+        FWPM_PROVIDER0* data = null;
+        uint result = FwpmProviderGetByKey0(_handle, &provider, &data);
+        if (unchecked((int)result) == HRESULT.FWP_E_PROVIDER_NOT_FOUND.Value) return false;
+        Check(result);
+        FwpmFreeMemory0((void**)&data);
+        return true;
+    }
+
+    internal void SetBaseline(bool enabled)
+    {
+        if (_dynamic) throw new InvalidOperationException();
+        Transaction(() =>
+        {
+            Guid provider = Policy.Provider, layer = Policy.Layer;
+            bool exists = Installed();
+            if (exists)
+            {
+                foreach (var rule in Policy.Baseline()) Delete(rule);
+                if (!enabled)
+                {
+                    Check(FwpmSubLayerDeleteByKey0(_handle, &layer), HRESULT.FWP_E_SUBLAYER_NOT_FOUND);
+                    Check(FwpmProviderDeleteByKey0(_handle, &provider), HRESULT.FWP_E_PROVIDER_NOT_FOUND);
+                }
+            }
+            if (!enabled) return;
+            if (!exists)
+            {
+                fixed (char* title = "CarbonVPN Guard")
+                {
+                    FWPM_PROVIDER0 owner = new()
+                    {
+                        providerKey = provider, flags = FWPM_PROVIDER_FLAG_PERSISTENT,
+                        displayData = new() { name = title }
+                    };
+                    // No serviceName: the baseline must stay enforced even if
+                    // the SCM service cannot be started after a system update.
+                    Check(FwpmProviderAdd0(_handle, &owner, default));
+                    FWPM_SUBLAYER0 sub = new()
+                    {
+                        subLayerKey = layer, providerKey = &provider, weight = 0xfffe,
+                        flags = FWPM_SUBLAYER_FLAG_PERSISTENT, displayData = new() { name = title }
+                    };
+                    Check(FwpmSubLayerAdd0(_handle, &sub, default));
+                }
+            }
+            foreach (var rule in Policy.Baseline()) Add(rule, null);
+        });
+    }
+
+    private void Delete(Rule rule)
+    {
+        Guid key = rule.Key;
+        Check(FwpmFilterDeleteByKey0(_handle, &key), HRESULT.FWP_E_FILTER_NOT_FOUND);
+    }
+
+    internal void ReplacePermits(Rule[] rules)
+    {
+        if (!_dynamic || rules.Any(r => r.Lifetime != Lifetime.Dynamic))
+            throw new InvalidOperationException();
+        if (_active.SequenceEqual(rules)) return;
+        FWP_BYTE_BLOB* appId = null;
+        try
+        {
+            if (rules.Length > 0)
+            {
+                fixed (char* file = GuardProtocol.Core)
+                    Check(FwpmGetAppIdFromFileName0(file, &appId));
+            }
+            var blob = (nint)appId;
+            Transaction(() =>
+            {
+                foreach (var old in _active) Delete(old);
+                foreach (var rule in rules) Add(rule, (FWP_BYTE_BLOB*)blob);
+            });
+            _active = rules;
+        }
+        catch
+        {
+            // An aborted update would retain previous grants. Drop the whole
+            // dynamic session immediately, leaving persistent blocks in force.
+            Dispose();
+            throw;
+        }
+        finally
+        {
+            if (appId != null) FwpmFreeMemory0((void**)&appId);
+        }
+    }
+
+    private void Add(Rule rule, FWP_BYTE_BLOB* appId) =>
+        Compile(rule, appId, filter => Check(FwpmFilterAdd0(_handle, filter, default, null)));
+
+    // Keep every pointer valid for exactly one synchronous native call.
+    internal delegate void Sink(FWPM_FILTER0* filter);
+
+    internal static void Compile(Rule rule, FWP_BYTE_BLOB* appId, Sink consume)
+    {
+        FWPM_FILTER_CONDITION0* conditions = stackalloc FWPM_FILTER_CONDITION0[5];
+        int n = 0;
+        Guid provider = Policy.Provider;
+        ulong luid = rule.Interface;
+        FWP_BYTE_ARRAY16 v6 = default;
+        var layer = (rule.V6, rule.Receive) switch
+        {
+            (false, false) => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            (true, false) => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            (false, true) => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            (true, true) => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6
+        };
+        if (rule.Scope == Scope.Loopback)
+        {
+            conditions[n++] = new()
+            {
+                fieldKey = FWPM_CONDITION_FLAGS, matchType = FWP_MATCH_FLAGS_ALL_SET,
+                conditionValue = new() { type = FWP_UINT32, Anonymous = new() { uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK } }
+            };
+        }
+        if (rule.Scope == Scope.Tunnel)
+        {
+            if (luid == 0) throw new InvalidOperationException();
+            conditions[n++] = new()
+            {
+                fieldKey = FWPM_CONDITION_IP_LOCAL_INTERFACE, matchType = FWP_MATCH_EQUAL,
+                conditionValue = new() { type = FWP_UINT64, Anonymous = new() { uint64 = &luid } }
+            };
+        }
+        if (rule.Scope is Scope.Core or Scope.Endpoint)
+        {
+            if (appId == null || appId->size == 0) throw new InvalidOperationException();
+            conditions[n++] = new()
+            {
+                fieldKey = FWPM_CONDITION_ALE_APP_ID, matchType = FWP_MATCH_EQUAL,
+                conditionValue = new() { type = FWP_BYTE_BLOB_TYPE, Anonymous = new() { byteBlob = appId } }
+            };
+        }
+        if (rule.Protocol > 0)
+        {
+            conditions[n++] = new()
+            {
+                fieldKey = FWPM_CONDITION_IP_PROTOCOL, matchType = FWP_MATCH_EQUAL,
+                conditionValue = new() { type = FWP_UINT8, Anonymous = new() { uint8 = rule.Protocol } }
+            };
+        }
+        if (rule.Local > 0) conditions[n++] = Port(FWPM_CONDITION_IP_LOCAL_PORT, rule.Local);
+        if (rule.Remote > 0) conditions[n++] = Port(FWPM_CONDITION_IP_REMOTE_PORT, rule.Remote);
+        if (rule.Address != null)
+        {
+            var bytes = rule.Address.GetAddressBytes();
+            FWP_CONDITION_VALUE0 value = default;
+            if (rule.V6)
+            {
+                bytes.CopyTo(new Span<byte>(&v6, 16));
+                value.type = FWP_BYTE_ARRAY16_TYPE;
+                value.byteArray16 = &v6;
+            }
+            else
+            {
+                value.type = FWP_UINT32;
+                value.uint32 = BinaryPrimitives.ReadUInt32BigEndian(bytes);
+            }
+            conditions[n++] = new()
+            {
+                fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS, matchType = FWP_MATCH_EQUAL, conditionValue = value
+            };
+        }
+        bool block = rule.Scope == Scope.Block;
+        if (!block && n == 0) throw new InvalidOperationException("Empty permit");
+        fixed (char* title = rule.Title)
+        {
+            FWPM_FILTER0 filter = new()
+            {
+                filterKey = rule.Key, layerKey = layer, subLayerKey = Policy.Layer, providerKey = &provider,
+                displayData = new() { name = title },
+                flags = rule.Lifetime switch
+                {
+                    Lifetime.Boot => FWPM_FILTER_FLAGS.FWPM_FILTER_FLAG_BOOTTIME,
+                    Lifetime.Persistent => FWPM_FILTER_FLAGS.FWPM_FILTER_FLAG_PERSISTENT,
+                    _ => 0
+                },
+                weight = new() { type = FWP_UINT8, Anonymous = new() { uint8 = block ? (byte)0 : (byte)14 } },
+                action = new() { type = block ? FWP_ACTION_TYPE.FWP_ACTION_BLOCK : FWP_ACTION_TYPE.FWP_ACTION_PERMIT },
+                filterCondition = n == 0 ? null : conditions, numFilterConditions = (uint)n
+            };
+            consume(&filter);
+        }
+    }
+
+    private static FWPM_FILTER_CONDITION0 Port(Guid key, ushort port) => new()
+    {
+        fieldKey = key, matchType = FWP_MATCH_EQUAL,
+        conditionValue = new() { type = FWP_UINT16, Anonymous = new() { uint16 = port } }
+    };
+
+    public void Dispose()
+    {
+        if (_handle.IsNull) return;
+        FwpmEngineClose0(_handle);
+        _handle = default;
+        _active = [];
+    }
+}

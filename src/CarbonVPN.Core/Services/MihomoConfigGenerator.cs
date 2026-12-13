@@ -312,6 +312,8 @@ public static class MihomoConfigGenerator
         }
 
         // 2b. Service FACEIT groups (only emitted while FACEIT routing is enabled)
+        static string MissingLabel(string id) =>
+            id.StartsWith("cvpn-", StringComparison.Ordinal) ? "" : $" «{id}»";
         string faceitMoscowTarget = FaceitDirectTarget;
         string faceitFarTarget = "REJECT";
         if (config.FaceitMoscowWhitelistEnabled)
@@ -336,7 +338,7 @@ public static class MihomoConfigGenerator
             {
                 if (!string.IsNullOrWhiteSpace(configuredMoscow))
                 {
-                    warnings.Add($"FACEIT: выбранный сервер для Москвы '{configuredMoscow}' отсутствует в подписке, переключено на авто-режим.");
+                    warnings.Add($"FACEIT · выбранный сервер для Москвы{MissingLabel(configuredMoscow)} недоступен. Включён автовыбор.");
                 }
 
                 faceitMoscowTarget = cleanMoscowNames.Count > 0 ? "MOSCOW-AUTO" : "REJECT";
@@ -358,7 +360,7 @@ public static class MihomoConfigGenerator
             {
                 if (!string.IsNullOrWhiteSpace(configuredFar))
                 {
-                    warnings.Add($"FACEIT: выбранный дальний сервер '{configuredFar}' отсутствует в подписке, переключено на авто-режим.");
+                    warnings.Add($"FACEIT · выбранный дальний сервер{MissingLabel(configuredFar)} недоступен. Включён автовыбор.");
                 }
 
                 List<string> farUdpNames = SelectFaceitFarUdpNodeNames(nodes);
@@ -381,6 +383,9 @@ public static class MihomoConfigGenerator
         string mainNormalGroup = $"COUNTRY_{mainCc}";
         string mainLteGroup = $"COUNTRY_LTE_{mainCc}";
 
+        static bool GamingProtocolChanged(ServerNode node) => node.IsGaming &&
+            node.DisplayName.TrimEnd().EndsWith("Hysteria2", StringComparison.OrdinalIgnoreCase) &&
+            node.Protocol is not ("hy2" or "hysteria2");
         string activeMainTarget;
         if (!config.MainVpnEnabled)
         {
@@ -391,19 +396,29 @@ public static class MihomoConfigGenerator
         {
             if (nodesByName.TryGetValue(config.MainPinnedServer, out ServerNode? pinnedNode))
             {
-                if (config.HotspotLteMode && !pinnedNode.IsLte && countryLteGroupNames.Contains(mainLteGroup))
+                if (GamingProtocolChanged(pinnedNode))
+                {
+                    activeMainTarget = "REJECT";
+                    warnings.Add("Протокол игрового сервера изменился. Выберите другой сервер.");
+                }
+                else if (config.HotspotLteMode && !pinnedNode.IsLte && countryLteGroupNames.Contains(mainLteGroup))
                 {
                     activeMainTarget = mainLteGroup;
-                    warnings.Add($"Режим LTE активен: выбранный узел '{pinnedNode.Name}' не LTE, временно используется {mainLteGroup}.");
+                    warnings.Add($"Режим LTE активен: выбранный узел '{pinnedNode.DisplayName}' не LTE, временно используется {mainLteGroup}.");
                 }
                 else
                 {
                     activeMainTarget = pinnedNode.Name;
                 }
             }
+            else if (config.MainPinnedServer.StartsWith("cvpn-", StringComparison.Ordinal))
+            {
+                activeMainTarget = "REJECT";
+                warnings.Add("Закреплённый сервер недоступен. Подключите его подписку или выберите другой сервер.");
+            }
             else
             {
-                warnings.Add($"Выбранный основной сервер '{config.MainPinnedServer}' отсутствует в подписке, переключено на авто-выбор {mainCc}.");
+                warnings.Add($"Выбранный основной сервер отсутствует в подписке, переключено на авто-выбор {mainCc}.");
                 activeMainTarget = ResolveCountryGroupOrReject(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
             }
         }
@@ -411,7 +426,7 @@ public static class MihomoConfigGenerator
         {
             activeMainTarget = ResolveCountryGroupOrReject(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
         }
-        if (activeMainTarget == "REJECT")
+        if (activeMainTarget == "REJECT" && !countryGroupNames.Contains(mainNormalGroup) && !countryLteGroupNames.Contains(mainLteGroup))
         {
             warnings.Add($"Для страны {mainCc} нет серверов в подписке. Основной трафик заблокирован.");
         }
@@ -537,12 +552,13 @@ public static class MihomoConfigGenerator
             ["+.xn--p1ai"] = new List<string> { "system", "77.88.8.8" },
             ["+.su"] = new List<string> { "system", "77.88.8.8" }
         };
-        if (Uri.TryCreate(config.SubscriptionUrl, UriKind.Absolute, out Uri? subUri) &&
-            !string.IsNullOrWhiteSpace(subUri.Host))
+        var hosts = new HashSet<string>(config.SubscriptionHosts, StringComparer.OrdinalIgnoreCase);
+        if (Uri.TryCreate(config.SubscriptionUrl, UriKind.Absolute, out var subUri) && !string.IsNullOrWhiteSpace(subUri.Host))
+            hosts.Add(subUri.IdnHost);
+        foreach (var host in hosts)
         {
-            // Keep subscription host on DIRECT so strict CDNs/WAFs never drop foreign VPN exit IPs.
-            rules.Add($"DOMAIN,{subUri.Host},DIRECT");
-            nameserverPolicy[subUri.Host] = new List<string> { "system", "77.88.8.8" };
+            rules.Add($"DOMAIN,{host},DIRECT");
+            nameserverPolicy[host] = new List<string> { "system", "77.88.8.8" };
         }
 
         // Built-in SMART_GOOGLE_AI rules are placed ABOVE user tunnels so Google AI routing
@@ -618,6 +634,14 @@ public static class MihomoConfigGenerator
                     if (!string.IsNullOrWhiteSpace(tunnel.TargetKey) &&
                         nodesByName.TryGetValue(tunnel.TargetKey, out ServerNode? pinnedNode))
                     {
+                        if (GamingProtocolChanged(pinnedNode))
+                        {
+                            tunnelProxies.Add("REJECT");
+                            isBlockedKillSwitch = true;
+                            tunnelWarning = $"В туннеле «{tunnel.Name}» изменился протокол игрового сервера. Трафик заблокирован.";
+                            warnings.Add(tunnelWarning);
+                            break;
+                        }
                         tunnelProxies.Add(pinnedNode.Name);
                         routesThroughRussianTunnel = string.Equals(pinnedNode.CountryCode, "RU", StringComparison.OrdinalIgnoreCase);
                     }
@@ -625,7 +649,7 @@ public static class MihomoConfigGenerator
                     {
                         tunnelProxies.Add("REJECT");
                         isBlockedKillSwitch = true;
-                        tunnelWarning = $"Туннель '{tunnel.Name}': сервер '{tunnel.TargetKey}' отсутствует в подписке. Kill-Switch заблокировал трафик (REJECT).";
+                        tunnelWarning = $"Туннель '{tunnel.Name}': закреплённый сервер отсутствует в подписке. Kill-Switch заблокировал трафик (REJECT).";
                         warnings.Add(tunnelWarning);
                     }
                     else
@@ -633,7 +657,7 @@ public static class MihomoConfigGenerator
                         string fallback = ResolveCountryGroupOrReject(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
                         tunnelProxies.Add(fallback);
                         isBlockedKillSwitch = fallback == "REJECT";
-                        tunnelWarning = $"Туннель '{tunnel.Name}': сервер '{tunnel.TargetKey}' не найден в подписке, переключено на {fallback}.";
+                        tunnelWarning = $"Туннель '{tunnel.Name}': закреплённый сервер не найден в подписке, переключено на {fallback}.";
                         warnings.Add(tunnelWarning);
                     }
                     break;
@@ -842,7 +866,9 @@ public static class MihomoConfigGenerator
             ["enhanced-mode"] = "redir-host",
             ["respect-rules"] = true,
             ["default-nameserver"] = new List<string> { "77.88.8.8", "1.1.1.1" },
-            ["proxy-server-nameserver"] = new List<string> { "system", "77.88.8.8" },
+            ["proxy-server-nameserver"] = config.GuardEnabled
+                ? CarbonVPN.Protection.GuardProtocol.Resolvers.Select(ip => $"https://{ip}/dns-query#DIRECT").ToList()
+                : new List<string> { "system", "77.88.8.8" },
             ["direct-nameserver"] = new List<string> { "system", "77.88.8.8" },
             ["direct-nameserver-follow-policy"] = true,
             ["nameserver"] = config.MainVpnEnabled

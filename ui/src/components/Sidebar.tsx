@@ -1,4 +1,5 @@
 import { PingBadge } from '../ping';
+import { nodeCount } from '../subscriptions';
 import { NavHighlight, useValueFlash } from '../motion';
 import React from 'react';
 import { Activity, Home, KeyRound, Route, Settings } from 'lucide-react';
@@ -123,18 +124,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        <button className="subscription-card" onClick={openSubscription}>
+        <button className="subscription-card" onClick={openSubscription} title="Управление подписками">
           <strong>
             <KeyRound size={15} />
             <span className="truncate">{state.subscription.title || 'Подписка VPN'}</span>
+            {(state.subscriptions?.length ?? 0) > 1 && <small className="profile-count">+{state.subscriptions!.length - 1}</small>}
           </strong>
           <span>
-            {state.servers.length} серверов ·{' '}
+            {nodeCount(state.subscription.nodeCount)} ·{' '}
             {state.subscription.lastError
               ? 'Ошибка'
               : state.subscription.hasSourceUrl
                 ? 'Готова'
-                : 'Нет ссылки'}
+                : state.subscription.nodeCount > 0 ? 'Локально' : 'Нет ссылки'}
           </span>
           {totalBytes > 0 && (
             <>

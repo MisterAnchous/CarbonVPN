@@ -14,6 +14,8 @@ $dataDir = Join-Path $env:LOCALAPPDATA 'CarbonVPN'
 $script:step = 'подготовка'
 $script:taskBackupXml = $null
 $script:shortcutBackups = @()
+$script:previousProfile = $null
+$script:guardWasInstalled = $false
 
 function Log([string]$m) {
     $line = '{0:HH:mm:ss} {1}' -f (Get-Date), $m
@@ -78,7 +80,12 @@ function Get-DataAclViolations {
     $bad = @()
     if (-not (Test-Path -LiteralPath $dataDir)) { return @("нет каталога $dataDir") }
     $items = @(Get-Item -LiteralPath $dataDir -Force) + @(Get-ChildItem -LiteralPath $dataDir -Force -File)
+    $profiles = Join-Path $dataDir 'profiles'
+    if (Test-Path -LiteralPath $profiles -PathType Container) {
+        $items += @(Get-Item -LiteralPath $profiles -Force) + @(Get-ChildItem -LiteralPath $profiles -Force -File)
+    }
     foreach ($item in $items) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $bad += 'Недопустимая ссылка в папке данных'; continue }
         $acl = Get-Acl -LiteralPath $item.FullName
         foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
             if ($ace.AccessControlType -ne 'Allow') { continue }
@@ -87,6 +94,71 @@ function Get-DataAclViolations {
         }
     }
     return $bad
+}
+
+function Test-ProfileFiles {
+    if (-not (Test-Path -LiteralPath (Join-Path $dataDir 'config.json') -PathType Leaf)) {
+        throw 'Не найдены настройки CarbonVPN.'
+    }
+    if (Test-Path -LiteralPath (Join-Path $dataDir 'subscription.dat') -PathType Leaf) { return }
+    $profiles = Join-Path $dataDir 'profiles'
+    if (Test-Path -LiteralPath $profiles -PathType Container) {
+        $saved = @(Get-ChildItem -LiteralPath $profiles -File -Filter '*.dat' |
+            Where-Object { $_.Name -match '^[0-9a-f]{32}\.dat$' -and $_.Length -gt 0 })
+        if ($saved.Count) { return }
+    }
+    throw 'Не найдены сохранённые подписки. Обновление остановлено до замены файлов.'
+}
+
+# Keep a rollback copy only in this process, never in the installation,
+# temporary folder or log. A successful migration removes the two old files.
+function Save-ProfileForRollback {
+    if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
+    $snapshot = [ordered]@{}
+    $profiles = Join-Path $dataDir 'profiles'
+    $files = @('subscription.dat', 'subscription_cache.yaml')
+    if (Test-Path -LiteralPath $profiles -PathType Container) {
+        $files += @(Get-ChildItem -LiteralPath $profiles -File -Filter '*.dat' |
+            Where-Object { $_.Name -match '^[0-9a-f]{32}\.dat$' } | ForEach-Object { 'profiles\' + $_.Name })
+    }
+    foreach ($rel in ($files + 'config.json')) {
+        $path = Join-Path $dataDir $rel
+        if ([IO.File]::Exists($path)) { $snapshot[$rel] = [IO.File]::ReadAllBytes($path) }
+    }
+    if (-not $snapshot.Contains('config.json')) { throw 'Не удалось сохранить параметры для отката.' }
+    $script:previousProfile = $snapshot
+}
+
+function Restore-PreviousProfile {
+    if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
+    if (-not $script:previousProfile) { return }
+    foreach ($rel in $script:previousProfile.Keys) {
+        if ($rel -notmatch '^(config\.json|subscription\.dat|subscription_cache\.yaml|profiles\\[0-9a-f]{32}\.dat)$') {
+            throw 'Недопустимое имя файла при восстановлении.'
+        }
+        $path = Join-Path $dataDir $rel
+        $parent = Split-Path -Parent $path
+        [void][IO.Directory]::CreateDirectory($parent)
+        if ((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Недопустимый каталог восстановления.'
+        }
+        $tmp = Join-Path $parent ('cvpn-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            [IO.File]::WriteAllBytes($tmp, $script:previousProfile[$rel])
+            if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [NullString]::Value) }
+            else { [IO.File]::Move($tmp, $path) }
+        }
+        finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+    }
+    Log 'Настройки и подписки прежней версии восстановлены.'
+}
+
+function Set-GuardUpdateMode([string]$mode) {
+    if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
+    if (-not $script:guardWasInstalled) { return }
+    $helper = Join-Path $installDir 'guard\CarbonVPN.Guard.exe'
+    $p = Start-Process -FilePath $helper -ArgumentList $mode -WorkingDirectory $installDir -Wait -PassThru -WindowStyle Hidden
+    if ($p.ExitCode -ne 0) { throw "Ошибка обслуживания CarbonVPN Guard ($($p.ExitCode))." }
 }
 
 function Get-OtherClientProcesses {
@@ -168,17 +240,19 @@ function Restore-Switch {
 try {
     Set-Content -LiteralPath $logPath -Value "CarbonVPN install $(Get-Date -Format s) mode=$($env:CVPN_MODE)" -Encoding UTF8
 
-    Step '1. Проверка проверенной сборки (SHA-256)'
+    Step '1. Проверка сборки (SHA-256)'
     if (-not $sourceDir -or $manifest.Count -eq 0) { throw 'В батнике нет манифеста сборки.' }
     Test-TreeHashes $sourceDir 'Сборка'
 
     Step '2. Проверка подписки, настроек и их прав'
-    foreach ($f in 'config.json', 'subscription.dat') {
-        if (-not (Test-Path -LiteralPath (Join-Path $dataDir $f))) { throw "Не найден $dataDir\$f — установка остановлена, чтобы не потерять настройки." }
-    }
+    Test-ProfileFiles
     $bad = @(Get-DataAclViolations)
     if ($bad.Count) { throw "Посторонний доступ к данным: $($bad -join '; ')" }
-    Log "Данные в $dataDir на месте, доступ только у владельца, Administrators и SYSTEM. Установщик их не изменяет."
+    Log 'Настройки и подписки на месте. Проверка прав пройдена.'
+    $script:guardWasInstalled = $null -ne (Get-Service -Name 'CarbonVPNGuard' -ErrorAction SilentlyContinue)
+    if ($script:guardWasInstalled -and -not (Test-Path -LiteralPath (Join-Path $installDir 'guard\CarbonVPN.Guard.exe') -PathType Leaf)) {
+        throw 'Не найдена установленная служба усиленной защиты.'
+    }
 
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if (-not $task) { throw 'Задача планировщика CarbonVPN не найдена.' }
@@ -233,6 +307,8 @@ try {
     $switchStarted = $true
     Stop-CarbonClient $newExe
     Stop-CarbonClient $distExe
+    Save-ProfileForRollback
+    Set-GuardUpdateMode '--prepare-update'
     if (Test-Path -LiteralPath $installDir) {
         Wait-InstallFilesUnlocked
         [IO.Directory]::Move($installDir, $backupDir)
@@ -240,6 +316,7 @@ try {
     }
     [IO.Directory]::Move($stageDir, $installDir)
     $installedNew = $true
+    Set-GuardUpdateMode '--resume'
 
     Step '6. Проверка автозапуска и ярлыков'
     if ($previousExe -ine $newExe) {
@@ -269,22 +346,27 @@ try {
     Step '7. Запуск новой копии и проверка CarbonVPN-TUN'
     Start-Process -FilePath $newExe -WorkingDirectory $installDir -ArgumentList '--start-on-launch','--minimized' -WindowStyle Hidden
     $deadline = (Get-Date).AddSeconds(90)
-    $ok = $false
+    $ready = $false
+    $stable = 0
     while ((Get-Date) -lt $deadline) {
         $app = @(Get-CimInstance Win32_Process -Filter "Name='CarbonVPN.exe'" | Where-Object { $_.ExecutablePath -ieq $newExe })
         $core = @(Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" | Where-Object { $_.ExecutablePath -ieq $newCore })
         $tun = Get-NetAdapter -Name 'CarbonVPN-TUN' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }
-        if ($app.Count -and $core.Count -and $tun) { $ok = $true; break }
+        if ($app.Count -and $core.Count -and $tun) { $stable++ } else { $stable = 0 }
+        if ($stable -ge 3) { $ready = $true; break }
         Start-Sleep -Seconds 1
     }
-    if (-not $ok) { throw 'За 90 секунд не подтвердились CarbonVPN.exe и mihomo.exe из Program Files с поднятым CarbonVPN-TUN.' }
+    if (-not $ready) { throw 'За 90 секунд не подтвердились CarbonVPN.exe и mihomo.exe из Program Files с поднятым CarbonVPN-TUN.' }
     $foreign = @(Get-OtherClientProcesses)
     if ($foreign.Count) { throw "Работает посторонняя копия: $($foreign[0].ExecutablePath)" }
     Log "CarbonVPN работает из $installDir, CarbonVPN-TUN Up."
 
     Step '8. Повторная проверка прав на данные'
+    Test-ProfileFiles
     $bad = @(Get-DataAclViolations)
     if ($bad.Count) { throw "Посторонний доступ к данным: $($bad -join '; ')" }
+    $ok = $true
+    $script:previousProfile = $null
     if ($savedOld -and (Split-Path -Parent $backupDir) -eq $env:ProgramFiles -and
         (Split-Path -Leaf $backupDir) -match '^CarbonVPN-old-[0-9a-f]{32}$') {
         try { Remove-Item -LiteralPath $backupDir -Recurse -Force }
@@ -299,10 +381,13 @@ catch {
         try {
             if ($installedNew) {
                 Stop-CarbonClient $newExe
+                Set-GuardUpdateMode '--prepare-update'
                 Wait-InstallFilesUnlocked
                 [IO.Directory]::Move($installDir, $stageDir)
             }
             if ($savedOld) { [IO.Directory]::Move($backupDir, $installDir) }
+            if ($installedNew) { Restore-PreviousProfile }
+            Set-GuardUpdateMode '--resume'
             if ($script:taskBackupXml) { Restore-Switch }
             Start-ScheduledTask -TaskName $taskName
             Log 'Запрошен запуск прежней версии.'

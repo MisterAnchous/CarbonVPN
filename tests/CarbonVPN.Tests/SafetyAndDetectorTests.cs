@@ -1180,7 +1180,7 @@ public sealed class SafetyAndDetectorTests
             AppStateSnapshot customSnap = await controller.SetFaceitRoutingSettingsAsync(true, "DIRECT", "🇩🇪 Германия Тест");
             Assert.True(customSnap.CoreRunning);
             Assert.Equal("DIRECT", customSnap.FaceitMoscowServer);
-            Assert.Equal("🇩🇪 Германия Тест", customSnap.FaceitFarServer);
+            Assert.Equal("🇩🇪 Германия Тест", customSnap.Servers.Single(s => s.Id == customSnap.FaceitFarServer).Name);
             List<MihomoRuleInfo> customRules = await api.GetRulesAsync();
             Assert.Contains(customRules, r => r.Payload == "faceit.com" && r.Proxy == "DIRECT");
             Assert.Contains(customRules, r => r.Payload.Equals("moscow.eu.ping.faceit.com", StringComparison.OrdinalIgnoreCase) && r.Proxy == "DIRECT");
@@ -1609,8 +1609,13 @@ public sealed class SafetyAndDetectorTests
             Assert.Contains(refreshedSnap.Servers, s => s.Name == "🇳🇱 Нидерланды V2");
 
             Dictionary<string, MihomoProxyInfo> proxiesAfterRefresh = await api.GetProxiesAsync();
-            Assert.True(proxiesAfterRefresh.ContainsKey("🇩🇪 Германия V2"));
-            Assert.True(proxiesAfterRefresh.ContainsKey("🇳🇱 Нидерланды V2"));
+            string provider = Assert.Single(refreshedSnap.Subscriptions).Id;
+            foreach (string display in new[] { "🇩🇪 Германия V2", "🇳🇱 Нидерланды V2" })
+            {
+                string key = SubscriptionCatalog.Key(provider, display);
+                Assert.Equal(key, refreshedSnap.Servers.Single(s => s.Name == display).Id);
+                Assert.Contains(key, proxiesAfterRefresh.Keys);
+            }
 
             // Both active DIRECT TCP and UDP sessions MUST survive with the exact same IDs!
             MihomoConnectionsSnapshot snapAfterRefresh = await api.GetConnectionsAsync();

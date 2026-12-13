@@ -128,6 +128,8 @@ export const MOCK_APP_STATE: AppStateSnapshot = {
   autostartEnabled: true,
   startMinimizedToTray: true,
   chromeCompatibilityEnabled: true,
+  guardEnabled: false,
+  guardState: 'off',
   autoPingEnabled: true,
   autoUpdateSubscriptionEnabled: false,
   autoUpdateSubscriptionIntervalHours: 12,
@@ -520,7 +522,7 @@ export const MOCK_APP_STATE: AppStateSnapshot = {
   uploadSpeedBps: 245_760,
   downloadSpeedBps: 1_820_400,
   appUpdate: {
-    currentVersion: '1.1.1',
+    currentVersion: '1.2.0',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',

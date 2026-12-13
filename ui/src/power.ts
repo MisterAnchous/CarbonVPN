@@ -2,6 +2,15 @@ import { useLayoutEffect, useRef } from 'react';
 import type { AppStateSnapshot } from './types';
 
 export function connection(state: AppStateSnapshot) {
+  if (state.guardEnabled && state.guardState !== 'connected') {
+    if (state.guardState === 'checking' && state.coreRunning)
+      return { mode: 'pending', label: 'Проверяем VPN', action: 'Проверяем соединение' };
+    return {
+      mode: 'blocked',
+      label: state.guardState === 'error' ? 'Проверьте защиту' : 'Интернет заблокирован',
+      action: !state.coreRunning || !state.mainVpnEnabled ? 'Включить VPN' : 'Выбрать сервер',
+    };
+  }
   if (!state.coreRunning)
     return {
       mode: 'stopped',
@@ -16,7 +25,8 @@ export function connection(state: AppStateSnapshot) {
     return { mode: 'tunnelsOnly', label: 'Только туннели', action: 'Включить основной VPN' };
   if (state.mainConfirmed === false)
     return { mode: 'pending', label: 'Проверяем выход', action: 'Перейти в «Только туннели»' };
-  return { mode: 'mainOn', label: 'VPN включён', action: 'Перейти в «Только туннели»' };
+  return { mode: 'mainOn', label: 'VPN включён',
+    action: state.guardEnabled ? 'Отключить VPN и заблокировать интернет' : 'Перейти в «Только туннели»' };
 }
 
 // Compare confirmed snapshots, never pointer events. Mounting the dashboard,
@@ -31,7 +41,7 @@ export function usePowerFeedback(state: AppStateSnapshot, enabled: boolean, fail
     previous.current = { mode, node, failure, error, enabled };
     if (!enabled || !old.enabled) return;
     if (mode === 'pending') return;
-    const failed = mode === 'blocked' || old.failure !== failure || (error && old.error !== error);
+    const failed = (mode === 'blocked' && old.mode !== mode) || old.failure !== failure || (error && old.error !== error);
     if (!failed && mode === old.mode && (mode !== 'mainOn' || node === old.node)) return;
 
     document

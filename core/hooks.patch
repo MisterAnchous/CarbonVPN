@@ -1,0 +1,220 @@
+diff --git a/dns/resolver.go b/dns/resolver.go
+index b8742f2..a54af63 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/metacubex/mihomo/common/arc"
+ 	"github.com/metacubex/mihomo/common/lru"
+ 	"github.com/metacubex/mihomo/common/singleflight"
++	"github.com/metacubex/mihomo/component/carbon"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	"github.com/metacubex/mihomo/component/trie"
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -153,6 +154,10 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
+ 	if len(m.Question) == 0 {
+ 		return nil, errors.New("should have one question at least")
+ 	}
++	ctx, trace := carbon.Begin(ctx, m.Question[0])
++	if trace != nil {
++		defer func() { trace.End(msg, err, "raw") }()
++	}
+ 	continueFetch := false
+ 	defer func() {
+ 		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+@@ -168,6 +173,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
+ 	domain := msgToDomain(m)
+ 	msg, expireTime, hit := getMsgFromCache(r.cache, q)
+ 	if hit {
++		carbon.Cached(ctx)
+ 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+ 		now := time.Now()
+ 		if expireTime.Before(now) {
+@@ -189,7 +195,9 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 	retryNum := 0
+ 	retryMax := 3
+ 	fn := func() (result *D.Msg, err error) {
++		observer := ctx
+ 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
++		ctx = carbon.Carry(observer, ctx)
+ 		defer cancel()
+ 		cache := false
+ 
+@@ -252,6 +260,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 		msg = ret
+ 		if shared {
+ 			msg = msg.Copy()
++			carbon.Copied(ctx, ret, msg)
+ 		}
+ 	}
+ 
+diff --git a/dns/service.go b/dns/service.go
+index 12e1781..6cdfc91 100644
+--- a/dns/service.go
++++ b/dns/service.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 
++	"github.com/metacubex/mihomo/component/carbon"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	icontext "github.com/metacubex/mihomo/context"
+ 	D "github.com/miekg/dns"
+@@ -19,7 +20,10 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
+ 		return nil, errors.New("at least one question is required")
+ 	}
+ 
+-	r, err := s.handler(icontext.NewDNSContext(ctx), msg)
++	ctx, trace := carbon.Begin(ctx, msg.Question[0])
++	dnsContext := icontext.NewDNSContext(ctx)
++	r, err := s.handler(dnsContext, msg)
++	trace.End(r, err, dnsContext.Type())
+ 	if err != nil {
+ 		return r, err
+ 	}
+diff --git a/dns/util.go b/dns/util.go
+index 0a0c6e4..52a6063 100644
+--- a/dns/util.go
++++ b/dns/util.go
+@@ -10,6 +10,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/picker"
++	"github.com/metacubex/mihomo/component/carbon"
+ 	"github.com/metacubex/mihomo/component/ech/echparser"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	"github.com/metacubex/mihomo/log"
+@@ -434,6 +435,7 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
+ 				// so we would ignore RCode errors from RCode clients.
+ 				return nil, errors.New("server failure: " + D.RcodeToString[m.Rcode])
+ 			}
++			carbon.Upstream(ctx, m, client.Address())
+ 			log.Debugln("[DNS] %s --> %s from %s", domain, msgToLogString(m), client.Address())
+ 			return m, nil
+ 		})
+diff --git a/hub/route/server.go b/hub/route/server.go
+index 6d37d48..83ee119 100644
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -119,6 +119,7 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+ 	r.Group(func(r chi.Router) {
+ 		if secret != "" {
+ 			r.Use(authentication(secret))
++			r.Mount("/carbon", carbonRouter())
+ 		}
+ 		r.Get("/", hello)
+ 		r.Get("/logs", getLogs)
+diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
+index 2fbb1cf..8f28270 100644
+--- a/tunnel/statistic/tracker.go
++++ b/tunnel/statistic/tracker.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/metacubex/mihomo/common/buf"
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/carbon"
+ 	C "github.com/metacubex/mihomo/constant"
+ 
+ 	"github.com/gofrs/uuid/v5"
+@@ -22,6 +23,7 @@ type Tracker interface {
+ }
+ 
+ type TrackerInfo struct {
++	meter         *carbon.Meter
+ 	UUID          uuid.UUID    `json:"id"`
+ 	Metadata      *C.Metadata  `json:"metadata"`
+ 	UploadTotal   atomic.Int64 `json:"upload"`
+@@ -56,6 +58,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
+ 		tt.manager.PushDownloaded(download)
+ 	}
+ 	tt.DownloadTotal.Add(download)
++	tt.meter.Add(0, download)
+ 	return n, err
+ }
+ 
+@@ -66,6 +69,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
+ 		tt.manager.PushDownloaded(download)
+ 	}
+ 	tt.DownloadTotal.Add(download)
++	tt.meter.Add(0, download)
+ 	return
+ }
+ 
+@@ -75,6 +79,7 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
+ 			tt.manager.PushDownloaded(download)
+ 		}
+ 		tt.DownloadTotal.Add(download)
++		tt.meter.Add(0, download)
+ 	}}
+ }
+ 
+@@ -85,16 +90,20 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
+ 		tt.manager.PushUploaded(upload)
+ 	}
+ 	tt.UploadTotal.Add(upload)
++	tt.meter.Add(upload, 0)
+ 	return n, err
+ }
+ 
+ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
+ 	upload := int64(buffer.Len())
+ 	err = tt.Conn.WriteBuffer(buffer)
+ 	if tt.pushToManager {
+ 		tt.manager.PushUploaded(upload)
+ 	}
+ 	tt.UploadTotal.Add(upload)
++	if err == nil {
++		tt.meter.Add(upload, 0)
++	}
+ 	return
+ }
+ 
+@@ -104,6 +113,7 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
+ 			tt.manager.PushUploaded(upload)
+ 		}
+ 		tt.UploadTotal.Add(upload)
++		tt.meter.Add(upload, 0)
+ 	}}
+ }
+ 
+@@ -136,6 +146,8 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
+ 	}
+ 
+ 	if pushToManager {
++		t.meter = carbon.NewMeter(metadata, t.Chain)
++		t.meter.Add(uploadTotal, downloadTotal)
+ 		if uploadTotal > 0 {
+ 			manager.PushUploaded(uploadTotal)
+ 		}
+@@ -176,6 +188,7 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
+ 		ut.manager.PushDownloaded(download)
+ 	}
+ 	ut.DownloadTotal.Add(download)
++	ut.meter.Add(0, download)
+ 	return n, addr, err
+ }
+ 
+@@ -186,6 +199,7 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
+ 		ut.manager.PushDownloaded(download)
+ 	}
+ 	ut.DownloadTotal.Add(download)
++	ut.meter.Add(0, download)
+ 	return
+ }
+ 
+@@ -196,6 +210,7 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
+ 		ut.manager.PushUploaded(upload)
+ 	}
+ 	ut.UploadTotal.Add(upload)
++	ut.meter.Add(upload, 0)
+ 	return n, err
+ }
+ 
+@@ -228,6 +243,8 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
+ 	}
+ 
+ 	if pushToManager {
++		ut.meter = carbon.NewMeter(metadata, ut.Chain)
++		ut.meter.Add(uploadTotal, downloadTotal)
+ 		if uploadTotal > 0 {
+ 			manager.PushUploaded(uploadTotal)
+ 		}

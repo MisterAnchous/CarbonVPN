@@ -1,4 +1,5 @@
 import { connection } from '../power';
+import { profilesOf } from '../subscriptions';
 import { ActionIcon } from '../motion';
 import React from 'react';
 import { Maximize2, Minus, X } from 'lucide-react';
@@ -10,6 +11,7 @@ interface TopBarProps {
   showMode: boolean;
   isNativeHost: boolean;
   isRefreshingSub: boolean;
+  busy: boolean;
   refreshDone: number;
   onRefreshSubscription: () => void;
   onWindowAction: (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') => void;
@@ -20,11 +22,15 @@ export const TopBar: React.FC<TopBarProps> = ({
   isNativeHost,
   showMode,
   isRefreshingSub,
+  busy,
   refreshDone,
   onRefreshSubscription,
   onWindowAction,
 }) => {
   const { mode, label } = connection(state);
+  const enabled = profilesOf(state).filter(p => p.enabled && p.meta.hasSourceUrl);
+  const latest = enabled.map(p => p.meta.updatedAt).filter(Boolean).sort().at(-1);
+  const caption = enabled.length > 1 ? 'Обновить подписки' : 'Обновить подписку';
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
@@ -139,15 +145,14 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           onClick={onRefreshSubscription}
-          disabled={isRefreshingSub || !state.subscription.hasSourceUrl}
-          className="group flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#141418] hover:bg-[#1c1c22] text-zinc-200 border border-[#292931] hover:border-[#3c3c47] transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait"
-          title="Обновить список серверов и квоту подписки"
+          disabled={busy || !enabled.length}
+          className="refresh-capsule"
+          aria-busy={isRefreshingSub}
+          title={enabled.length ? 'Обновить все включённые подписки' : 'Нет активных подписок для обновления'}
         >
           <ActionIcon busy={isRefreshingSub} done={refreshDone} />
-          <span>{isRefreshingSub ? 'Обновление...' : 'Обновить подписку'}</span>
-          <span className="hidden sm:inline text-[11px] text-zinc-500 border-l border-[#2a2a32] pl-2 tabular-nums">
-            {formatUpdatedTime(state.subscription.updatedAt)}
-          </span>
+          <span>{caption}</span>
+          {latest && <span className="refresh-time">{formatUpdatedTime(latest)}</span>}
         </button>
 
         <div className="h-4 w-px bg-[#24242a] mx-1" />

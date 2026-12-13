@@ -506,6 +506,12 @@ public sealed class AppUpdateService
             $parentPid = {{parentPid}}
             $exePath = Join-Path $installDir 'CarbonVPN.exe'
             $corePath = Join-Path $installDir 'runtime\mihomo.exe'
+            $guardPath = Join-Path $installDir 'guard\CarbonVPN.Guard.exe'
+            $resumeGuard = $false
+            function Invoke-GuardMaintenance([string]$mode) {
+                $proc = Start-Process -FilePath $guardPath -ArgumentList $mode -WorkingDirectory $installDir -Wait -PassThru -WindowStyle Hidden
+                if ($proc.ExitCode -ne 0) { throw 'CarbonVPN Guard maintenance failed.' }
+            }
             $requiredFiles = @(
                 'CarbonVPN.exe', 'CarbonVPN.dll', 'CarbonVPN.Core.dll',
                 'CarbonVPN.deps.json', 'CarbonVPN.runtimeconfig.json', 'wwwroot\index.html', 'runtime\mihomo.exe'
@@ -535,6 +541,15 @@ public sealed class AppUpdateService
                         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
                 }
 
+                if ($installDir -ieq (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CarbonVPN') -and
+                    (Get-Service -Name 'CarbonVPNGuard' -ErrorAction SilentlyContinue)) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $sourceDir 'guard\CarbonVPN.Guard.exe'))) {
+                        throw 'This update lacks CarbonVPN Guard.'
+                    }
+                    Invoke-GuardMaintenance '--prepare-update'
+                    $resumeGuard = $true
+                    $requiredFiles += 'guard\CarbonVPN.Guard.exe', 'guard\CarbonVPN.Guard.dll'
+                }
                 $lockDeadline = (Get-Date).AddSeconds(15)
                 do {
                     $locked = $null
@@ -563,6 +578,10 @@ public sealed class AppUpdateService
                     throw "Robocopy failed with code $LASTEXITCODE"
                 }
 
+                if ($resumeGuard) {
+                    Invoke-GuardMaintenance '--resume'
+                    $resumeGuard = $false
+                }
                 Write-Log "Relaunching $exePath"
                 $relaunchArgs = {{launchArgs}}
                 if ($relaunchArgs.Count -gt 0) {
@@ -577,6 +596,7 @@ public sealed class AppUpdateService
                 exit 1
             }
             finally {
+                if ($resumeGuard) { try { Invoke-GuardMaintenance '--resume' } catch { Write-Log 'Could not restart CarbonVPN Guard.' } }
                 Start-Sleep -Seconds 2
                 try { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
             }

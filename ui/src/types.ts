@@ -26,6 +26,9 @@ export interface TunnelRule {
 }
 
 export interface ServerNodeDto {
+  id?: string;
+  providerId?: string;
+  providerTitle?: string;
   name: string;
   countryCode: string;
   countryNameRu: string;
@@ -73,6 +76,41 @@ export interface SubscriptionMeta {
   nodeCount: number;
   lastError?: string | null;
 }
+
+export interface SubscriptionView {
+  id: string;
+  title: string;
+  enabled: boolean;
+  autoUpdate: boolean;
+  intervalHours: number;
+  isLocal: boolean;
+  needsSource: boolean;
+  meta: SubscriptionMeta;
+}
+
+export interface SubscriptionChange {
+  action: 'add' | 'replace' | 'edit' | 'remove' | 'refresh' | 'link';
+  id?: string;
+  source?: string;
+  title?: string;
+  enabled?: boolean;
+  autoUpdate?: boolean;
+  intervalHours?: number;
+  importToken?: string;
+  matchId?: string;
+}
+export type EditSubscription = (change: SubscriptionChange) => Promise<void>;
+export type ImportPreview = { token: string; description: string; isLocal: boolean };
+export type BackupSummary = {
+  createdAt: string; tunnels: number; previousTunnels: number; favorites: number; profiles: number;
+  missingSources: number; accent: string; changesRouting: boolean; undo: boolean;
+};
+export type TrafficRow = { day: number; provider: string; app: string; upload: number; download: number };
+export type TrafficReport = { today: number; rows: TrafficRow[]; warning?: string };
+export type DnsQuery = {
+  id: number; time: number; domain: string; type: string; source: string;
+  answers: string[]; code: string; elapsed: number; cached: boolean;
+};
 
 export interface ForeignVpnWarning {
   hasConflict: boolean;
@@ -188,6 +226,8 @@ export interface AppStateSnapshot {
   autostartEnabled: boolean;
   startMinimizedToTray: boolean;
   chromeCompatibilityEnabled: boolean;
+  guardEnabled: boolean;
+  guardState: 'off' | 'checking' | 'locked' | 'connected' | 'error';
   autoPingEnabled: boolean;
   lastAutoPingAt?: string | null;
   lastAutoPingCount?: number;
@@ -200,6 +240,7 @@ export interface AppStateSnapshot {
   faceitWebBlocked: boolean;
   faceitHasAutoFarUdpNodes?: boolean;
   subscription: SubscriptionMeta;
+  subscriptions?: SubscriptionView[];
   countries: CountrySummary[];
   servers: ServerNodeDto[];
   favoriteServers?: string[];

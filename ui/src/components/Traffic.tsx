@@ -43,7 +43,7 @@ export function useTrafficSession(running: boolean) {
   }, [running]);
 }
 
-export function Traffic({ state, upload = false }: { state: AppStateSnapshot; upload?: boolean }) {
+export function Traffic({ state, open, upload = false }: { state: AppStateSnapshot; open: () => void; upload?: boolean }) {
   const points = useSyncExternalStore(
     (cb) => {
       listeners.add(cb);
@@ -115,8 +115,10 @@ export function Traffic({ state, upload = false }: { state: AppStateSnapshot; up
     <div
       className={'material traffic ' + key}
       tabIndex={0}
-      role="group"
-      aria-label={label + ' ' + speed + '. Стрелки для просмотра замеров'}
+      role="button"
+      title="Открыть статистику VPN"
+      onClick={open}
+      aria-label={label + ' ' + speed + '. Стрелки для просмотра замеров, Enter для статистики VPN'}
       onMouseMove={(e) => {
         const box = e.currentTarget.getBoundingClientRect();
         setCursor(latest - 60000 * (1 - (e.clientX - box.left) / box.width));
@@ -125,6 +127,7 @@ export function Traffic({ state, upload = false }: { state: AppStateSnapshot; up
       onFocus={() => setCursor(latest)}
       onBlur={() => setCursor(null)}
       onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); return; }
         if (e.key === 'Escape') setCursor(null);
         if (points.length && ['ArrowLeft', 'ArrowRight'].includes(e.key)) {
           e.preventDefault();

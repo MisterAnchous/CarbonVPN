@@ -1,5 +1,6 @@
 import type {
   AppStateSnapshot,
+  SubscriptionChange, ImportPreview, BackupSummary, TrafficReport, DnsQuery,
   PingProgress,
   Telemetry,
   RadarItem,
@@ -176,6 +177,22 @@ class HostBridge {
   getPingRunStatus = () => this.invoke<PingProgress | null>('getPingRunStatus');
 
   // Typed API methods
+  manageSubscription = (change: SubscriptionChange) =>
+    this.invoke<AppStateSnapshot>('manageSubscription', change, 180000);
+  beginCamera = () => this.invoke<boolean>('beginCamera');
+  scanQr = (mode: 'file' | 'clipboard' | 'screen' | 'camera', frame?: string) =>
+    this.invoke<ImportPreview | null>('scanQr', { mode, frame }, 180000);
+  forgetQr = () => this.invoke<boolean>('forgetQr');
+  exportBackup = () => this.invoke<boolean>('exportBackup', {}, 180000);
+  canUndoBackup = () => this.invoke<boolean>('canUndoBackup');
+  previewBackup = (undo: boolean) => this.invoke<BackupSummary | null>('previewBackup', { undo }, 180000);
+  restoreBackup = () => this.invoke<AppStateSnapshot>('restoreBackup', {}, 60000);
+  cancelRestore = () => this.invoke<boolean>('cancelRestore');
+  getTraffic = (year: boolean) => this.invoke<TrafficReport>('getTraffic', { year });
+  clearTraffic = () => this.invoke<boolean>('clearTraffic');
+  startDns = () => this.invoke<string>('startDns');
+  getDns = (watch: string, after: number) => this.invoke<DnsQuery[] | null>('getDns', { watch, after });
+  stopDns = (watch: string) => this.invoke<boolean>('stopDns', { watch });
   getState = () => this.invoke<AppStateSnapshot>('getState');
   startCore = (bypassForeignCheck = false) =>
     this.invoke<AppStateSnapshot>('startCore', { bypassForeignCheck });
@@ -232,6 +249,7 @@ class HostBridge {
   }) => this.invoke<AppStateSnapshot>('reassignRadarItem', params);
   setAutostart = (enabled: boolean, startMinimized: boolean) =>
     this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
+  setGuard = (enabled: boolean) => this.invoke<AppStateSnapshot>('setGuard', { enabled }, 120000);
   setChromeCompatibility = (enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setChromeCompatibility', { enabled });
   setAutoPing = (enabled: boolean) => this.invoke<AppStateSnapshot>('setAutoPing', { enabled });

@@ -9,7 +9,7 @@ namespace CarbonVPN.Core.Services;
 
 /// <summary>
 /// Persists and normalizes <see cref="AppConfig"/> with atomic writes and Windows DPAPI
-/// encryption for the subscription URL stored separately in <c>subscription.dat</c>.
+/// encryption for legacy credentials. Multi-source payloads are owned by SubscriptionCatalog.
 /// </summary>
 public sealed class ConfigStore
 {
@@ -68,13 +68,12 @@ public sealed class ConfigStore
                 try
                 {
                     string json = File.ReadAllText(_configPath, Encoding.UTF8);
-                    config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? new AppConfig();
+                    config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? throw new JsonException();
                     hasLegacySubscriptionField = ContainsSubscriptionUrlProperty(json);
                 }
-                catch
+                catch (JsonException)
                 {
-                    config = new AppConfig();
-                    existed = false;
+                    throw new InvalidDataException("Не удалось прочитать config.json. Исходные параметры и подписки сохранены.");
                 }
             }
             else
@@ -82,7 +81,12 @@ public sealed class ConfigStore
                 config = new AppConfig();
             }
 
-            string legacyPlaintextUrl = config.SubscriptionUrl?.Trim() ?? string.Empty;
+            if (config.Profiles is { } profiles &&
+                (profiles.Any(p => p == null || p.Meta == null || !Guid.TryParseExact(p.Id, "N", out _) ||
+                   p.Revision != null && !Guid.TryParseExact(p.Revision, "N", out _)) ||
+                 profiles.Select(p => p.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != profiles.Count))
+                throw new InvalidDataException("Список подписок повреждён. Исходные файлы сохранены.");
+            string legacyPlaintextUrl = config.Profiles == null ? config.SubscriptionUrl?.Trim() ?? "" : "";
             bool migratedLegacyUrl = false;
 
             if (!string.IsNullOrEmpty(legacyPlaintextUrl))
@@ -93,7 +97,7 @@ public sealed class ConfigStore
                 config.SubscriptionUrl = legacyPlaintextUrl;
                 migratedLegacyUrl = true;
             }
-            else
+            else if (config.Profiles is null)
             {
                 config.SubscriptionUrl = TryLoadEncryptedSubscriptionUrl();
             }
@@ -114,7 +118,7 @@ public sealed class ConfigStore
         lock (_gate)
         {
             Normalize(config, fileExisted: true);
-            PersistSubscriptionUrl(config.SubscriptionUrl);
+            if (config.Profiles is null) PersistSubscriptionUrl(config.SubscriptionUrl);
             SaveConfigJsonInternal(config);
         }
     }
@@ -293,7 +297,7 @@ public sealed class ConfigStore
         config.Tunnels ??= [];
         config.FavoriteServers ??= [];
 
-        if (config.CachedMeta is not null)
+        if (config.CachedMeta is not null && config.Profiles is null)
         {
             config.CachedMeta.HasSourceUrl = !string.IsNullOrWhiteSpace(config.SubscriptionUrl);
             config.CachedMeta.MaskedSourceUrl = MaskUrl(config.SubscriptionUrl);
@@ -322,7 +326,9 @@ public sealed class ConfigStore
     {
         Directory.CreateDirectory(_dataDir);
         byte[] plainBytes = Encoding.UTF8.GetBytes(plainUrl);
-        byte[] protectedBytes = ProtectedData.Protect(plainBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
+        byte[] protectedBytes;
+        try { protectedBytes = ProtectedData.Protect(plainBytes, optionalEntropy: null, DataProtectionScope.CurrentUser); }
+        finally { CryptographicOperations.ZeroMemory(plainBytes); }
         string tempPath = Path.Combine(_dataDir, $"subscription.dat.tmp.{Guid.NewGuid():N}");
         File.WriteAllBytes(tempPath, protectedBytes);
         File.Move(tempPath, _subscriptionDataPath, overwrite: true);
@@ -344,12 +350,13 @@ public sealed class ConfigStore
             }
 
             byte[] plainBytes = ProtectedData.Unprotect(protectedBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
-            return Encoding.UTF8.GetString(plainBytes).Trim();
+            try { return Encoding.UTF8.GetString(plainBytes).Trim(); }
+            finally { CryptographicOperations.ZeroMemory(plainBytes); }
         }
         catch
         {
-            // Cannot decrypt (e.g., corrupted file or different Windows user profile); fall back cleanly.
-            return string.Empty;
+            // Never replace an unreadable DPAPI link with a cache-only profile.
+            throw new InvalidDataException("Windows не смогла открыть подписку. Проверьте учётную запись. Исходные файлы сохранены.");
         }
     }
 

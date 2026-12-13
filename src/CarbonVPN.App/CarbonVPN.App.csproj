@@ -14,7 +14,7 @@
     <Authors>MisterAnchous</Authors>
     <Company>MisterAnchous</Company>
     <Copyright>Copyright (c) 2026 MisterAnchous</Copyright>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\CarbonVPN.Core\CarbonVPN.Core.csproj" />
+    <ProjectReference Include="..\CarbonVPN.Guard\CarbonVPN.Guard.csproj" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
 
   <ItemGroup>
@@ -33,13 +34,39 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="..\..\scripts\Unlock-CarbonVPN.bat" Link="Unlock-CarbonVPN.bat" CopyToOutputDirectory="Always" />
     <Content Include="wwwroot\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <Content Include="..\..\runtime\*">
+    <Content Include="..\..\runtime\*" Exclude="..\..\runtime\mihomo.exe">
       <Link>runtime\%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <Content Include="..\..\artifacts\core\mihomo.exe;..\..\artifacts\core\mihomo-LICENSE.txt;..\..\artifacts\core\mihomo-carbon-source.zip" Condition="Exists('..\..\artifacts\core\mihomo.exe')">
+      <Link>runtime\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\runtime\mihomo.exe" Condition="!Exists('..\..\artifacts\core\mihomo.exe') and Exists('..\..\runtime\mihomo.exe')">
+      <Link>runtime\mihomo.exe</Link>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
+  <Target Name="CopyGuard" AfterTargets="Build">
+    <MSBuild Projects="..\CarbonVPN.Guard\CarbonVPN.Guard.csproj" Targets="GetTargetPath">
+      <Output TaskParameter="TargetOutputs" ItemName="GuardAssembly" />
+    </MSBuild>
+    <PropertyGroup>
+      <GuardDir>@(GuardAssembly->'%(RootDir)%(Directory)')</GuardDir>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(GuardDir)CarbonVPN.Guard.exe')" Text="CarbonVPN Guard is missing from $(GuardDir)"/>
+    <ItemGroup>
+      <GuardFiles Include="$(GuardDir)**\*" Exclude="$(GuardDir)**\*.pdb;$(GuardDir)publish\**\*;$(GuardDir)win-*\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(GuardFiles)" DestinationFiles="@(GuardFiles->'$(TargetDir)guard\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="PublishGuard" AfterTargets="Publish">
+    <MSBuild Projects="..\CarbonVPN.Guard\CarbonVPN.Guard.csproj" Targets="Publish"
+             Properties="PublishDir=$([System.IO.Path]::GetFullPath('$(PublishDir)'))\guard\;RuntimeIdentifier=$(RuntimeIdentifier);SelfContained=$(SelfContained)" />
+  </Target>
 </Project>

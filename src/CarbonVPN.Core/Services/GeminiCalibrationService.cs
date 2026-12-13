@@ -550,7 +550,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
             return false;
         }
 
-        string name = node.Name;
+        string name = node.DisplayName;
         foreach (string ruMarker in RussianNameMarkers)
         {
             if (name.Contains(ruMarker, StringComparison.OrdinalIgnoreCase))

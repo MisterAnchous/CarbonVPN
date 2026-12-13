@@ -1,3 +1,4 @@
+import { RefreshGlyph } from '../motion';
 import { menuKeys } from './Controls';
 import { Disclosure } from '../motion';
 import { useRadarRows } from '../rows';
@@ -12,7 +13,6 @@ import {
   Pause,
   Play,
   PlusCircle,
-  RefreshCw,
   Search,
 } from 'lucide-react';
 import type { AppStateSnapshot, RadarItem, TunnelRouteMode } from '../types';
@@ -332,8 +332,7 @@ export const RadarView: React.FC<RadarViewProps> = ({
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-bold text-zinc-100">Диспетчер</h1>
-          <p className="muted mt-1">
+          <p className="muted">
             {changed
               ? '✓ Маршрут сохранён'
               : paused
@@ -379,7 +378,7 @@ export const RadarView: React.FC<RadarViewProps> = ({
             onClick={handleManualRefresh}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-[#121215] hover:bg-[#1a1a20] text-zinc-200 border border-zinc-800 transition-colors cursor-pointer"
           >
-            <RefreshCw className={`w-3.5 h-3.5 text-zinc-300 ${isRefreshing ? 'animate-spin' : ''}`} />
+            <RefreshGlyph busy={isRefreshing} size={15} />
             <span>Обновить</span>
           </button>
         </div>

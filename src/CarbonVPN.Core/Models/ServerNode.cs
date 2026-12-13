@@ -4,6 +4,10 @@ namespace CarbonVPN.Core.Models;
 
 public sealed class ServerNode
 {
+    // Name is the stable key used by mihomo and all routing operations.
+    public string ProviderId { get; set; } = "";
+    public string? OriginalName { get; set; }
+    public string DisplayName => OriginalName ?? Name;
     public string Name { get; set; } = string.Empty;
     public string CountryCode { get; set; } = "OTHER";
     public string CountryNameRu { get; set; } = "Другие";
@@ -29,6 +33,9 @@ public sealed class ServerNode
 
 public sealed class ServerNodeDto
 {
+    public string Id { get; set; } = "";
+    public string ProviderId { get; set; } = "";
+    public string? ProviderTitle { get; set; }
     public string Name { get; set; } = string.Empty;
     public string CountryCode { get; set; } = "OTHER";
     public string CountryNameRu { get; set; } = "Другие";
@@ -73,7 +80,9 @@ public sealed class ServerNodeDto
 
     public static ServerNodeDto FromNode(ServerNode node) => new()
     {
-        Name = node.Name,
+        Id = node.Name,
+        ProviderId = node.ProviderId,
+        Name = node.DisplayName,
         CountryCode = node.CountryCode,
         CountryNameRu = node.CountryNameRu,
         Protocol = node.Protocol,

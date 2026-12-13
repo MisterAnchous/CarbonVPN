@@ -79,6 +79,25 @@ loc("dialog.drawer-shell").wait_for()
 page.keyboard.press("Escape")
 loc("dialog.drawer-shell").wait_for(state="detached")
 nav("settings")
+# A category used to fade in again when the page transition finished.
+wait(440)
+ev("""window.settingsAnimations=[];
+document.addEventListener('animationstart', e=>{
+    if(e.target.matches('.settings-group'))settingsAnimations.push(e.animationName)
+})""")
+assert loc(".categories button").count() == 5
+for i in [1, 2, 3, 4, 0]:
+    ev("settingsAnimations.length=0")
+    loc(".categories button").nth(i).click()
+    wait(430)
+    assert ev("settingsAnimations") == ["settings-in"], (i, ev("settingsAnimations"))
+    nav("radar")
+    wait(340)
+    ev("settingsAnimations.length=0")
+    nav("settings")
+    wait(440)
+    assert ev("settingsAnimations") == ["settings-in"], (i, ev("settingsAnimations"))
+print("All five categories enter exactly once")
 chrome = page.get_by_role("switch", name="Совместимость с Chrome")
 assert chrome.get_attribute("aria-checked") == "true"
 chrome.click()
@@ -230,6 +249,9 @@ page.add_init_script(
        case 'startPingRun': window.run=payload;return send(payload.runId)
        case 'cancelPingRun':window.stopId=payload.runId;return send({})
        case 'setSubscriptionUrl':return send(s)
+       case 'canUndoBackup':return send(false)
+       case 'forgetQr':return send(true)
+       case 'manageSubscription':if(payload?.source?.includes('fail.invalid'))return send(null,false);s.servers=window.all;return send(s)
        case 'refreshSubscription':if(payload?.subscriptionUrl?.includes('fail.invalid'))return send(null,false);s.servers=window.all;return send(s)
        case 'getState':return send(s)
        case 'uiReady':window.ready=true;return send({})

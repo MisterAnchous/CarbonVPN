@@ -1,3 +1,5 @@
+import { editDemoProfile } from './subscriptions';
+import { serverId } from './utils/servers';
 import { usePingEvents } from './ping';
 import { recordTraffic, useTrafficSession } from './components/Traffic';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -6,14 +8,18 @@ import { usePowerFeedback } from './power';
 import { bridge } from './bridge';
 import { DashboardView } from './components/DashboardView';
 import { RadarView } from './components/RadarView';
+import { Statistics } from './components/Statistics';
+import { DnsView } from './components/DnsView';
 import { ServersSettingsView } from './components/ServersSettingsView';
 import { Sidebar } from './components/Sidebar';
 import { ToastStack, type ToastItem } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
+import { GuardNotice } from './components/GuardCard';
 import { TunnelsView } from './components/TunnelsView';
 import { MOCK_APP_STATE, MOCK_RADAR_ITEMS, MOCK_RUNNING_APPS } from './mockState';
 import type {
   AppStateSnapshot,
+  SubscriptionChange,
   NavTabId,
   RadarItem,
   RunningAppInfo,
@@ -28,6 +34,7 @@ export const App: React.FC = () => {
   const dashboardView = useRef({ search: '', limit: 80 });
   const scroll = useRef(0);
   const [category, setCategory] = useState(0);
+  const [monitor, setMonitor] = useState<'connections' | 'statistics' | 'dns'>('connections');
   const [powerMessage, setPowerMessage] = useState('');
   const [loaded, setLoaded] = useState(!isNative);
   const uiReadySentRef = useRef(false);
@@ -41,7 +48,8 @@ export const App: React.FC = () => {
   const [refreshDone, setRefreshDone] = useState(0);
   const [powerError, setPowerError] = useState(0);
   const [isBusyCore, setIsBusyCore] = useState(false);
-  const [isRefreshingSub, setIsRefreshingSub] = useState(false);
+  const [profileBusy, setProfileBusy] = useState<string | null>(null);
+  const [lastRefresh, setLastRefresh] = useState<string>();
   const [isInitialLoading, setIsInitialLoading] = useState(isNative);
 
   const pushToast = useCallback((toast: ToastMessage) => {
@@ -182,11 +190,14 @@ export const App: React.FC = () => {
     setIsBusyCore(true);
     try {
       if (isNative) {
+        if (state.guardEnabled && !state.mainVpnEnabled && !(await runPower(() => bridge.toggleMainVpn(true)))) return;
         await runPower(() => bridge.startCore(bypassForeignCheck));
       } else {
         setState((prev) => ({
           ...prev,
           coreRunning: true,
+          mainVpnEnabled: prev.guardEnabled || prev.mainVpnEnabled,
+          guardState: prev.guardEnabled ? 'connected' : 'off',
           connectedSinceUtc: prev.mainVpnEnabled
             ? (prev.connectedSinceUtc ?? new Date().toISOString())
             : null,
@@ -208,6 +219,7 @@ export const App: React.FC = () => {
         setState((prev) => ({
           ...prev,
           coreRunning: false,
+          guardState: prev.guardEnabled ? 'locked' : 'off',
           connectedSinceUtc: null,
         }));
         pushToast({ kind: 'info', message: 'Ядро CarbonVPN остановлено (демо)' });
@@ -246,6 +258,7 @@ export const App: React.FC = () => {
       setState((prev) => ({
         ...prev,
         mainVpnEnabled: enabled,
+        guardState: prev.guardEnabled ? (enabled ? 'connected' : 'locked') : 'off',
         connectedSinceUtc:
           prev.coreRunning && enabled ? (prev.connectedSinceUtc ?? new Date().toISOString()) : null,
       }));
@@ -253,7 +266,7 @@ export const App: React.FC = () => {
         kind: enabled ? 'success' : 'info',
         message: enabled
           ? 'Общий VPN включён'
-          : 'Общий VPN выключен — закреплённые туннели продолжают работу',
+          : state.guardEnabled ? 'Усиленная защита блокирует интернет' : 'Общий VPN выключен — закреплённые туннели продолжают работу',
       });
     }
   };
@@ -278,6 +291,7 @@ export const App: React.FC = () => {
         mainVpnEnabled: true,
         mainCountryCode: normalizedCode,
         mainSelectionMode: 'PinnedServer',
+        guardState: prev.guardEnabled ? 'connected' : 'off',
         mainPinnedServer: serverName,
         activeMainNode: serverName,
         connectedSinceUtc:
@@ -309,61 +323,32 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRefreshSubscription = async (overrideUrl?: string) => {
-    if (isRefreshingSub) return;
-    const cleanUrl = typeof overrideUrl === 'string' ? overrideUrl : undefined;
-    setIsRefreshingSub(true);
+  const editSubscription = async (change: SubscriptionChange) => {
+    if (profileBusy) throw new Error('Дождитесь завершения обновления.');
+    setProfileBusy(change.id ?? '*');
     try {
-      if (isNative) {
-        const result = await bridge.refreshSubscription(cleanUrl);
-        setState(result);
-        if (result.subscription.lastError) return;
-      } else {
-        setState((prev) => ({
-          ...prev,
-          subscription: {
-            ...prev.subscription,
-            updatedAt: new Date().toISOString(),
-          },
-        }));
-        pushToast({ kind: 'success', message: 'Подписка обновлена (демо)' });
+      const result = isNative
+        ? await bridge.manageSubscription(change)
+        : editDemoProfile(state, change);
+      setState(result);
+      if (change.action === 'refresh') {
+        const failed = result.subscriptions?.filter(p =>
+          (change.id ? p.id === change.id : p.enabled) && p.meta.lastError);
+        if (failed?.length) throw new Error(failed.map(p => p.title + ' — ' + p.meta.lastError).join(' · '));
+        setLastRefresh(change.id ?? '*');
+        setRefreshDone(n => n + 1);
       }
-      setRefreshDone((n) => n + 1);
-    } catch (error) {
-      showError(error instanceof Error ? error.message : 'Ошибка обновления');
-    } finally {
-      setIsRefreshingSub(false);
-    }
+    } finally { setProfileBusy(null); }
   };
 
-  const handleSetSubscriptionUrl = async (url: string) => {
-    if (isNative) {
-      setIsRefreshingSub(true);
-      try {
-        await bridge.setSubscriptionUrl(url);
-        const result = await bridge.refreshSubscription(url);
-        setState(result);
-        if (result.subscription.lastError) return false;
-      } catch (error) {
-        showError(error instanceof Error ? error.message : 'Ошибка сохранения');
-        return false;
-      } finally {
-        setIsRefreshingSub(false);
-      }
-    } else {
-      setState((prev) => ({
-        ...prev,
-        subscription: {
-          ...prev.subscription,
-          hasSourceUrl: true,
-          maskedSourceUrl: 'https://sub.example.invalid/********',
-          updatedAt: new Date().toISOString(),
-        },
-      }));
-      pushToast({ kind: 'success', message: 'Ссылка подписки сохранена и обновлена (демо)' });
-    }
-    setRefreshDone((n) => n + 1);
-    return true;
+  const handleRefreshSubscription = async () => {
+    try { await editSubscription({ action: 'refresh' }); }
+    catch (err) { showError(err instanceof Error ? err.message : 'Не удалось обновить подписки'); }
+  };
+
+  const handleSetSubscriptionUrl = async (source: string) => {
+    try { await editSubscription({ action: 'add', source }); return true; }
+    catch (err) { showError(err instanceof Error ? err.message : 'Не удалось загрузить подписку'); return false; }
   };
 
   const handlePingServer = async (name: string) => {
@@ -372,7 +357,7 @@ export const App: React.FC = () => {
         const res = await bridge.pingServer(name);
         setState((prev) => ({
           ...prev,
-          servers: prev.servers.map((s) => (s.name === res.name ? { ...s, pingMs: res.pingMs } : s)),
+          servers: prev.servers.map((s) => (serverId(s) === res.name ? { ...s, pingMs: res.pingMs } : s)),
         }));
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Ошибка замера пинга';
@@ -382,7 +367,7 @@ export const App: React.FC = () => {
       const mockPing = 25 + Math.floor(Math.random() * 65);
       setState((prev) => ({
         ...prev,
-        servers: prev.servers.map((s) => (s.name === name ? { ...s, pingMs: mockPing } : s)),
+        servers: prev.servers.map((s) => (serverId(s) === name ? { ...s, pingMs: mockPing } : s)),
       }));
     }
   };
@@ -604,19 +589,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSetAutoUpdateSubscription = (enabled: boolean, intervalHours?: number) => {
-    if (isNative) {
-      void runAction(() => bridge.setAutoUpdateSubscription(enabled, intervalHours));
-    } else {
-      setState((prev) => ({
-        ...prev,
-        autoUpdateSubscriptionEnabled: enabled,
-        autoUpdateSubscriptionIntervalHours:
-          intervalHours ?? prev.autoUpdateSubscriptionIntervalHours ?? 12,
-      }));
-    }
-  };
-
   const handleSetFaceitRoutingSettings = async (
     enabled: boolean,
     moscowServer: string | null,
@@ -709,9 +681,9 @@ export const App: React.FC = () => {
       if (rDiff !== 0) return rDiff;
       return (a.pingMs ?? 9999) - (b.pingMs ?? 9999);
     });
-    const primary = ordered[0].name;
+    const primary = serverId(ordered[0]);
     const primaryPingMs = ordered[0].pingMs ?? null;
-    const reserve = ordered.slice(1, 5).map((n) => n.name);
+    const reserve = ordered.slice(1, 5).map(serverId);
 
     setState((prev) => ({
       ...prev,
@@ -789,7 +761,7 @@ export const App: React.FC = () => {
         ...prev,
         appUpdate: {
           ...(prev.appUpdate ?? {
-            currentVersion: '1.1.1',
+            currentVersion: '1.2.0',
             updateAvailable: false,
             downloadedBytes: 0,
             totalBytes: 0,
@@ -803,8 +775,8 @@ export const App: React.FC = () => {
       setState((prev) => ({
         ...prev,
         appUpdate: {
-          currentVersion: prev.appUpdate?.currentVersion ?? '1.1.1',
-          latestVersion: '1.1.1',
+          currentVersion: prev.appUpdate?.currentVersion ?? '1.2.0',
+          latestVersion: '1.2.0',
           updateAvailable: true,
           status: 'available',
           downloadProgress: null,
@@ -927,7 +899,8 @@ export const App: React.FC = () => {
           showMode={activeTab !== 'dashboard'}
           isNativeHost={isNative}
           refreshDone={refreshDone}
-          isRefreshingSub={isRefreshingSub}
+          isRefreshingSub={profileBusy === "*"}
+          busy={!!profileBusy}
           onRefreshSubscription={() => void handleRefreshSubscription()}
           onWindowAction={handleWindowAction}
         />
@@ -957,6 +930,10 @@ export const App: React.FC = () => {
               data-direction={direction}
               ref={pageRef}
             >
+              {activeTab === 'dashboard' && <GuardNotice state={state} open={() => {
+                setCategory(0); navigate('settings');
+                requestAnimationFrame(() => document.getElementById('guard-card')?.scrollIntoView({ block: 'center' }));
+              }} />}
               {state.lastError &&
                 activeTab !== 'dashboard' &&
                 state.lastError !== state.subscription.lastError && (
@@ -976,7 +953,8 @@ export const App: React.FC = () => {
                   onToggleHotspotLte={handleToggleHotspotLte}
                   onPingServer={handlePingServer}
                   view={dashboardView.current}
-                  goRadar={() => navigate('radar')}
+                  goRadar={() => { setMonitor('connections'); navigate('radar'); }}
+                  goStatistics={() => { setMonitor('statistics'); navigate('radar'); }}
                   goTunnels={() => navigate('tunnels')}
                   goFaceit={() => {
                     setCategory(3);
@@ -984,6 +962,8 @@ export const App: React.FC = () => {
                   }}
                   error={powerMessage || (!state.foreignVpn.hasConflict && state.lastError) || ''}
                   onSetFavoriteServers={handleSetFavoriteServers}
+                  editSubscription={editSubscription}
+                  openProfiles={() => { setCategory(2); navigate('settings'); }}
                   onSetSubscriptionUrl={handleSetSubscriptionUrl}
                   onRefreshSubscription={() => handleRefreshSubscription()}
                 />
@@ -1003,12 +983,24 @@ export const App: React.FC = () => {
               )}
 
               {activeTab === 'radar' && (
-                <RadarView
-                  state={state}
-                  items={radarItems}
-                  onRefreshRadar={handleRefreshRadar}
-                  onReassignRadarItem={handleReassignRadarItem}
-                />
+                <div className="space-y-4 pb-8">
+                  <h1>Диспетчер</h1>
+                  <nav className="categories" aria-label="Разделы диспетчера">
+                    {([['connections', 'Соединения'], ['statistics', 'Статистика'], ['dns', 'DNS-запросы']] as const)
+                      .map(([id, title]) => <button key={id} aria-current={monitor === id ? 'page' : undefined}
+                        onClick={() => setMonitor(id)}>{title}</button>)}
+                  </nav>
+                  <section key={monitor} className="monitor-content">
+                    {monitor === 'connections' && <RadarView
+                      state={state}
+                      items={radarItems}
+                      onRefreshRadar={handleRefreshRadar}
+                      onReassignRadarItem={handleReassignRadarItem}
+                    />}
+                    {monitor === 'statistics' && <Statistics state={state} />}
+                    {monitor === 'dns' && <DnsView running={state.coreRunning} />}
+                  </section>
+                </div>
               )}
 
               {activeTab === 'settings' && (
@@ -1016,7 +1008,10 @@ export const App: React.FC = () => {
                   category={category}
                   onCategory={setCategory}
                   refreshDone={refreshDone}
-                  isRefreshingSub={isRefreshingSub}
+                  profileBusy={profileBusy}
+                  lastRefresh={lastRefresh}
+                  editSubscription={editSubscription}
+                  onSnapshot={setState}
                   state={state}
                   onToggleHidden={handleToggleTunnelHidden}
                   onSetAutostart={handleSetAutostart}
@@ -1025,12 +1020,9 @@ export const App: React.FC = () => {
                     else setState((prev) => ({ ...prev, chromeCompatibilityEnabled: enabled }));
                   }}
                   onSetAutoPing={handleSetAutoPing}
-                  onSetAutoUpdateSubscription={handleSetAutoUpdateSubscription}
                   onSetFaceitRoutingSettings={handleSetFaceitRoutingSettings}
                   onSetGeminiCalibrationSettings={handleSetGeminiCalibrationSettings}
                   onRunGeminiCalibration={handleRunGeminiCalibration}
-                  onSetSubscriptionUrl={handleSetSubscriptionUrl}
-                  onRefreshSubscription={() => handleRefreshSubscription()}
                   onCheckAppUpdate={handleCheckAppUpdate}
                   onInstallAppUpdate={handleInstallAppUpdate}
                   onOpenReleasePage={handleOpenReleasePage}

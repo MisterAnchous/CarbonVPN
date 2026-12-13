@@ -35,7 +35,7 @@ internal static class TrayMenu
 
         try
         {
-            InsertItem(menu, 0, RefreshSubscription, "Обновить подписку");
+            InsertItem(menu, 0, RefreshSubscription, "Обновить подписки");
             InsertItem(menu, 1, 0, null);
             InsertItem(menu, 2, Exit, "Выход");
 

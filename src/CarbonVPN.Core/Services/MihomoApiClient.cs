@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -106,6 +107,43 @@ public sealed class MihomoApiClient : IDisposable
         {
             _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
         }
+    }
+
+    internal sealed record MainRoute(string Id, string[] Addresses);
+
+    internal async Task<MainRoute> ReadMainAsync(bool resolve, CancellationToken ct) =>
+        await _http.GetFromJsonAsync<MainRoute>(resolve ? "/carbon/main?resolve=1" : "/carbon/main", ct).ConfigureAwait(false)
+        ?? throw new InvalidDataException();
+
+    internal async Task<CoreTraffic> ReadTrafficAsync(CancellationToken ct, string? session = null, long cursor = 0) =>
+        await _http.GetFromJsonAsync<CoreTraffic>($"/carbon/traffic?session={session}&after={cursor}", ct).ConfigureAwait(false)
+        ?? throw new InvalidDataException("Нет данных о трафике.");
+
+    internal async Task ResetTrafficAsync(CancellationToken ct)
+    {
+        using var resp = await _http.DeleteAsync("/carbon/traffic", ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+    }
+
+    internal async Task<string> StartDnsWatchAsync(CancellationToken ct)
+    {
+        using var resp = await _http.PostAsync("/carbon/dns", null, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        var result = await resp.Content.ReadFromJsonAsync<JsonElement>(ct).ConfigureAwait(false);
+        return result.GetProperty("watch").GetString()!;
+    }
+
+    internal async Task<DnsQuery[]?> ReadDnsAsync(Guid watch, long after, CancellationToken ct)
+    {
+        using var resp = await _http.GetAsync($"/carbon/dns?watch={watch:D}&after={after}", ct).ConfigureAwait(false);
+        if (resp.StatusCode == System.Net.HttpStatusCode.Gone) return null;
+        resp.EnsureSuccessStatusCode();
+        return await resp.Content.ReadFromJsonAsync<DnsQuery[]>(ct).ConfigureAwait(false);
+    }
+
+    internal async Task EndDnsWatchAsync(Guid watch)
+    {
+        using var resp = await _http.DeleteAsync($"/carbon/dns?watch={watch:D}").ConfigureAwait(false);
     }
 
     public async Task<List<MihomoRuleInfo>> GetRulesAsync(CancellationToken ct = default)

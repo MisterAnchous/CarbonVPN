@@ -1,6 +1,6 @@
 namespace CarbonVPN.Core.Models;
 
-public sealed class SubscriptionMeta
+public sealed record SubscriptionMeta
 {
     public string MaskedSourceUrl { get; set; } = string.Empty;
     public bool HasSourceUrl { get; set; }
@@ -17,6 +17,14 @@ public sealed class SubscriptionMeta
 
 public sealed class AppConfig
 {
+    // Null identifies the single-source format. An empty list means the user
+    // removed every profile, so an old cache must never be imported again.
+    public List<SubscriptionProfile>? Profiles { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string[] SubscriptionHosts { get; set; } = [];
+    // Machine-wide policy is owned by the service, never imported from a profile.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool GuardEnabled { get; set; }
     public string SubscriptionUrl { get; set; } = string.Empty;
     public bool MainVpnEnabled { get; set; } = true;
     public string MainSelectionMode { get; set; } = "CountryAuto"; // "CountryAuto" | "PinnedServer"

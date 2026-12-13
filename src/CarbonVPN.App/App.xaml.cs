@@ -45,6 +45,11 @@ public partial class App : System.Windows.Application
         DispatcherUnhandledException += OnDispatcherUnhandledException;
 
         var options = ParseArgs(e.Args);
+        if (options.SelfTest && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CARBONVPN_DATA_DIR")))
+        {
+            // CLI self-tests must never migrate or refresh the real profile.
+            Environment.SetEnvironmentVariable("CARBONVPN_DATA_DIR", Directory.CreateTempSubdirectory("CarbonVPN-UI-").FullName);
+        }
 
         if (!options.SelfTest && !options.Preview)
         {
@@ -149,6 +154,7 @@ public partial class App : System.Windows.Application
         bool isSelfTestMode = false;
         bool ipcGetStateVerified = false;
         bool uiReadyReceived = false;
+        string? windowFrame = null;
         long screenshotBytes = 0;
         Task<CoreWebView2Environment>? prewarmedEnvTask = null;
 
@@ -178,6 +184,7 @@ public partial class App : System.Windows.Application
             isSelfTestMode = snapshot.IsSelfTestMode;
             ipcGetStateVerified = _mainWindow.SelfTestGetStateVerified;
             uiReadyReceived = _mainWindow.UiReadyReceived;
+            windowFrame = _mainWindow.GetFrameMode();
 
             if (!isSelfTestMode)
             {
@@ -237,6 +244,7 @@ public partial class App : System.Windows.Application
                     coreRunning,
                     ipcGetStateVerified,
                     uiReadyReceived,
+                    windowFrame,
                     serverCount,
                     countryCount,
                     tunnelCount,

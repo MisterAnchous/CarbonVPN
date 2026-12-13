@@ -157,6 +157,8 @@ public sealed class AppStateSnapshot
     public string? PreferredHotspotInterface { get; set; }
     public List<AdapterCandidate> NetworkAdapters { get; set; } = [];
     public bool AutostartEnabled { get; set; }
+    public bool GuardEnabled { get; set; }
+    public string GuardState { get; set; } = "off";
     public bool StartMinimizedToTray { get; set; } = true;
     public DateTimeOffset? LastAutoPingAt { get; set; }
     public int LastAutoPingCount { get; set; }
@@ -171,6 +173,7 @@ public sealed class AppStateSnapshot
     public bool FaceitWebBlocked { get; set; }
     public bool FaceitHasAutoFarUdpNodes { get; set; }
     public SubscriptionMeta Subscription { get; set; } = new();
+    public List<SubscriptionView> Subscriptions { get; set; } = [];
     public List<CountrySummary> Countries { get; set; } = [];
     public List<ServerNodeDto> Servers { get; set; } = [];
     public IReadOnlyList<string> FavoriteServers { get; init; } = [];

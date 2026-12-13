@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Check, RefreshCw, Save } from 'lucide-react';
+import { Check, Save } from 'lucide-react';
 import { bridge, type Presentation } from './bridge';
 
 const media = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -192,22 +192,34 @@ export function NavHighlight() {
   );
 }
 
+export function RefreshGlyph({ busy = false, size = 16 }: { busy?: boolean; size?: number }) {
+  return (
+    <svg
+      className="refresh-glyph" viewBox="0 0 24 24" fill="none" width={size} height={size}
+      stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round"
+      data-spinning={busy || undefined} aria-hidden="true"
+    >
+      <path d="M3.3 10.1a8.9 8.9 0 0 1 15.5-3.8l1.5 2M20.5 3.7l-.2 4.6-4.6-.3" />
+      <path d="M20.7 13.9a8.9 8.9 0 0 1-15.5 3.8l-1.5-2M3.5 20.3l.2-4.6 4.6.3" />
+    </svg>
+  );
+}
+
 export function ActionIcon({ busy, done }: { busy: boolean; done: number }) {
   const [tick, setTick] = useState(false);
   const lastDone = useRef(done);
   useEffect(() => {
-    if (!done || done === lastDone.current) return;
+    if (!done) { setTick(false); return; }
+    if (done === lastDone.current) return;
     lastDone.current = done;
     setTick(true);
     const t = setTimeout(() => setTick(false), 960);
     return () => clearTimeout(t);
   }, [done]);
   return tick && !busy ? (
-    <Check className="draw-check w-3.5 h-3.5 text-emerald-400" />
+    <Check aria-hidden className="draw-check w-4 h-4 text-emerald-400" />
   ) : (
-    <RefreshCw
-      className={`w-3.5 h-3.5 transition-transform ${busy ? 'animate-spin' : 'group-hover:rotate-45'}`}
-    />
+    <RefreshGlyph busy={busy} />
   );
 }
 
@@ -347,7 +359,7 @@ export function PingResult({ children }: React.PropsWithChildren) {
 export function SaveLabel({ busy, children }: React.PropsWithChildren<{ busy: boolean }>) {
   return (
     <span className="inline-flex items-center gap-1.5">
-      {busy ? <RefreshCw className="animate-spin w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+      {busy ? <RefreshGlyph busy size={14} /> : <Save className="w-3.5 h-3.5" />}
       {children}
     </span>
   );

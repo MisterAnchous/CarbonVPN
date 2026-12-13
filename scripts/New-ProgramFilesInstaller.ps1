@@ -7,8 +7,14 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $releaseDir = Join-Path $repoRoot 'src\CarbonVPN.App\bin\x64\Release\net10.0-windows'
 $template = Join-Path $PSScriptRoot 'Install-ProgramFiles.template.ps1'
 
-foreach ($f in 'CarbonVPN.exe', 'CarbonVPN.dll', 'CarbonVPN.Core.dll', 'wwwroot\index.html', 'runtime\mihomo.exe') {
+foreach ($f in 'CarbonVPN.exe', 'CarbonVPN.dll', 'CarbonVPN.Core.dll', 'wwwroot\index.html', 'runtime\mihomo.exe',
+    'runtime\mihomo-LICENSE.txt', 'runtime\mihomo-carbon-source.zip', 'guard\CarbonVPN.Guard.exe',
+    'guard\CarbonVPN.Guard.dll', 'guard\CarbonVPN.Guard.runtimeconfig.json', 'Unlock-CarbonVPN.bat') {
     if (-not (Test-Path -LiteralPath (Join-Path $releaseDir $f))) { throw "В сборке нет $f" }
+}
+if ((Get-FileHash -LiteralPath (Join-Path $repoRoot 'artifacts\core\mihomo.exe')).Hash -ne
+    (Get-FileHash -LiteralPath (Join-Path $releaseDir 'runtime\mihomo.exe')).Hash) {
+    throw 'В Release отсутствует актуальное ядро CarbonVPN. Повторите сборку.'
 }
 
 $header = @'
