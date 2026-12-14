@@ -379,7 +379,7 @@ jobs:
         run: |
           $version = $env:RELEASE_VERSION
           $outDir = Join-Path (Get-Location).Path "out\$version"
-          .\scripts\Release-Sign.ps1 -Action Verify -ReleaseDir $outDir -ExpectedVersion $version -RequireConfiguredRepoKeys
+          pwsh -NoProfile -NonInteractive -File .\scripts\Release-Sign.ps1 -Action Verify -ReleaseDir $outDir -ExpectedVersion $version -RequireConfiguredRepoKeys
           if ($LASTEXITCODE -ne 0) {
             throw "Signed release verification failed; GitHub Release publication aborted."
           }
