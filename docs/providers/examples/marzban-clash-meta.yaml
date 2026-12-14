@@ -1,0 +1,30 @@
+# Synthetic Marzban clash-meta YAML example (RFC 5737 test addresses only)
+proxies:
+  - name: "FI Helsinki 01"
+    type: vless
+    server: 198.51.100.21
+    port: 443
+    uuid: 22222222-3333-4444-8555-666666666666
+    network: ws
+    tls: true
+    udp: true
+    servername: ws-fi.provider.example
+    ws-opts:
+      path: /ws-demo
+      headers:
+        Host: ws-fi.provider.example
+
+  - name: "DE Berlin 02"
+    type: trojan
+    server: 203.0.113.22
+    port: 443
+    password: synthetic-trojan-pass
+    sni: tr-de.provider.example
+    udp: true
+
+proxy-groups:
+  - name: "Marzban-Proxy"
+    type: select
+    proxies:
+      - "FI Helsinki 01"
+      - "DE Berlin 02"

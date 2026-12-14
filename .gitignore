@@ -37,6 +37,9 @@ Thumbs.db
 *.yml
 !.github/workflows/*.yml
 !.github/workflows/*.yaml
+!docs/providers/examples/3x-ui-clash.yaml
+!docs/providers/examples/marzban-clash-meta.yaml
+!docs/providers/examples/remnawave-mihomo.yaml
 *.dat
 *.log
 *.dmp

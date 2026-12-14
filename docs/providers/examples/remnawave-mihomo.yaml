@@ -1,0 +1,39 @@
+# Synthetic Remnawave Mihomo YAML example (RFC 5737 test addresses only)
+profile-title: "Remnawave Synthetic Demo"
+profile-update-interval: 12
+
+proxies:
+  - name: "DE Frankfurt 01"
+    type: vless
+    server: 198.51.100.11
+    port: 443
+    uuid: 11111111-2222-4333-8444-555555555555
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: edge-de.provider.example
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
+      short-id: 01234567
+
+  - name: "NL Amsterdam 02"
+    type: hysteria2
+    server: 203.0.113.12
+    port: 8443
+    password: synthetic-hy2-password
+    sni: edge-nl.provider.example
+    up: "50 Mbps"
+    down: "200 Mbps"
+
+proxy-groups:
+  - name: "Auto-Select"
+    type: url-test
+    proxies:
+      - "DE Frankfurt 01"
+      - "NL Amsterdam 02"
+
+rules:
+  - DOMAIN-SUFFIX,docs.provider.example,DIRECT
+  - DOMAIN-SUFFIX,service.provider.example,Auto-Select

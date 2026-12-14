@@ -1,0 +1,20 @@
+# Synthetic 3x-ui Clash YAML example (RFC 5737 test addresses only)
+proxies:
+  - name: "NL Rotterdam 01"
+    type: vless
+    server: 198.51.100.41
+    port: 443
+    uuid: 33333333-4444-4555-8666-777777777777
+    network: tcp
+    tls: true
+    udp: true
+    servername: xui-nl.provider.example
+    client-fingerprint: chrome
+
+  - name: "SE Stockholm 02"
+    type: ss
+    server: 203.0.113.42
+    port: 8388
+    cipher: aes-256-gcm
+    password: synthetic-ss-password
+    udp: true
