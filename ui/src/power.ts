@@ -1,32 +1,66 @@
 import { useLayoutEffect, useRef } from 'react';
+import { translate } from './i18n';
 import type { AppStateSnapshot } from './types';
 
 export function connection(state: AppStateSnapshot) {
   if (state.guardEnabled && state.guardState !== 'connected') {
     if (state.guardState === 'checking' && state.coreRunning)
-      return { mode: 'pending', label: 'Проверяем VPN', action: 'Проверяем соединение' };
+      return {
+        mode: 'pending',
+        label: translate('power.checkingVpn'),
+        action: translate('power.checkingConnection'),
+      };
     return {
       mode: 'blocked',
-      label: state.guardState === 'error' ? 'Проверьте защиту' : 'Интернет заблокирован',
-      action: !state.coreRunning || !state.mainVpnEnabled ? 'Включить VPN' : 'Выбрать сервер',
+      label:
+        state.guardState === 'error'
+          ? translate('power.checkGuard')
+          : translate('power.internetBlocked'),
+      action:
+        !state.coreRunning || !state.mainVpnEnabled
+          ? translate('power.enableVpn')
+          : translate('power.chooseServer'),
     };
   }
   if (!state.coreRunning)
     return {
       mode: 'stopped',
-      label: 'VPN выключен',
-      action: state.mainVpnEnabled ? 'Включить VPN' : 'Запустить только туннели',
+      label: translate('power.vpnOff'),
+      action: state.mainVpnEnabled
+        ? translate('power.enableVpn')
+        : translate('power.startTunnelsOnly'),
     };
   if (state.mainBlocked)
-    return { mode: 'blocked', label: 'Трафик заблокирован', action: 'Выбрать сервер' };
+    return {
+      mode: 'blocked',
+      label: translate('power.trafficBlocked'),
+      action: translate('power.chooseServer'),
+    };
   if (state.mainDirect && state.mainVpnEnabled)
-    return { mode: 'direct', label: 'Трафик идёт напрямую', action: 'Выбрать сервер' };
+    return {
+      mode: 'direct',
+      label: translate('power.trafficDirect'),
+      action: translate('power.chooseServer'),
+    };
   if (!state.mainVpnEnabled)
-    return { mode: 'tunnelsOnly', label: 'Только туннели', action: 'Включить основной VPN' };
+    return {
+      mode: 'tunnelsOnly',
+      label: translate('power.tunnelsOnly'),
+      action: translate('power.enableMainVpn'),
+    };
   if (state.mainConfirmed === false)
-    return { mode: 'pending', label: 'Проверяем выход', action: 'Перейти в «Только туннели»' };
-  return { mode: 'mainOn', label: 'VPN включён',
-    action: state.guardEnabled ? 'Отключить VPN и заблокировать интернет' : 'Перейти в «Только туннели»' };
+    return {
+      mode: 'pending',
+      label: translate('power.verifyingExit'),
+      action: translate('power.switchToTunnelsOnly'),
+    };
+  return {
+    mode: 'mainOn',
+    label: translate('power.vpnOn'),
+    action: state.guardEnabled
+      ? translate('power.disableVpnBlockInternet')
+      : translate('power.switchToTunnelsOnly'),
+  };
 }
 
 // Compare confirmed snapshots, never pointer events. Mounting the dashboard,

@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: MisterAnchous.CarbonVPN
+PackageVersion: '@VERSION@'
+MinimumOSVersion: 10.0.17763.0
+InstallerType: inno
+Scope: machine
+ElevationRequirement: elevationRequired
+UpgradeBehavior: install
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+InstallerSwitches:
+  Custom: /MERGETASKS="!registerclash"
+AppsAndFeaturesEntries:
+- DisplayName: CarbonVPN
+  Publisher: MisterAnchous
+  ProductCode: '{8F3D4B7A-9C21-4E56-A81E-3B9D74C52E10}_is1'
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/MisterAnchous/CarbonVPN/releases/download/v@VERSION@/CarbonVPN-Setup-@VERSION@-win-x64.exe
+  InstallerSha256: @SETUP_SHA256@
+ManifestType: installer
+ManifestVersion: 1.10.0

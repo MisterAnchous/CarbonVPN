@@ -1,5 +1,12 @@
+import { translate, type Language } from './i18n';
 import type {
+  AntiDpiSettingsPayload,
+  SmartRuleKey,
   AppStateSnapshot,
+  CloudBackupSaveRequest,
+  CloudBackupTestResult,
+  ConnectionMode,
+  ProtocolRegistrationStatus,
   SubscriptionChange, ImportPreview, BackupSummary, TrafficReport, DnsQuery,
   PingProgress,
   Telemetry,
@@ -20,6 +27,7 @@ interface IpcResponse<T = unknown> {
 
 export interface Presentation {
   accent: string;
+  language?: Language | string;
   systemAllowed: boolean;
   visible: boolean;
 }
@@ -34,7 +42,8 @@ interface IpcEvent {
     | 'presentation'
     | 'telemetry'
     | 'pingRunProgress'
-    | 'pingRunFinished';
+    | 'pingRunFinished'
+    | 'deepLinkImport';
   data: unknown;
 }
 
@@ -64,6 +73,7 @@ class HostBridge {
   private presentationListeners = new Set<(prefs: Presentation) => void>();
   private pingListeners = new Set<(value: PingProgress) => void>();
   private telemetryListeners = new Set<(value: Telemetry) => void>();
+  private deepLinkListeners = new Set<(value: ImportPreview) => void>();
   onPing(cb: (value: PingProgress) => void) {
     this.pingListeners.add(cb);
     return () => {
@@ -74,6 +84,12 @@ class HostBridge {
     this.telemetryListeners.add(cb);
     return () => {
       this.telemetryListeners.delete(cb);
+    };
+  }
+  onDeepLink(cb: (value: ImportPreview) => void) {
+    this.deepLinkListeners.add(cb);
+    return () => {
+      this.deepLinkListeners.delete(cb);
     };
   }
   private seq = 0;
@@ -106,7 +122,7 @@ class HostBridge {
         if (msg.ok) {
           call.resolve(msg.data);
         } else {
-          call.reject(new Error(msg.error || 'Неизвестная ошибка хоста'));
+          call.reject(new Error(msg.error || translate('bridge.unknownHostError')));
         }
       } else if (msg.type === 'event') {
         if (msg.event === 'pingRunProgress' || msg.event === 'pingRunFinished')
@@ -124,6 +140,9 @@ class HostBridge {
         } else if (msg.event === 'toast') {
           const toast = msg.data as ToastMessage;
           this.toastListeners.forEach((cb) => cb(toast));
+        } else if (msg.event === 'deepLinkImport') {
+          const preview = msg.data as ImportPreview;
+          this.deepLinkListeners.forEach((cb) => cb(preview));
         }
       }
     } catch {
@@ -140,7 +159,7 @@ class HostBridge {
     return new Promise<T>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Таймаут команды ${action}`));
+        reject(new Error(translate('bridge.commandTimeout', { action })));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       wv.postMessage(JSON.stringify({ id, action, payload: payload ?? {} }));
@@ -171,6 +190,7 @@ class HostBridge {
 
   getUiPreferences = () => this.invoke<Presentation>('getUiPreferences');
   setAccent = (accent: string) => this.invoke<Presentation>('setAccent', { accent });
+  setLanguage = (language: Language) => this.invoke<AppStateSnapshot>('setLanguage', { language });
   startPingRun = (runId: string, names: string[]) =>
     this.invoke<string>('startPingRun', { runId, names });
   cancelPingRun = (runId: string) => this.invoke('cancelPingRun', { runId });
@@ -183,11 +203,29 @@ class HostBridge {
   scanQr = (mode: 'file' | 'clipboard' | 'screen' | 'camera', frame?: string) =>
     this.invoke<ImportPreview | null>('scanQr', { mode, frame }, 180000);
   forgetQr = () => this.invoke<boolean>('forgetQr');
+  getPendingDeepLink = () =>
+    this.invoke<{ preview: ImportPreview | null; error: string | null }>('getPendingDeepLink');
+  openSubscriptionUrl = (id: string, kind: 'renew' | 'support') =>
+    this.invoke<{ ok: boolean }>('openSubscriptionUrl', { id, kind }, 5000);
+  getProtocolRegistration = () =>
+    this.invoke<ProtocolRegistrationStatus>('getProtocolRegistration');
+  registerProtocolHandlers = (includeClash = true) =>
+    this.invoke<ProtocolRegistrationStatus>('registerProtocolHandlers', { includeClash });
   exportBackup = () => this.invoke<boolean>('exportBackup', {}, 180000);
   canUndoBackup = () => this.invoke<boolean>('canUndoBackup');
   previewBackup = (undo: boolean) => this.invoke<BackupSummary | null>('previewBackup', { undo }, 180000);
   restoreBackup = () => this.invoke<AppStateSnapshot>('restoreBackup', {}, 60000);
   cancelRestore = () => this.invoke<boolean>('cancelRestore');
+  saveCloudBackupConfig = (config: CloudBackupSaveRequest) =>
+    this.invoke<AppStateSnapshot>('saveCloudBackupConfig', config, 45000);
+  clearCloudBackupConfig = () =>
+    this.invoke<AppStateSnapshot>('clearCloudBackupConfig', {}, 15000);
+  testCloudBackup = (draft?: CloudBackupSaveRequest) =>
+    this.invoke<CloudBackupTestResult>('testCloudBackup', draft ?? {}, 45000);
+  uploadCloudBackup = () =>
+    this.invoke<AppStateSnapshot>('uploadCloudBackup', {}, 90000);
+  previewCloudBackup = () =>
+    this.invoke<BackupSummary>('previewCloudBackup', {}, 90000);
   getTraffic = (year: boolean) => this.invoke<TrafficReport>('getTraffic', { year });
   clearTraffic = () => this.invoke<boolean>('clearTraffic');
   startDns = () => this.invoke<string>('startDns');
@@ -250,8 +288,31 @@ class HostBridge {
   setAutostart = (enabled: boolean, startMinimized: boolean) =>
     this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
   setGuard = (enabled: boolean) => this.invoke<AppStateSnapshot>('setGuard', { enabled }, 120000);
+  setConnectionMode = (mode: ConnectionMode, startCore = false, bypassForeignCheck = false) =>
+    this.invoke<AppStateSnapshot>('setConnectionMode', { mode, startCore, bypassForeignCheck });
   setChromeCompatibility = (enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setChromeCompatibility', { enabled });
+
+  setSmartRule = (rule: SmartRuleKey, enabled: boolean) =>
+    this.invoke<AppStateSnapshot>('setSmartRule', { rule, enabled });
+
+  setProviderRules = (enabled: boolean) =>
+    this.invoke<AppStateSnapshot>('setProviderRules', { enabled });
+  setDnsSettings = (params: {
+    dnsPreset?: string;
+    customDnsServers?: string[];
+    regionalDnsPreset?: string;
+  }) => this.invoke<AppStateSnapshot>('setDnsSettings', params);
+  setDnsFakeIp = (enabled: boolean) =>
+    this.invoke<AppStateSnapshot>('setDnsFakeIp', { enabled });
+  setIpv6Enabled = (enabled: boolean) =>
+    this.invoke<AppStateSnapshot>('setIpv6Enabled', { enabled });
+  setAllowLan = (enabled: boolean) =>
+    this.invoke<AppStateSnapshot>('setAllowLan', { enabled });
+  setHideDeviceHwid = (enabled: boolean) =>
+    this.invoke<AppStateSnapshot>('setHideDeviceHwid', { enabled });
+  setAntiDpiSettings = (params: AntiDpiSettingsPayload) =>
+    this.invoke<AppStateSnapshot>('setAntiDpiSettings', params);
   setAutoPing = (enabled: boolean) => this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
   setAutoUpdateSubscription = (enabled: boolean, intervalHours?: number) =>
     this.invoke<AppStateSnapshot>('setAutoUpdateSubscription', {

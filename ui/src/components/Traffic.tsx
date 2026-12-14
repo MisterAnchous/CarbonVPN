@@ -1,35 +1,60 @@
 import { ArrowDown, ArrowUp } from 'lucide-react';
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useI18n } from '../i18n';
 import { formatSpeed, formatBytes } from '../utils/formatters';
 import { usePresentationState } from '../motion';
 import { bridge } from '../bridge';
 import type { Telemetry, AppStateSnapshot } from '../types';
 
 type Sample = { time: number; down: number; up: number };
+type TrafficRates = Pick<
+  Telemetry,
+  'sampledAt' | 'uploadSpeedBps' | 'downloadSpeedBps' | 'totalUploadBytes' | 'totalDownloadBytes'
+>;
+type TrafficStoreSnapshot = {
+  history: Sample[];
+  latest: TrafficRates | null;
+};
+
 const listeners = new Set<() => void>();
-let history: Sample[] = [];
-function update(next: Sample[]) {
-  history = next;
+let storeSnapshot: TrafficStoreSnapshot = { history: [], latest: null };
+
+function publish(nextHistory: Sample[], nextLatest: TrafficRates | null) {
+  storeSnapshot = { history: nextHistory, latest: nextLatest };
   listeners.forEach((fn) => fn());
 }
-export function recordTraffic(value: Telemetry) {
+
+export function recordTraffic(value: Partial<TrafficRates>) {
+  const prev = storeSnapshot.latest;
+  const merged: TrafficRates = {
+    sampledAt: value.sampledAt ?? prev?.sampledAt ?? null,
+    uploadSpeedBps: value.uploadSpeedBps ?? prev?.uploadSpeedBps ?? 0,
+    downloadSpeedBps: value.downloadSpeedBps ?? prev?.downloadSpeedBps ?? 0,
+    totalUploadBytes: value.totalUploadBytes ?? prev?.totalUploadBytes ?? 0,
+    totalDownloadBytes: value.totalDownloadBytes ?? prev?.totalDownloadBytes ?? 0,
+  };
   const time = value.sampledAt;
-  if (!time || time <= (history.at(-1)?.time ?? 0)) return;
-  update([
-    ...history.filter((p) => time - p.time <= 60000),
-    { time, down: value.downloadSpeedBps, up: value.uploadSpeedBps },
-  ]);
+  const history = storeSnapshot.history;
+  const nextHistory =
+    time && time > (history.at(-1)?.time ?? 0)
+      ? [
+          ...history.filter((p) => time - p.time <= 60000),
+          { time, down: merged.downloadSpeedBps, up: merged.uploadSpeedBps },
+        ]
+      : history;
+  publish(nextHistory, merged);
 }
+
 export function useTrafficSession(running: boolean) {
   useEffect(() => {
     if (!running) {
-      update([]);
+      publish([], null);
       return;
     }
     if (!bridge.isNativeHost) {
       // Fixed example only in the labelled browser demo.
       const now = Date.now();
-      update(
+      publish(
         [
           2, 4, 4, 8, 7, 5, 4, 6, 9, 15, 12, 10, 6, 4, 3, 5, 9, 8, 8, 11, 6, 5, 4, 6, 12, 11, 6, 4, 5, 7,
           10,
@@ -38,20 +63,30 @@ export function useTrafficSession(running: boolean) {
           down: v * 175000,
           up: a[(i + 7) % 31] * 40000,
         })),
+        null,
       );
     }
   }, [running]);
 }
 
-export function Traffic({ state, open, upload = false }: { state: AppStateSnapshot; open: () => void; upload?: boolean }) {
-  const points = useSyncExternalStore(
+export const Traffic = React.memo(function Traffic({
+  state,
+  open,
+  upload = false,
+}: {
+  state: AppStateSnapshot;
+  open: () => void;
+  upload?: boolean;
+}) {
+  const { t, language, locale } = useI18n();
+  const { history: points, latest: liveTelemetry } = useSyncExternalStore(
     (cb) => {
       listeners.add(cb);
       return () => {
         listeners.delete(cb);
       };
     },
-    () => history,
+    () => storeSnapshot,
   );
   const id = useId(),
     path = useRef<SVGGElement>(null);
@@ -105,10 +140,21 @@ export function Traffic({ state, open, upload = false }: { state: AppStateSnapsh
         );
   const point = points[index],
     pos = coords[index];
-  const label = upload ? 'Отдача' : 'Скачивание';
+  const label = upload ? t('traffic.upload') : t('traffic.download');
+  const speedBps = liveTelemetry
+    ? upload
+      ? liveTelemetry.uploadSpeedBps
+      : liveTelemetry.downloadSpeedBps
+    : state[upload ? 'uploadSpeedBps' : 'downloadSpeedBps'];
+  const totalBytes =
+    (liveTelemetry
+      ? upload
+        ? liveTelemetry.totalUploadBytes
+        : liveTelemetry.totalDownloadBytes
+      : undefined) || state[upload ? 'totalUploadBytes' : 'totalDownloadBytes'];
   const speed =
     state.coreRunning && !stale && points.length
-      ? formatSpeed(state[upload ? 'uploadSpeedBps' : 'downloadSpeedBps'])
+      ? formatSpeed(speedBps, language)
       : '—';
   const Icon = upload ? ArrowUp : ArrowDown;
   return (
@@ -116,9 +162,9 @@ export function Traffic({ state, open, upload = false }: { state: AppStateSnapsh
       className={'material traffic ' + key}
       tabIndex={0}
       role="button"
-      title="Открыть статистику VPN"
+      title={t('traffic.openStatsTitle')}
       onClick={open}
-      aria-label={label + ' ' + speed + '. Стрелки для просмотра замеров, Enter для статистики VPN'}
+      aria-label={t('traffic.ariaLabel', { label, speed })}
       onMouseMove={(e) => {
         const box = e.currentTarget.getBoundingClientRect();
         setCursor(latest - 60000 * (1 - (e.clientX - box.left) / box.width));
@@ -147,7 +193,7 @@ export function Traffic({ state, open, upload = false }: { state: AppStateSnapsh
         {label}
         <span>
           {state.coreRunning
-            ? formatBytes(state[upload ? 'totalUploadBytes' : 'totalDownloadBytes'])
+            ? formatBytes(totalBytes, language)
             : '—'}
         </span>
       </div>
@@ -175,9 +221,9 @@ export function Traffic({ state, open, upload = false }: { state: AppStateSnapsh
       )}
       {state.coreRunning && point && (
         <output style={{ left: 'clamp(74px,' + pos.x / 3 + '%,100% - 74px)' }}>
-          {formatSpeed(point[key])} · {new Date(point.time).toLocaleTimeString('ru-RU')}
+          {formatSpeed(point[key], language)} · {new Date(point.time).toLocaleTimeString(locale)}
         </output>
       )}
     </div>
   );
-}
+});

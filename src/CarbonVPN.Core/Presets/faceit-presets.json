@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "id": "faceit-cs2-moscow",
+  "serviceProcessName": "faceitservice.exe",
+  "gameProcessName": "cs2.exe",
+  "siteDomain": "faceit.com",
+  "moscowPingDomain": "moscow.eu.ping.faceit.com",
+  "globalPingDomain": "ping.faceit.com",
+  "directDomains": [
+    "visp.gg"
+  ],
+  "resetDomains": [
+    "ping.faceit.com",
+    "visp.gg"
+  ],
+  "udpProbePort": 27015,
+  "moscowDirectCidrs": [
+    "92.38.138.0/24",
+    "170.168.20.0/24",
+    "140.174.177.0/24"
+  ],
+  "farUdpProtocols": [
+    "hysteria2",
+    "hy2",
+    "tuic"
+  ],
+  "farPrimaryCountries": [
+    "AU",
+    "NZ",
+    "AR",
+    "CL",
+    "BR",
+    "PE"
+  ],
+  "farFallbackCountries": [
+    "US",
+    "CA",
+    "SG",
+    "JP"
+  ],
+  "moscowDnsFallbackResolver": "77.88.8.8"
+}

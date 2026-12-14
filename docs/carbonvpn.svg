@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" stroke="#46dfab">
+  <!-- Connected state of the app mark in ui/src/components/TopBar.tsx -->
+  <defs>
+    <linearGradient id="carbonShieldGrad" x1="16" y1="2" x2="16" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#222228"/>
+      <stop offset="1" stop-color="#111115"/>
+    </linearGradient>
+  </defs>
+  <polygon points="16,2 28,6.5 27,17 16,30 5,17 4,6.5" fill="url(#carbonShieldGrad)" stroke-width="2"/>
+  <polyline points="10,16 14.2,20.2 22,11.5" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,16 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, Copy, Database, Globe2, Pause, Play, Search, Trash2, X } from 'lucide-react';
 import { bridge } from '../bridge';
+import { translate, useI18n, type TranslationKey } from '../i18n';
 import { usePresentationState } from '../motion';
 import type { DnsQuery } from '../types';
 import { Dialog } from './Controls';
 
-const cols = [['time','Время'], ['domain','Домен'], ['type','Тип'], ['code','Ответ'], ['source','Источник'], ['elapsed','Задержка']] as const;
+const cols: ReadonlyArray<readonly ['time' | 'domain' | 'type' | 'code' | 'source' | 'elapsed', TranslationKey]> = [
+  ['time', 'dns.colTime'],
+  ['domain', 'dns.colDomain'],
+  ['type', 'dns.colType'],
+  ['code', 'dns.colAnswer'],
+  ['source', 'dns.colSource'],
+  ['elapsed', 'dns.colLatency'],
+];
 type Field = typeof cols[number][0];
-const time = new Intl.DateTimeFormat('ru-RU', { hour:'2-digit', minute:'2-digit', second:'2-digit' });
 const failure = (q: DnsQuery) => q.code !== 'NOERROR';
-const source = (q: DnsQuery) => q.cached ? 'Кеш' : q.source;
-const result = (q: DnsQuery) => failure(q) ? q.code : (q.answers.join(', ') || 'Нет записей');
 function samples(): DnsQuery[] {
   return ['youtube.com','api.telegram.org','cdn.discordapp.com','example.invalid','github.com','fonts.gstatic.com','t.me','store.steampowered.com'].map(
     (domain,i) => ({ id:8-i,domain,time:Date.now()-i*6300,type:i===5?'AAAA':'A',code:i===3?'NXDOMAIN':'NOERROR',
@@ -20,7 +25,14 @@ function samples(): DnsQuery[] {
 
 const height = 43;
 export function DnsView({ running }: { running: boolean }) {
+  const { t, locale } = useI18n();
   const { visible } = usePresentationState();
+  const timeFormatter = useMemo(
+    () => new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+    [locale],
+  );
+  const sourceLabel = (q: DnsQuery) => (q.cached ? t('dns.cache') : q.source);
+  const resultLabel = (q: DnsQuery) => (failure(q) ? q.code : q.answers.join(', ') || t('dns.noRecords'));
   const [rows,setRows] = useState<DnsQuery[]>([]);
   const [paused,setPaused] = useState(false);
   const rowId = useRef(0);
@@ -64,7 +76,7 @@ export function DnsView({ running }: { running: boolean }) {
         }
         timer = window.setTimeout(poll, 650);
       } catch {
-        if (!disposed) { stop(); setProblem('Журнал недоступен. Проверьте подключение и версию ядра.'); }
+        if (!disposed) { stop(); setProblem(translate('dns.unavailable')); }
       }
     };
     void poll();
@@ -74,42 +86,48 @@ export function DnsView({ running }: { running: boolean }) {
   const list = useMemo(() => {
     const find = query.toLowerCase().trim();
     const matching = rows.filter(q => (!errors || failure(q)) && (!find ||
-      [q.domain, q.type, source(q), result(q)].some(v => v.toLowerCase().includes(find))));
+      [q.domain, q.type, sourceLabel(q), resultLabel(q)].some(v => v.toLowerCase().includes(find))));
     return matching.sort((a,b) => {
       const field = sort.field;
       if (field==='time' || field==='elapsed') return (a[field]-b[field])*sort.dir;
-      const text = (row: DnsQuery) => field === 'source' ? source(row) : field === 'code' ? result(row) : row[field];
-      return text(a).localeCompare(text(b),'ru')*sort.dir;
+      const text = (row: DnsQuery) => field === 'source' ? sourceLabel(row) : field === 'code' ? resultLabel(row) : row[field];
+      return text(a).localeCompare(text(b), locale)*sort.dir;
     });
-  }, [rows, query, sort, errors]);
+  }, [rows, query, sort, errors, locale, t]);
 
   useEffect(() => { viewport.current?.scrollTo(0,0); setTop(0); }, [sort, errors, query, restart]);
   const start = Math.max(0,Math.floor(top / height)-5);
   const end = start+Math.ceil((viewport.current?.clientHeight || 1200)/height)+12;
-  const empty = !running ? 'Запустите ядро, чтобы увидеть DNS-запросы.' : rows.length ? 'Запросы с таким фильтром не найдены.' : 'Ожидаем DNS-запросы…';
+  const empty = !running ? t('dns.emptyStopped') : rows.length ? t('dns.emptyFiltered') : t('dns.emptyWaiting');
   return <div className="dns-view">
     <div className="insight-toolbar">
       <div className="flex items-center gap-2"><Database size={16} />
-        <span>{list.length} из {rows.length} · {paused ? 'сбор приостановлен' : 'до 2 000 записей в памяти'}</span></div>
+        <span>
+          {t('dns.toolbarCount', {
+            shown: list.length,
+            total: rows.length,
+            status: paused ? t('dns.statusPaused') : t('dns.statusMemory'),
+          })}
+        </span></div>
       <button className="soft" disabled={!running} aria-pressed={paused} onClick={() => setPaused(!paused)}>
-        {paused ? <Play size={14} /> : <Pause size={14} />}{paused ? 'Продолжить' : 'Пауза'}</button>
-      <button className="icon-btn" title="Очистить журнал" aria-label="Очистить журнал" disabled={!rows.length}
+        {paused ? <Play size={14} /> : <Pause size={14} />}{paused ? t('dns.resume') : t('dns.pause')}</button>
+      <button className="icon-btn" title={t('dns.clearLog')} aria-label={t('dns.clearLog')} disabled={!rows.length}
         onClick={() => setRestart(v=>v+1)}><Trash2 size={16} /></button>
     </div>
     <div className="flex gap-3">
       <div className="field flex-1"><Search size={16} />
-        <input aria-label="Поиск DNS" placeholder="Домен, IP, тип записи или ответ" value={query} onChange={e => setQuery(e.target.value)} />
-        {query && <button aria-label="Очистить поиск" onClick={() => setQuery('')}><X size={15} /></button>}
+        <input aria-label={t('dns.searchAria')} placeholder={t('dns.searchPlaceholder')} value={query} onChange={e => setQuery(e.target.value)} />
+        {query && <button aria-label={t('dns.clearSearchAria')} onClick={() => setQuery('')}><X size={15} /></button>}
       </div>
-      <button className="soft dns-errors" aria-pressed={errors} onClick={() => setErrors(!errors)}>Только ошибки</button>
+      <button className="soft dns-errors" aria-pressed={errors} onClick={() => setErrors(!errors)}>{t('dns.onlyErrors')}</button>
     </div>
     {problem && <div className="warning flex justify-between items-center">{problem}
-      <button className="soft" onClick={() => setRestart(v=>v+1)}>Повторить</button></div>}
+      <button className="soft" onClick={() => setRestart(v=>v+1)}>{t('common.retry')}</button></div>}
     <div className="material dns-table">
       <div className="dns-grid dns-head">
-        {cols.map(([field,label]) => <button key={field}
+        {cols.map(([field,labelKey]) => <button key={field}
           onClick={() => setSort({field,dir:sort.field === field && sort.dir===1 ? -1 : 1})}>
-          {label}{field===sort.field && (sort.dir===1?<ArrowUp size={12}/>:<ArrowDown size={12}/>)}
+          {t(labelKey)}{field===sort.field && (sort.dir===1?<ArrowUp size={12}/>:<ArrowDown size={12}/>)}
         </button>)}
       </div>
       <div className="dns-scroll" ref={viewport} onScroll={e => setTop(e.currentTarget.scrollTop)}>
@@ -118,25 +136,25 @@ export function DnsView({ running }: { running: boolean }) {
             {list.slice(start,end).map((q,i) =>
               <button key={q.id} data-caption className="dns-grid dns-row" style={{top:(start+i)*height,height}}
                 onClick={() => {setSelected(q);setCopied(false);}}>
-                <span>{time.format(q.time)}</span><strong title={q.domain}>{q.domain}</strong>
-                <span>{q.type}</span><span className={failure(q)?'dns-failed':'dns-result'} title={result(q)}>{result(q)}</span>
-                <span title={source(q)}>{source(q)}</span><span>{q.elapsed} мс</span>
+                <span>{timeFormatter.format(q.time)}</span><strong title={q.domain}>{q.domain}</strong>
+                <span>{q.type}</span><span className={failure(q)?'dns-failed':'dns-result'} title={resultLabel(q)}>{resultLabel(q)}</span>
+                <span title={sourceLabel(q)}>{sourceLabel(q)}</span><span>{t('common.ms', { value: q.elapsed })}</span>
               </button>)}
           </div>}
       </div>
     </div>
-    <p className="usage-note">Только запросы, обработанные CarbonVPN. При уходе с вкладки или сворачивании окна журнал очищается.</p>
-    {selected && <Dialog title="DNS-запрос" close={() => setSelected(null)}>
+    <p className="usage-note">{t('dns.note')}</p>
+    {selected && <Dialog title={t('dns.dialogTitle')} close={() => setSelected(null)}>
       <dl className="route-list dns-detail">
-        <dt>Домен</dt><dd>{selected.domain}</dd><dt>Время</dt><dd>{time.format(selected.time)}</dd>
-        <dt>Тип</dt><dd>{selected.type}</dd><dt>Ответ</dt><dd>{result(selected)}</dd>
-        <dt>Статус</dt><dd>{selected.code}</dd>
-        <dt>Источник</dt><dd>{source(selected)}</dd><dt>Задержка</dt><dd>{selected.elapsed} мс</dd>
+        <dt>{t('dns.colDomain')}</dt><dd>{selected.domain}</dd><dt>{t('dns.colTime')}</dt><dd>{timeFormatter.format(selected.time)}</dd>
+        <dt>{t('dns.colType')}</dt><dd>{selected.type}</dd><dt>{t('dns.colAnswer')}</dt><dd>{resultLabel(selected)}</dd>
+        <dt>{t('dns.detailStatus')}</dt><dd>{selected.code}</dd>
+        <dt>{t('dns.colSource')}</dt><dd>{sourceLabel(selected)}</dd><dt>{t('dns.colLatency')}</dt><dd>{t('common.ms', { value: selected.elapsed })}</dd>
       </dl>
       <button className="soft" onClick={async () => {
         try { await navigator.clipboard.writeText(selected.domain); setCopied(true); }
         catch { window.getSelection()?.selectAllChildren(document.querySelector('.dns-detail dd')!); }
-      }}>{copied ? <Check size={15}/> : <Copy size={15}/>}{copied ? 'Скопировано' : 'Копировать домен'}</button>
+      }}>{copied ? <Check size={15}/> : <Copy size={15}/>}{copied ? t('common.copied') : t('dns.copyDomain')}</button>
     </Dialog>}
   </div>;
 }

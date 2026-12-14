@@ -1,12 +1,14 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Xunit;
 
 namespace CarbonVPN.Tests;
 
+[Collection("ClashLoopback")]
 public sealed class GeminiCalibrationTests
 {
     private static string RuntimeDir => TestPaths.ResolveRuntimeDir();
@@ -146,7 +148,7 @@ public sealed class GeminiCalibrationTests
     [Fact]
     public async Task Generate_EmitsStandaloneSmartGoogleAiAboveManualTunnels_OmitsWhenDisabled_AndPassesRealMihomoValidation()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -199,33 +201,29 @@ public sealed class GeminiCalibrationTests
             foreach (string proc in MihomoConfigGenerator.SmartGoogleAiProcesses)
             {
                 Assert.Contains($"PROCESS-NAME,{proc},{MihomoConfigGenerator.SmartGoogleAiGroupName}", enabledCfg.Yaml);
-                Assert.Contains($"PROCESS-NAME,{proc},REJECT", enabledCfg.Yaml);
+                Assert.DoesNotContain($"PROCESS-NAME,{proc},REJECT", enabledCfg.Yaml);
             }
 
             foreach (string domain in MihomoConfigGenerator.SmartGoogleAiDomains)
             {
                 Assert.Contains($"DOMAIN-SUFFIX,{domain},{MihomoConfigGenerator.SmartGoogleAiGroupName}", enabledCfg.Yaml);
-                Assert.Contains($"DOMAIN-SUFFIX,{domain},REJECT", enabledCfg.Yaml);
+                Assert.DoesNotContain($"DOMAIN-SUFFIX,{domain},REJECT", enabledCfg.Yaml);
                 Assert.Contains($"+.{domain}:", enabledCfg.Yaml);
             }
 
             Assert.Contains($"https://1.1.1.1/dns-query#{MihomoConfigGenerator.SmartGoogleAiGroupName}", enabledCfg.Yaml);
 
-            // SMART_GOOGLE_AI rules and its Kill-Switch MUST appear ABOVE user tunnels!
+            // SMART_GOOGLE_AI rules MUST appear ABOVE user tunnels!
             int smartRuleIdx = enabledCfg.Yaml.IndexOf($"DOMAIN-SUFFIX,gemini.google.com,{MihomoConfigGenerator.SmartGoogleAiGroupName}", StringComparison.Ordinal);
-            int smartKillSwitchIdx = enabledCfg.Yaml.IndexOf("DOMAIN-SUFFIX,gemini.google.com,REJECT", StringComparison.Ordinal);
             int manualRuleIdx = enabledCfg.Yaml.IndexOf("DOMAIN-SUFFIX,gemini.google.com,TUNNEL_manual_google", StringComparison.Ordinal);
             Assert.True(smartRuleIdx > 0);
-            Assert.True(smartKillSwitchIdx > smartRuleIdx);
-            Assert.True(manualRuleIdx > smartKillSwitchIdx, "SMART_GOOGLE_AI rules and Kill-Switch must precede manual tunnels.");
+            Assert.True(manualRuleIdx > smartRuleIdx, "SMART_GOOGLE_AI rules must precede manual tunnels.");
 
             foreach (string desktopProc in new[] { "Gemini.exe", "GeminiAppLauncher.exe", "GeminiConnector.exe" })
             {
                 int procSmartIdx = enabledCfg.Yaml.IndexOf($"PROCESS-NAME,{desktopProc},{MihomoConfigGenerator.SmartGoogleAiGroupName}", StringComparison.Ordinal);
-                int procRejectIdx = enabledCfg.Yaml.IndexOf($"PROCESS-NAME,{desktopProc},REJECT", StringComparison.Ordinal);
                 Assert.True(procSmartIdx > 0);
-                Assert.True(procRejectIdx > procSmartIdx);
-                Assert.True(manualRuleIdx > procRejectIdx, $"{desktopProc} SMART_GOOGLE_AI rule and Kill-Switch must precede manual tunnels.");
+                Assert.True(manualRuleIdx > procSmartIdx, $"{desktopProc} SMART_GOOGLE_AI rule must precede manual tunnels.");
             }
 
             // DNS policy for +.gemini.google.com must point to SMART_GOOGLE_AI, winning over manual_google!
@@ -414,7 +412,7 @@ public sealed class GeminiCalibrationTests
         Assert.Equal("error", status.Status);
         Assert.Equal(0, status.ReserveCount);
         Assert.NotNull(status.LastError);
-        Assert.Contains("не найдены", status.LastError, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(AppLocalization.F("gemini.noCleanNodes", nodes.Count), status.LastError);
     }
 
     [Fact]
@@ -428,7 +426,7 @@ public sealed class GeminiCalibrationTests
             await noSubController.InitializeAsync();
             InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(
                 () => noSubController.SetGeminiCalibrationSettingsAsync(enabled: true));
-            Assert.Contains("подписк", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(AppLocalization.T("gemini.addSubscriptionFirst", noSubController.GetSnapshot().Language), ex.Message);
             Assert.Empty(noSubController.GetSnapshot().Tunnels);
         }
         finally
@@ -484,7 +482,7 @@ public sealed class GeminiCalibrationTests
         cfg.Tunnels.Add(new TunnelRule
         {
             Id = "google_ai_auto",
-            Name = "Google AI",
+            Name = "Google Gemini",
             Enabled = false,
             AlwaysOn = true,
             KillSwitch = true,
@@ -634,7 +632,7 @@ public sealed class GeminiCalibrationTests
             Assert.Equal(2, enabled.Tunnels.Count);
             Assert.Equal("KEEP:PING", await TaggedEchoAsync(keepClient));
 
-            using (MihomoApiClient directApi = new(apiPort, cfg.ApiSecret))
+            using (MihomoApiClient directApi = new(Assert.IsType<int>(controller.ActiveApiPort), Assert.IsType<string>(controller.ActiveApiSecret)))
             {
                 await directApi.SelectProxyAsync(MihomoConfigGenerator.ProbeSelectGroupName, "🇺🇸 США #2");
             }
@@ -869,7 +867,7 @@ public sealed class GeminiCalibrationTests
     [Fact]
     public async Task Generate_EmitsFourParallelProbeListenersAndHiddenGroups_AndPassesRealMihomoValidation()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -1287,28 +1285,14 @@ public sealed class GeminiCalibrationTests
         return SubscriptionService.ParseSubscriptionYaml(yaml).Nodes;
     }
 
-    private static string CreateWorkDirWithGeo()
+    private static string CreateWorkDir()
     {
         string dir = Path.Combine(Path.GetTempPath(), "CarbonVPN_GeminiCfg_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        foreach (string file in new[] { "Country.mmdb", "ASN.mmdb", "geoip.dat", "geosite.dat" })
-        {
-            string src = Path.Combine(RuntimeDir, file);
-            if (File.Exists(src))
-            {
-                File.Copy(src, Path.Combine(dir, file), overwrite: true);
-            }
-        }
-
         return dir;
     }
 
-    private static int GetFreePort()
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
+    private static int GetFreePort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
     private static async Task<TcpClient> OpenHttpConnectTunnelAsync(int proxyPort, string host, int port)
     {

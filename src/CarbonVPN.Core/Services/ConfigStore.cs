@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
@@ -23,15 +24,17 @@ public sealed class ConfigStore
     private readonly string _dataDir;
     private readonly string _configPath;
     private readonly string _subscriptionDataPath;
+    private readonly Func<string> _detectSystemLanguage;
     private readonly object _gate = new();
 
-    public ConfigStore(string? baseDataDir = null)
+    public ConfigStore(string? baseDataDir = null, Func<string>? detectSystemLanguage = null)
     {
         _dataDir = string.IsNullOrWhiteSpace(baseDataDir)
             ? ResolveDefaultDataDirectory()
             : baseDataDir;
         _configPath = Path.Combine(_dataDir, "config.json");
         _subscriptionDataPath = Path.Combine(_dataDir, "subscription.dat");
+        _detectSystemLanguage = detectSystemLanguage ?? (() => AppLanguages.DetectSystemLanguage());
     }
 
     public static string ResolveDefaultDataDirectory()
@@ -62,6 +65,8 @@ public sealed class ConfigStore
             AppConfig config;
             bool existed = File.Exists(_configPath);
             bool hasLegacySubscriptionField = false;
+            bool hasLegacyApiSecretField = false;
+            bool hasRegionalDnsPresetField = false;
 
             if (existed)
             {
@@ -69,11 +74,13 @@ public sealed class ConfigStore
                 {
                     string json = File.ReadAllText(_configPath, Encoding.UTF8);
                     config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? throw new JsonException();
-                    hasLegacySubscriptionField = ContainsSubscriptionUrlProperty(json);
+                    hasLegacySubscriptionField = ContainsTopLevelProperty(json, "subscriptionUrl");
+                    hasLegacyApiSecretField = ContainsTopLevelProperty(json, "apiSecret");
+                    hasRegionalDnsPresetField = ContainsTopLevelProperty(json, "regionalDnsPreset");
                 }
                 catch (JsonException)
                 {
-                    throw new InvalidDataException("Не удалось прочитать config.json. Исходные параметры и подписки сохранены.");
+                    throw new InvalidDataException(AppLocalization.T("config.readFailed"));
                 }
             }
             else
@@ -85,7 +92,7 @@ public sealed class ConfigStore
                 (profiles.Any(p => p == null || p.Meta == null || !Guid.TryParseExact(p.Id, "N", out _) ||
                    p.Revision != null && !Guid.TryParseExact(p.Revision, "N", out _)) ||
                  profiles.Select(p => p.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != profiles.Count))
-                throw new InvalidDataException("Список подписок повреждён. Исходные файлы сохранены.");
+                throw new InvalidDataException(AppLocalization.T("config.profilesCorrupted"));
             string legacyPlaintextUrl = config.Profiles == null ? config.SubscriptionUrl?.Trim() ?? "" : "";
             bool migratedLegacyUrl = false;
 
@@ -102,8 +109,17 @@ public sealed class ConfigStore
                 config.SubscriptionUrl = TryLoadEncryptedSubscriptionUrl();
             }
 
-            bool changed = Normalize(config, existed);
-            if (!existed || changed || migratedLegacyUrl || hasLegacySubscriptionField)
+            bool migratedRegionalPreset = false;
+            if (existed && !hasRegionalDnsPresetField && LooksLikeLegacyProfile(config))
+            {
+                // Seamless upgrade: preserve RU regional DNS (Yandex DNS for .ru/.рф/.su)
+                // for existing pre-3.4 user profiles while new installs stay universal.
+                config.RegionalDnsPreset = DnsPresetsCatalog.RussiaRegionalId;
+                migratedRegionalPreset = true;
+            }
+
+            bool changed = Normalize(config, existed, _detectSystemLanguage);
+            if (!existed || changed || migratedLegacyUrl || hasLegacySubscriptionField || hasLegacyApiSecretField || migratedRegionalPreset)
             {
                 SaveConfigJsonInternal(config);
             }
@@ -117,7 +133,7 @@ public sealed class ConfigStore
         ArgumentNullException.ThrowIfNull(config);
         lock (_gate)
         {
-            Normalize(config, fileExisted: true);
+            Normalize(config, fileExisted: true, _detectSystemLanguage);
             if (config.Profiles is null) PersistSubscriptionUrl(config.SubscriptionUrl);
             SaveConfigJsonInternal(config);
         }
@@ -163,7 +179,15 @@ public sealed class ConfigStore
         return $"{value[..4]}...{value[^3..]}";
     }
 
-    private static bool ContainsSubscriptionUrlProperty(string json)
+    private static bool LooksLikeLegacyProfile(AppConfig config) =>
+        (config.Profiles is { Count: > 0 }) ||
+        !string.IsNullOrWhiteSpace(config.SubscriptionUrl) ||
+        config.Tunnels.Count > 0 ||
+        config.FavoriteServers.Count > 0 ||
+        config.FaceitMoscowWhitelistEnabled ||
+        config.CachedMeta is not null;
+
+    private static bool ContainsTopLevelProperty(string json, string propertyName)
     {
         try
         {
@@ -175,7 +199,7 @@ public sealed class ConfigStore
 
             foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
             {
-                if (string.Equals(prop.Name, "subscriptionUrl", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
@@ -189,12 +213,14 @@ public sealed class ConfigStore
         return false;
     }
 
-    private static bool Normalize(AppConfig config, bool fileExisted)
+    private static bool Normalize(AppConfig config, bool fileExisted, Func<string> detectSystemLanguage)
     {
         bool changed = false;
 
         if (!fileExisted)
         {
+            config.Language = AppLanguages.Normalize(detectSystemLanguage(), AppLanguages.En);
+            config.ConnectionMode = ConnectionModes.Tun;
             config.MainVpnEnabled = true;
             config.MainSelectionMode = "CountryAuto";
             config.MainCountryCode = "DE";
@@ -210,10 +236,139 @@ public sealed class ConfigStore
             config.FaceitFarServer = null;
             config.GeminiCalibrationEnabled = false;
             config.GeminiCalibrationActiveNode = null;
+            config.DnsPreset = DnsPresetsCatalog.AutoProfileId;
+            config.CustomDnsServers = [];
+            config.RegionalDnsPreset = DnsPresetsCatalog.UniversalRegionalId;
+            config.DnsFakeIpEnabled = false;
+            config.Ipv6Enabled = false;
+            config.AllowLanEnabled = false;
+            config.HideDeviceHwid = false;
+            config.TlsFragmentEnabled = false;
+            config.TlsFragmentPreset = AntiDpiSettings.FragmentPresetBalanced;
+            config.TlsFragmentLength = AntiDpiSettings.DefaultFragmentLength;
+            config.TlsFragmentInterval = AntiDpiSettings.DefaultFragmentInterval;
+            config.EchEnabled = false;
+            config.EchQueryServerName = string.Empty;
+            config.EchConfig = string.Empty;
+            config.SmuxEnabled = false;
+            config.SmuxProtocol = AntiDpiSettings.SmuxProtocolH2Mux;
+            config.SmuxMaxConnections = AntiDpiSettings.DefaultSmuxMaxConnections;
+            config.SmuxPadding = true;
+            config.SmuxOnlyTcp = false;
             changed = true;
         }
 
         config.SubscriptionUrl = config.SubscriptionUrl?.Trim() ?? string.Empty;
+
+        string normalizedLanguage = AppLanguages.TryNormalize(config.Language, out string validLanguage)
+            ? validLanguage
+            : AppLanguages.Normalize(detectSystemLanguage(), AppLanguages.En);
+        if (!string.Equals(config.Language, normalizedLanguage, StringComparison.Ordinal))
+        {
+            config.Language = normalizedLanguage;
+            changed = true;
+        }
+
+        string normalizedDnsPreset = DnsSettings.NormalizePresetId(config.DnsPreset);
+        if (!string.Equals(config.DnsPreset, normalizedDnsPreset, StringComparison.Ordinal))
+        {
+            config.DnsPreset = normalizedDnsPreset;
+            changed = true;
+        }
+
+        List<string> sanitizedCustomDns = DnsSettings.SanitizeStoredCustomServers(config.CustomDnsServers);
+        if (config.CustomDnsServers is null || !config.CustomDnsServers.SequenceEqual(sanitizedCustomDns, StringComparer.Ordinal))
+        {
+            config.CustomDnsServers = sanitizedCustomDns;
+            changed = true;
+        }
+
+        string normalizedRegionalDns = PresetCatalog.Dns.NormalizeRegionalPresetId(config.RegionalDnsPreset);
+        if (!string.Equals(config.RegionalDnsPreset, normalizedRegionalDns, StringComparison.Ordinal))
+        {
+            config.RegionalDnsPreset = normalizedRegionalDns;
+            changed = true;
+        }
+
+        string normalizedConnectionMode = ConnectionModes.Normalize(config.ConnectionMode);
+        if (!string.Equals(config.ConnectionMode, normalizedConnectionMode, StringComparison.Ordinal))
+        {
+            config.ConnectionMode = normalizedConnectionMode;
+            changed = true;
+        }
+
+        string normalizedFragPreset = AntiDpiSettings.NormalizeTlsFragmentPreset(config.TlsFragmentPreset);
+        if (!string.Equals(config.TlsFragmentPreset, normalizedFragPreset, StringComparison.Ordinal))
+        {
+            config.TlsFragmentPreset = normalizedFragPreset;
+            changed = true;
+        }
+
+        string normalizedFragLen = AntiDpiSettings.TryNormalizeRange(
+            config.TlsFragmentLength,
+            AntiDpiSettings.MinFragmentLength,
+            AntiDpiSettings.MaxFragmentLength,
+            out string validFragLen,
+            out _)
+            ? validFragLen
+            : AntiDpiSettings.DefaultFragmentLength;
+        if (!string.Equals(config.TlsFragmentLength, normalizedFragLen, StringComparison.Ordinal))
+        {
+            config.TlsFragmentLength = normalizedFragLen;
+            changed = true;
+        }
+
+        string normalizedFragInterval = AntiDpiSettings.TryNormalizeRange(
+            config.TlsFragmentInterval,
+            AntiDpiSettings.MinFragmentIntervalMs,
+            AntiDpiSettings.MaxFragmentIntervalMs,
+            out string validFragInterval,
+            out _)
+            ? validFragInterval
+            : AntiDpiSettings.DefaultFragmentInterval;
+        if (!string.Equals(config.TlsFragmentInterval, normalizedFragInterval, StringComparison.Ordinal))
+        {
+            config.TlsFragmentInterval = normalizedFragInterval;
+            changed = true;
+        }
+
+        string normalizedEchQuery = AntiDpiSettings.TryNormalizeEchQueryServerName(
+            config.EchQueryServerName,
+            out string validEchQuery,
+            out _)
+            ? validEchQuery
+            : string.Empty;
+        if (!string.Equals(config.EchQueryServerName, normalizedEchQuery, StringComparison.Ordinal))
+        {
+            config.EchQueryServerName = normalizedEchQuery;
+            changed = true;
+        }
+
+        string normalizedEchCfg = AntiDpiSettings.TryNormalizeEchConfig(
+            config.EchConfig,
+            out string validEchCfg,
+            out _)
+            ? validEchCfg
+            : string.Empty;
+        if (!string.Equals(config.EchConfig, normalizedEchCfg, StringComparison.Ordinal))
+        {
+            config.EchConfig = normalizedEchCfg;
+            changed = true;
+        }
+
+        string normalizedSmuxProto = AntiDpiSettings.NormalizeSmuxProtocol(config.SmuxProtocol);
+        if (!string.Equals(config.SmuxProtocol, normalizedSmuxProto, StringComparison.Ordinal))
+        {
+            config.SmuxProtocol = normalizedSmuxProto;
+            changed = true;
+        }
+
+        int normalizedSmuxMax = AntiDpiSettings.NormalizeSmuxMaxConnections(config.SmuxMaxConnections);
+        if (config.SmuxMaxConnections != normalizedSmuxMax)
+        {
+            config.SmuxMaxConnections = normalizedSmuxMax;
+            changed = true;
+        }
 
         if (config.MixedPort <= 0)
         {
@@ -290,8 +445,7 @@ public sealed class ConfigStore
 
         if (string.IsNullOrWhiteSpace(config.ApiSecret))
         {
-            config.ApiSecret = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-            changed = true;
+            config.ApiSecret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         }
 
         config.Tunnels ??= [];
@@ -356,7 +510,7 @@ public sealed class ConfigStore
         catch
         {
             // Never replace an unreadable DPAPI link with a cache-only profile.
-            throw new InvalidDataException("Windows не смогла открыть подписку. Проверьте учётную запись. Исходные файлы сохранены.");
+            throw new InvalidDataException(AppLocalization.T("config.dpapiSubscriptionFailed"));
         }
     }
 
@@ -366,6 +520,7 @@ public sealed class ConfigStore
         JsonObject jsonObject = JsonSerializer.SerializeToNode(config, JsonOptions)?.AsObject()
             ?? new JsonObject();
         jsonObject.Remove("subscriptionUrl");
+        jsonObject.Remove("apiSecret");
 
         string json = JsonSerializer.Serialize(jsonObject, JsonOptions);
         string tempPath = Path.Combine(_dataDir, $"config.json.tmp.{Guid.NewGuid():N}");

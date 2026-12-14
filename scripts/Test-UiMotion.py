@@ -11,7 +11,7 @@ repo = Path(__file__).resolve().parents[1]
 root = repo / "src/CarbonVPN.App/wwwroot"
 pw = sync_playwright().start()
 browser = pw.chromium.launch()
-page = browser.new_page(viewport={"width": 1220, "height": 780})
+page = browser.new_page(viewport={"width": 1220, "height": 780}, locale="ru-RU")
 page.set_default_timeout(4000)
 errors = []
 page.on("pageerror", lambda e: errors.append(str(e)))
@@ -85,8 +85,8 @@ ev("""window.settingsAnimations=[];
 document.addEventListener('animationstart', e=>{
     if(e.target.matches('.settings-group'))settingsAnimations.push(e.animationName)
 })""")
-assert loc(".categories button").count() == 5
-for i in [1, 2, 3, 4, 0]:
+assert loc(".categories button").count() == 6
+for i in [1, 2, 3, 4, 5, 0]:
     ev("settingsAnimations.length=0")
     loc(".categories button").nth(i).click()
     wait(430)
@@ -97,7 +97,9 @@ for i in [1, 2, 3, 4, 0]:
     nav("settings")
     wait(440)
     assert ev("settingsAnimations") == ["settings-in"], (i, ev("settingsAnimations"))
-print("All five categories enter exactly once")
+print("All six categories enter exactly once")
+loc('[data-settings-cat="5"]').click()
+loc('[data-testid="network-toggle"]').click()
 chrome = page.get_by_role("switch", name="Совместимость с Chrome")
 assert chrome.get_attribute("aria-checked") == "true"
 chrome.click()
@@ -138,6 +140,7 @@ for i in range(8):
     loc(".swatch").nth(i).click()
     wait(320)
     assert loc(".swatch").nth(i).get_attribute("aria-pressed")=="true"
+    assert 'radial-gradient' in loc('.swatch[aria-pressed=true]').evaluate('el=>getComputedStyle(el).backgroundImage')
     ratio=ev("""() => {
         const luminance=rgb=>rgb.map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4)
                                   .reduce((a,v,i)=>a+v*[.2126,.7152,.0722][i],0)
@@ -145,6 +148,32 @@ for i in range(8):
         return (luminance(rgb)+.05)/(luminance([32,38,45])+.05)
     }""")
     assert ratio>=4.5, (i,ratio)
+    loc('[data-settings-cat="0"]').click()
+    for mode in ('proxy', 'tun'):
+        option=loc(f'[data-testid="connection-mode-{mode}"]')
+        option.click()
+        page.mouse.move(2, 2)
+        wait(240)
+        assert option.get_attribute('aria-pressed') == 'true'
+        # Canvas resolves both rgb() and color(srgb ...) from color-mix.
+        ratios=option.evaluate("""el=>{
+          const ctx=document.createElement('canvas').getContext('2d',{willReadFrequently:true})
+          const light=color=>{
+            ctx.fillStyle=color
+            ctx.fillRect(0,0,1,1)
+            return Array.from(ctx.getImageData(0,0,1,1).data).slice(0,3)
+              .map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4)
+              .reduce((a,v,i)=>a+v*[.2126,.7152,.0722][i],0)
+          }
+          const bg=light(getComputedStyle(el).backgroundColor)
+          return ['.mode-title','.setting-hint'].map(selector=>{
+            const fg=light(getComputedStyle(el.querySelector(selector)).color)
+            return (Math.max(fg,bg)+.05)/(Math.min(fg,bg)+.05)
+          })
+        }""")
+        assert min(ratios)>=4.5, (i,mode,ratios)
+    loc('[data-settings-cat="1"]').click()
+print("TUN and proxy contrast verified across all eight accents")
 ev("localStorage.setItem('carbon.motion','off')")
 page.reload()
 nav("settings")
@@ -198,10 +227,10 @@ loc(".dialog .danger").click()
 wait(400)
 assert not loc("[data-tunnel-card]").count()
 page.emulate_media(reduced_motion="reduce")
-page.wait_for_function("document.documentElement.dataset.motion==='off'")
+page.wait_for_function("() => document.documentElement.dataset.motion==='off'")
 assert ev("document.getAnimations().length")==0
 page.emulate_media(reduced_motion="no-preference")
-page.wait_for_function("document.documentElement.dataset.motion==='on'")
+page.wait_for_function("() => document.documentElement.dataset.motion==='on'")
 assert not errors, errors
 print("Demo, drag, modal, settings, layouts, persistence and reduced motion passed")
 
@@ -222,7 +251,7 @@ page.add_init_script(
     + mock
     + """;
  let handler, waiting;
- const options={accent:"carbon",systemAllowed:true,visible:true};
+ const options={accent:"carbon",language:"ru",systemAllowed:true,visible:true};
  s.servers = Array.from({length:663},(_,i)=>({...s.servers[i%10], name:'Test server '+i}));
  s.activeMainNode=s.servers[0].name;
  window.all=s.servers;window.s=s;
@@ -272,7 +301,7 @@ page.add_init_script(
 })();"""
 )
 page.goto(url)
-page.wait_for_function("window.ready")
+page.wait_for_function("() => window.ready")
 wait(450)
 assert loc("[data-slot]").count() == 80
 btn = loc("[data-power]")
@@ -472,6 +501,10 @@ nav("dashboard")
 loc(".power-actions button").first.click()
 page.get_by_text("Выбрать сервер для сайта",exact=False).click()
 loc("#faceit-moscow-server-select").wait_for()
+page.wait_for_function("""()=>{
+    const rect=document.querySelector('#faceit-moscow-server-select').getBoundingClientRect()
+    return rect.top >= document.querySelector('main').getBoundingClientRect().top && rect.bottom <= innerHeight
+}""")
 assert loc('[data-testid="faceit-routing-switch"]').is_enabled()
 ev("s.faceitMoscowWhitelistEnabled=false;s.faceitWebBlocked=false;refreshState()")
 wait(100)

@@ -21,4 +21,9 @@ public sealed record SubscriptionChange(string Action, string? Id = null, string
     string? Title = null, bool? Enabled = null, bool? AutoUpdate = null, int? IntervalHours = null,
     string? ImportToken = null, string? MatchId = null);
 
-public sealed record ImportPreview(string Token, string Description, bool IsLocal);
+public sealed record ImportPreview(
+    string Token,
+    string Description,
+    bool IsLocal,
+    string? SuggestedTitle = null,
+    string? Scheme = null);

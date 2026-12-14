@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "defaultSectionTitle": "Автовыбор",
+  "preferredCountryOrder": [
+    "DE", "NL", "FI", "SE", "PL", "GB", "US", "RU",
+    "FR", "IT", "CH", "NO", "LV", "EE", "TR", "KZ"
+  ],
+  "countryRules": [
+    { "code": "DE", "nameRu": "Германия", "flags": ["🇩🇪"], "keywords": ["герман", "germany", "frankfurt", "berlin", "munich", "dusseldorf"] },
+    { "code": "NL", "nameRu": "Нидерланды", "flags": ["🇳🇱"], "keywords": ["нидерланд", "голланди", "netherlands", "amsterdam"] },
+    { "code": "FI", "nameRu": "Финляндия", "flags": ["🇫🇮"], "keywords": ["финлянд", "finland", "helsinki"] },
+    { "code": "SE", "nameRu": "Швеция", "flags": ["🇸🇪"], "keywords": ["швеци", "sweden", "stockholm"] },
+    { "code": "PL", "nameRu": "Польша", "flags": ["🇵🇱"], "keywords": ["польш", "poland", "warsaw"] },
+    { "code": "GB", "nameRu": "Великобритания", "flags": ["🇬🇧"], "keywords": ["великобрит", "англия", "london", "united kingdom", "britain", "uk "] },
+    { "code": "FR", "nameRu": "Франция", "flags": ["🇫🇷"], "keywords": ["франц", "france", "paris"] },
+    { "code": "IT", "nameRu": "Италия", "flags": ["🇮🇹"], "keywords": ["итали", "italy", "milan", "rome"] },
+    { "code": "CH", "nameRu": "Швейцария", "flags": ["🇨🇭"], "keywords": ["швейцар", "switzerland", "zurich"] },
+    { "code": "NO", "nameRu": "Норвегия", "flags": ["🇳🇴"], "keywords": ["норвег", "norway", "oslo"] },
+    { "code": "LV", "nameRu": "Латвия", "flags": ["🇱🇻"], "keywords": ["латви", "latvia", "riga"] },
+    { "code": "EE", "nameRu": "Эстония", "flags": ["🇪🇪"], "keywords": ["эстони", "estonia", "tallinn"] },
+    { "code": "AT", "nameRu": "Австрия", "flags": ["🇦🇹"], "keywords": ["австри", "austria", "vienna"] },
+    { "code": "ES", "nameRu": "Испания", "flags": ["🇪🇸"], "keywords": ["испан", "spain", "madrid", "barcelona"] },
+    { "code": "US", "nameRu": "США", "flags": ["🇺🇸"], "keywords": ["сша", "united states", "usa", "new york", "los angeles", "miami", "dallas", "chicago", "seattle", "ashburn"] },
+    { "code": "CA", "nameRu": "Канада", "flags": ["🇨🇦"], "keywords": ["канад", "canada", "toronto", "montreal", "vancouver"] },
+    { "code": "TR", "nameRu": "Турция", "flags": ["🇹🇷"], "keywords": ["турц", "turkey", "istanbul"] },
+    { "code": "KZ", "nameRu": "Казахстан", "flags": ["🇰🇿"], "keywords": ["казахст", "kazakhstan", "almaty", "astana"] },
+    { "code": "JP", "nameRu": "Япония", "flags": ["🇯🇵"], "keywords": ["япон", "japan", "tokyo", "osaka"] },
+    { "code": "KR", "nameRu": "Южная Корея", "flags": ["🇰🇷"], "keywords": ["корея", "korea", "seoul"] },
+    { "code": "SG", "nameRu": "Сингапур", "flags": ["🇸🇬"], "keywords": ["сингапур", "singapore"] },
+    { "code": "HK", "nameRu": "Гонконг", "flags": ["🇭🇰"], "keywords": ["гонконг", "hong kong", "hongkong"] },
+    { "code": "TW", "nameRu": "Тайвань", "flags": ["🇹🇼"], "keywords": ["тайван", "taiwan", "taipei"] },
+    { "code": "AU", "nameRu": "Австралия", "flags": ["🇦🇺"], "keywords": ["австрал", "australia", "sydney", "melbourne"] },
+    { "code": "BR", "nameRu": "Бразилия", "flags": ["🇧🇷"], "keywords": ["бразил", "brazil", "sao paulo"] },
+    { "code": "IE", "nameRu": "Ирландия", "flags": ["🇮🇪"], "keywords": ["ирланд", "ireland", "dublin"] },
+    { "code": "CZ", "nameRu": "Чехия", "flags": ["🇨🇿"], "keywords": ["чехи", "czech", "prague"] },
+    { "code": "AE", "nameRu": "ОАЭ", "flags": ["🇦🇪"], "keywords": ["оаэ", "dubai", "united arab emirates"] },
+    { "code": "RU", "nameRu": "Россия", "flags": ["🇷🇺"], "keywords": ["росси", "russia", "москв", "moscow", "мск", "спб", "петербург", "екб", "екатеринбург", "новосиб", "хабаровск", "владивосток"] },
+    { "code": "EU", "nameRu": "Евросоюз", "flags": ["🇪🇺"], "keywords": ["евросоюз", "europe"] }
+  ],
+  "universal": {
+    "id": "universal",
+    "sectionDividers": [],
+    "dividerEdgeMarkers": ["💎", "⬇️", "⚠️", "⚠"],
+    "dividerPrefixOnlyMarkers": ["⚠️", "⚠"],
+    "gamingTokens": [],
+    "aiReadyTokens": [],
+    "adFreeYtTokens": [],
+    "lteTokens": ["LTE"],
+    "autoTokens": ["Auto"],
+    "bridgeTokens": ["Bridge", "Relay"],
+    "torrentTokens": ["Torrent", "P2P"],
+    "lteMultiplierPattern": "(?:^|[\\s\\-|])(0\\.1X|0\\.5X|1X)(?:$|[\\s\\-|])",
+    "autoFallbackCountryCode": null,
+    "autoFallbackCountryNameRu": null,
+    "moscowMatchKeywords": ["moscow"],
+    "moscowExcludedCities": ["saint petersburg", "st. petersburg", "yekaterinburg", "novosibirsk", "vladivostok", "khabarovsk"],
+    "protocolIntegrityGuards": []
+  },
+  "providerPresets": [
+    {
+      "id": "cis-providers",
+      "sectionDividers": [
+        { "contains": "до 10 Гбит", "sectionTitle": "Быстрые · до 10 Гбит/с" },
+        { "contains": "Для моб. операторов", "sectionTitle": "Для мобильных операторов (LTE)" },
+        { "contains": "Если другие не работают", "sectionTitle": null },
+        { "contains": "Остальные по алфавиту", "sectionTitle": "Остальные по алфавиту" }
+      ],
+      "dividerEdgeMarkers": ["💎", "⬇️"],
+      "dividerPrefixOnlyMarkers": ["⚠️", "⚠"],
+      "gamingTokens": ["🎮"],
+      "aiReadyTokens": ["⭐️", "⭐"],
+      "adFreeYtTokens": ["⚡️", "⚡"],
+      "lteTokens": ["LTE"],
+      "autoTokens": ["Авто"],
+      "bridgeTokens": ["Мост"],
+      "torrentTokens": ["Torrent"],
+      "lteMultiplierPattern": "(?:^|[\\s\\-|])(0\\.1X|0\\.5X|1X)(?:$|[\\s\\-|])",
+      "autoFallbackCountryCode": "EU",
+      "autoFallbackCountryNameRu": "Евросоюз",
+      "moscowMatchKeywords": ["москва", "moscow", "мск"],
+      "moscowExcludedCities": [
+        "екатеринбург",
+        "петербург",
+        "новосибирск",
+        "владивосток",
+        "хабаровск"
+      ],
+      "protocolIntegrityGuards": [
+        {
+          "requireGamingBadge": true,
+          "displayNameSuffix": "Hysteria2",
+          "allowedProtocols": ["hy2", "hysteria2"]
+        }
+      ]
+    }
+  ]
+}

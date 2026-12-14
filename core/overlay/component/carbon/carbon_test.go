@@ -3,10 +3,12 @@ package carbon
 
 import (
 	"context"
-	C "github.com/metacubex/mihomo/constant"
-	D "github.com/miekg/dns"
 	"sync"
 	"testing"
+	"time"
+
+	C "github.com/metacubex/mihomo/constant"
+	D "github.com/miekg/dns"
 )
 
 const wire = "cvpn-abcdef0123456789abcdef0123456789-b895"
@@ -105,5 +107,89 @@ func TestWatch(t *testing.T) {
 	StopWatch(id)
 	if _, ok = Queries(id, 0); ok {
 		t.Fatal("stale watch")
+	}
+}
+
+func TestWatchSingleflightPreservesUpstreamSource(t *testing.T) {
+	id := StartWatch()
+	defer StopWatch(id)
+
+	q := D.Question{Name: "parallel.invalid.", Qtype: D.TypeA}
+	// Caller A (singleflight leader) and Caller B (deduplicated follower) have distinct Traces.
+	ctxA, trA := Begin(context.Background(), q)
+	ctxB, trB := Begin(context.Background(), q)
+	if trA == nil || trB == nil {
+		t.Fatal("expected active traces")
+	}
+
+	sharedAnswer := &D.Msg{}
+	sharedAnswer.SetQuestion(q.Name, q.Qtype)
+	// Upstream runs only inside leader A's singleflight callback.
+	Upstream(ctxA, sharedAnswer, "https://1.1.1.1/dns-query")
+
+	// Both callers copy sharedAnswer when singleflight returns shared=true.
+	copyA := sharedAnswer.Copy()
+	Copied(ctxA, sharedAnswer, copyA)
+	copyB := sharedAnswer.Copy()
+	Copied(ctxB, sharedAnswer, copyB)
+
+	trA.End(copyA, nil, "raw")
+	trB.End(copyB, nil, "raw")
+
+	// Also verify follower when leader had no Trace (e.g. background continueFetch).
+	ctxC, trC := Begin(context.Background(), q)
+	bgAnswer := &D.Msg{}
+	bgAnswer.SetQuestion(q.Name, q.Qtype)
+	Upstream(context.Background(), bgAnswer, "tls://8.8.8.8:853")
+	copyC := bgAnswer.Copy()
+	Copied(ctxC, bgAnswer, copyC)
+	trC.End(copyC, nil, "raw")
+
+	rows, ok := Queries(id, 0)
+	if !ok || len(rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d (%v)", len(rows), rows)
+	}
+	if rows[0].Source != "1.1.1.1" {
+		t.Fatalf("leader lost source: %+v", rows[0])
+	}
+	if rows[1].Source != "1.1.1.1" {
+		t.Fatalf("singleflight follower degraded to %q instead of 1.1.1.1", rows[1].Source)
+	}
+	if rows[2].Source != "8.8.8.8" {
+		t.Fatalf("follower of untraced leader degraded to %q instead of 8.8.8.8", rows[2].Source)
+	}
+}
+
+func TestTrafficCachedDayClock(t *testing.T) {
+	ResetTraffic()
+	meta := &C.Metadata{Type: C.TUN, Process: "chrome.exe", Host: "example.invalid"}
+	m := NewMeter(meta, C.Chain{wire})
+	if m == nil {
+		t.Fatal("expected meter")
+	}
+
+	expectedToday := dayOf(time.Now())
+	if got := currentDay(); got != expectedToday {
+		t.Fatalf("currentDay() = %d, want %d", got, expectedToday)
+	}
+	m.Add(120, 340)
+
+	// Simulate midnight rollover via cachedDay without calling time.Now() on the hot path.
+	prev := cachedDay.Swap(20261231)
+	defer cachedDay.Store(prev)
+	m.Add(10, 20)
+
+	snap := Traffic()
+	if len(snap.Rows) < 1 {
+		t.Fatalf("expected traffic rows, got %+v", snap)
+	}
+	var foundRollover bool
+	for _, r := range snap.Rows {
+		if r.Day == 20261231 && r.Upload == 10 && r.Download == 20 {
+			foundRollover = true
+		}
+	}
+	if !foundRollover {
+		t.Fatalf("expected cachedDay rollover bucket (20261231), got %+v", snap.Rows)
 	}
 }

@@ -1,0 +1,42 @@
+[CarbonVPN](../README.md) · **English** · [Русский](guide.ru.md) · [简体中文](guide.zh-CN.md)
+
+# Routing, privacy and recovery
+
+## Import and inspect
+
+In **Settings → Subscriptions**, import a subscription URL, a server URI or a QR code from a file, clipboard, screen region or camera. QR decoding runs locally. Check the destination of a `carbonvpn://` or `clash://` link before confirming. A failed refresh keeps the last working server list. Filter by subscription on Home, pin favorites or test latency across the list.
+
+**Monitor → Connections** groups flows by process and destination. Hold Ctrl and scroll to inspect a busy list. Changing the route edits saved rules. For recognized browsers with a host, the rule targets that destination. For other apps it can include the process too. Check the result in **My Tunnels** before relying on it.
+
+**Statistics** counts proxied TCP and UDP traffic by app or service, excluding direct connections and internal probes. **DNS Queries** shows lookups handled by the core. Apps with their own encrypted DNS may bypass this view. The in-memory log holds up to 2,000 entries and clears when you leave the tab or minimize the window.
+
+## Which route wins?
+
+With the main VPN connected, the first matching rule wins. Protection and your tunnels come first, then smart rules, then enabled subscription rules in list order. Everything else uses the main VPN. If a pinned main server disappears from its source, that route stays blocked until it returns or you select another server.
+
+- **Settings → Routes → Smart Rules** offers ad blocking and direct access to listed Russian sites. Both start off. Ad blocking wins if both match. Ads served from a site's own domain can still appear. Direct access reveals your regular IP.
+- Enabled lists come from [MetaCubeX](https://github.com/MetaCubeX/meta-rules-dat) and refresh daily. If a refresh fails, the last verified list remains active. Without a cached list, ordinary routing applies until the next successful download.
+- Enable **Subscription routing rules** only for trusted sources. They can select a direct connection. They are skipped when the main route is off or blocked. Enhanced Guard suspends the direct smart list and skips imported routes that can go direct.
+- Clash `dialer-proxy` chains work automatically within a subscription. Cycles and missing dependencies disqualify the affected node. Static `select`, `url-test`, `fallback` and `load-balance` groups can nest. Supported rules include `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `PROCESS-NAME`, `IP-CIDR` and `IP-CIDR6`. Subnet rules use known IPs. Remote rule sets, geodatabases, scripts, regexes and catch-all subscription rules are ignored.
+
+## Everyday settings
+
+- **Home** offers an LTE hotspot mode for compatible nodes. Under **Settings → Routes**, automatic Google Gemini selection can use a separate server while keeping the main route intact.
+- **Advanced** includes custom DNS (DoH or DoT), Chrome compatibility and a switch to withhold device information such as `x-hwid` when refreshing subscriptions. Device limits may require that header.
+- **Updates** checks GitHub releases and verifies the download against its SHA-256 digest before applying it. If you installed via a package manager, keep using that channel for updates.
+
+## Local data and backups
+
+Under `%LOCALAPPDATA%\CarbonVPN`, Windows DPAPI protects subscription links and responses in `profiles` and WebDAV settings in `webdav.dat` for the current Windows user. The `rules` folder caches lists. The `traffic.sqlite` database holds dates, source identifiers, app or service names and byte counts. Clear it from Statistics.
+
+In **Settings → General → Backup & Restore**, export a local `.carbonbackup` file or upload to an HTTPS WebDAV server. Local exports contain readable settings, including tunnel names and match rules. Keep them private. Cloud backups use AES-256-GCM with a key derived via PBKDF2-HMAC-SHA256. Keep the encryption password separate from the server password. The encryption password stays on your PC.
+
+Preview the restore and reconnect or map sources on the destination PC. You can undo the last restore. Backups exclude subscription URLs, access keys, WebDAV credentials, autostart, Guard state, logs and traffic history.
+
+## Guard
+
+Setup installs a service in the default Program Files location to run the TUN core. **Enhanced VPN Guard** is a separate, optional setting. Installing or repairing the service and changing protection may require elevation. System Proxy works without the service and cannot use Guard.
+
+Once enabled, Guard blocks normal internet and LAN access without a confirmed main VPN, including direct routes and Tunnels-only mode. It persists across exit and reboot. Local and recovery traffic has limited exceptions. Failure detection can take several seconds. Explicit direct tunnels still expose your ordinary IP while the VPN is connected.
+
+Reconnect or disable Guard in **Settings → General**. If the UI is unavailable, run `Unlock-CarbonVPN.bat` from the installation directory and approve elevation. This removes CarbonVPN's filters and service. Starting installed TUN again can prompt to restore the service. See the [isolated Windows VM test plan](guard-validation.md) for system-level verification.

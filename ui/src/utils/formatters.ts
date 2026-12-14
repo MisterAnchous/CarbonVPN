@@ -1,3 +1,4 @@
+import { getIntlLocale, translate, type Language, type TranslationKey } from '../i18n';
 import type { TunnelRouteMode } from '../types';
 
 /**
@@ -13,26 +14,26 @@ export function stripFlagEmojis(text?: string | null): string {
     .trim();
 }
 
-export function formatBytes(bytes?: number | null): string {
+export function formatBytes(bytes?: number | null, lang?: Language): string {
   const b = Math.max(0, bytes ?? 0);
-  if (b < 1024) return `${b.toFixed(0)} Б`;
+  if (b < 1024) return `${b.toFixed(0)} ${translate('unit.b', undefined, lang)}`;
   const kb = b / 1024;
-  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} КБ`;
+  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} ${translate('unit.kb', undefined, lang)}`;
   const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(mb >= 100 ? 0 : 1)} МБ`;
+  if (mb < 1024) return `${mb.toFixed(mb >= 100 ? 0 : 1)} ${translate('unit.mb', undefined, lang)}`;
   const gb = mb / 1024;
-  if (gb < 1024) return `${gb.toFixed(gb >= 100 ? 1 : 2)} ГБ`;
+  if (gb < 1024) return `${gb.toFixed(gb >= 100 ? 1 : 2)} ${translate('unit.gb', undefined, lang)}`;
   const tb = gb / 1024;
-  return `${tb.toFixed(2)} ТБ`;
+  return `${tb.toFixed(2)} ${translate('unit.tb', undefined, lang)}`;
 }
 
-export function formatSpeed(bps?: number | null): string {
+export function formatSpeed(bps?: number | null, lang?: Language): string {
   const v = Math.max(0, bps ?? 0);
-  if (v < 1024) return `${v.toFixed(0)} Б/с`;
+  if (v < 1024) return `${v.toFixed(0)} ${translate('unit.bps', undefined, lang)}`;
   const kbps = v / 1024;
-  if (kbps < 1024) return `${kbps.toFixed(kbps >= 100 ? 0 : 1)} КБ/с`;
+  if (kbps < 1024) return `${kbps.toFixed(kbps >= 100 ? 0 : 1)} ${translate('unit.kbps', undefined, lang)}`;
   const mbps = kbps / 1024;
-  return `${mbps.toFixed(mbps >= 100 ? 0 : 1)} МБ/с`;
+  return `${mbps.toFixed(mbps >= 100 ? 0 : 1)} ${translate('unit.mbps', undefined, lang)}`;
 }
 
 export function formatDuration(totalSeconds: number): string {
@@ -45,9 +46,9 @@ export function formatDuration(totalSeconds: number): string {
     .join(':');
 }
 
-export function formatPing(pingMs?: number | null): string {
+export function formatPing(pingMs?: number | null, lang?: Language): string {
   if (pingMs === null || pingMs === undefined || pingMs <= 0) return '—';
-  return `${Math.round(pingMs)} мс`;
+  return translate('common.ms', { value: Math.round(pingMs) }, lang);
 }
 
 export function getPingTone(pingMs?: number | null): string {
@@ -57,22 +58,23 @@ export function getPingTone(pingMs?: number | null): string {
   return 'ping-slow';
 }
 
-export function formatExpireDate(unixSeconds?: number | null): string {
-  if (!unixSeconds || unixSeconds <= 0) return 'Бессрочно';
+export function formatExpireDate(unixSeconds?: number | null, lang?: Language): string {
+  if (!unixSeconds || unixSeconds <= 0) return translate('date.unlimited', undefined, lang);
   const date = new Date(unixSeconds * 1000);
   if (Number.isNaN(date.getTime())) return '—';
-  return `До ${date.toLocaleDateString('ru-RU', {
+  const formatted = date.toLocaleDateString(getIntlLocale(lang), {
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
-  })}`;
+  });
+  return translate('date.until', { date: formatted }, lang);
 }
 
-export function formatUpdatedTime(iso?: string | null): string {
-  if (!iso) return 'Не обновлялась';
+export function formatUpdatedTime(iso?: string | null, lang?: Language): string {
+  if (!iso) return translate('date.neverUpdated', undefined, lang);
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return 'Недавно';
-  return date.toLocaleTimeString('ru-RU', {
+  if (Number.isNaN(date.getTime())) return translate('date.recently', undefined, lang);
+  return date.toLocaleTimeString(getIntlLocale(lang), {
     hour: '2-digit',
     minute: '2-digit',
   });
@@ -96,23 +98,63 @@ export function cleanDomainInput(raw: string): string {
   return s;
 }
 
-export const ROUTE_MODE_LABELS: Record<TunnelRouteMode, string> = {
-  PinnedServer: 'Конкретный сервер',
-  MoscowAuto: 'Москва · автовыбор',
-  CountryAuto: 'Автовыбор по стране',
-  MainVpn: 'Основной маршрут',
-  Direct: 'Напрямую',
-  Block: 'Заблокировать',
+const ROUTE_MODE_KEYS: Record<TunnelRouteMode, TranslationKey> = {
+  PinnedServer: 'routeMode.PinnedServer',
+  MoscowAuto: 'routeMode.MoscowAuto',
+  CountryAuto: 'routeMode.CountryAuto',
+  MainVpn: 'routeMode.MainVpn',
+  Direct: 'routeMode.Direct',
+  Block: 'routeMode.Block',
 };
 
-export const ROUTE_MODE_SHORT_LABELS: Record<TunnelRouteMode, string> = {
-  PinnedServer: 'Сервер',
-  MoscowAuto: 'Авто-Москва',
-  CountryAuto: 'Авто-страна',
-  MainVpn: 'Общий VPN',
-  Direct: 'Напрямую',
-  Block: 'Блок',
+const ROUTE_MODE_SHORT_KEYS: Record<TunnelRouteMode, TranslationKey> = {
+  PinnedServer: 'routeModeShort.PinnedServer',
+  MoscowAuto: 'routeModeShort.MoscowAuto',
+  CountryAuto: 'routeModeShort.CountryAuto',
+  MainVpn: 'routeModeShort.MainVpn',
+  Direct: 'routeModeShort.Direct',
+  Block: 'routeModeShort.Block',
 };
+
+export function getRouteModeLabel(mode: TunnelRouteMode, lang?: Language): string {
+  return translate(ROUTE_MODE_KEYS[mode], undefined, lang);
+}
+
+export function getRouteModeShortLabel(mode: TunnelRouteMode, lang?: Language): string {
+  return translate(ROUTE_MODE_SHORT_KEYS[mode], undefined, lang);
+}
+
+const PROTOCOL_LABELS: Record<string, string> = {
+  vless: 'VLESS',
+  vmess: 'VMess',
+  trojan: 'Trojan',
+  hysteria2: 'Hysteria2',
+  hy2: 'Hysteria2',
+  hysteria: 'Hysteria',
+  tuic: 'TUIC',
+  ss: 'SS',
+  shadowsocks: 'SS',
+  ssr: 'SSR',
+  wireguard: 'WireGuard',
+  anytls: 'AnyTLS',
+  mieru: 'Mieru',
+  masque: 'MASQUE',
+  ssh: 'SSH',
+  snell: 'Snell',
+  shadowquic: 'ShadowQUIC',
+  sudoku: 'Sudoku',
+  trusttunnel: 'TrustTunnel',
+  'gost-relay': 'GOST',
+  openvpn: 'OpenVPN',
+  socks5: 'SOCKS5',
+  http: 'HTTP',
+};
+
+export function formatProtocolLabel(protocol?: string | null): string {
+  const key = protocol?.trim().toLowerCase();
+  if (!key) return '';
+  return PROTOCOL_LABELS[key] ?? key.toUpperCase();
+}
 
 export function inferCountryCodeFromName(name?: string | null): string {
   if (!name) return 'OTHER';

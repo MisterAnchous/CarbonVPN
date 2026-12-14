@@ -14,6 +14,7 @@ import {
   Trophy,
   Zap,
 } from 'lucide-react';
+import type { TranslationKey } from '../i18n';
 
 interface TunnelIconProps {
   icon?: string | null;
@@ -21,20 +22,20 @@ interface TunnelIconProps {
   framed?: boolean;
 }
 
-export const TUNNEL_ICON_OPTIONS = [
-  { key: 'gamepad', label: 'Игры' },
-  { key: 'trophy', label: 'Турниры / Спорт' },
-  { key: 'crosshair', label: 'Шутеры' },
-  { key: 'shield', label: 'Защита' },
-  { key: 'globe', label: 'Браузер / Сайты' },
-  { key: 'bot', label: 'Нейросети' },
-  { key: 'film', label: 'Видео / YouTube' },
-  { key: 'message', label: 'Мессенджер' },
-  { key: 'music', label: 'Музыка' },
-  { key: 'code', label: 'Разработка' },
-  { key: 'zap', label: 'Прямой / Быстрый' },
-  { key: 'monitor', label: 'Программа' },
-] as const;
+export const TUNNEL_ICON_OPTIONS: ReadonlyArray<{ key: string; labelKey: TranslationKey }> = [
+  { key: 'gamepad', labelKey: 'tunnelIcon.gamepad' },
+  { key: 'trophy', labelKey: 'tunnelIcon.trophy' },
+  { key: 'crosshair', labelKey: 'tunnelIcon.crosshair' },
+  { key: 'shield', labelKey: 'tunnelIcon.shield' },
+  { key: 'globe', labelKey: 'tunnelIcon.globe' },
+  { key: 'bot', labelKey: 'tunnelIcon.bot' },
+  { key: 'film', labelKey: 'tunnelIcon.film' },
+  { key: 'message', labelKey: 'tunnelIcon.message' },
+  { key: 'music', labelKey: 'tunnelIcon.music' },
+  { key: 'code', labelKey: 'tunnelIcon.code' },
+  { key: 'zap', labelKey: 'tunnelIcon.zap' },
+  { key: 'monitor', labelKey: 'tunnelIcon.monitor' },
+];
 
 export const TunnelIcon: React.FC<TunnelIconProps> = ({
   icon,

@@ -14,10 +14,11 @@
     <Authors>MisterAnchous</Authors>
     <Company>MisterAnchous</Company>
     <Copyright>Copyright (c) 2026 MisterAnchous</Copyright>
-    <Version>1.2.0</Version>
+    <Version>2.0.0</Version>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <SatelliteResourceLanguages>en;ru</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <ItemGroup>
@@ -38,11 +39,7 @@
     <Content Include="wwwroot\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <Content Include="..\..\runtime\*" Exclude="..\..\runtime\mihomo.exe">
-      <Link>runtime\%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="..\..\artifacts\core\mihomo.exe;..\..\artifacts\core\mihomo-LICENSE.txt;..\..\artifacts\core\mihomo-carbon-source.zip" Condition="Exists('..\..\artifacts\core\mihomo.exe')">
+    <Content Include="..\..\artifacts\core\mihomo.exe;..\..\artifacts\core\mihomo-LICENSE.txt" Condition="Exists('..\..\artifacts\core\mihomo.exe')">
       <Link>runtime\%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </Content>
@@ -52,21 +49,76 @@
     </Content>
   </ItemGroup>
 
-  <Target Name="CopyGuard" AfterTargets="Build">
+  <Target Name="CopyGuard" AfterTargets="Build" DependsOnTargets="_GetAppHostPaths;_GetAppHostCreationConfiguration">
     <MSBuild Projects="..\CarbonVPN.Guard\CarbonVPN.Guard.csproj" Targets="GetTargetPath">
       <Output TaskParameter="TargetOutputs" ItemName="GuardAssembly" />
     </MSBuild>
     <PropertyGroup>
-      <GuardDir>@(GuardAssembly->'%(RootDir)%(Directory)')</GuardDir>
+      <_GuardDirRaw>@(GuardAssembly->'%(RootDir)%(Directory)')</_GuardDirRaw>
+      <GuardDir>$([MSBuild]::EnsureTrailingSlash('$(_GuardDirRaw)'))</GuardDir>
+      <GuardManagedDll>$(GuardDir)CarbonVPN.Guard.dll</GuardManagedDll>
     </PropertyGroup>
-    <Error Condition="!Exists('$(GuardDir)CarbonVPN.Guard.exe')" Text="CarbonVPN Guard is missing from $(GuardDir)"/>
+    <Error Condition="!Exists('$(GuardManagedDll)')" Text="CarbonVPN Guard is missing from $(GuardDir)" />
+    <Error Condition="'$(AppHostSourcePath)' == '' or !Exists('$(AppHostSourcePath)')" Text="AppHost template is missing for CarbonVPN Guard." />
     <ItemGroup>
-      <GuardFiles Include="$(GuardDir)**\*" Exclude="$(GuardDir)**\*.pdb;$(GuardDir)publish\**\*;$(GuardDir)win-*\**\*" />
+      <GuardCoreFiles Include="$(GuardDir)CarbonVPN.Guard.dll" />
+      <GuardCoreFiles Include="$(GuardDir)CarbonVPN.Guard.deps.json" Condition="Exists('$(GuardDir)CarbonVPN.Guard.deps.json')" />
+      <GuardCoreFiles Include="$(GuardDir)CarbonVPN.Guard.runtimeconfig.json" Condition="Exists('$(GuardDir)CarbonVPN.Guard.runtimeconfig.json')" />
+      <GuardAllStageFiles Include="$(GuardDir)**\*" Exclude="$(GuardDir)CarbonVPN.Guard.exe;$(GuardDir)CarbonVPN.Guard.dll;$(GuardDir)CarbonVPN.Guard.deps.json;$(GuardDir)CarbonVPN.Guard.runtimeconfig.json;$(GuardDir)**\*.pdb;$(GuardDir)**\*.xml;$(GuardDir)publish\**\*;$(GuardDir)win-*\**\*" />
+      <StaleRuntimeAssets Include="$(TargetDir)runtime\geoip.dat;$(TargetDir)runtime\geosite.dat;$(TargetDir)runtime\Country.mmdb;$(TargetDir)runtime\ASN.mmdb;$(TargetDir)runtime\mihomo-carbon-source.zip" />
+      <StaleGuardFiles Include="$(TargetDir)guard\**\*" Exclude="$(TargetDir)guard\CarbonVPN.Guard.exe" />
     </ItemGroup>
-    <Copy SourceFiles="@(GuardFiles)" DestinationFiles="@(GuardFiles->'$(TargetDir)guard\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+    <Delete Files="@(StaleRuntimeAssets);@(StaleGuardFiles)" />
+    <RemoveDir Directories="$(TargetDir)guard\runtimes" Condition="Exists('$(TargetDir)guard\runtimes')" />
+    <Copy SourceFiles="@(GuardCoreFiles)" DestinationFiles="@(GuardCoreFiles->'$(TargetDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="%(GuardAllStageFiles.FullPath)"
+          DestinationFiles="$(TargetDir)%(GuardAllStageFiles.RecursiveDir)%(GuardAllStageFiles.Filename)%(GuardAllStageFiles.Extension)"
+          Condition="'@(GuardAllStageFiles)' != '' and !Exists('$(TargetDir)%(GuardAllStageFiles.RecursiveDir)%(GuardAllStageFiles.Filename)%(GuardAllStageFiles.Extension)')"
+          SkipUnchangedFiles="true" />
+    <MakeDir Directories="$(TargetDir)guard" />
+    <CreateAppHost AppHostSourcePath="$(AppHostSourcePath)"
+                   AppHostDestinationPath="$(TargetDir)guard\CarbonVPN.Guard.exe"
+                   AppBinaryName="..\CarbonVPN.Guard.dll"
+                   IntermediateAssembly="$(GuardManagedDll)"
+                   WindowsGraphicalUserInterface="true"
+                   Retries="$(CopyRetryCount)"
+                   RetryDelayMilliseconds="$(CopyRetryDelayMilliseconds)"
+                   EnableMacOSCodeSign="$(_EnableMacOSCodeSign)"
+                   DisableCetCompat="$(_DisableCetCompat)" />
   </Target>
-  <Target Name="PublishGuard" AfterTargets="Publish">
+
+  <Target Name="PublishGuard" AfterTargets="Publish" DependsOnTargets="_GetAppHostPaths;_GetAppHostCreationConfiguration">
+    <PropertyGroup>
+      <_GuardPublishStage>$([MSBuild]::EnsureTrailingSlash($([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)guard-publish'))))</_GuardPublishStage>
+      <_AppPublishDir>$([MSBuild]::EnsureTrailingSlash($([System.IO.Path]::GetFullPath('$(PublishDir)'))))</_AppPublishDir>
+    </PropertyGroup>
+    <RemoveDir Directories="$(_GuardPublishStage)" Condition="Exists('$(_GuardPublishStage)')" />
     <MSBuild Projects="..\CarbonVPN.Guard\CarbonVPN.Guard.csproj" Targets="Publish"
-             Properties="PublishDir=$([System.IO.Path]::GetFullPath('$(PublishDir)'))\guard\;RuntimeIdentifier=$(RuntimeIdentifier);SelfContained=$(SelfContained)" />
+             Properties="PublishDir=$(_GuardPublishStage);RuntimeIdentifier=$(RuntimeIdentifier);SelfContained=$(SelfContained);DebugType=$(DebugType);DebugSymbols=$(DebugSymbols)" />
+    <Error Condition="!Exists('$(_GuardPublishStage)CarbonVPN.Guard.dll')" Text="Published CarbonVPN Guard assembly is missing from $(_GuardPublishStage)" />
+    <Error Condition="'$(AppHostSourcePath)' == '' or !Exists('$(AppHostSourcePath)')" Text="AppHost template is missing for CarbonVPN Guard publish." />
+    <ItemGroup>
+      <_PublishedGuardCore Include="$(_GuardPublishStage)CarbonVPN.Guard.dll" />
+      <_PublishedGuardCore Include="$(_GuardPublishStage)CarbonVPN.Guard.deps.json" Condition="Exists('$(_GuardPublishStage)CarbonVPN.Guard.deps.json')" />
+      <_PublishedGuardCore Include="$(_GuardPublishStage)CarbonVPN.Guard.runtimeconfig.json" Condition="Exists('$(_GuardPublishStage)CarbonVPN.Guard.runtimeconfig.json')" />
+      <_PublishedGuardAll Include="$(_GuardPublishStage)**\*" Exclude="$(_GuardPublishStage)CarbonVPN.Guard.exe;$(_GuardPublishStage)CarbonVPN.Guard.dll;$(_GuardPublishStage)CarbonVPN.Guard.deps.json;$(_GuardPublishStage)CarbonVPN.Guard.runtimeconfig.json;$(_GuardPublishStage)**\*.pdb;$(_GuardPublishStage)**\*.xml" />
+      <_StalePublishedGuard Include="$(_AppPublishDir)guard\**\*" Exclude="$(_AppPublishDir)guard\CarbonVPN.Guard.exe" />
+    </ItemGroup>
+    <Delete Files="@(_StalePublishedGuard)" />
+    <Copy SourceFiles="@(_PublishedGuardCore)" DestinationFiles="@(_PublishedGuardCore->'$(_AppPublishDir)%(Filename)%(Extension)')" SkipUnchangedFiles="false" />
+    <Copy SourceFiles="%(_PublishedGuardAll.FullPath)"
+          DestinationFiles="$(_AppPublishDir)%(_PublishedGuardAll.RecursiveDir)%(_PublishedGuardAll.Filename)%(_PublishedGuardAll.Extension)"
+          Condition="'@(_PublishedGuardAll)' != '' and !Exists('$(_AppPublishDir)%(_PublishedGuardAll.RecursiveDir)%(_PublishedGuardAll.Filename)%(_PublishedGuardAll.Extension)')"
+          SkipUnchangedFiles="true" />
+    <MakeDir Directories="$(_AppPublishDir)guard" />
+    <CreateAppHost AppHostSourcePath="$(AppHostSourcePath)"
+                   AppHostDestinationPath="$(_AppPublishDir)guard\CarbonVPN.Guard.exe"
+                   AppBinaryName="..\CarbonVPN.Guard.dll"
+                   IntermediateAssembly="$(_GuardPublishStage)CarbonVPN.Guard.dll"
+                   WindowsGraphicalUserInterface="true"
+                   Retries="$(CopyRetryCount)"
+                   RetryDelayMilliseconds="$(CopyRetryDelayMilliseconds)"
+                   EnableMacOSCodeSign="$(_EnableMacOSCodeSign)"
+                   DisableCetCompat="$(_DisableCetCompat)" />
   </Target>
 </Project>

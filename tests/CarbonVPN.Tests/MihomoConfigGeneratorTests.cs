@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Xunit;
@@ -8,6 +9,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace CarbonVPN.Tests;
 
+[Collection("ClashLoopback")]
 public sealed class MihomoConfigGeneratorTests
 {
     private const string SampleMoscowHy2Node = "🇷🇺 🎮 ⚡️ Россия, Москва | Hysteria2";
@@ -73,19 +75,10 @@ public sealed class MihomoConfigGeneratorTests
         Assert.Contains("MATCH,MAIN-VPN", generated.Yaml);
     }
 
-    private static string CreateWorkDirWithGeo()
+    private static string CreateWorkDir()
     {
         string dir = Path.Combine(Path.GetTempPath(), "CarbonVPN_MihomoTest_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        foreach (string file in new[] { "Country.mmdb", "ASN.mmdb", "geoip.dat", "geosite.dat" })
-        {
-            string src = Path.Combine(RuntimeDir, file);
-            if (File.Exists(src))
-            {
-                File.Copy(src, Path.Combine(dir, file), overwrite: true);
-            }
-        }
-
         return dir;
     }
 
@@ -197,7 +190,7 @@ public sealed class MihomoConfigGeneratorTests
         Assert.Equal(expected, generated.AllSelectorTargets(config.Tunnels)[MihomoConfigGenerator.ChromeUdpGroup]);
         Assert.DoesNotContain("PROCESS-NAME,chrome.exe,REJECT", yaml);
         Assert.DoesNotContain("DST-PORT,443,REJECT", yaml);
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try { await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, yaml, workDir); }
         finally { Directory.Delete(workDir, recursive: true); }
     }
@@ -205,7 +198,7 @@ public sealed class MihomoConfigGeneratorTests
     [Fact]
     public async Task Generate_MainOnGermany_PassesRealMihomoValidationAndUsesRedirHost()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -234,7 +227,7 @@ public sealed class MihomoConfigGeneratorTests
     [Fact]
     public async Task Generate_MainOffWithAlwaysOnTunnels_PassesMihomoValidation()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -254,9 +247,9 @@ public sealed class MihomoConfigGeneratorTests
 
             // Direct tunnel must NOT emit REJECT rules
             Assert.DoesNotContain("PROCESS-NAME,directapp.exe,REJECT", res.Yaml);
-            // Kill-Switch tunnel MUST emit REJECT fallback after its TUNNEL_* rules
+            // Kill-Switch is enforced by the TUNNEL_* selector itself — unreachable duplicate REJECT rules must not be emitted.
             Assert.Contains("PROCESS-NAME,app.exe,TUNNEL_pinned_ru", res.Yaml);
-            Assert.Contains("PROCESS-NAME,app.exe,REJECT", res.Yaml);
+            Assert.DoesNotContain("PROCESS-NAME,app.exe,REJECT", res.Yaml);
 
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, res.Yaml, workDir);
         }
@@ -269,7 +262,7 @@ public sealed class MihomoConfigGeneratorTests
     [Fact]
     public async Task Generate_HotspotLteMode_BindsInterfaceAndSelectsLteGroup()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -297,7 +290,7 @@ public sealed class MihomoConfigGeneratorTests
     [Fact]
     public async Task Generate_MissingPinnedServerWithKillSwitch_EmitsRejectAndWarning()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -334,7 +327,7 @@ public sealed class MihomoConfigGeneratorTests
     [Fact]
     public async Task Generate_NormalizesProcessesAndDomainsAndValidatesWithMihomo()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -407,7 +400,7 @@ public sealed class MihomoConfigGeneratorTests
             AppStateSnapshot started = await controller.StartCoreAsync(bypassForeignCheck: true);
             Assert.True(started.CoreRunning);
             Assert.True(started.IsSelfTestMode);
-            using var isolatedApi = new MihomoApiClient(cfg.ApiPort, cfg.ApiSecret);
+            using var isolatedApi = new MihomoApiClient(Assert.IsType<int>(controller.ActiveApiPort), Assert.IsType<string>(controller.ActiveApiSecret));
             static string? ChromeTarget(Dictionary<string, MihomoProxyInfo> groups) =>
                 groups[MihomoConfigGenerator.ChromeUdpGroup].Now;
             Assert.Equal("REJECT", ChromeTarget(await isolatedApi.GetProxiesAsync()));
@@ -416,7 +409,7 @@ public sealed class MihomoConfigGeneratorTests
             Assert.True(offSnap.CoreRunning);
             Assert.False(offSnap.MainVpnEnabled);
             Assert.Equal("MAIN-VPN", ChromeTarget(await isolatedApi.GetProxiesAsync()));
-            Assert.Equal("Напрямую (без VPN)", offSnap.ActiveMainNode);
+            Assert.Equal(AppLocalization.T("routing.target.direct", offSnap.Language), offSnap.ActiveMainNode);
 
             AppStateSnapshot deSnap = await controller.SelectMainCountryAsync("DE");
             Assert.True(deSnap.MainVpnEnabled);
@@ -441,7 +434,7 @@ public sealed class MihomoConfigGeneratorTests
     [Fact]
     public async Task Generate_IncludesSnifferStoreSelectedFalseGeoAutoUpdateFalseMtuAndLoopbackPriority()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -457,9 +450,17 @@ public sealed class MihomoConfigGeneratorTests
             Assert.Contains("store-selected: false", res.Yaml);
             Assert.Contains("geo-auto-update: false", res.Yaml);
             Assert.Contains("mtu: 1400", res.Yaml);
-            Assert.Contains("+.ru:", res.Yaml);
-            Assert.Contains("+.xn--p1ai:", res.Yaml);
-            Assert.Contains("+.su:", res.Yaml);
+            // Universal default must not hardcode regional Russian DNS or Yandex DNS.
+            Assert.DoesNotContain("+.ru:", res.Yaml);
+            Assert.DoesNotContain("77.88.8.8", res.Yaml);
+
+            cfg.RegionalDnsPreset = DnsPresetsCatalog.RussiaRegionalId;
+            GeneratedMihomoConfig ruRes = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
+            Assert.Contains("+.ru:", ruRes.Yaml);
+            Assert.Contains("+.xn--p1ai:", ruRes.Yaml);
+            Assert.Contains("+.su:", ruRes.Yaml);
+            Assert.Contains("77.88.8.8", ruRes.Yaml);
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, ruRes.Yaml, workDir);
 
             int loopbackIdx = res.Yaml.IndexOf("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", StringComparison.Ordinal);
             int tunnelIdx = res.Yaml.IndexOf("PROCESS-NAME,app.exe,TUNNEL_pinned_ru", StringComparison.Ordinal);
@@ -477,7 +478,7 @@ public sealed class MihomoConfigGeneratorTests
     [Fact]
     public async Task Generate_NonAlwaysOnTunnel_SwitchesToDirectWhenMainOffAndKeepsBothOptions()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -510,7 +511,7 @@ public sealed class MihomoConfigGeneratorTests
             GeneratedMihomoConfig onCfg = MihomoConfigGenerator.Generate(cfg, nodes, enableTun: false);
             Assert.Equal("COUNTRY_NL", onCfg.InitialTunnelStatuses["youtube"].EffectiveTarget);
             Assert.Contains("DOMAIN-SUFFIX,youtube.com,TUNNEL_youtube", onCfg.Yaml);
-            Assert.Contains("DOMAIN-SUFFIX,youtube.com,REJECT", onCfg.Yaml);
+            Assert.DoesNotContain("DOMAIN-SUFFIX,youtube.com,REJECT", onCfg.Yaml);
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, onCfg.Yaml, workDir);
         }
         finally
@@ -522,7 +523,7 @@ public sealed class MihomoConfigGeneratorTests
     [Fact]
     public async Task Generate_HotspotLteWithDeadInterface_OmitsInterfaceNameAndUsesLtePinnedFallback()
     {
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             ConfigStore store = new(workDir);
@@ -545,7 +546,7 @@ public sealed class MihomoConfigGeneratorTests
             Assert.DoesNotContain("interface-name:", res.Yaml);
             Assert.Contains("auto-detect-interface: true", res.Yaml);
             Assert.Equal("COUNTRY_LTE_DE", res.ActiveMainNode);
-            Assert.Contains(res.Warnings, w => w.Contains("отключён", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(AppLocalization.FL(cfg.Language, "mihomo.warn.adapterDisconnected", "Ethernet"), res.Warnings);
             Assert.Contains(res.Warnings, w => w.Contains("LTE", StringComparison.OrdinalIgnoreCase));
 
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, res.Yaml, workDir);
@@ -658,7 +659,7 @@ public sealed class MihomoConfigGeneratorTests
             TunnelRule tgRule = controller.GetSnapshot().Tunnels.Single(t => t.Id == "tg");
             tgRule.AlwaysOn = false;
             AppStateSnapshot afterAlwaysOnOff = await controller.SaveTunnelAsync(tgRule);
-            Assert.Equal("Напрямую (без VPN)", afterAlwaysOnOff.TunnelStatuses["tg"].EffectiveTarget);
+            Assert.Equal(AppLocalization.T("routing.target.direct", afterAlwaysOnOff.Language), afterAlwaysOnOff.TunnelStatuses["tg"].EffectiveTarget);
 
             await AssertClientClosedAsync(tgClient1);
             Assert.True(await EchoPingAsync(keepClient));
@@ -756,7 +757,7 @@ public sealed class MihomoConfigGeneratorTests
             store.Save(cfg);
             await controller.InitializeAsync();
             await controller.StartCoreAsync(bypassForeignCheck: true);
-            using MihomoApiClient api = new(cfg.ApiPort, cfg.ApiSecret);
+            using MihomoApiClient api = new(Assert.IsType<int>(controller.ActiveApiPort), Assert.IsType<string>(controller.ActiveApiSecret));
 
             async Task<TcpClient> ConnectAsync(string host, string group)
             {
@@ -873,7 +874,7 @@ public sealed class MihomoConfigGeneratorTests
             ]
         };
 
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             // 1. Auto mode with primary far UDP + clean Moscow nodes (TUN & no-TUN).
@@ -954,8 +955,8 @@ public sealed class MihomoConfigGeneratorTests
         var status = without.InitialTunnelStatuses["game"];
         Assert.True(status.IsBlockedKillSwitch);
         Assert.Equal("REJECT", status.EffectiveTarget);
-        Assert.Contains("Выберите другой маршрут", status.Warning);
-        Assert.DoesNotContain(without.Warnings, w => w.Contains("Москв", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(AppLocalization.T("mihomo.warn.tunnelNoMoscow"), status.Warning);
+        Assert.DoesNotContain(status.Warning, without.Warnings);
         var restored = MihomoConfigGenerator.Generate(config, nodes, false);
         Assert.True(restored.HasMoscowServers);
         Assert.Equal("MOSCOW-AUTO", restored.FaceitWeb);
@@ -966,7 +967,7 @@ public sealed class MihomoConfigGeneratorTests
     public async Task Generate_FaceitRoutingCustomServersAndMissingFallback_ValidatesWithMihomo()
     {
         List<ServerNode> nodes = CreateSampleNodes();
-        string workDir = CreateWorkDirWithGeo();
+        string workDir = CreateWorkDir();
         try
         {
             // 1. Custom Moscow server WITH comma/emoji in name + custom Far server.
@@ -1035,12 +1036,7 @@ public sealed class MihomoConfigGeneratorTests
         }
     }
 
-    private static int GetFreePort()
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
+    private static int GetFreePort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
     private static async Task<TcpClient> OpenHttpConnectTunnelAsync(int proxyPort, string host, int port)
     {

@@ -2,8 +2,16 @@ import { serverId } from './utils/servers';
 import { useEffect, useSyncExternalStore } from 'react';
 import { Radar, X, LoaderCircle, RotateCcw } from 'lucide-react';
 import { bridge } from './bridge';
+import { translate, useI18n } from './i18n';
 import type { PingProgress, ServerNodeDto } from './types';
 type Row = 'queued' | 'active' | number | null;
+const CATALOG_RELOAD_REASONS = new Set([
+  'Список серверов обновлён',
+  'Server list updated',
+  '节点列表已更新',
+]);
+const isCatalogReloadReason = (reason?: string | null) =>
+  !!reason && CATALOG_RELOAD_REASONS.has(reason);
 const listeners = new Map<string, Set<() => void>>();
 const rows = new Map<string, Row>();
 const subscribers = new Set<() => void>();
@@ -48,7 +56,7 @@ function accept(p: PingProgress, restore = false) {
   }
   if (!busy(p)) {
     for (const name of targets)
-      if (typeof rows.get(name) === 'string' || p.reason === 'Список серверов обновлён') {
+      if (typeof rows.get(name) === 'string' || isCatalogReloadReason(p.reason)) {
         rows.delete(name);
         changed.add(name);
       }
@@ -69,7 +77,7 @@ export function usePingEvents(servers: ServerNodeDto[], updatedAt?: string | nul
     }
   }, [servers]);
   useEffect(() => {
-    if (current && !busy(current) && current.reason !== 'Список серверов обновлён') {
+    if (current && !busy(current) && !isCatalogReloadReason(current.reason)) {
       dismissed = current.runId;
       clear();
     }
@@ -194,7 +202,7 @@ async function cancel() {
       targets: undefined,
       sequence: run.sequence + 1,
       phase: 'cancelled',
-      reason: 'Проверка отменена',
+      reason: translate('ping.cancelled'),
     });
     return;
   }
@@ -202,20 +210,21 @@ async function cancel() {
     await bridge.cancelPingRun(run.runId);
   } catch {
     if (current?.runId === run.runId && busy(current)) {
-      current = { ...current, phase: 'running', reason: 'Повторите отмену' };
+      current = { ...current, phase: 'running', reason: translate('ping.retryCancel') };
       notify();
     }
   }
 }
 export function PingBadge({ go }: { go: () => void }) {
+  const { t } = useI18n();
   const p = useRun();
   return p && busy(p) ? (
     <button
       className="ping-badge"
       onClick={go}
-      aria-label={`Проверено ${p.done} из ${p.total}. Перейти к проверке`}
+      aria-label={t('ping.badgeAria', { done: p.done, total: p.total })}
     >
-      <span>Пинг серверов</span>
+      <span>{t('ping.badgeTitle')}</span>
       <b>{Math.floor((100 * p.done) / p.total)}%</b>
       <span className="run-track">
         <i style={{ transform: `scaleX(${p.done / p.total})` }} />
@@ -224,12 +233,13 @@ export function PingBadge({ go }: { go: () => void }) {
   ) : null;
 }
 export function PingButton({ names, filtered }: { names: string[]; filtered: boolean }) {
+  const { t } = useI18n();
   const p = useRun();
   if (busy(p))
     return (
       <button className="soft" disabled={p?.phase === 'cancelling'} onClick={cancel}>
         <X size={15} />
-        {p?.phase === 'cancelling' ? 'Отменяем…' : 'Отменить'}
+        {p?.phase === 'cancelling' ? t('ping.cancelling') : t('ping.cancel')}
       </button>
     );
   const retry =
@@ -238,13 +248,13 @@ export function PingButton({ names, filtered }: { names: string[]; filtered: boo
     <div className="ping-actions">
       <button className="soft" onClick={() => start(names)} disabled={!names.length}>
         <Radar size={17} />
-        {filtered ? 'Пинг найденных' : 'Пинг всех'} · {names.length}
+        {filtered ? t('ping.pingFiltered') : t('ping.pingAll')} · {names.length}
       </button>
       {retry.length > 0 && (
         <button
           className="soft"
-          aria-label="Повторить без ответа"
-          title={`Повторить проверку серверов без ответа (${retry.length})`}
+          aria-label={t('ping.retryNoReplyAria')}
+          title={t('ping.retryNoReplyTitle', { count: retry.length })}
           onClick={() => start(retry)}
         >
           <RotateCcw size={15} />
@@ -254,16 +264,17 @@ export function PingButton({ names, filtered }: { names: string[]; filtered: boo
   );
 }
 export function PingPanel() {
+  const { t } = useI18n();
   const p = useRun();
   if (!p) return null;
   if (!busy(p)) {
     if (p.phase !== 'failed') return null;
     return (
       <div role="alert" className="run-panel flex items-center">
-        {p.reason || 'Не удалось проверить серверы'}
+        {p.reason || t('ping.failedDefault')}
         <button
           className="ml-auto"
-          aria-label="Закрыть"
+          aria-label={t('common.close')}
           onClick={() => {
             dismissed = p.runId;
             current = null;
@@ -281,12 +292,16 @@ export function PingPanel() {
         <LoaderCircle size={14} className="animate-spin" />
         <strong>
           {p.phase === 'preparing'
-            ? 'Подготовка проверки…'
-            : p.reason || `Проверено ${p.done} из ${p.total}`}
+            ? t('ping.preparing')
+            : p.reason || t('ping.checkedProgress', { done: p.done, total: p.total })}
         </strong>
         {p.phase !== 'preparing' && (
           <span>
-            {p.answered} ответили · {p.done - p.answered} без ответа · {p.active.length} проверяются
+            {t('ping.statsLine', {
+              answered: p.answered,
+              failed: p.done - p.answered,
+              active: p.active.length,
+            })}
           </span>
         )}
         <b className="ml-auto">{Math.floor((100 * p.done) / p.total)}%</b>
@@ -294,7 +309,7 @@ export function PingPanel() {
       <div
         className="run-track"
         role="progressbar"
-        aria-label="Проверено серверов"
+        aria-label={t('ping.progressAria')}
         aria-valuenow={p.done}
         aria-valuemax={p.total}
       >

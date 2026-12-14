@@ -29,7 +29,7 @@ public static class RunningAppsScanner
     {
         "chrome", "msedge", "firefox", "opera", "brave", "yandex",
         "Discord", "Telegram", "Steam", "steamwebhelper",
-        "obs64", "ChatGPT", "Code", "Cursor", "codex", "spotify", "vlc", "qbittorrent"
+        "obs64", "Code", "spotify", "vlc", "qbittorrent"
     };
 
     private static readonly ConcurrentDictionary<string, string?> IconCache = new(StringComparer.OrdinalIgnoreCase);

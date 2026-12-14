@@ -186,7 +186,8 @@
                            HorizontalAlignment="Center"
                            Margin="0,16,0,0" />
 
-                <TextBlock Text="Загрузка…"
+                <TextBlock x:Name="SplashLoadingText"
+                           Text="Загрузка…"
                            FontSize="12"
                            Foreground="#A4ADB9"
                            HorizontalAlignment="Center"

@@ -1,6 +1,7 @@
 import { Check, Power, X } from 'lucide-react';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { accents, usePresentationState, type Accent } from '../motion';
+import { useI18n } from '../i18n';
+import { accents, accentSubtitle, usePresentationState, type Accent } from '../motion';
 
 export function Dialog({
   title,
@@ -11,6 +12,7 @@ export function Dialog({
   children: ReactNode;
   close: () => void;
 }) {
+  const { t } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const el = ref.current!;
@@ -33,7 +35,7 @@ export function Dialog({
       <section>
         <div className="flex items-center justify-between mb-4">
           <h2>{title}</h2>
-          <button className="icon-btn" onClick={close} aria-label="Закрыть">
+          <button className="icon-btn" onClick={close} aria-label={t('common.close')}>
             <X size={18} />
           </button>
         </div>
@@ -56,12 +58,13 @@ export function Confirm({
   accept: () => void;
   close: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <Dialog title={title} close={close}>
       <p className="muted">{body}</p>
       <div className="mt-6 flex justify-end gap-3">
         <button className="soft" onClick={close}>
-          Отмена
+          {t('common.cancel')}
         </button>
         <button
           className="soft danger"
@@ -120,10 +123,12 @@ export function Dial({
 }
 
 export function Appearance() {
+  const { t, language } = useI18n();
   const { accent, setAccent, saving } = usePresentationState();
   const [preview, setPreview] = useState<Accent | null>(null);
   const selected = preview ?? accent;
-  const [name, label, color] = accents[selected];
+  const [name, , color] = accents[selected];
+  const label = accentSubtitle(selected, language);
   return (
     <div className="appearance">
       <div
@@ -133,21 +138,21 @@ export function Appearance() {
       >
         <Dial mode="mainOn" />
         <div>
-          <small>ПРЕДПРОСМОТР</small>
+          <small>{t('appearance.previewBadge')}</small>
           <h2>{name}</h2>
-          <p>{label} акцент</p>
+          <p>{t('appearance.previewSubtitle', { label })}</p>
         </div>
         <div className="preview-controls" aria-hidden>
-          <span className="primary">Подключиться</span>
+          <span className="primary">{t('appearance.previewConnect')}</span>
           <i />
           <Check size={18} />
         </div>
       </div>
-      <h2>Цвет акцента</h2>
+      <h2>{t('appearance.accentHeading')}</h2>
       <div
         className="swatches"
         role="group"
-        aria-label="Цвет акцента"
+        aria-label={t('appearance.accentHeading')}
         onMouseLeave={() => setPreview(null)}
       >
         {(Object.keys(accents) as Accent[]).map((key) => (
@@ -175,7 +180,7 @@ export function Appearance() {
             <i />
             {key === accent && <Check size={18} />}
             <strong>{accents[key][0]}</strong>
-            <span>{accents[key][1]}</span>
+            <span>{accentSubtitle(key, language)}</span>
           </button>
         ))}
       </div>

@@ -4,12 +4,15 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Security.AccessControl;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
+using CarbonVPN.Protection;
 
 namespace CarbonVPN.Core.Services;
 
@@ -22,13 +25,20 @@ public sealed record GitHubReleaseAsset(
 public sealed record PreparedAppUpdate(
     string Version,
     string AssetKind,
-    string HelperScriptPath,
-    string WorkingDirectory);
+    string? HelperScriptPath,
+    string WorkingDirectory,
+    bool RequiresElevation = false,
+    string? ElevatedUpdaterExePath = null,
+    string? StagedAssetPath = null,
+    int ParentPid = 0,
+    bool RelaunchWithStartOnLaunch = false,
+    int? LocalProxyPort = null);
 
 /// <summary>
 /// On-demand (user-initiated) self-updater backed by GitHub Releases.
 /// Never checks, downloads, or installs updates automatically in the background.
-/// Supports both Inno Setup installations and portable/dist deployments.
+/// Enforces trusted HTTPS GitHub-only domains with zero HTTP downgrade, SHA-256 verification,
+/// and a TOCTOU-free elevation boundary (re-verifying releases inside an Admins/SYSTEM-only staging dir).
 /// </summary>
 public sealed class AppUpdateService
 {
@@ -36,6 +46,21 @@ public sealed class AppUpdateService
     public const string RepositoryName = "CarbonVPN";
     public const string LatestReleaseApiUrl =
         $"https://api.github.com/repos/{RepositoryOwner}/{RepositoryName}/releases/latest";
+
+    private const string Releases = $"https://github.com/{RepositoryOwner}/{RepositoryName}/releases";
+    private const string RepoReleasesPath = $"/{RepositoryOwner}/{RepositoryName}/releases";
+    private const string RepoReleasesPathPrefix = $"/{RepositoryOwner}/{RepositoryName}/releases/";
+    private const string RepoReleasesDownloadPathPrefix = $"/{RepositoryOwner}/{RepositoryName}/releases/download/";
+    private const string RepoReleasesApiPathPrefix = $"/repos/{RepositoryOwner}/{RepositoryName}/releases";
+    private const long MaxStagedAssetBytes = 512L * 1024 * 1024;
+    private const int MaxRedirects = 5;
+
+    private static readonly HashSet<string> TrustedAssetCdnHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com"
+    };
 
     private static readonly string[] RequiredPortableFiles =
     [
@@ -47,6 +72,11 @@ public sealed class AppUpdateService
         @"wwwroot\index.html",
         @"runtime\mihomo.exe"
     ];
+
+    private readonly Func<IWebProxy?, HttpMessageHandler> _handlerFactory;
+
+    public AppUpdateService() : this(CreateHttpHandler) { }
+    internal AppUpdateService(Func<IWebProxy?, HttpMessageHandler> handlerFactory) => _handlerFactory = handlerFactory;
 
     public static string GetCurrentVersion(Assembly? assembly = null)
     {
@@ -65,7 +95,7 @@ public sealed class AppUpdateService
             return $"{asmVer.Major}.{asmVer.Minor}.{Math.Max(0, asmVer.Build)}";
         }
 
-        return "1.0.0";
+        return "2.0.0";
     }
 
     public static string NormalizeVersionString(string? raw)
@@ -108,6 +138,164 @@ public sealed class AppUpdateService
         return "portable";
     }
 
+    internal static bool IsTrustedGitHubUri(Uri? uri, bool allowAssetCdnHosts)
+    {
+        if (uri is null ||
+            !uri.IsAbsoluteUri ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            !uri.IsDefaultPort ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            HasPathTraversal(uri))
+        {
+            return false;
+        }
+
+        string host = uri.Host;
+        string path = uri.AbsolutePath;
+
+        if (string.Equals(host, "api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return !allowAssetCdnHosts &&
+                   path.StartsWith(RepoReleasesApiPathPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return path.StartsWith(RepoReleasesPathPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (allowAssetCdnHosts && TrustedAssetCdnHosts.Contains(host))
+        {
+            return path.Length > 1;
+        }
+
+        return false;
+    }
+
+    internal static bool IsTrustedDownloadUrl(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) &&
+        IsTrustedDownloadUri(uri);
+
+    internal static bool IsTrustedDownloadUri(Uri? uri)
+    {
+        if (uri is null ||
+            !uri.IsAbsoluteUri ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            !uri.IsDefaultPort ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            HasPathTraversal(uri))
+        {
+            return false;
+        }
+
+        if (string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return uri.AbsolutePath.StartsWith(RepoReleasesDownloadPathPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return TrustedAssetCdnHosts.Contains(uri.Host) && uri.AbsolutePath.Length > 1;
+    }
+
+    public static bool TryNormalizeTrustedReleasePageUrl(string? url, out string safeUrl)
+    {
+        safeUrl = string.Empty;
+        if (string.IsNullOrWhiteSpace(url) || url.Any(char.IsControl))
+        {
+            return false;
+        }
+
+        string trimmed = url.Trim();
+        if (trimmed.Contains('\\', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri) ||
+            !uri.IsAbsoluteUri ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            !uri.IsDefaultPort ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            HasPathTraversal(uri) ||
+            !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        bool validPath = uri.AbsolutePath.Equals(RepoReleasesPath, StringComparison.OrdinalIgnoreCase) ||
+                         uri.AbsolutePath.StartsWith(RepoReleasesPathPrefix, StringComparison.OrdinalIgnoreCase);
+        if (!validPath)
+        {
+            return false;
+        }
+
+        safeUrl = uri.AbsoluteUri;
+        return true;
+    }
+
+    internal static bool IsTrustedReleasePageUrl(string? url) =>
+        TryNormalizeTrustedReleasePageUrl(url, out _);
+
+    private static bool HasPathTraversal(Uri uri)
+    {
+        string raw = uri.OriginalString;
+        if (raw.Contains("\\", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // Also inspect raw pre-canonicalization path segments so inputs like /releases/../../other
+        // are always rejected even if canonicalization happens to stay inside or leave the prefix.
+        int schemeSep = raw.IndexOf("://", StringComparison.Ordinal);
+        if (schemeSep >= 0)
+        {
+            int pathStart = raw.IndexOf('/', schemeSep + 3);
+            if (pathStart >= 0)
+            {
+                int queryOrFrag = raw.IndexOfAny(['?', '#'], pathStart);
+                string rawPath = queryOrFrag >= 0 ? raw[pathStart..queryOrFrag] : raw[pathStart..];
+                foreach (string seg in rawPath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (seg is "." or "..")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        string decodedPath = uri.AbsolutePath;
+        for (int pass = 0; pass < 2; pass++)
+        {
+            try { decodedPath = Uri.UnescapeDataString(decodedPath); }
+            catch { return true; }
+
+            if (decodedPath.Contains('\\'))
+            {
+                return true;
+            }
+
+            foreach (string seg in decodedPath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (seg is "." or "..")
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static Uri ValidateTrustedDownloadUrl(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || !IsTrustedDownloadUri(uri))
+        {
+            throw new InvalidDataException(AppLocalization.T("update.untrustedUrl"));
+        }
+
+        return uri;
+    }
+
     public static GitHubReleaseAsset? SelectBestAsset(
         IReadOnlyList<GitHubReleaseAsset> assets,
         string installMode)
@@ -126,7 +314,9 @@ public sealed class AppUpdateService
         GitHubReleaseAsset? portableZip = assets.FirstOrDefault(a =>
             a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
             a.Name.Contains("x64", StringComparison.OrdinalIgnoreCase))
-            ?? assets.FirstOrDefault(a => a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
+            ?? assets.FirstOrDefault(a =>
+                a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                !a.Name.Contains("source", StringComparison.OrdinalIgnoreCase));
 
         return string.Equals(installMode, "installer", StringComparison.OrdinalIgnoreCase)
             ? (setupExe ?? portableZip)
@@ -148,12 +338,13 @@ public sealed class AppUpdateService
         string latestVersion = NormalizeVersionString(tagName);
         if (string.IsNullOrWhiteSpace(latestVersion) || latestVersion == "0.0.0")
         {
-            throw new InvalidOperationException("Релиз на GitHub не содержит корректного номера версии.");
+            throw new InvalidOperationException(AppLocalization.T("update.invalidVersion"));
         }
 
-        string? releaseUrl = root.TryGetProperty("html_url", out JsonElement urlEl) && urlEl.ValueKind == JsonValueKind.String
+        string? rawReleaseUrl = root.TryGetProperty("html_url", out JsonElement urlEl) && urlEl.ValueKind == JsonValueKind.String
             ? urlEl.GetString()
             : null;
+        string? releaseUrl = IsTrustedReleasePageUrl(rawReleaseUrl) ? rawReleaseUrl : null;
         string? releaseNotes = root.TryGetProperty("body", out JsonElement bodyEl) && bodyEl.ValueKind == JsonValueKind.String
             ? bodyEl.GetString()?.Trim()
             : null;
@@ -184,7 +375,8 @@ public sealed class AppUpdateService
                     ? dig.GetString()
                     : null;
 
-                if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(dlUrl))
+                // Ignore any asset pointing outside trusted HTTPS GitHub release domains.
+                if (!string.IsNullOrWhiteSpace(name) && IsTrustedDownloadUrl(dlUrl))
                 {
                     assets.Add(new GitHubReleaseAsset(name, dlUrl, size, digest));
                 }
@@ -216,7 +408,7 @@ public sealed class AppUpdateService
             PublishedAt = publishedAt,
             CheckedAt = checkedAtUtc ?? DateTimeOffset.UtcNow,
             Error = isNewer && selected is null
-                ? $"Найдена версия v{latestVersion}, но в релизе нет совместимого файла для Windows x64."
+                ? AppLocalization.F("update.noWinX64Asset", latestVersion)
                 : null
         };
     }
@@ -232,7 +424,7 @@ public sealed class AppUpdateService
         bool limited = false;
         foreach (var proxy in BuildProxyAttempts(localProxyPort))
         {
-            using var client = CreateClient(proxy, currentVersion);
+            using var client = CreateClient(proxy, currentVersion, allowAssetCdnHosts: false);
             if (!limited)
             {
                 try
@@ -249,7 +441,7 @@ public sealed class AppUpdateService
                         currentVersion, mode);
                     if (info.Error == null && (!info.UpdateAvailable || info.ExpectedSha256 != null)) return info;
                 }
-                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or InvalidDataException)
                 {
                     ct.ThrowIfCancellationRequested();
                     lastError = ex;
@@ -268,7 +460,7 @@ public sealed class AppUpdateService
                 lastError = ex;
             }
         }
-        throw new InvalidOperationException("Не удалось проверить версию. Повторите попытку позже или откройте релизы на GitHub.", lastError);
+        throw new InvalidOperationException(AppLocalization.T("update.checkFailed"), lastError);
     }
 
     public async Task<PreparedAppUpdate> DownloadAndPrepareUpdateAsync(
@@ -283,37 +475,37 @@ public sealed class AppUpdateService
         ArgumentNullException.ThrowIfNull(update);
         if (!update.UpdateAvailable || string.IsNullOrWhiteSpace(update.DownloadUrl) || string.IsNullOrWhiteSpace(update.AssetName))
         {
-            throw new InvalidOperationException("Нет доступного обновления для установки.");
+            throw new InvalidOperationException(AppLocalization.T("update.noneToInstall"));
         }
 
-        if (ExtractSha256Hex(update.ExpectedSha256) is null)
+        ValidateTrustedDownloadUrl(update.DownloadUrl);
+
+        string? expectedSha256 = ExtractSha256Hex(update.ExpectedSha256);
+        if (expectedSha256 is null)
         {
-            throw new InvalidOperationException("В релизе отсутствует корректная контрольная сумма SHA-256.");
+            throw new InvalidOperationException(AppLocalization.T("update.missingSha256"));
         }
-        if (!IsCurrentProcessElevated())
-        {
-            throw new InvalidOperationException("Для защищённой установки обновления откройте CarbonVPN от имени администратора.");
-        }
+
         string safeVersion = update.LatestVersion ?? "latest";
         string safeAssetName = Path.GetFileName(update.AssetName);
         if (string.IsNullOrWhiteSpace(safeAssetName))
         {
-            throw new InvalidOperationException("Некорректное имя файла обновления.");
+            throw new InvalidOperationException(AppLocalization.T("update.invalidAssetName"));
         }
 
-        // A fresh directory directly under Program Files has a trusted parent.
-        string workDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            $"CarbonVPN-update-{Guid.NewGuid():N}");
-        var security = new DirectorySecurity();
-        var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-        security.SetOwner(admins);
-        security.SetAccessRuleProtection(true, false);
-        foreach (var sid in new[] { admins, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
+        string installDir = Path.GetFullPath(appBaseDir).TrimEnd('\\', '/');
+        bool isInstaller = string.Equals(update.AssetKind, "installer", StringComparison.OrdinalIgnoreCase) ||
+                           safeAssetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        bool isElevated = IsCurrentProcessElevated();
+        bool requiresElevation = !isElevated && (isInstaller || !CanWriteToDirectory(installDir));
+
+        string trustedUpdaterExe = Path.Combine(installDir, "CarbonVPN.exe");
+        if (requiresElevation && !AutostartService.ValidateElevatedExecutablePath(trustedUpdaterExe, out _))
         {
-            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            throw new InvalidOperationException(AppLocalization.T("update.elevatedPathUntrusted"));
         }
-        new DirectoryInfo(workDir).Create(security);
+
+        string workDir = CreateUpdateStagingDirectory(isElevated);
         try
         {
             string downloadedPath = Path.Combine(workDir, safeAssetName);
@@ -330,91 +522,471 @@ public sealed class AppUpdateService
             FileInfo downloadedInfo = new(downloadedPath);
             if (!downloadedInfo.Exists || downloadedInfo.Length < 1024 * 1024)
             {
-                throw new InvalidOperationException("Загруженный файл обновления повреждён или имеет слишком малый размер.");
+                throw new InvalidOperationException(AppLocalization.T("update.fileCorruptedOrSmall"));
             }
 
             if (update.TotalBytes > 0 && downloadedInfo.Length != update.TotalBytes)
             {
                 throw new InvalidOperationException(
-                    $"Размер загруженного файла ({downloadedInfo.Length} Б) не совпадает с ожидаемым ({update.TotalBytes} Б).");
+                    AppLocalization.F("update.sizeMismatch", downloadedInfo.Length, update.TotalBytes));
             }
 
             string actualHash = await ComputeSha256HexAsync(downloadedPath, ct).ConfigureAwait(false);
-            if (!string.Equals(actualHash, ExtractSha256Hex(update.ExpectedSha256), StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(actualHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException("Контрольная сумма SHA-256 загруженного файла не совпадает с релизом GitHub.");
+                throw new InvalidOperationException(AppLocalization.T("update.sha256Mismatch"));
             }
 
-            string installDir = Path.GetFullPath(appBaseDir).TrimEnd('\\', '/');
-            bool isInstaller = string.Equals(update.AssetKind, "installer", StringComparison.OrdinalIgnoreCase) ||
-                               safeAssetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
-
-            string helperPs1Path = Path.Combine(workDir, "apply-update.ps1");
-
-            if (isInstaller)
+            // When elevation is required, NEVER write apply-update.ps1 into a user-writable directory
+            // and NEVER elevate PowerShell over user-writable files. Instead, hand off to the trusted
+            // Program Files CarbonVPN.exe --apply-update binary, which re-verifies the release independently
+            // and stages everything inside an Admins/SYSTEM-only directory.
+            if (requiresElevation)
             {
-                string ps1 = BuildInstallerHelperScript(
-                    installerPath: downloadedPath,
-                    installDir: installDir,
-                    parentPid: currentPid,
-                    relaunchWithStartOnLaunch: coreWasRunning,
-                    workDir: workDir);
-                await File.WriteAllTextAsync(helperPs1Path, ps1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                string extractDir = Path.Combine(workDir, "extracted");
-                Directory.CreateDirectory(extractDir);
-                ZipFile.ExtractToDirectory(downloadedPath, extractDir, overwriteFiles: true);
-                string payloadDir = ResolveExtractedPayloadDir(extractDir);
-
-                foreach (string req in RequiredPortableFiles)
-                {
-                    if (!File.Exists(Path.Combine(payloadDir, req)))
-                    {
-                        throw new InvalidOperationException($"В архиве обновления отсутствует обязательный файл: {req}");
-                    }
-                }
-
-                string ps1 = BuildPortableHelperScript(
-                    sourceDir: payloadDir,
-                    installDir: installDir,
-                    parentPid: currentPid,
-                    relaunchWithStartOnLaunch: coreWasRunning,
-                    workDir: workDir);
-                await File.WriteAllTextAsync(helperPs1Path, ps1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
-                    .ConfigureAwait(false);
+                return new PreparedAppUpdate(
+                    Version: safeVersion,
+                    AssetKind: isInstaller ? "installer" : "portable",
+                    HelperScriptPath: null,
+                    WorkingDirectory: workDir,
+                    RequiresElevation: true,
+                    ElevatedUpdaterExePath: trustedUpdaterExe,
+                    StagedAssetPath: downloadedPath,
+                    ParentPid: currentPid,
+                    RelaunchWithStartOnLaunch: coreWasRunning,
+                    LocalProxyPort: localProxyPort);
             }
 
-            return new PreparedAppUpdate(safeVersion, isInstaller ? "installer" : "portable", helperPs1Path, workDir);
+            string helperPs1Path = await WriteVerifiedHelperScriptAsync(
+                isInstaller: isInstaller,
+                verifiedAssetPath: downloadedPath,
+                installDir: installDir,
+                parentPid: currentPid,
+                helperPid: null,
+                relaunchWithStartOnLaunch: coreWasRunning,
+                workDir: workDir,
+                expectedSha256: expectedSha256,
+                isElevated: isElevated,
+                ct: ct).ConfigureAwait(false);
+
+            return new PreparedAppUpdate(
+                Version: safeVersion,
+                AssetKind: isInstaller ? "installer" : "portable",
+                HelperScriptPath: helperPs1Path,
+                WorkingDirectory: workDir,
+                RequiresElevation: false,
+                ParentPid: currentPid,
+                RelaunchWithStartOnLaunch: coreWasRunning,
+                LocalProxyPort: localProxyPort);
         }
         catch
         {
-            Directory.Delete(workDir, recursive: true);
+            try { Directory.Delete(workDir, recursive: true); } catch { }
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs inside the elevated trusted CarbonVPN.exe (--apply-update) process.
+    /// Independently queries GitHub Releases over trusted HTTPS domains, copies/downloads the release
+    /// into an Admins/SYSTEM-only staging directory, verifies SHA-256 inside that protected directory,
+    /// spawns the elevated PowerShell runner from that protected directory, and exits immediately
+    /// so no files in Program Files remain locked during installation.
+    /// </summary>
+    public async Task<int> RunElevatedUpdateStagerAsync(
+        int parentPid,
+        string? candidateStagedFile,
+        bool relaunchWithStartOnLaunch,
+        int? localProxyPort,
+        CancellationToken ct = default)
+    {
+        if (!IsCurrentProcessElevated())
+        {
+            return 740;
+        }
+
+        string? selfPath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(selfPath) || !AutostartService.ValidateElevatedExecutablePath(selfPath, out _))
+        {
+            return 5;
+        }
+
+        string installDir = Path.GetDirectoryName(Path.GetFullPath(selfPath))!;
+        string currentVersion = GetCurrentVersion();
+
+        AppUpdateInfo authoritative = await CheckForUpdatesAsync(currentVersion, installDir, localProxyPort, ct)
+            .ConfigureAwait(false);
+        if (!authoritative.UpdateAvailable ||
+            string.IsNullOrWhiteSpace(authoritative.DownloadUrl) ||
+            string.IsNullOrWhiteSpace(authoritative.AssetName))
+        {
+            return 2;
+        }
+
+        ValidateTrustedDownloadUrl(authoritative.DownloadUrl);
+        string? expectedSha256 = ExtractSha256Hex(authoritative.ExpectedSha256);
+        if (expectedSha256 is null)
+        {
+            return 13;
+        }
+
+        string safeAssetName = Path.GetFileName(authoritative.AssetName);
+        if (string.IsNullOrWhiteSpace(safeAssetName))
+        {
+            return 13;
+        }
+
+        bool isInstaller = string.Equals(authoritative.AssetKind, "installer", StringComparison.OrdinalIgnoreCase) ||
+                           safeAssetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+
+        string adminWorkDir = CreateUpdateStagingDirectory(isElevated: true);
+        try
+        {
+            string protectedAssetPath = Path.Combine(adminWorkDir, safeAssetName);
+            bool verified = await TryCopyAndVerifyStagedAssetAsync(
+                candidateStagedFile,
+                protectedAssetPath,
+                authoritative.TotalBytes,
+                expectedSha256,
+                ct).ConfigureAwait(false);
+
+            if (!verified)
+            {
+                await DownloadFileWithFallbackAsync(
+                    authoritative.DownloadUrl,
+                    protectedAssetPath,
+                    currentVersion,
+                    authoritative.TotalBytes,
+                    localProxyPort,
+                    onProgress: null,
+                    ct).ConfigureAwait(false);
+
+                FileInfo downloadedInfo = new(protectedAssetPath);
+                if (!downloadedInfo.Exists || downloadedInfo.Length < 1024 * 1024 ||
+                    (authoritative.TotalBytes > 0 && downloadedInfo.Length != authoritative.TotalBytes))
+                {
+                    throw new InvalidOperationException(AppLocalization.T("update.fileCorruptedOrSmall"));
+                }
+
+                string actualHash = await ComputeSha256HexAsync(protectedAssetPath, ct).ConfigureAwait(false);
+                if (!string.Equals(actualHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(AppLocalization.T("update.sha256Mismatch"));
+                }
+            }
+
+            string helperPs1Path = await WriteVerifiedHelperScriptAsync(
+                isInstaller: isInstaller,
+                verifiedAssetPath: protectedAssetPath,
+                installDir: installDir,
+                parentPid: parentPid,
+                helperPid: Environment.ProcessId,
+                relaunchWithStartOnLaunch: relaunchWithStartOnLaunch,
+                workDir: adminWorkDir,
+                expectedSha256: expectedSha256,
+                isElevated: true,
+                ct: ct).ConfigureAwait(false);
+
+            StartUnattendedHelperScript(helperPs1Path, adminWorkDir);
+            return 0;
+        }
+        catch
+        {
+            try { Directory.Delete(adminWorkDir, recursive: true); } catch { }
+            throw;
+        }
+    }
+
+    internal static async Task<bool> TryCopyAndVerifyStagedAssetAsync(
+        string? candidatePath,
+        string protectedDestinationPath,
+        long expectedSize,
+        string expectedSha256,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullCandidate = Path.GetFullPath(candidatePath);
+            if (!File.Exists(fullCandidate))
+            {
+                return false;
+            }
+
+            FileInfo info = new(fullCandidate);
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                info.Length < 1024 * 1024 ||
+                info.Length > MaxStagedAssetBytes ||
+                (expectedSize > 0 && info.Length != expectedSize))
+            {
+                return false;
+            }
+
+            // Copy into the Admins/SYSTEM-only staging directory FIRST, then hash ONLY the protected copy
+            // so the unprivileged user has zero window to tamper with the verified bytes.
+            await using (FileStream src = new(fullCandidate, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true))
+            await using (FileStream dst = new(protectedDestinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            {
+                await src.CopyToAsync(dst, 81920, ct).ConfigureAwait(false);
+                await dst.FlushAsync(ct).ConfigureAwait(false);
+            }
+
+            FileInfo copied = new(protectedDestinationPath);
+            if (copied.Length < 1024 * 1024 ||
+                copied.Length > MaxStagedAssetBytes ||
+                (expectedSize > 0 && copied.Length != expectedSize))
+            {
+                File.Delete(protectedDestinationPath);
+                return false;
+            }
+
+            string actualHash = await ComputeSha256HexAsync(protectedDestinationPath, ct).ConfigureAwait(false);
+            if (string.Equals(actualHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            File.Delete(protectedDestinationPath);
+            return false;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            try { if (File.Exists(protectedDestinationPath)) File.Delete(protectedDestinationPath); } catch { }
+            return false;
+        }
+    }
+
+    private static async Task<string> WriteVerifiedHelperScriptAsync(
+        bool isInstaller,
+        string verifiedAssetPath,
+        string installDir,
+        int parentPid,
+        int? helperPid,
+        bool relaunchWithStartOnLaunch,
+        string workDir,
+        string expectedSha256,
+        bool isElevated,
+        CancellationToken ct)
+    {
+        string helperPs1Path = Path.Combine(workDir, "apply-update.ps1");
+        if (isInstaller)
+        {
+            string ps1 = BuildInstallerHelperScript(
+                installerPath: verifiedAssetPath,
+                installDir: installDir,
+                parentPid: parentPid,
+                relaunchWithStartOnLaunch: relaunchWithStartOnLaunch,
+                workDir: workDir,
+                expectedSha256: expectedSha256,
+                helperPid: helperPid,
+                isElevated: isElevated);
+            await File.WriteAllTextAsync(helperPs1Path, ps1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
+                .ConfigureAwait(false);
+            return helperPs1Path;
+        }
+
+        string extractDir = Path.Combine(workDir, "extracted");
+        ExtractZipSafely(verifiedAssetPath, extractDir);
+        string payloadDir = ResolveExtractedPayloadDir(extractDir);
+
+        foreach (string req in RequiredPortableFiles)
+        {
+            if (!File.Exists(Path.Combine(payloadDir, req)))
+            {
+                throw new InvalidOperationException(AppLocalization.F("update.missingRequiredArchiveFile", req));
+            }
+        }
+
+        string portablePs1 = BuildPortableHelperScript(
+            sourceDir: payloadDir,
+            installDir: installDir,
+            parentPid: parentPid,
+            relaunchWithStartOnLaunch: relaunchWithStartOnLaunch,
+            workDir: workDir,
+            archivePath: isElevated ? verifiedAssetPath : null,
+            expectedSha256: isElevated ? expectedSha256 : null,
+            helperPid: helperPid,
+            isElevated: isElevated);
+        await File.WriteAllTextAsync(helperPs1Path, portablePs1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
+            .ConfigureAwait(false);
+        return helperPs1Path;
+    }
+
+    internal static void ExtractZipSafely(string zipPath, string destinationDir)
+    {
+        string destFull = Path.GetFullPath(destinationDir);
+        if (!destFull.EndsWith(Path.DirectorySeparatorChar))
+        {
+            destFull += Path.DirectorySeparatorChar;
+        }
+
+        Directory.CreateDirectory(destFull);
+        using ZipArchive archive = ZipFile.OpenRead(zipPath);
+        foreach (ZipArchiveEntry entry in archive.Entries)
+        {
+            string candidate = Path.GetFullPath(Path.Combine(destFull, entry.FullName));
+            if (!candidate.StartsWith(destFull, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Archive entry escapes destination directory: {entry.FullName}");
+            }
+
+            if (string.IsNullOrEmpty(entry.Name))
+            {
+                Directory.CreateDirectory(candidate);
+                continue;
+            }
+
+            string? parent = Path.GetDirectoryName(candidate);
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+
+            entry.ExtractToFile(candidate, overwrite: true);
+        }
+    }
+
+    private static string CreateUpdateStagingDirectory(bool isElevated)
+    {
+        if (isElevated)
+        {
+            // A fresh directory directly under Program Files created atomically with Admins/SYSTEM-only ACL.
+            string workDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                $"CarbonVPN-update-{Guid.NewGuid():N}");
+            DirectorySecurity security = CorePipeSecurity.CreateProtectedCoreDirectorySecurity();
+            FileSystemAclExtensions.CreateDirectory(security, workDir);
+            DirectorySecurity actual = new DirectoryInfo(workDir).GetAccessControl();
+            if (!CorePipeSecurity.IsProtectedDirectorySecurityTrusted(actual, out string? reason))
+            {
+                try { Directory.Delete(workDir, recursive: true); } catch { }
+                throw new UnauthorizedAccessException($"Protected update staging directory failed ACL check: {reason}");
+            }
+
+            return workDir;
+        }
+
+        string updatesRoot = Path.Combine(ConfigStore.ResolveDefaultDataDirectory(), "updates");
+        Directory.CreateDirectory(updatesRoot);
+        string userWorkDir = Path.Combine(updatesRoot, $"update-{Guid.NewGuid():N}");
+        var userSec = new DirectorySecurity();
+        userSec.SetAccessRuleProtection(true, false);
+        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+        if (identity.User is not null)
+        {
+            userSec.AddAccessRule(new FileSystemAccessRule(identity.User, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        }
+        foreach (var sid in new[]
+                 {
+                     new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                     new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null)
+                 })
+        {
+            userSec.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        }
+        FileSystemAclExtensions.CreateDirectory(userSec, userWorkDir);
+        return userWorkDir;
+    }
+
+    private static bool CanWriteToDirectory(string dir)
+    {
+        try
+        {
+            string probe = Path.Combine(dir, $".cvpn-write-test-{Guid.NewGuid():N}.tmp");
+            File.WriteAllBytes(probe, []);
+            File.Delete(probe);
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
     public static void LaunchPreparedUpdate(PreparedAppUpdate prepared)
     {
+        using Process _ = StartPreparedUpdate(prepared);
+    }
+
+    public static Process StartPreparedUpdate(PreparedAppUpdate prepared)
+    {
         ArgumentNullException.ThrowIfNull(prepared);
-        var powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-        var psi = new ProcessStartInfo(powershell)
+
+        if (prepared.RequiresElevation)
+        {
+            string updaterExe = prepared.ElevatedUpdaterExePath ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(updaterExe) ||
+                !AutostartService.ValidateElevatedExecutablePath(updaterExe, out _))
+            {
+                throw new InvalidOperationException(AppLocalization.T("update.elevatedPathUntrusted"));
+            }
+
+            List<string> argParts =
+            [
+                "--apply-update",
+                "--parent-pid",
+                prepared.ParentPid.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            ];
+            if (!string.IsNullOrWhiteSpace(prepared.StagedAssetPath))
+            {
+                argParts.Add("--staged-file");
+                argParts.Add($"\"{prepared.StagedAssetPath.Replace("\"", "\\\"", StringComparison.Ordinal)}\"");
+            }
+            if (prepared.RelaunchWithStartOnLaunch)
+            {
+                argParts.Add("--start-on-launch");
+            }
+            if (prepared.LocalProxyPort is > 0 and <= 65535)
+            {
+                argParts.Add("--proxy-port");
+                argParts.Add(prepared.LocalProxyPort.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+
+            ProcessStartInfo elevatedPsi = new(updaterExe)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden,
+                WorkingDirectory = Path.GetDirectoryName(updaterExe)!,
+                Arguments = string.Join(' ', argParts)
+            };
+
+            return Process.Start(elevatedPsi)
+                ?? throw new InvalidOperationException(AppLocalization.T("update.launchProcessFailed"));
+        }
+
+        if (string.IsNullOrWhiteSpace(prepared.HelperScriptPath))
+        {
+            throw new InvalidOperationException(AppLocalization.T("update.launchProcessFailed"));
+        }
+
+        return StartUnattendedHelperScript(prepared.HelperScriptPath, prepared.WorkingDirectory);
+    }
+
+    private static Process StartUnattendedHelperScript(string helperScriptPath, string workingDirectory)
+    {
+        string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        ProcessStartInfo psi = new(powershell)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
-            WorkingDirectory = prepared.WorkingDirectory
+            WorkingDirectory = workingDirectory
         };
-        foreach (string arg in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", prepared.HelperScriptPath })
+        foreach (string arg in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helperScriptPath })
         {
             psi.ArgumentList.Add(arg);
         }
-        Process? proc = Process.Start(psi);
-        if (proc is null)
-        {
-            throw new InvalidOperationException("Не удалось запустить процесс установки обновления.");
-        }
+
+        return Process.Start(psi)
+            ?? throw new InvalidOperationException(AppLocalization.T("update.launchProcessFailed"));
     }
 
     internal static string BuildInstallerHelperScript(
@@ -422,12 +994,20 @@ public sealed class AppUpdateService
         string installDir,
         int parentPid,
         bool relaunchWithStartOnLaunch,
-        string workDir)
+        string workDir,
+        string? expectedSha256 = null,
+        int? helperPid = null,
+        bool isElevated = true)
     {
         string escInstaller = EscapePsSingleQuoted(installerPath);
         string escInstallDir = EscapePsSingleQuoted(installDir);
         string escWorkDir = EscapePsSingleQuoted(workDir);
+        string escHash = EscapePsSingleQuoted(expectedSha256 ?? string.Empty);
         string launchArgs = relaunchWithStartOnLaunch ? "'--start-on-launch'" : "@()";
+        string waitPidsLiteral = helperPid.HasValue && helperPid.Value > 0
+            ? $"@({parentPid}, {helperPid.Value})"
+            : $"@({parentPid})";
+        string elevatedFlag = isElevated ? "$true" : "$false";
 
         return $$"""
             $ErrorActionPreference = 'Stop'
@@ -435,25 +1015,73 @@ public sealed class AppUpdateService
             $installerPath = '{{escInstaller}}'
             $installDir = '{{escInstallDir}}'
             $workDir = '{{escWorkDir}}'
-            $parentPid = {{parentPid}}
+            $expectedSha256 = '{{escHash}}'
+            $waitPids = {{waitPidsLiteral}}
+            $isElevated = {{elevatedFlag}}
 
             function Write-Log([string]$msg) {
                 $line = '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $msg
                 Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
             }
 
+            function Start-CarbonDeElevated([string]$filePath, [string[]]$argList, [string]$workingDir) {
+                $argString = if ($argList -and $argList.Count -gt 0) { $argList -join ' ' } else { '' }
+                try {
+                    $task = Get-ScheduledTask -TaskName 'CarbonVPN' -ErrorAction SilentlyContinue
+                    if ($task -and $task.State -ne 'Disabled' -and $task.Principal.RunLevel -eq 'Limited' -and
+                        $task.Actions.Count -gt 0 -and $task.Actions[0].Execute -ieq $filePath -and $task.Actions[0].Arguments -eq $argString) {
+                        Start-ScheduledTask -TaskName 'CarbonVPN'
+                        return
+                    }
+                } catch {
+                    Write-Log "De-elevated task launch unavailable: $($_.Exception.Message)"
+                }
+                try {
+                    $explorer = New-Object -ComObject Shell.Application
+                    $hwnd = 0
+                    $desktop = $explorer.Windows().FindWindowSW(0, 0, 8, [ref]$hwnd, 1)
+                    if ($desktop -and $desktop.Document -and $desktop.Document.Application) {
+                        $desktop.Document.Application.ShellExecute($filePath, $argString, $workingDir, 'open', 1)
+                        return
+                    }
+                } catch {
+                    Write-Log "De-elevated shell launch unavailable: $($_.Exception.Message)"
+                }
+                if (-not $isElevated) {
+                    if ($argList -and $argList.Count -gt 0) {
+                        Start-Process -FilePath $filePath -ArgumentList $argList -WorkingDirectory $workingDir
+                    } else {
+                        Start-Process -FilePath $filePath -WorkingDirectory $workingDir
+                    }
+                } else {
+                    Write-Log "Skipping elevated UI relaunch fallback to keep WebView2 unprivileged."
+                }
+            }
+
             try {
                 Set-Content -LiteralPath $logPath -Value '' -Encoding UTF8
-                Write-Log "Self-update (installer) started. Waiting for PID $parentPid..."
+                Write-Log "Self-update (installer) started. Waiting for PIDs $($waitPids -join ', ')..."
 
-                $deadline = (Get-Date).AddSeconds(20)
+                $deadline = (Get-Date).AddSeconds(25)
                 while ((Get-Date) -lt $deadline) {
-                    $p = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
-                    if (-not $p) { break }
-                    Start-Sleep -Milliseconds 250
+                    $alive = $false
+                    foreach ($pidToWait in $waitPids) {
+                        if ($pidToWait -gt 0 -and (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {
+                            $alive = $true
+                            break
+                        }
+                    }
+                    if (-not $alive) { break }
+                    Start-Sleep -Milliseconds 200
                 }
 
-                Start-Sleep -Milliseconds 600
+                if ($expectedSha256) {
+                    $actualHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash
+                    if ($actualHash -ine $expectedSha256) {
+                        throw "Installer SHA-256 verification failed before launch."
+                    }
+                }
+
                 Write-Log "Running silent installer: $installerPath"
                 $args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/SP-', ('/DIR="' + $installDir + '"'))
                 $proc = Start-Process -FilePath $installerPath -ArgumentList $args -Wait -PassThru
@@ -466,11 +1094,7 @@ public sealed class AppUpdateService
                 if (Test-Path -LiteralPath $exePath -PathType Leaf) {
                     Write-Log "Relaunching $exePath"
                     $relaunchArgs = {{launchArgs}}
-                    if ($relaunchArgs.Count -gt 0) {
-                        Start-Process -FilePath $exePath -ArgumentList $relaunchArgs -WorkingDirectory $installDir
-                    } else {
-                        Start-Process -FilePath $exePath -WorkingDirectory $installDir
-                    }
+                    Start-CarbonDeElevated $exePath $relaunchArgs $installDir
                 }
                 Write-Log 'Self-update (installer) completed.'
             }
@@ -490,12 +1114,22 @@ public sealed class AppUpdateService
         string installDir,
         int parentPid,
         bool relaunchWithStartOnLaunch,
-        string workDir)
+        string workDir,
+        string? archivePath = null,
+        string? expectedSha256 = null,
+        int? helperPid = null,
+        bool isElevated = false)
     {
         string escSource = EscapePsSingleQuoted(sourceDir);
         string escInstallDir = EscapePsSingleQuoted(installDir);
         string escWorkDir = EscapePsSingleQuoted(workDir);
+        string escArchive = EscapePsSingleQuoted(archivePath ?? string.Empty);
+        string escHash = EscapePsSingleQuoted(expectedSha256 ?? string.Empty);
         string launchArgs = relaunchWithStartOnLaunch ? "'--start-on-launch'" : "@()";
+        string waitPidsLiteral = helperPid.HasValue && helperPid.Value > 0
+            ? $"@({parentPid}, {helperPid.Value})"
+            : $"@({parentPid})";
+        string elevatedFlag = isElevated ? "$true" : "$false";
 
         return $$"""
             $ErrorActionPreference = 'Stop'
@@ -503,7 +1137,10 @@ public sealed class AppUpdateService
             $sourceDir = '{{escSource}}'
             $installDir = '{{escInstallDir}}'
             $workDir = '{{escWorkDir}}'
-            $parentPid = {{parentPid}}
+            $archivePath = '{{escArchive}}'
+            $expectedSha256 = '{{escHash}}'
+            $waitPids = {{waitPidsLiteral}}
+            $isElevated = {{elevatedFlag}}
             $exePath = Join-Path $installDir 'CarbonVPN.exe'
             $corePath = Join-Path $installDir 'runtime\mihomo.exe'
             $guardPath = Join-Path $installDir 'guard\CarbonVPN.Guard.exe'
@@ -522,15 +1159,62 @@ public sealed class AppUpdateService
                 Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
             }
 
+            function Start-CarbonDeElevated([string]$filePath, [string[]]$argList, [string]$workingDir) {
+                $argString = if ($argList -and $argList.Count -gt 0) { $argList -join ' ' } else { '' }
+                try {
+                    $task = Get-ScheduledTask -TaskName 'CarbonVPN' -ErrorAction SilentlyContinue
+                    if ($task -and $task.State -ne 'Disabled' -and $task.Principal.RunLevel -eq 'Limited' -and
+                        $task.Actions.Count -gt 0 -and $task.Actions[0].Execute -ieq $filePath -and $task.Actions[0].Arguments -eq $argString) {
+                        Start-ScheduledTask -TaskName 'CarbonVPN'
+                        return
+                    }
+                } catch {
+                    Write-Log "De-elevated task launch unavailable: $($_.Exception.Message)"
+                }
+                try {
+                    $explorer = New-Object -ComObject Shell.Application
+                    $hwnd = 0
+                    $desktop = $explorer.Windows().FindWindowSW(0, 0, 8, [ref]$hwnd, 1)
+                    if ($desktop -and $desktop.Document -and $desktop.Document.Application) {
+                        $desktop.Document.Application.ShellExecute($filePath, $argString, $workingDir, 'open', 1)
+                        return
+                    }
+                } catch {
+                    Write-Log "De-elevated shell launch unavailable: $($_.Exception.Message)"
+                }
+                if (-not $isElevated) {
+                    if ($argList -and $argList.Count -gt 0) {
+                        Start-Process -FilePath $filePath -ArgumentList $argList -WorkingDirectory $workingDir
+                    } else {
+                        Start-Process -FilePath $filePath -WorkingDirectory $workingDir
+                    }
+                } else {
+                    Write-Log "Skipping elevated UI relaunch fallback to keep WebView2 unprivileged."
+                }
+            }
+
             try {
                 Set-Content -LiteralPath $logPath -Value '' -Encoding UTF8
-                Write-Log "Self-update (portable) started. Waiting for PID $parentPid..."
+                Write-Log "Self-update (portable) started. Waiting for PIDs $($waitPids -join ', ')..."
 
-                $deadline = (Get-Date).AddSeconds(20)
+                $deadline = (Get-Date).AddSeconds(25)
                 while ((Get-Date) -lt $deadline) {
-                    $p = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
-                    if (-not $p) { break }
-                    Start-Sleep -Milliseconds 250
+                    $alive = $false
+                    foreach ($pidToWait in $waitPids) {
+                        if ($pidToWait -gt 0 -and (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {
+                            $alive = $true
+                            break
+                        }
+                    }
+                    if (-not $alive) { break }
+                    Start-Sleep -Milliseconds 200
+                }
+
+                if ($archivePath -and $expectedSha256) {
+                    $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+                    if ($actualHash -ine $expectedSha256) {
+                        throw 'Archive SHA-256 verification failed before extraction.'
+                    }
                 }
 
                 # Ensure no leftover process from target directory still holds file locks
@@ -548,7 +1232,7 @@ public sealed class AppUpdateService
                     }
                     Invoke-GuardMaintenance '--prepare-update'
                     $resumeGuard = $true
-                    $requiredFiles += 'guard\CarbonVPN.Guard.exe', 'guard\CarbonVPN.Guard.dll'
+                    $requiredFiles += 'guard\CarbonVPN.Guard.exe', 'CarbonVPN.Guard.dll'
                 }
                 $lockDeadline = (Get-Date).AddSeconds(15)
                 do {
@@ -584,11 +1268,7 @@ public sealed class AppUpdateService
                 }
                 Write-Log "Relaunching $exePath"
                 $relaunchArgs = {{launchArgs}}
-                if ($relaunchArgs.Count -gt 0) {
-                    Start-Process -FilePath $exePath -ArgumentList $relaunchArgs -WorkingDirectory $installDir
-                } else {
-                    Start-Process -FilePath $exePath -WorkingDirectory $installDir
-                }
+                Start-CarbonDeElevated $exePath $relaunchArgs $installDir
                 Write-Log 'Self-update (portable) completed.'
             }
             catch {
@@ -619,15 +1299,11 @@ public sealed class AppUpdateService
         return extractDir;
     }
 
-    private const string Releases = $"https://github.com/{RepositoryOwner}/{RepositoryName}/releases";
-    private readonly Func<IWebProxy?, HttpMessageHandler> _handlerFactory;
-
-    public AppUpdateService() : this(CreateHttpHandler) { }
-    internal AppUpdateService(Func<IWebProxy?, HttpMessageHandler> handlerFactory) => _handlerFactory = handlerFactory;
-
-    private HttpClient CreateClient(IWebProxy? proxy, string version)
+    private HttpClient CreateClient(IWebProxy? proxy, string version, bool allowAssetCdnHosts)
     {
-        var client = new HttpClient(_handlerFactory(proxy)) { Timeout = Timeout.InfiniteTimeSpan };
+        HttpMessageHandler inner = _handlerFactory(proxy);
+        var guarded = new TrustedGitHubRedirectHandler(inner, allowAssetCdnHosts);
+        var client = new HttpClient(guarded) { Timeout = Timeout.InfiniteTimeSpan };
         client.DefaultRequestHeaders.UserAgent.ParseAdd($"CarbonVPN/{NormalizeVersionString(version)}");
         return client;
     }
@@ -643,7 +1319,7 @@ public sealed class AppUpdateService
         string prefix = $"{Releases}/tag/";
         if (!url.StartsWith(prefix, StringComparison.Ordinal) ||
             !Regex.IsMatch(url[prefix.Length..], @"\Av[0-9]{1,9}(\.[0-9]{1,9}){2}\z"))
-            throw new InvalidDataException("Не удалось определить версию релиза GitHub.");
+            throw new InvalidDataException(AppLocalization.T("update.githubVersionFailed"));
 
         string tag = url[prefix.Length..];
         string version = tag[1..];
@@ -660,7 +1336,7 @@ public sealed class AppUpdateService
         using var response = await client.GetAsync(assetsUrl, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         if (response.RequestMessage?.RequestUri?.AbsoluteUri != assetsUrl)
-            throw new InvalidDataException("Неожиданный адрес списка файлов GitHub.");
+            throw new InvalidDataException(AppLocalization.T("update.githubAssetsUrlUnexpected"));
         string html = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         string name = mode == "installer" ? $"CarbonVPN-Setup-{version}-win-x64.exe" : $"CarbonVPN-{tag}-win-x64.zip";
         var download = new Uri($"{Releases}/download/{tag}/{name}");
@@ -672,7 +1348,7 @@ public sealed class AppUpdateService
             .ToArray();
         if (!html.Contains($"href=\"{download.AbsolutePath}\"", StringComparison.Ordinal) ||
             hashes.Length != 1 || hashes[0].Length != 64)
-            throw new InvalidDataException("Не удалось подтвердить файл релиза GitHub.");
+            throw new InvalidDataException(AppLocalization.T("update.githubFileVerifyFailed"));
 
         result.AssetKind = mode;
         result.AssetName = name;
@@ -685,6 +1361,9 @@ public sealed class AppUpdateService
         string url, string destinationPath, string currentVersion, long expectedSize,
         int? localProxyPort, Action<int, long, long>? onProgress, CancellationToken ct)
     {
+        // Strictly restrict initial download URL to trusted HTTPS GitHub domains before connecting.
+        ValidateTrustedDownloadUrl(url);
+
         var proxies = BuildProxyAttempts(localProxyPort);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromMinutes(10));
@@ -695,7 +1374,7 @@ public sealed class AppUpdateService
             try
             {
                 if (attempt > 0) await Task.Delay(400 * attempt, budget.Token).ConfigureAwait(false);
-                using var client = CreateClient(proxies[attempt % proxies.Count], currentVersion);
+                using var client = CreateClient(proxies[attempt % proxies.Count], currentVersion, allowAssetCdnHosts: true);
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
                 long offset = attempt > 0 && File.Exists(destinationPath) ? new FileInfo(destinationPath).Length : 0;
                 if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
@@ -710,7 +1389,7 @@ public sealed class AppUpdateService
                     var range = headers.ContentRange;
                     if (range == null || range.Unit != "bytes" || range.From != offset || range.Length is not > 0 ||
                         range.To != range.Length - 1 || (total > 0 && range.Length != total))
-                        throw new HttpRequestException("Некорректный диапазон загрузки.");
+                        throw new HttpRequestException(AppLocalization.T("update.invalidRange"));
                     total = range.Length.Value;
                 }
                 else if (response.StatusCode == HttpStatusCode.OK)
@@ -718,10 +1397,10 @@ public sealed class AppUpdateService
                     offset = 0; // A server ignoring Range sent the entire file.
                     if (total <= 0) total = headers.ContentLength ?? 0;
                 }
-                else throw new HttpRequestException("Нет файла обновления.");
+                else throw new HttpRequestException(AppLocalization.T("update.fileNotFound"));
 
                 if (total > 0 && headers.ContentLength is long length && length != total - offset)
-                    throw new HttpRequestException("Размер ответа не совпал с размером релиза.");
+                    throw new HttpRequestException(AppLocalization.T("update.responseSizeMismatch"));
 
                 await using var input = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
                 await using var output = new FileStream(destinationPath, offset == 0 ? FileMode.Create : FileMode.Append,
@@ -735,7 +1414,7 @@ public sealed class AppUpdateService
                     int count = await input.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
                     if (count == 0) break;
                     downloaded += count;
-                    if (total > 0 && downloaded > total) throw new InvalidDataException("Файл больше заявленного размера.");
+                    if (total > 0 && downloaded > total) throw new InvalidDataException(AppLocalization.T("update.fileLargerThanExpected"));
                     await output.WriteAsync(buffer.AsMemory(0, count), budget.Token).ConfigureAwait(false);
                     if (Environment.TickCount64 - lastReport >= 250 && downloaded != total)
                     {
@@ -744,10 +1423,15 @@ public sealed class AppUpdateService
                     }
                 }
                 if (downloaded == 0 || (total > 0 && downloaded != total))
-                    throw new HttpRequestException("Загрузка прервалась.");
+                    throw new HttpRequestException(AppLocalization.T("update.downloadInterrupted"));
                 await output.FlushAsync(budget.Token).ConfigureAwait(false);
                 onProgress?.Invoke(100, downloaded, downloaded);
                 return;
+            }
+            catch (InvalidDataException)
+            {
+                // Fail immediately on HTTPS downgrade, untrusted redirect, or size overflow without retrying.
+                throw;
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
             {
@@ -757,7 +1441,7 @@ public sealed class AppUpdateService
             }
         }
 
-        throw new InvalidOperationException("Загрузка прервалась. Повторите попытку или скачайте обновление со страницы релиза.", lastError);
+        throw new InvalidOperationException(AppLocalization.T("update.downloadInterruptedHint"), lastError);
     }
 
     private static List<IWebProxy?> BuildProxyAttempts(int? localProxyPort)
@@ -778,7 +1462,12 @@ public sealed class AppUpdateService
         {
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             ConnectTimeout = TimeSpan.FromSeconds(10),
-            AllowAutoRedirect = true
+            // Redirects are validated hop-by-hop by TrustedGitHubRedirectHandler (HTTPS-only, trusted GitHub hosts).
+            AllowAutoRedirect = false,
+            SslOptions =
+            {
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+            }
         };
 
         if (proxy is not null)
@@ -792,6 +1481,102 @@ public sealed class AppUpdateService
         }
 
         return handler;
+    }
+
+    /// <summary>
+    /// Enforces HTTPS-only, trusted GitHub host allowlists across the initial request and every redirect hop,
+    /// explicitly blocking HTTPS->HTTP downgrades and off-domain redirects.
+    /// </summary>
+    private sealed class TrustedGitHubRedirectHandler(HttpMessageHandler innerHandler, bool allowAssetCdnHosts)
+        : DelegatingHandler(innerHandler)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Uri? currentUri = request.RequestUri;
+            ValidateHopUri(currentUri);
+
+            HttpRequestMessage currentRequest = request;
+            bool ownsCurrentRequest = false;
+            try
+            {
+                for (int hop = 0; hop <= MaxRedirects; hop++)
+                {
+                    HttpResponseMessage response = await base.SendAsync(currentRequest, cancellationToken).ConfigureAwait(false);
+                    if (!IsRedirectStatus(response.StatusCode))
+                    {
+                        // Also verify final RequestUri if a test stub replaced RequestMessage.
+                        if (response.RequestMessage?.RequestUri is { } finalUri)
+                        {
+                            ValidateHopUri(finalUri);
+                        }
+                        return response;
+                    }
+
+                    Uri? location = response.Headers.Location;
+                    response.Dispose();
+
+                    if (location is null || hop == MaxRedirects)
+                    {
+                        throw new InvalidDataException(AppLocalization.T("update.untrustedUrl"));
+                    }
+
+                    Uri nextUri = location.IsAbsoluteUri
+                        ? location
+                        : new Uri(currentUri!, location);
+                    ValidateHopUri(nextUri);
+
+                    HttpRequestMessage nextRequest = CloneRedirectRequest(currentRequest, nextUri, response.StatusCode);
+                    if (ownsCurrentRequest)
+                    {
+                        currentRequest.Dispose();
+                    }
+
+                    currentRequest = nextRequest;
+                    currentUri = nextUri;
+                    ownsCurrentRequest = true;
+                }
+
+                throw new InvalidDataException(AppLocalization.T("update.untrustedUrl"));
+            }
+            finally
+            {
+                if (ownsCurrentRequest)
+                {
+                    currentRequest.Dispose();
+                }
+            }
+        }
+
+        private void ValidateHopUri(Uri? uri)
+        {
+            if (!IsTrustedGitHubUri(uri, allowAssetCdnHosts))
+            {
+                throw new InvalidDataException(AppLocalization.T("update.untrustedUrl"));
+            }
+        }
+
+        private static bool IsRedirectStatus(HttpStatusCode status) =>
+            status is HttpStatusCode.MovedPermanently
+                or HttpStatusCode.Found
+                or HttpStatusCode.SeeOther
+                or HttpStatusCode.TemporaryRedirect
+                or HttpStatusCode.PermanentRedirect;
+
+        private static HttpRequestMessage CloneRedirectRequest(HttpRequestMessage original, Uri nextUri, HttpStatusCode status)
+        {
+            HttpMethod method = status == HttpStatusCode.SeeOther ? HttpMethod.Get : original.Method;
+            HttpRequestMessage clone = new(method, nextUri);
+            foreach (KeyValuePair<string, IEnumerable<string>> header in original.Headers)
+            {
+                if (string.Equals(header.Key, "Authorization", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(original.RequestUri?.Host, nextUri.Host, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+            return clone;
+        }
     }
 
     private static string? ExtractSha256Hex(string? digest)

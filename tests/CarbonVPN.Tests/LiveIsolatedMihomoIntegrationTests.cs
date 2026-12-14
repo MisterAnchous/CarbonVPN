@@ -20,19 +20,10 @@ public sealed class LiveIsolatedMihomoIntegrationTests
         return !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? path : null;
     }
 
-    private static string CreateWorkDirWithGeo(string runtimeDir)
+    private static string CreateWorkDir()
     {
         string dir = Path.Combine(Path.GetTempPath(), "CarbonVPN_LiveE2E_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        foreach (string file in new[] { "Country.mmdb", "ASN.mmdb", "geoip.dat", "geosite.dat" })
-        {
-            string src = Path.Combine(runtimeDir, file);
-            if (File.Exists(src))
-            {
-                File.Copy(src, Path.Combine(dir, file), overwrite: true);
-            }
-        }
-
         return dir;
     }
 
@@ -101,7 +92,7 @@ public sealed class LiveIsolatedMihomoIntegrationTests
         }
 
         string runtimeDir = TestPaths.ResolveRuntimeDir();
-        string tempDir = CreateWorkDirWithGeo(runtimeDir);
+        string tempDir = CreateWorkDir();
         try
         {
             SubscriptionService service = new(tempDir, seedYamlPath: null);
@@ -138,7 +129,7 @@ public sealed class LiveIsolatedMihomoIntegrationTests
             return;
         }
 
-        string workDir = CreateWorkDirWithGeo(runtimeDir);
+        string workDir = CreateWorkDir();
         using MihomoProcessSupervisor supervisor = new();
 
         try
@@ -321,7 +312,7 @@ public sealed class LiveIsolatedMihomoIntegrationTests
             return;
         }
 
-        string tempDir = CreateWorkDirWithGeo(runtimeDir);
+        string tempDir = CreateWorkDir();
         try
         {
             using VpnController controller = new(tempDir, runtimeDir, seedSubscriptionFile: null)

@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using CarbonVPN.Core.Localization;
 
 namespace CarbonVPN.Core.Services;
 
@@ -109,7 +110,10 @@ public sealed class MihomoApiClient : IDisposable
         }
     }
 
-    internal sealed record MainRoute(string Id, string[] Addresses);
+    internal sealed record MainRoute(string Id, string[] Addresses, string? FirstHop = null)
+    {
+        internal string Endpoint => FirstHop ?? Id;
+    }
 
     internal async Task<MainRoute> ReadMainAsync(bool resolve, CancellationToken ct) =>
         await _http.GetFromJsonAsync<MainRoute>(resolve ? "/carbon/main?resolve=1" : "/carbon/main", ct).ConfigureAwait(false)
@@ -117,7 +121,7 @@ public sealed class MihomoApiClient : IDisposable
 
     internal async Task<CoreTraffic> ReadTrafficAsync(CancellationToken ct, string? session = null, long cursor = 0) =>
         await _http.GetFromJsonAsync<CoreTraffic>($"/carbon/traffic?session={session}&after={cursor}", ct).ConfigureAwait(false)
-        ?? throw new InvalidDataException("Нет данных о трафике.");
+        ?? throw new InvalidDataException(AppLocalization.T("insights.noTrafficData"));
 
     internal async Task ResetTrafficAsync(CancellationToken ct)
     {
@@ -177,6 +181,14 @@ public sealed class MihomoApiClient : IDisposable
         string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using JsonDocument doc = JsonDocument.Parse(json);
         return doc.RootElement.TryGetProperty("version", out JsonElement v) ? v.GetString() : null;
+    }
+
+    internal async Task<JsonDocument> GetConfigsAsync(CancellationToken ct = default)
+    {
+        using HttpResponseMessage resp = await _http.GetAsync("/configs", ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        return JsonDocument.Parse(json);
     }
 
     public async Task<Dictionary<string, MihomoProxyInfo>> GetProxiesAsync(CancellationToken ct = default)
@@ -312,8 +324,10 @@ public sealed class MihomoApiClient : IDisposable
         using HttpResponseMessage resp = await _http.GetAsync("/connections", ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        return JsonSerializer.Deserialize<MihomoConnectionsSnapshot>(json, JsonOptions)
-               ?? new MihomoConnectionsSnapshot();
+        MihomoConnectionsSnapshot snap = JsonSerializer.Deserialize<MihomoConnectionsSnapshot>(json, JsonOptions)
+            ?? new MihomoConnectionsSnapshot();
+        snap.Connections ??= [];
+        return snap;
     }
 
     public async Task CloseConnectionAsync(string id, CancellationToken ct = default)

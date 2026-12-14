@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "defaultBootstrap": [
+    "1.1.1.1",
+    "8.8.8.8"
+  ],
+  "defaultDirect": [
+    "system",
+    "1.1.1.1"
+  ],
+  "wanProbeIps": [
+    "1.1.1.1",
+    "8.8.8.8"
+  ],
+  "fakeIpRange": "198.18.0.1/16",
+  "fakeIpRange6": "fc00::/18",
+  "fakeIpFilter": [
+    "*.lan",
+    "*.local",
+    "*.localdomain",
+    "*.home.arpa",
+    "*.localhost",
+    "time.*.com",
+    "time.*.gov",
+    "time.*.apple.com",
+    "ntp.*.com",
+    "+.pool.ntp.org",
+    "dns.msftncsi.com",
+    "www.msftncsi.com",
+    "www.msftconnecttest.com",
+    "ipv6.msftconnecttest.com",
+    "+.stun.*.*",
+    "+.stun.*.*.*",
+    "+.stun.*.*.*.*"
+  ],
+  "dnsProfiles": [
+    {
+      "id": "auto",
+      "title": "Авто · Cloudflare + Google (DoH)",
+      "description": "Зашифрованный DoH через туннель VPN (по умолчанию).",
+      "servers": [
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/dns-query"
+      ],
+      "bootstrap": [
+        "1.1.1.1",
+        "8.8.8.8"
+      ]
+    },
+    {
+      "id": "cloudflare",
+      "title": "Cloudflare (DoH)",
+      "description": "Быстрый DNS-over-HTTPS от Cloudflare (1.1.1.1).",
+      "servers": [
+        "https://1.1.1.1/dns-query",
+        "https://1.0.0.1/dns-query"
+      ],
+      "bootstrap": [
+        "1.1.1.1",
+        "1.0.0.1"
+      ]
+    },
+    {
+      "id": "cloudflare-dot",
+      "title": "Cloudflare (DoT)",
+      "description": "Зашифрованный DNS-over-TLS от Cloudflare (порт 853).",
+      "servers": [
+        "tls://1.1.1.1:853",
+        "tls://1.0.0.1:853"
+      ],
+      "bootstrap": [
+        "1.1.1.1",
+        "1.0.0.1"
+      ]
+    },
+    {
+      "id": "google",
+      "title": "Google Public DNS (DoH)",
+      "description": "Зашифрованный DNS-over-HTTPS от Google (8.8.8.8).",
+      "servers": [
+        "https://8.8.8.8/dns-query",
+        "https://8.8.4.4/dns-query"
+      ],
+      "bootstrap": [
+        "8.8.8.8",
+        "8.8.4.4"
+      ]
+    },
+    {
+      "id": "quad9",
+      "title": "Quad9 (защита от угроз)",
+      "description": "DoH и DoT с блокировкой вредоносных и фишинговых доменов.",
+      "servers": [
+        "https://9.9.9.9/dns-query",
+        "tls://9.9.9.9:853"
+      ],
+      "bootstrap": [
+        "9.9.9.9",
+        "149.112.112.112"
+      ]
+    },
+    {
+      "id": "adguard",
+      "title": "AdGuard DNS (без рекламы)",
+      "description": "Зашифрованный DoH с базовой фильтрацией рекламы и трекеров.",
+      "servers": [
+        "https://94.140.14.14/dns-query",
+        "https://94.140.15.15/dns-query"
+      ],
+      "bootstrap": [
+        "94.140.14.14",
+        "94.140.15.15"
+      ]
+    }
+  ],
+  "regionalPresets": [
+    {
+      "id": "none",
+      "title": "Универсальный (без регионального DNS)",
+      "description": "Только системный DNS и Cloudflare/Google без привязки к региону.",
+      "domains": [],
+      "directServers": [
+        "system",
+        "1.1.1.1"
+      ],
+      "bootstrapServers": [
+        "1.1.1.1",
+        "8.8.8.8"
+      ],
+      "tunnelCountryCode": null,
+      "tunnelFallbackResolver": null,
+      "wanProbeFallbackIps": []
+    },
+    {
+      "id": "ru",
+      "title": "Россия (Яндекс.DNS для .ru / .рф / .su)",
+      "description": "Резолвит домены .ru, .рф, .su и прямые маршруты через системный DNS и 77.88.8.8.",
+      "domains": [
+        "+.ru",
+        "+.xn--p1ai",
+        "+.su"
+      ],
+      "directServers": [
+        "system",
+        "77.88.8.8"
+      ],
+      "bootstrapServers": [
+        "77.88.8.8",
+        "1.1.1.1"
+      ],
+      "tunnelCountryCode": "RU",
+      "tunnelFallbackResolver": "77.88.8.8",
+      "wanProbeFallbackIps": [
+        "77.88.8.8"
+      ]
+    }
+  ]
+}

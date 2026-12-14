@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Management;
 using System.Net.NetworkInformation;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
@@ -37,30 +38,49 @@ public static class ForeignVpnDetector
         List<string> processes = DetectProcesses(ownMihomoPid, ownRuntimeDir);
 
         bool hasConflict = adapters.Count > 0 || processes.Count > 0;
-        string summary = string.Empty;
-        if (hasConflict)
-        {
-            List<string> parts = [];
-            if (adapters.Count > 0)
-            {
-                parts.Add($"активные адаптеры: {string.Join(", ", adapters)}");
-            }
-
-            if (processes.Count > 0)
-            {
-                parts.Add($"процессы: {string.Join(", ", processes)}");
-            }
-
-            summary = $"Обнаружен другой активный VPN ({string.Join("; ", parts)}). Остановите его вручную перед запуском туннеля CarbonVPN во избежание конфликта маршрутизации.";
-        }
-
         return new ForeignVpnWarning
         {
             HasConflict = hasConflict,
-            Summary = summary,
+            Summary = BuildSummary(adapters, processes),
             ActiveAdapters = adapters,
             ActiveProcesses = processes
         };
+    }
+
+    public static ForeignVpnWarning RebuildSummary(ForeignVpnWarning warning)
+    {
+        ArgumentNullException.ThrowIfNull(warning);
+        List<string> adapters = [.. warning.ActiveAdapters];
+        List<string> processes = [.. warning.ActiveProcesses];
+        bool hasConflict = warning.HasConflict || adapters.Count > 0 || processes.Count > 0;
+        return new ForeignVpnWarning
+        {
+            HasConflict = hasConflict,
+            Summary = hasConflict ? BuildSummary(adapters, processes) : string.Empty,
+            ActiveAdapters = adapters,
+            ActiveProcesses = processes
+        };
+    }
+
+    private static string BuildSummary(IReadOnlyList<string> adapters, IReadOnlyList<string> processes)
+    {
+        if (adapters.Count == 0 && processes.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        List<string> parts = [];
+        if (adapters.Count > 0)
+        {
+            parts.Add(AppLocalization.F("foreign.adapters", string.Join(", ", adapters)));
+        }
+
+        if (processes.Count > 0)
+        {
+            parts.Add(AppLocalization.F("foreign.processes", string.Join(", ", processes)));
+        }
+
+        return AppLocalization.F("foreign.summary", string.Join("; ", parts));
     }
 
     internal static bool IsBlockingForeignProcess(

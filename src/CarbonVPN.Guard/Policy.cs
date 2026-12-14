@@ -47,7 +47,7 @@ internal static class Policy
 
     internal static Rule[] ForLease(GuardRequest request, ulong luid)
     {
-        if (luid == 0 || !request.Valid || request.Mode == GuardMode.Lock) return [];
+        if (luid == 0 || !request.Valid || request.Mode is GuardMode.Lock or GuardMode.Validate) return [];
         if (request.Mode == GuardMode.Connected)
         {
             // Only the real TUN is available to ordinary processes. The active

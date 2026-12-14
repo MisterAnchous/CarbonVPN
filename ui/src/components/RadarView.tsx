@@ -2,6 +2,7 @@ import { RefreshGlyph } from '../motion';
 import { menuKeys } from './Controls';
 import { Disclosure } from '../motion';
 import { useRadarRows } from '../rows';
+import { useRadarItems } from '../radarStore';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -16,13 +17,14 @@ import {
   Search,
 } from 'lucide-react';
 import type { AppStateSnapshot, RadarItem, TunnelRouteMode } from '../types';
+import { translate, useI18n, type Language } from '../i18n';
 import { formatBytes, formatSpeed, stripFlagEmojis } from '../utils/formatters';
 import { CountryFlag } from './CountryFlag';
 import { TunnelIcon } from './TunnelIcon';
 
 interface RadarViewProps {
   state: AppStateSnapshot;
-  items: RadarItem[];
+  items?: RadarItem[];
   onRefreshRadar: () => Promise<void> | void;
   onReassignRadarItem: (params: {
     processName: string;
@@ -34,34 +36,41 @@ interface RadarViewProps {
   }) => Promise<boolean>;
 }
 
-const routeLabels: Record<string, string> = {
-  'MAIN-VPN': 'Основной VPN',
-  'MOSCOW-AUTO': 'Москва · авто',
-  DIRECT: 'Напрямую',
-  REJECT: 'Заблокировано',
-  BLOCK: 'Заблокировано',
-  SMART_GOOGLE_AI: 'Google AI',
-};
+function getRouteLabel(key: string, lang: Language): string | null {
+  switch (key) {
+    case 'MAIN-VPN':
+      return translate('radar.routeMainVpn', undefined, lang);
+    case 'MOSCOW-AUTO':
+      return translate('radar.routeMoscowAuto', undefined, lang);
+    case 'DIRECT':
+      return translate('common.direct', undefined, lang);
+    case 'REJECT':
+    case 'BLOCK':
+      return translate('common.blocked', undefined, lang);
+    case 'SMART_GOOGLE_AI':
+      return 'Google Gemini';
+    default:
+      return null;
+  }
+}
 
-function ruleLabel(rule: string) {
+function ruleLabel(rule: string, lang: Language) {
   const type = rule.split(':', 1)[0].replaceAll('-', '').toLowerCase();
-  if (type === 'match' || type === 'default') return 'По умолчанию';
-  if (type.startsWith('process')) return 'По приложению';
-  if (type.startsWith('domain')) return 'По домену';
-  if (type.startsWith('ipcidr')) return 'По IP';
+  if (type === 'match' || type === 'default') return translate('radar.ruleDefault', undefined, lang);
+  if (type.startsWith('process')) return translate('radar.ruleProcess', undefined, lang);
+  if (type.startsWith('domain')) return translate('radar.ruleDomain', undefined, lang);
+  if (type.startsWith('ipcidr')) return translate('radar.ruleIp', undefined, lang);
   return rule;
 }
 
-function describeRoute(item: RadarItem, tunnelNames: Map<string, string>) {
+function describeRoute(item: RadarItem, tunnelNames: Map<string, string>, lang: Language) {
   const chain = item.currentChain.split(' -> ');
   const first = chain[0];
   const last = chain[chain.length - 1];
   const tunnel = first.startsWith('TUNNEL_');
   const label = tunnel
-    ? tunnelNames.get(item.matchedTunnelId || first.slice(7)) || 'Туннель'
-    : Object.hasOwn(routeLabels, first)
-      ? routeLabels[first]
-      : first;
+    ? tunnelNames.get(item.matchedTunnelId || first.slice(7)) || translate('radar.routeTunnel', undefined, lang)
+    : (getRouteLabel(first, lang) ?? first);
   const tone =
     last === 'REJECT' || last === 'BLOCK'
       ? 'text-rose-300'
@@ -72,45 +81,61 @@ function describeRoute(item: RadarItem, tunnelNames: Map<string, string>) {
           : first === 'MAIN-VPN'
             ? 'text-emerald-300'
             : 'text-sky-300';
-  const destination = Object.hasOwn(routeLabels, last) ? routeLabels[last] : stripFlagEmojis(last);
+  const destination = getRouteLabel(last, lang) ?? stripFlagEmojis(last);
   const exit = chain.length > 1 ? destination : '';
   return { label, tone, exit };
 }
 
 function Detail({ value }: { value: string }) {
-  const [result, setResult] = useState('');
+  const { t } = useI18n();
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'manual'>('idle');
   useEffect(() => {
-    if (result) {
-      const timer = setTimeout(() => setResult(''), 1600);
+    if (copyState !== 'idle') {
+      const timer = setTimeout(() => setCopyState('idle'), 1600);
       return () => clearTimeout(timer);
     }
-  }, [result]);
+  }, [copyState]);
+  const copyTitle =
+    copyState === 'copied'
+      ? t('common.copied')
+      : copyState === 'manual'
+        ? t('common.copyManual')
+        : t('common.copy');
   return (
     <dd>
       <span>{value}</span>
       <button
-        aria-label="Копировать"
-        title={result || 'Копировать'}
+        aria-label={t('common.copy')}
+        title={copyTitle}
         onClick={async () => {
           try {
             await navigator.clipboard.writeText(value);
-            setResult('Скопировано');
+            setCopyState('copied');
           } catch {
-            setResult('Скопируйте вручную');
+            setCopyState('manual');
           }
         }}
       >
-        {result === 'Скопировано' ? <Check size={14} /> : result || <Copy size={14} />}
+        {copyState === 'copied' ? (
+          <Check size={14} />
+        ) : copyState === 'manual' ? (
+          t('common.copyManual')
+        ) : (
+          <Copy size={14} />
+        )}
       </button>
     </dd>
   );
 }
-export const RadarView: React.FC<RadarViewProps> = ({
+export const RadarView: React.FC<RadarViewProps> = React.memo(({
   state,
-  items,
+  items: itemsProp,
   onRefreshRadar,
   onReassignRadarItem,
 }) => {
+  const storeItems = useRadarItems();
+  const items = itemsProp ?? storeItems;
+  const { t, language } = useI18n();
   const [search, setSearch] = useState('');
   const [changed, setChanged] = useState(false);
   useEffect(() => {
@@ -258,11 +283,11 @@ export const RadarView: React.FC<RadarViewProps> = ({
         it.host.toLowerCase().includes(q) ||
         it.destinationIp.toLowerCase().includes(q) ||
         it.currentChain.toLowerCase().includes(q) ||
-        describeRoute(it, tunnelNames).label.toLowerCase().includes(q) ||
-        ruleLabel(it.matchedRule).toLowerCase().includes(q) ||
+        describeRoute(it, tunnelNames, language).label.toLowerCase().includes(q) ||
+        ruleLabel(it.matchedRule, language).toLowerCase().includes(q) ||
         it.matchedRule.toLowerCase().includes(q),
     );
-  }, [displayedItems, search, tunnelNames]);
+  }, [displayedItems, search, tunnelNames, language]);
 
   // Search and pause operate on every group. Mount row controls as the viewport approaches.
   const [limit, setLimit] = useState(20);
@@ -334,12 +359,12 @@ export const RadarView: React.FC<RadarViewProps> = ({
         <div>
           <p className="muted">
             {changed
-              ? '✓ Маршрут сохранён'
+              ? t('radar.statusSaved')
               : paused
-                ? 'Список на паузе. Нажмите, чтобы продолжить.'
+                ? t('radar.statusPaused')
                 : ctrlHeld
-                  ? 'Отпустите Ctrl, чтобы продолжить обновление.'
-                  : 'До 50 самых активных групп соединений · удерживайте Ctrl для паузы'}
+                  ? t('radar.statusCtrlHeld')
+                  : t('radar.statusLiveHint')}
           </p>
         </div>
 
@@ -348,7 +373,7 @@ export const RadarView: React.FC<RadarViewProps> = ({
             type="button"
             data-frozen={isFrozen}
             onClick={() => setPaused((p) => !p)}
-            title="Пауза обновления списка (также можно удерживать Ctrl)"
+            title={t('radar.pauseBtnTitle')}
             className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
               isFrozen
                 ? 'bg-[#1b1812] text-amber-200 border-amber-800/50'
@@ -358,17 +383,17 @@ export const RadarView: React.FC<RadarViewProps> = ({
             {paused ? (
               <>
                 <Play className="w-3.5 h-3.5" />
-                <span>На паузе</span>
+                <span>{t('radar.statePaused')}</span>
               </>
             ) : ctrlHeld ? (
               <>
                 <Pause className="w-3.5 h-3.5" />
-                <span>Заморожено (Ctrl)</span>
+                <span>{t('radar.stateFrozenCtrl')}</span>
               </>
             ) : (
               <>
                 <Pause className="w-3.5 h-3.5" />
-                <span>Живой поток</span>
+                <span>{t('radar.stateLive')}</span>
               </>
             )}
           </button>
@@ -379,7 +404,7 @@ export const RadarView: React.FC<RadarViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-[#121215] hover:bg-[#1a1a20] text-zinc-200 border border-zinc-800 transition-colors cursor-pointer"
           >
             <RefreshGlyph busy={isRefreshing} size={15} />
-            <span>Обновить</span>
+            <span>{t('common.refresh')}</span>
           </button>
         </div>
       </div>
@@ -394,7 +419,7 @@ export const RadarView: React.FC<RadarViewProps> = ({
             setMenu(null);
             setSearch(e.target.value);
           }}
-          placeholder="Поиск по приложению, адресу или маршруту"
+          placeholder={t('radar.searchPlaceholder')}
           className="w-full pl-10 pr-4 py-2.5 rounded-2xl bg-[#121215] border border-zinc-800/90 focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
         />
       </div>
@@ -406,9 +431,9 @@ export const RadarView: React.FC<RadarViewProps> = ({
             <Activity className="w-4 h-4" />
           </div>
           <div className="text-xs text-zinc-300">
-            Ядро CarbonVPN сейчас остановлено. Запустите его на вкладке{' '}
-            <span className="font-semibold text-zinc-100">«Главная»</span>, чтобы видеть активные сетевые
-            потоки в реальном времени.
+            {t('radar.coreStoppedBefore')}
+            <span className="font-semibold text-zinc-100">{t('radar.coreStoppedTab')}</span>
+            {t('radar.coreStoppedAfter')}
           </div>
         </div>
       )}
@@ -416,26 +441,25 @@ export const RadarView: React.FC<RadarViewProps> = ({
       {/* Radar Rows */}
       <section className="radar-panel rounded-2xl bg-[#111114] border border-zinc-800/90">
         <div className="radar-grid bg-[#16161a] rounded-t-2xl py-2.5 text-[11px] font-medium text-zinc-400">
-          <span>Приложение и адрес</span>
-          <span className="radar-route-heading">Маршрут</span>
-          <span className="text-right">Трафик</span>
+          <span>{t('radar.colAppAddress')}</span>
+          <span className="radar-route-heading">{t('radar.colRoute')}</span>
+          <span className="text-right">{t('radar.colTraffic')}</span>
         </div>
         <div ref={radarRows}>
           {filteredItems.length === 0 ? (
             <div className="py-12 text-center text-xs text-zinc-500">
-              {state.coreRunning
-                ? 'Активные соединения по фильтру не найдены'
-                : 'Нет активных соединений'}
+              {state.coreRunning ? t('radar.emptyFiltered') : t('radar.emptyStopped')}
             </div>
           ) : (
             visible.map((item) => {
               const isMenuOpen = menu?.key === item.key;
               const expanded = expandedKey === item.key;
-              const app = item.processName || 'Система';
+              const app = item.processName || t('radar.systemProcess');
               const address = item.host || item.destinationIp;
               const hasIp = item.destinationIp && item.destinationIp !== address;
-              const suggestedName = item.processName.replace(/\.exe$/i, '') || item.host || 'Правило';
-              const route = describeRoute(item, tunnelNames);
+              const suggestedName =
+                item.processName.replace(/\.exe$/i, '') || item.host || t('radar.ruleFallbackName');
+              const route = describeRoute(item, tunnelNames, language);
 
               return (
                 <div
@@ -496,30 +520,30 @@ export const RadarView: React.FC<RadarViewProps> = ({
                             title={item.matchedRule}
                             className="radar-rule max-w-[48%] truncate text-[11px] text-zinc-400"
                           >
-                            {ruleLabel(item.matchedRule)}
+                            {ruleLabel(item.matchedRule, language)}
                           </span>
                         )}
                       </div>
                       <div className="radar-exit truncate text-xs leading-4 mt-1 text-zinc-300">
-                        {route.exit || ruleLabel(item.matchedRule) || '—'}
+                        {route.exit || ruleLabel(item.matchedRule, language) || '—'}
                       </div>
                     </div>
 
                     <div className="text-right tabular-nums">
                       <div className="truncate text-xs font-semibold text-zinc-100">
-                        {formatSpeed(item.downloadSpeedBps)}
+                        {formatSpeed(item.downloadSpeedBps, language)}
                       </div>
                       <div className="truncate mt-1 text-[11px] leading-4 text-zinc-400">
-                        <span className="text-teal-400">↓</span> {formatBytes(item.downloadBytes)}
-                        <span className="ml-2 text-violet-400">↑</span> {formatBytes(item.uploadBytes)}
+                        <span className="text-teal-400">↓</span> {formatBytes(item.downloadBytes, language)}
+                        <span className="ml-2 text-violet-400">↑</span> {formatBytes(item.uploadBytes, language)}
                       </div>
                     </div>
 
                     <div className="relative flex items-center justify-end gap-1">
                       <button
                         type="button"
-                        title="Изменить маршрут"
-                        aria-label={`Изменить маршрут для ${app}`}
+                        title={t('radar.changeRouteTitle')}
+                        aria-label={t('radar.changeRouteAria', { app })}
                         aria-expanded={isMenuOpen}
                         onClick={(e) => openMenu(item.key, e.currentTarget)}
                         className="grid place-items-center w-8 h-8 rounded-lg border border-zinc-700/70 bg-[#1a1a1f] hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
@@ -528,8 +552,8 @@ export const RadarView: React.FC<RadarViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        title={expanded ? 'Свернуть' : 'Показать подробности'}
-                        aria-label={`Подробности соединения ${app}`}
+                        title={expanded ? t('common.collapse') : t('radar.showDetails')}
+                        aria-label={t('radar.detailsAria', { app })}
                         aria-expanded={expanded}
                         onClick={() => setExpandedKey(expanded ? null : item.key)}
                         className="grid place-items-center w-7 h-8 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
@@ -559,13 +583,13 @@ export const RadarView: React.FC<RadarViewProps> = ({
                                   void triggerReassign(item, {
                                     targetTunnelId: '__new__',
                                     routeMode: 'MoscowAuto',
-                                    newTunnelName: `${suggestedName} (Москва)`,
+                                    newTunnelName: t('radar.newRuleMoscowName', { name: suggestedName }),
                                   })
                                 }
                                 className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-100 hover:bg-[#202026] transition-colors cursor-pointer"
                               >
                                 <CountryFlag code="RU" size="xs" />
-                                <span>Новое правило через Москву</span>
+                                <span>{t('radar.newRuleMoscow')}</span>
                               </button>
                             )}
 
@@ -575,13 +599,13 @@ export const RadarView: React.FC<RadarViewProps> = ({
                                 void triggerReassign(item, {
                                   targetTunnelId: '__new__',
                                   routeMode: 'Direct',
-                                  newTunnelName: `${suggestedName} (Напрямую)`,
+                                  newTunnelName: t('radar.newRuleDirectName', { name: suggestedName }),
                                 })
                               }
                               className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-200 hover:bg-[#202026] transition-colors cursor-pointer"
                             >
                               <PlusCircle className="w-3.5 h-3.5 text-zinc-400" />
-                              <span>Новое правило напрямую</span>
+                              <span>{t('radar.newRuleDirect')}</span>
                             </button>
 
                             {state.countries.some((country) => country.countryCode === 'DE') && (
@@ -592,41 +616,41 @@ export const RadarView: React.FC<RadarViewProps> = ({
                                     targetTunnelId: '__new__',
                                     routeMode: 'CountryAuto',
                                     targetKey: 'DE',
-                                    newTunnelName: `${suggestedName} (Германия)`,
+                                    newTunnelName: t('radar.newRuleGermanyName', { name: suggestedName }),
                                   })
                                 }
                                 className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-100 hover:bg-[#202026] transition-colors cursor-pointer"
                               >
                                 <CountryFlag code="DE" size="xs" />
-                                <span>Новое правило через Германию</span>
+                                <span>{t('radar.newRuleGermany')}</span>
                               </button>
                             )}
 
-                            {state.tunnels.some((t) => !t.isHidden) && (
+                            {state.tunnels.some((tunnel) => !tunnel.isHidden) && (
                               <>
                                 <div className="my-1 border-t border-zinc-800" />
                                 <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                                  Добавить в туннель
+                                  {t('radar.addToTunnel')}
                                 </div>
                                 <div className="max-h-40 overflow-y-auto space-y-0.5">
                                   {state.tunnels
-                                    .filter((t) => !t.isHidden)
-                                    .map((t) => (
+                                    .filter((tunnel) => !tunnel.isHidden)
+                                    .map((tunnel) => (
                                       <button
-                                        key={t.id}
+                                        key={tunnel.id}
                                         type="button"
                                         onClick={() =>
                                           void triggerReassign(item, {
-                                            targetTunnelId: t.id,
+                                            targetTunnelId: tunnel.id,
                                           })
                                         }
                                         className="w-full flex items-center gap-2 px-3 py-1.5 rounded-xl text-left text-xs text-zinc-300 hover:bg-[#202026] transition-colors cursor-pointer"
                                       >
                                         <TunnelIcon
-                                          icon={t.icon}
+                                          icon={tunnel.icon}
                                           className="w-3.5 h-3.5 text-zinc-300 shrink-0"
                                         />
-                                        <span className="truncate">{t.name}</span>
+                                        <span className="truncate">{tunnel.name}</span>
                                       </button>
                                     ))}
                                 </div>
@@ -639,13 +663,13 @@ export const RadarView: React.FC<RadarViewProps> = ({
                   </div>
                   <Disclosure open={expanded}>
                     <dl className="radar-details">
-                      <dt>Приложение</dt>
+                      <dt>{t('radar.detailApp')}</dt>
                       <Detail value={app} />
-                      <dt>Адрес</dt>
+                      <dt>{t('radar.detailAddress')}</dt>
                       <Detail value={address + (hasIp ? ' · ' + item.destinationIp : '')} />
-                      <dt>Маршрут</dt>
+                      <dt>{t('radar.detailRoute')}</dt>
                       <Detail value={item.currentChain} />
-                      <dt>Правило</dt>
+                      <dt>{t('radar.detailRule')}</dt>
                       <Detail value={item.matchedRule || '—'} />
                     </dl>
                   </Disclosure>
@@ -658,4 +682,4 @@ export const RadarView: React.FC<RadarViewProps> = ({
       </section>
     </div>
   );
-};
+});

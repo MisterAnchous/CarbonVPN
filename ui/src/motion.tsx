@@ -1,35 +1,59 @@
-import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Save } from 'lucide-react';
 import { bridge, type Presentation } from './bridge';
+import {
+  LANGUAGE_META,
+  detectBrowserLanguage,
+  normalizeLanguage,
+  setActiveLanguage,
+  translate,
+  tryNormalizeLanguage,
+  type Language,
+  type TranslationKey,
+} from './i18n';
+import type { AppStateSnapshot } from './types';
 
 const media = window.matchMedia('(prefers-reduced-motion: reduce)');
 const demoKey = 'carbon.accent';
+const demoLanguageKey = 'carbon.language';
 export const accents = {
-  carbon: ['Emerald', 'Изумрудный', '#46DFAB'],
-  glacier: ['Glacier', 'Голубой', '#73C7FF'],
-  amethyst: ['Amethyst', 'Фиолетовый', '#B49AFF'],
-  titanium: ['Titanium', 'Платиновый', '#D3DAE3'],
-  arctic: ['Arctic', 'Бирюзовый', '#50DDD9'],
-  sakura: ['Sakura', 'Розовый', '#F8A8D0'],
-  sunset: ['Sunset', 'Коралловый', '#FF927E'],
-  honey: ['Honey', 'Медовый', '#F4CC7A'],
-} as const;
+  carbon: ['Emerald', 'accent.carbon', '#46DFAB'],
+  glacier: ['Glacier', 'accent.glacier', '#73C7FF'],
+  amethyst: ['Amethyst', 'accent.amethyst', '#B49AFF'],
+  titanium: ['Titanium', 'accent.titanium', '#D3DAE3'],
+  arctic: ['Arctic', 'accent.arctic', '#50DDD9'],
+  sakura: ['Sakura', 'accent.sakura', '#F8A8D0'],
+  sunset: ['Sunset', 'accent.sunset', '#FF927E'],
+  honey: ['Honey', 'accent.honey', '#F4CC7A'],
+} as const satisfies Record<string, readonly [string, TranslationKey, string]>;
 export type Accent = keyof typeof accents;
 function validAccent(key?: string | null): Accent {
   return key && Object.hasOwn(accents, key) ? (key as Accent) : 'carbon';
 }
+export function accentSubtitle(key: Accent, lang?: Language): string {
+  return translate(accents[key][1], undefined, lang);
+}
 
 const spring = { type: 'spring', stiffness: 540, damping: 32, mass: 0.8 } as const;
 
-export function usePresentation(onError: (message: string) => void) {
+export function usePresentation(
+  onError: (message: string) => void,
+  onStateSnapshot?: (snapshot: AppStateSnapshot) => void,
+) {
+  const onStateSnapshotRef = useRef(onStateSnapshot);
+  onStateSnapshotRef.current = onStateSnapshot;
   const [prefs, setPrefs] = useState<Presentation>(() => ({
     accent: bridge.isNativeHost ? 'carbon' : validAccent(localStorage.getItem(demoKey)),
+    language: bridge.isNativeHost
+      ? detectBrowserLanguage()
+      : normalizeLanguage(localStorage.getItem(demoLanguageKey), detectBrowserLanguage()),
     systemAllowed: true,
     visible: !bridge.isNativeHost,
   }));
   const [ready, setReady] = useState(!bridge.isNativeHost);
   const [saving, setSaving] = useState(false);
+  const [savingLanguage, setSavingLanguage] = useState(false);
   const [hidden, setHidden] = useState(document.hidden);
   const [reduced, setReduced] = useState(media.matches);
   useEffect(() => {
@@ -38,20 +62,29 @@ export function usePresentation(onError: (message: string) => void) {
     document.addEventListener('visibilitychange', visibility);
     media.addEventListener('change', system);
     let active = true;
-    const unsubscribe = bridge.onPresentation(setPrefs);
+    const mergePrefs = (incoming: Presentation) => {
+      const incomingLang = tryNormalizeLanguage(incoming.language);
+      if (incomingLang) setActiveLanguage(incomingLang);
+      setPrefs((prev) => ({
+        ...prev,
+        ...incoming,
+        language: incomingLang ?? prev.language,
+      }));
+    };
+    const unsubscribe = bridge.onPresentation(mergePrefs);
     if (bridge.isNativeHost) {
       bridge
         .getUiPreferences()
         .then((value) => {
           if (active) {
-            setPrefs(value);
+            mergePrefs(value);
             setReady(true);
           }
         })
         .catch(() => {
           if (active) {
             setReady(true);
-            onError('Не удалось загрузить параметры интерфейса');
+            onError(translate('app.loadUiPrefsFailed'));
           }
         });
     }
@@ -67,9 +100,14 @@ export function usePresentation(onError: (message: string) => void) {
   const visible = prefs.visible && !hidden;
   const enabled = ready && allowed && visible;
   const accent = validAccent(prefs.accent);
+  const language = normalizeLanguage(prefs.language, detectBrowserLanguage());
+  setActiveLanguage(language);
   useLayoutEffect(() => {
     document.documentElement.style.setProperty('--accent', accents[accent][2]);
   }, [accent]);
+  useLayoutEffect(() => {
+    document.documentElement.lang = LANGUAGE_META[language].htmlLang;
+  }, [language]);
   const restored = useRef(false);
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -85,7 +123,7 @@ export function usePresentation(onError: (message: string) => void) {
     restored.current = ready && !visible;
   }, [enabled, ready, visible]);
 
-  const setAccent = async (value: Accent) => {
+  const setAccent = useCallback(async (value: Accent) => {
     if (!ready || saving || accent === value) return;
     setSaving(true);
     setPrefs((prev) => ({ ...prev, accent: value }));
@@ -94,12 +132,61 @@ export function usePresentation(onError: (message: string) => void) {
       else localStorage.setItem(demoKey, value);
     } catch {
       setPrefs((prev) => ({ ...prev, accent }));
-      onError('Не удалось сохранить цвет акцента');
+      onError(translate('app.saveAccentFailed'));
     } finally {
       setSaving(false);
     }
-  };
-  return { ready, enabled, allowed, visible, accent, setAccent, saving };
+  }, [accent, onError, ready, saving]);
+
+  const syncLanguage = useCallback((lang?: string | null) => {
+    const normalized = tryNormalizeLanguage(lang);
+    if (!normalized) return;
+    setActiveLanguage(normalized);
+    setPrefs((prev) => (prev.language === normalized ? prev : { ...prev, language: normalized }));
+  }, []);
+
+  const setLanguage = useCallback(
+    async (value: Language) => {
+      const normalized = normalizeLanguage(value, 'en');
+      if (savingLanguage || language === normalized) return;
+      const previous = language;
+      setSavingLanguage(true);
+      setActiveLanguage(normalized);
+      setPrefs((prev) => ({ ...prev, language: normalized }));
+      try {
+        if (bridge.isNativeHost) {
+          const snapshot = await bridge.setLanguage(normalized);
+          if (snapshot) onStateSnapshotRef.current?.(snapshot);
+        } else {
+          localStorage.setItem(demoLanguageKey, normalized);
+        }
+      } catch {
+        setActiveLanguage(previous);
+        setPrefs((prev) => ({ ...prev, language: previous }));
+        onError(translate('app.saveLanguageFailed', undefined, previous));
+      } finally {
+        setSavingLanguage(false);
+      }
+    },
+    [language, onError, savingLanguage],
+  );
+
+  return useMemo(
+    () => ({
+      ready,
+      enabled,
+      allowed,
+      visible,
+      accent,
+      setAccent,
+      saving,
+      language,
+      setLanguage,
+      savingLanguage,
+      syncLanguage,
+    }),
+    [ready, enabled, allowed, visible, accent, setAccent, saving, language, setLanguage, savingLanguage, syncLanguage],
+  );
 }
 
 export const PresentationContext = createContext<ReturnType<typeof usePresentation> | null>(null);
@@ -157,7 +244,10 @@ export function SwitchThumb({ checked, muted = false }: { checked: boolean; mute
   );
 }
 
-export function Disclosure({ open, children }: React.PropsWithChildren<{ open: boolean }>) {
+export function Disclosure({ open, children, onOpened }: React.PropsWithChildren<{
+  open: boolean;
+  onOpened?: () => void;
+}>) {
   const { enabled } = usePresentationState();
   return (
     <AnimatePresence initial={false}>
@@ -165,6 +255,9 @@ export function Disclosure({ open, children }: React.PropsWithChildren<{ open: b
         <motion.div
           initial={enabled && { height: 0, opacity: 0 }}
           animate={{ height: 'auto', opacity: 1 }}
+          onAnimationComplete={onOpened && ((target) => {
+            if (typeof target === 'object' && 'height' in target && target.height === 'auto') onOpened();
+          })}
           exit={{ height: 0, opacity: 0 }}
           transition={
             enabled

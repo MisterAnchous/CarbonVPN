@@ -11,6 +11,7 @@ using System.Windows.Interop;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Microsoft.Web.WebView2.Core;
@@ -45,10 +46,20 @@ public partial class MainWindow : Window
     private Task? _webViewInitTask;
     private readonly UiPreferencesStore _preferencesStore = new(ConfigStore.ResolveDefaultDataDirectory());
     private UiPreferences _preferences;
+    private string _appliedLanguage = string.Empty;
     private bool MotionAllowed => SystemParameters.ClientAreaAnimation;
     private bool WindowActive => IsVisible && WindowState != WindowState.Minimized;
     private bool _uiRevealed;
     private bool _closingDisposed;
+    private volatile bool _ipcActive;
+    private bool _lastWindowActive;
+    private bool _wasInactive;
+    private bool _pendingStateSync;
+    private bool _webViewSuspended;
+    private bool _webViewSuspending;
+    private long _visibilitySeq;
+    private CancellationTokenSource? _suspendCts;
+    private readonly List<string> _deferredResponses = [];
 
     public bool AllowClose { get; set; }
     public bool SelfTestGetStateVerified { get; private set; }
@@ -81,8 +92,16 @@ public partial class MainWindow : Window
 
     private void ApplyWindowCorners()
     {
-        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) || WindowState == WindowState.Minimized)
+        if (WindowState == WindowState.Minimized)
             return;
+
+        var chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+        {
+            if (chrome is not null)
+                chrome.CornerRadius = WindowState == WindowState.Maximized ? new CornerRadius(0) : new CornerRadius(9);
+            return;
+        }
 
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) return;
@@ -91,7 +110,6 @@ public partial class MainWindow : Window
         // A non-zero glass margin keeps WindowChrome from setting a rectangular
         // region that would prevent DWM from rounding the native WebView2 host.
         // On older systems WindowChrome supplies the DPI-aware region instead.
-        var chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
         if (chrome is not null)
             chrome.GlassFrameThickness = DwmSetWindowAttribute(hwnd, cornerPreference, ref preference, sizeof(int)) >= 0
                 ? new Thickness(1) : new Thickness(0);
@@ -109,6 +127,7 @@ public partial class MainWindow : Window
         _prewarmedEnvironmentTask = prewarmedEnvironmentTask;
 
         InitializeComponent();
+        ApplyLocalizedChrome();
         TryLoadWindowIcon();
         WebView.DefaultBackgroundColor = Drawing.Color.FromArgb(255, 11, 13, 16);
         _preferences = _preferencesStore.Read();
@@ -118,7 +137,7 @@ public partial class MainWindow : Window
         MinHeight = Math.Min(MinHeight, work.Height);
         Width = Math.Min(Width, work.Width);
         Height = Math.Min(Height, work.Height);
-        IsVisibleChanged += (_, _) => UpdatePresentation();
+        IsVisibleChanged += (_, _) => HandleWindowActivityChanged();
         SystemParameters.StaticPropertyChanged += OnSystemPreferenceChanged;
 
         SourceInitialized += (_, _) => ApplyWindowCorners();
@@ -126,6 +145,7 @@ public partial class MainWindow : Window
         Loaded += OnWindowLoaded;
         Closed += OnWindowClosed;
 
+        _controller.SetUiStreamingActive(false);
         _controller.StateChanged += OnControllerStateChanged;
         _controller.RadarUpdated += OnControllerRadarUpdated;
         _controller.PingUpdated += OnPingUpdated;
@@ -188,7 +208,7 @@ public partial class MainWindow : Window
         core.SetVirtualHostNameToFolderMapping(
             VirtualHostName,
             wwwrootDir,
-            CoreWebView2HostResourceAccessKind.Allow);
+            CoreWebView2HostResourceAccessKind.DenyCors);
 
         core.WebMessageReceived += OnWebMessageReceived;
         core.NavigationStarting += (_, args) =>
@@ -217,6 +237,8 @@ public partial class MainWindow : Window
             WindowState = WindowState.Normal;
         }
 
+        HandleWindowActivityChanged();
+
         Activate();
         Topmost = true;
         Topmost = false;
@@ -226,6 +248,7 @@ public partial class MainWindow : Window
     public void HideToTray()
     {
         Hide();
+        HandleWindowActivityChanged();
     }
 
     public async Task WaitForSelfTestReadyAsync(TimeSpan timeout)
@@ -283,29 +306,55 @@ public partial class MainWindow : Window
         return new FileInfo(outputPath).Length;
     }
 
-    public async Task SwitchUiTabAndWaitAsync(string tabTextSubstring)
+    public async Task SwitchUiTabAndWaitAsync(string tabIdOrText)
     {
         if (WebView.CoreWebView2 is null)
         {
             return;
         }
 
-        var escaped = JsonSerializer.Serialize(tabTextSubstring);
+        var escaped = JsonSerializer.Serialize(tabIdOrText);
         await WebView.CoreWebView2.ExecuteScriptAsync(
-            $"(() => {{ const btns = Array.from(document.querySelectorAll('aside nav button')); const b = btns.find(x => x.textContent && x.textContent.includes({escaped})); if (b) b.click(); }})()");
+            $"(() => {{ const target = {escaped}; const byNav = document.querySelector(`aside nav button[data-nav=\"${{target}}\"]`); if (byNav) {{ byNav.click(); return; }} const btns = Array.from(document.querySelectorAll('aside nav button')); const b = btns.find(x => x.textContent && x.textContent.includes(target)); if (b) b.click(); }})()");
         await Task.Delay(400);
     }
 
     private async void OnWindowLoaded(object sender, RoutedEventArgs e)
     {
-        if (AllowClose)
-        {
-            SplashCloseButton.ToolTip = "Закрыть";
-        }
+        ApplyLocalizedChrome();
 
         try
         {
             await EnsureWebViewInitializedAsync();
+        }
+        catch (WebView2RuntimeNotFoundException ex)
+        {
+            _splashFallbackTimer?.Stop();
+            _navigationCompletedTcs.TrySetException(ex);
+            if (!_controller.IsSelfTestMode)
+            {
+                var choice = System.Windows.MessageBox.Show(
+                    AppLocalization.T("app.webview.missingBody"),
+                    AppLocalization.T("app.webview.missingTitle"),
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+                if (choice == MessageBoxResult.Yes)
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo("https://developer.microsoft.com/microsoft-edge/webview2/")
+                        {
+                            UseShellExecute = true
+                        });
+                    }
+                    catch
+                    {
+                        // Ignore browser launch errors.
+                    }
+                }
+                AllowClose = true;
+                Close();
+            }
         }
         catch (Exception ex)
         {
@@ -314,7 +363,7 @@ public partial class MainWindow : Window
             if (!_controller.IsSelfTestMode)
             {
                 System.Windows.MessageBox.Show(
-                    $"Не удалось инициализировать WebView2:\n{ex.Message}",
+                    AppLocalization.F("app.webview.initError", ex.Message),
                     "CarbonVPN",
                     MessageBoxButton.OK,
                     MessageBoxImage.Error);
@@ -325,7 +374,7 @@ public partial class MainWindow : Window
     private void OnWindowStateChanged(object? sender, EventArgs e)
     {
         ApplyWindowCorners();
-        UpdatePresentation();
+        HandleWindowActivityChanged();
         RootGrid.Margin = WindowState == WindowState.Maximized
             ? new Thickness(7)
             : new Thickness(0);
@@ -347,6 +396,12 @@ public partial class MainWindow : Window
     {
         SystemParameters.StaticPropertyChanged -= OnSystemPreferenceChanged;
         _closingDisposed = true;
+        _ipcActive = false;
+        _suspendCts?.Cancel();
+        _suspendCts?.Dispose();
+        _suspendCts = null;
+        _deferredResponses.Clear();
+        _controller.SetUiStreamingActive(false);
         _splashFallbackTimer?.Stop();
         StopSplashLoadingAnimation();
 
@@ -395,9 +450,20 @@ public partial class MainWindow : Window
         Resources["BrandTransparent"] = System.Windows.Media.Color.FromArgb(0, color.R, color.G, color.B);
     }
 
+    private void ApplyLocalizedChrome()
+    {
+        _appliedLanguage = _controller.Language;
+        SplashLoadingText.Text = AppLocalization.T("app.splash.loading");
+        SplashMinimizeButton.ToolTip = AppLocalization.T("app.splash.minimize");
+        SplashCloseButton.ToolTip = AllowClose
+            ? AppLocalization.T("app.splash.close")
+            : AppLocalization.T("app.splash.minimizeToTray");
+    }
+
     private object PresentationState() => new
     {
         _preferences.Accent,
+        language = _controller.Language,
         systemAllowed = SystemParameters.ClientAreaAnimation,
         visible = WindowActive
     };
@@ -408,6 +474,261 @@ public partial class MainWindow : Window
             Dispatcher.BeginInvoke(UpdatePresentation);
     }
 
+    private void HandleWindowActivityChanged()
+    {
+        if (_closingDisposed)
+        {
+            return;
+        }
+
+        bool active = WindowActive;
+        bool transitioned = active != _lastWindowActive;
+        _lastWindowActive = active;
+
+        if (!_uiRevealed)
+        {
+            if (active && MotionAllowed) StartSplashLoadingAnimation();
+            else StopSplashLoadingAnimation();
+        }
+
+        if (active)
+        {
+            _visibilitySeq++;
+            _suspendCts?.Cancel();
+            _suspendCts?.Dispose();
+            _suspendCts = null;
+
+            _ipcActive = true;
+            _controller.SetUiStreamingActive(true);
+
+            if (_webViewSuspending)
+            {
+                _pendingStateSync = true;
+                return;
+            }
+
+            ResumeWebViewIfNeeded();
+            SyncActiveUiAfterResume(forceStateSync: transitioned || _wasInactive || _pendingStateSync);
+        }
+        else
+        {
+            _wasInactive = true;
+            _controller.SetUiStreamingActive(false);
+
+            if (transitioned && _uiRevealed && !_webViewSuspending && !_webViewSuspended && WebView.CoreWebView2 is not null)
+            {
+                PostIpcEvent("presentation", PresentationState());
+            }
+
+            _ipcActive = false;
+
+            if (_uiRevealed && !_controller.IsSelfTestMode && WebView.CoreWebView2 is not null)
+            {
+                ScheduleSuspendWebViewAsync(++_visibilitySeq);
+            }
+        }
+    }
+
+    private void SyncActiveUiAfterResume(bool forceStateSync)
+    {
+        if (_closingDisposed || _webViewSuspending || !WindowActive)
+        {
+            return;
+        }
+
+        FlushDeferredResponses();
+        PostIpcEvent("presentation", PresentationState());
+
+        if ((forceStateSync || _wasInactive || _pendingStateSync) && _uiRevealed && WebView.CoreWebView2 is not null)
+        {
+            _wasInactive = false;
+            _pendingStateSync = false;
+            PostIpcEvent("state", _controller.GetSnapshot());
+        }
+    }
+
+    private static bool IsCoreSuspended(CoreWebView2 core)
+    {
+        try
+        {
+            return core.IsSuspended;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private bool TryPostWebMessageAsJson(CoreWebView2 core, string json)
+    {
+        if (_closingDisposed)
+        {
+            return false;
+        }
+
+        try
+        {
+            core.PostWebMessageAsJson(json);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void ResumeWebViewIfNeeded()
+    {
+        if (_closingDisposed)
+        {
+            return;
+        }
+
+        if (WebView.CoreWebView2 is { } core && (_webViewSuspended || IsCoreSuspended(core)))
+        {
+            try
+            {
+                core.Resume();
+            }
+            catch
+            {
+                // Ignore transient resume error if WebView2 is still initializing or tearing down.
+            }
+        }
+
+        _webViewSuspended = false;
+
+        if (_uiRevealed && WebView.Visibility != Visibility.Visible)
+        {
+            WebView.Visibility = Visibility.Visible;
+        }
+    }
+
+    private async void ScheduleSuspendWebViewAsync(long seq)
+    {
+        _suspendCts?.Cancel();
+        _suspendCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _suspendCts = cts;
+
+        try
+        {
+            await Task.Delay(250, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (_closingDisposed || seq != _visibilitySeq || WindowActive || !_uiRevealed || _controller.IsSelfTestMode || _webViewSuspending)
+        {
+            return;
+        }
+
+        var core = WebView.CoreWebView2;
+        if (core is null)
+        {
+            return;
+        }
+
+        if (IsCoreSuspended(core))
+        {
+            _webViewSuspended = true;
+            return;
+        }
+
+        // WebView2 requires the control to be non-visible before TrySuspendAsync can succeed.
+        WebView.Visibility = Visibility.Hidden;
+        _webViewSuspending = true;
+        try
+        {
+            bool suspended = await core.TrySuspendAsync();
+            _webViewSuspending = false;
+            if (_closingDisposed)
+            {
+                return;
+            }
+
+            bool coreSuspended = suspended || IsCoreSuspended(core);
+            if (seq != _visibilitySeq || WindowActive)
+            {
+                if (WindowActive)
+                {
+                    if (coreSuspended)
+                    {
+                        try { core.Resume(); } catch { }
+                    }
+
+                    _webViewSuspended = false;
+                    if (_uiRevealed)
+                    {
+                        WebView.Visibility = Visibility.Visible;
+                    }
+
+                    SyncActiveUiAfterResume(forceStateSync: true);
+                }
+                else
+                {
+                    _webViewSuspended = coreSuspended;
+                }
+                return;
+            }
+
+            _webViewSuspended = coreSuspended;
+        }
+        catch
+        {
+            _webViewSuspending = false;
+            bool coreSuspended = IsCoreSuspended(core);
+            if (WindowActive && !_closingDisposed)
+            {
+                if (coreSuspended)
+                {
+                    try { core.Resume(); } catch { }
+                }
+
+                _webViewSuspended = false;
+                if (_uiRevealed)
+                {
+                    WebView.Visibility = Visibility.Visible;
+                }
+
+                SyncActiveUiAfterResume(forceStateSync: true);
+            }
+            else
+            {
+                _webViewSuspended = coreSuspended;
+            }
+        }
+    }
+
+    private void FlushDeferredResponses()
+    {
+        if (_deferredResponses.Count == 0 || _closingDisposed || WebView.CoreWebView2 is not { } core ||
+            _webViewSuspending || _webViewSuspended || IsCoreSuspended(core))
+        {
+            return;
+        }
+
+        var pending = _deferredResponses.ToArray();
+        _deferredResponses.Clear();
+        for (int i = 0; i < pending.Length; i++)
+        {
+            if (!TryPostWebMessageAsJson(core, pending[i]))
+            {
+                if (!_closingDisposed)
+                {
+                    for (int j = i; j < pending.Length; j++)
+                    {
+                        _deferredResponses.Add(pending[j]);
+                    }
+                    _pendingStateSync = true;
+                }
+                break;
+            }
+        }
+    }
+
     private void UpdatePresentation()
     {
         if (_closingDisposed) return;
@@ -416,7 +737,10 @@ public partial class MainWindow : Window
             if (WindowActive && MotionAllowed) StartSplashLoadingAnimation();
             else StopSplashLoadingAnimation();
         }
-        PostIpcEvent("presentation", PresentationState());
+        if (_ipcActive || !_uiRevealed)
+        {
+            PostIpcEvent("presentation", PresentationState());
+        }
     }
 
     private void StartSplashLoadingAnimation()
@@ -486,7 +810,16 @@ public partial class MainWindow : Window
         _uiReadyTcs.TrySetResult(true);
 
         WebView.Margin = new Thickness(0);
-        WebView.Visibility = Visibility.Visible;
+        WebView.Visibility = WindowActive || _controller.IsSelfTestMode ? Visibility.Visible : Visibility.Hidden;
+        _lastWindowActive = WindowActive;
+        _ipcActive = WindowActive || _controller.IsSelfTestMode;
+        _controller.SetUiStreamingActive(_ipcActive);
+
+        if (!WindowActive && !_controller.IsSelfTestMode)
+        {
+            _wasInactive = true;
+            ScheduleSuspendWebViewAsync(++_visibilitySeq);
+        }
 
         if (!MotionAllowed || !WindowActive || SplashOverlay.Visibility != Visibility.Visible)
         {
@@ -586,12 +919,21 @@ public partial class MainWindow : Window
             case "setAccent":
             {
                 var accent = GetRequiredString(payload, "accent");
-                var color = UiPreferences.ColorOf(accent) ?? throw new ArgumentException("Неизвестный цвет");
+                var color = UiPreferences.ColorOf(accent) ?? throw new ArgumentException(AppLocalization.T("app.unknownAccent"));
                 var next = new UiPreferences(accent);
                 _preferencesStore.Save(next);
                 _preferences = next;
                 ApplyAccent(color);
                 return PresentationState();
+            }
+
+            case "setLanguage":
+            {
+                var language = GetRequiredString(payload, "language");
+                var snapshot = await _controller.SetLanguageAsync(language);
+                ApplyLocalizedChrome();
+                UpdatePresentation();
+                return snapshot;
             }
 
             case "getState":
@@ -647,7 +989,18 @@ public partial class MainWindow : Window
             case "restoreBackup": return await ApplyBackupAsync();
             case "cancelRestore":
                 _pendingRestore = null;
+                _pendingRestoreSource = null;
                 return true;
+            case "saveCloudBackupConfig":
+                return await _controller.SaveCloudBackupConfigAsync(ParseCloudBackupSaveRequest(payload));
+            case "clearCloudBackupConfig":
+                return await _controller.ClearCloudBackupConfigAsync();
+            case "testCloudBackup":
+                return await _controller.TestCloudBackupAsync(TryParseOptionalCloudBackupRequest(payload));
+            case "uploadCloudBackup":
+                return await _controller.UploadCloudBackupAsync();
+            case "previewCloudBackup":
+                return await PreviewCloudBackupAsync();
             case "beginCamera":
                 _cameraPermitUntil = DateTimeOffset.UtcNow.AddSeconds(12);
                 return true;
@@ -656,10 +1009,18 @@ public partial class MainWindow : Window
                 _cameraPermitUntil = default;
                 _qrImport.Forget();
                 return true;
+            case "getPendingDeepLink":
+                return ConsumePendingDeepLink();
+            case "openSubscriptionUrl":
+                return OpenSubscriptionExternalUrl(payload);
+            case "getProtocolRegistration":
+                return GetProtocolRegistrationStatus();
+            case "registerProtocolHandlers":
+                return RegisterProtocolHandlers(payload);
             case "manageSubscription":
             {
                 var change = payload.Deserialize<SubscriptionChange>(JsonOptions)
-                    ?? throw new InvalidDataException("Проверьте параметры подписки.");
+                    ?? throw new InvalidDataException(AppLocalization.T("app.invalidSubscriptionPayload"));
                 if (change.ImportToken != null) change = change with { Source = _qrImport.Resolve(change.ImportToken) };
                 var result = await _controller.ManageSubscriptionAsync(change);
                 _qrImport.Forget();
@@ -827,6 +1188,67 @@ public partial class MainWindow : Window
 
             case "setGuard":
                 return await _controller.SetGuardAsync(GetRequiredBool(payload, "enabled"));
+            case "setConnectionMode":
+            {
+                var mode = GetRequiredString(payload, "mode");
+                var startCore = GetOptionalBool(payload, "startCore") ?? false;
+                var bypassForeignCheck = GetOptionalBool(payload, "bypassForeignCheck") ?? false;
+                return await _controller.SetConnectionModeAsync(mode, startCore, bypassForeignCheck);
+            }
+            case "setSmartRule":
+                return await _controller.SetSmartRuleAsync(GetRequiredString(payload, "rule"), GetRequiredBool(payload, "enabled"));
+            case "setProviderRules":
+                return await _controller.SetProviderRulesAsync(GetRequiredBool(payload, "enabled"));
+            case "setDnsSettings":
+            {
+                var dnsPreset = GetOptionalString(payload, "dnsPreset");
+                var regionalDnsPreset = GetOptionalString(payload, "regionalDnsPreset");
+                List<string>? customServers = null;
+                if (payload.ValueKind == JsonValueKind.Object &&
+                    payload.TryGetProperty("customDnsServers", out var serversProp) &&
+                    serversProp.ValueKind == JsonValueKind.Array)
+                {
+                    customServers = [];
+                    foreach (var el in serversProp.EnumerateArray())
+                    {
+                        if (el.ValueKind == JsonValueKind.String && el.GetString() is { } item)
+                        {
+                            customServers.Add(item);
+                        }
+                    }
+                }
+                return await _controller.SetDnsSettingsAsync(dnsPreset, customServers, regionalDnsPreset);
+            }
+            case "setDnsFakeIp":
+                return await _controller.SetDnsFakeIpAsync(GetRequiredBool(payload, "enabled"));
+            case "setIpv6Enabled":
+                return await _controller.SetIpv6EnabledAsync(GetRequiredBool(payload, "enabled"));
+            case "setAllowLan":
+                return await _controller.SetAllowLanAsync(GetRequiredBool(payload, "enabled"));
+            case "setHideDeviceHwid":
+                return await _controller.SetHideDeviceHwidAsync(GetRequiredBool(payload, "enabled"));
+            case "setAntiDpiSettings":
+            {
+                int? smuxMaxConn = payload.ValueKind == JsonValueKind.Object &&
+                                   payload.TryGetProperty("smuxMaxConnections", out var maxConnProp) &&
+                                   maxConnProp.ValueKind == JsonValueKind.Number &&
+                                   maxConnProp.TryGetInt32(out var parsedMaxConn)
+                    ? parsedMaxConn
+                    : null;
+                return await _controller.SetAntiDpiSettingsAsync(
+                    tlsFragmentEnabled: GetOptionalBool(payload, "tlsFragmentEnabled"),
+                    tlsFragmentPreset: GetOptionalString(payload, "tlsFragmentPreset"),
+                    tlsFragmentLength: GetOptionalString(payload, "tlsFragmentLength"),
+                    tlsFragmentInterval: GetOptionalString(payload, "tlsFragmentInterval"),
+                    echEnabled: GetOptionalBool(payload, "echEnabled"),
+                    echQueryServerName: GetOptionalString(payload, "echQueryServerName"),
+                    echConfig: GetOptionalString(payload, "echConfig"),
+                    smuxEnabled: GetOptionalBool(payload, "smuxEnabled"),
+                    smuxProtocol: GetOptionalString(payload, "smuxProtocol"),
+                    smuxMaxConnections: smuxMaxConn,
+                    smuxPadding: GetOptionalBool(payload, "smuxPadding"),
+                    smuxOnlyTcp: GetOptionalBool(payload, "smuxOnlyTcp"));
+            }
             case "setChromeCompatibility":
                 return await _controller.SetChromeCompatibilityAsync(GetRequiredBool(payload, "enabled"));
 
@@ -880,10 +1302,16 @@ public partial class MainWindow : Window
             case "openReleasePage":
             {
                 var url = GetRequiredString(payload, "url");
-                if (url.StartsWith("https://github.com/MisterAnchous/CarbonVPN/", StringComparison.OrdinalIgnoreCase))
+                if (!AppUpdateService.TryNormalizeTrustedReleasePageUrl(url, out string safeUrl))
                 {
-                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                    throw new InvalidOperationException(AppLocalization.T("update.untrustedUrl"));
                 }
+
+                if (!_controller.IsPreviewMode && !_controller.IsSelfTestMode)
+                {
+                    Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
+                }
+
                 return new { ok = true };
             }
 
@@ -951,22 +1379,66 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnTelemetryUpdated(object value) => PostIpcEvent("telemetry", value);
-    private void OnPingUpdated(PingProgress value) =>
+    private void OnTelemetryUpdated(object value)
+    {
+        if (!_ipcActive)
+        {
+            return;
+        }
+
+        PostIpcEvent("telemetry", value);
+    }
+
+    private void OnPingUpdated(PingProgress value)
+    {
+        if (!_ipcActive)
+        {
+            return;
+        }
+
         PostIpcEvent(value.Phase is "finished" or "cancelled" or "failed" ? "pingRunFinished" : "pingRunProgress", value);
+    }
 
     private void OnControllerStateChanged(AppStateSnapshot snapshot)
     {
+        if (!string.Equals(_appliedLanguage, snapshot.Language, StringComparison.Ordinal))
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!_closingDisposed)
+                {
+                    ApplyLocalizedChrome();
+                    UpdatePresentation();
+                }
+            });
+        }
+
+        if (!_ipcActive)
+        {
+            _pendingStateSync = true;
+            return;
+        }
+
         PostIpcEvent("state", snapshot);
     }
 
     private void OnControllerRadarUpdated(List<RadarItem> items)
     {
+        if (!_ipcActive)
+        {
+            return;
+        }
+
         PostIpcEvent("radar", items);
     }
 
     private void OnControllerToastEmitted(string kind, string message)
     {
+        if (!_ipcActive)
+        {
+            return;
+        }
+
         PostIpcEvent("toast", new { kind, message });
     }
 
@@ -986,7 +1458,7 @@ public partial class MainWindow : Window
             error
         }, JsonOptions);
 
-        PostJsonOnUiThread(json);
+        PostJsonOnUiThread(json, isResponse: true);
     }
 
     private void PostIpcEvent(string eventName, object? data)
@@ -1003,32 +1475,56 @@ public partial class MainWindow : Window
             data
         }, JsonOptions);
 
-        PostJsonOnUiThread(json);
+        PostJsonOnUiThread(json, isResponse: false);
     }
 
-    private void PostJsonOnUiThread(string json)
+    private void PostJsonOnUiThread(string json, bool isResponse)
     {
         if (_closingDisposed)
         {
             return;
         }
 
+        void Deliver()
+        {
+            if (_closingDisposed || WebView.CoreWebView2 is not { } core)
+            {
+                return;
+            }
+
+            if (_webViewSuspending || _webViewSuspended || IsCoreSuspended(core))
+            {
+                if (isResponse)
+                {
+                    _deferredResponses.Add(json);
+                }
+                else
+                {
+                    _pendingStateSync = true;
+                }
+                return;
+            }
+
+            if (!TryPostWebMessageAsJson(core, json) && !_closingDisposed)
+            {
+                if (isResponse)
+                {
+                    _deferredResponses.Add(json);
+                }
+                else
+                {
+                    _pendingStateSync = true;
+                }
+            }
+        }
+
         if (Dispatcher.CheckAccess())
         {
-            if (!_closingDisposed && WebView.CoreWebView2 is not null)
-            {
-                WebView.CoreWebView2.PostWebMessageAsJson(json);
-            }
+            Deliver();
             return;
         }
 
-        Dispatcher.BeginInvoke(() =>
-        {
-            if (!_closingDisposed && WebView.CoreWebView2 is not null)
-            {
-                WebView.CoreWebView2.PostWebMessageAsJson(json);
-            }
-        });
+        Dispatcher.BeginInvoke(Deliver);
     }
 
     private void TryLoadWindowIcon()
@@ -1077,7 +1573,7 @@ public partial class MainWindow : Window
         }
 
         throw new FileNotFoundException(
-            $"Не найден UI (wwwroot/index.html) по пути {baseDirWwwRoot}. Выполните сборку React UI.");
+            AppLocalization.F("app.wwwroot.missing", baseDirWwwRoot));
     }
 
     private static string GetRequiredString(JsonElement payload, string propertyName)

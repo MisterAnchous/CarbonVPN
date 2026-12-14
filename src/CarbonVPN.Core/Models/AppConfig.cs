@@ -1,10 +1,26 @@
+using CarbonVPN.Core.Localization;
+
 namespace CarbonVPN.Core.Models;
+
+public static class ConnectionModes
+{
+    public const string Tun = "Tun";
+    public const string SystemProxy = "SystemProxy";
+
+    public static string Normalize(string? value) =>
+        string.Equals(value?.Trim(), SystemProxy, StringComparison.OrdinalIgnoreCase)
+            ? SystemProxy
+            : Tun;
+
+    public static bool IsSystemProxy(string? value) =>
+        string.Equals(value?.Trim(), SystemProxy, StringComparison.OrdinalIgnoreCase);
+}
 
 public sealed record SubscriptionMeta
 {
     public string MaskedSourceUrl { get; set; } = string.Empty;
     public bool HasSourceUrl { get; set; }
-    public string Title { get; set; } = "Подписка VPN";
+    public string Title { get; set; } = AppLocalization.T("sub.defaultTitle");
     public long UploadBytes { get; set; }
     public long DownloadBytes { get; set; }
     public long TotalBytes { get; set; }
@@ -13,6 +29,14 @@ public sealed record SubscriptionMeta
     public DateTimeOffset? UpdatedAt { get; set; }
     public int NodeCount { get; set; }
     public string? LastError { get; set; }
+    public string? ProviderWebPageUrl { get; set; }
+    public string? SupportUrl { get; set; }
+    public string? RenewLabel { get; set; }
+    public int? DeviceLimit { get; set; }
+    public int? ActiveDevices { get; set; }
+    public bool DeviceLimitReached { get; set; }
+    public int? SuggestedUpdateIntervalHours { get; set; }
+    public long? RefillUnix { get; set; }
 }
 
 public sealed class AppConfig
@@ -26,6 +50,8 @@ public sealed class AppConfig
     [System.Text.Json.Serialization.JsonIgnore]
     public bool GuardEnabled { get; set; }
     public string SubscriptionUrl { get; set; } = string.Empty;
+    public string Language { get; set; } = string.Empty; // "ru" | "en" | "zh-CN"
+    public string ConnectionMode { get; set; } = ConnectionModes.Tun; // "Tun" | "SystemProxy"
     public bool MainVpnEnabled { get; set; } = true;
     public string MainSelectionMode { get; set; } = "CountryAuto"; // "CountryAuto" | "PinnedServer"
     public string MainCountryCode { get; set; } = "DE";
@@ -35,6 +61,30 @@ public sealed class AppConfig
     public bool AutostartEnabled { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
     public bool ChromeCompatibilityEnabled { get; set; } = true;
+    public bool ProviderRulesEnabled { get; set; }
+    public bool RuDirectEnabled { get; set; }
+    public bool AdBlockEnabled { get; set; }
+    // Runtime lists stay out of settings, backups and WebView snapshots.
+    internal SmartRuleLists SmartLists { get; set; } = new();
+    public string DnsPreset { get; set; } = "auto"; // "auto" | "cloudflare" | "cloudflare-dot" | "google" | "quad9" | "adguard" | "custom"
+    public List<string> CustomDnsServers { get; set; } = [];
+    public string RegionalDnsPreset { get; set; } = "none"; // "none" | "ru"
+    public bool DnsFakeIpEnabled { get; set; }
+    public bool Ipv6Enabled { get; set; }
+    public bool AllowLanEnabled { get; set; }
+    public bool HideDeviceHwid { get; set; }
+    public bool TlsFragmentEnabled { get; set; }
+    public string TlsFragmentPreset { get; set; } = "balanced";
+    public string TlsFragmentLength { get; set; } = "10-30";
+    public string TlsFragmentInterval { get; set; } = "5-15";
+    public bool EchEnabled { get; set; }
+    public string EchQueryServerName { get; set; } = string.Empty;
+    public string EchConfig { get; set; } = string.Empty;
+    public bool SmuxEnabled { get; set; }
+    public string SmuxProtocol { get; set; } = "h2mux";
+    public int SmuxMaxConnections { get; set; } = 4;
+    public bool SmuxPadding { get; set; } = true;
+    public bool SmuxOnlyTcp { get; set; }
     public bool AutoPingEnabled { get; set; } = true;
     public bool AutoUpdateSubscriptionEnabled { get; set; }
     public int AutoUpdateSubscriptionIntervalHours { get; set; } = 12;
@@ -44,6 +94,8 @@ public sealed class AppConfig
     public int MixedPort { get; set; } = 28757;
     public int ApiPort { get; set; } = 28756;
     public int ProbePort { get; set; } = 17891;
+    // Ephemeral runtime-only controller secret; never persisted to config.json.
+    [System.Text.Json.Serialization.JsonIgnore]
     public string ApiSecret { get; set; } = string.Empty;
     public bool GeminiCalibrationEnabled { get; set; }
     public string? GeminiCalibrationActiveNode { get; set; }

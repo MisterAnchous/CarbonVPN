@@ -1,4 +1,5 @@
 import { AnimatePresence, motion } from 'motion/react';
+import { useI18n } from '../i18n';
 import { usePresentationState } from '../motion';
 import React from 'react';
 import {
@@ -19,7 +20,8 @@ interface ToastStackProps {
   onDismiss: (id: string) => void;
 }
 
-export const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => {
+export const ToastStack: React.FC<ToastStackProps> = React.memo(({ toasts, onDismiss }) => {
+  const { t: tr } = useI18n();
   const { enabled } = usePresentationState();
 
   return (
@@ -44,30 +46,57 @@ export const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => 
             <Info className="w-4 h-4 text-zinc-300 shrink-0" />
           );
 
-        return (
-          <motion.div
-            layout={enabled ? 'position' : false}
-            initial={enabled && { y: 16, opacity: 0, scale: 0.97 }}
-            animate={{ y: 0, opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, x: 10, transition: { duration: enabled ? 0.13 : 0 } }}
-            transition={enabled ? { type: 'spring', stiffness: 490, damping: 29 } : { duration: 0 }}
-            role="alert"
-            key={t.id}
-            className={`pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl border shadow-2xl ${tone}`}
-          >
+        const content = (
+          <>
             <div className="mt-0.5">{icon}</div>
             <div className="text-xs leading-relaxed flex-1">{t.message}</div>
             <button
               type="button"
+              aria-label={tr('common.close')}
               onClick={() => onDismiss(t.id)}
               className="text-zinc-500 hover:text-zinc-100 cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
+          </>
+        );
+
+        const role = t.kind === 'error' ? 'alert' : 'status';
+        const ariaLive = t.kind === 'error' ? 'assertive' : 'polite';
+        const className = `pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl border shadow-2xl ${tone}`;
+
+        if (!enabled) {
+          return (
+            <div
+              role={role}
+              aria-live={ariaLive}
+              data-toast-kind={t.kind}
+              key={t.id}
+              className={className}
+            >
+              {content}
+            </div>
+          );
+        }
+
+        return (
+          <motion.div
+            layout="position"
+            initial={{ y: 16, opacity: 0, scale: 0.97 }}
+            animate={{ y: 0, opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, x: 10, transition: { duration: 0.13 } }}
+            transition={{ type: 'spring', stiffness: 490, damping: 29 }}
+            role={role}
+            aria-live={ariaLive}
+            data-toast-kind={t.kind}
+            key={t.id}
+            className={className}
+          >
+            {content}
           </motion.div>
         );
       })}
       </AnimatePresence>
     </div>
   );
-};
+});

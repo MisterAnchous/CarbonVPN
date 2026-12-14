@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
@@ -21,36 +22,51 @@ internal sealed record CatalogEntry(SubscriptionProfile Profile, SourcePayload? 
 internal sealed class SubscriptionCatalog(string dataDir)
 {
     private readonly string _directory = Path.Combine(dataDir, "profiles");
-    private static readonly string[] ServerSchemes = ["vless", "vmess", "trojan", "ss", "hy2", "hysteria2", "tuic"];
+    private static readonly string[] ServerSchemes =
+    [
+        "vless", "vmess", "trojan", "ss", "hy2", "hysteria2", "tuic",
+        "anytls", "wireguard", "wg", "mierus"
+    ];
 
     public static (string Source, bool Local, string Description) Inspect(string source)
     {
         string text = source.Trim();
         if (text.Length is 0 or > 32768 || text.Any(char.IsControl))
-            throw new InvalidDataException("Проверьте ссылку. Нужна одна подписка или один сервер.");
-        foreach (string prefix in new[] { "incy://add/", "incy://import/" })
+            throw new InvalidDataException(AppLocalization.T("sub.invalidLinkSingle"));
+        if (DeepLinkParser.IsDeepLink(text))
         {
-            if (!text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-            text = text[prefix.Length..];
-            if (!text.Contains("://", StringComparison.Ordinal)) text = Uri.UnescapeDataString(text);
-            break;
+            ParsedDeepLink parsed = DeepLinkParser.Parse(text);
+            return (parsed.Source, parsed.IsLocal, parsed.Description);
         }
-        if (text.Any(char.IsControl)) throw new InvalidDataException("Неверный формат ссылки.");
+        return InspectDirectSource(text);
+    }
+
+    internal static (string Source, bool Local, string Description) InspectDirectSource(string source)
+    {
+        string text = source.Trim();
+        if (text.Length is 0 or > 32768 || text.Any(char.IsControl))
+            throw new InvalidDataException(AppLocalization.T("sub.invalidLinkSingle"));
         if (Uri.TryCreate(text, UriKind.Absolute, out var url) && url.Scheme is "http" or "https" &&
             !string.IsNullOrWhiteSpace(url.Host) && url.UserInfo.Length == 0)
             return (text, false, url.Scheme + "://" + url.Authority + "/••••");
 
         int separator = text.IndexOf("://", StringComparison.Ordinal);
-        if (separator > 0 && ServerSchemes.Contains(text[..separator], StringComparer.OrdinalIgnoreCase))
+        if (separator > 0)
         {
-            try
+            string scheme = text[..separator];
+            if (ServerSchemes.Contains(scheme, StringComparer.OrdinalIgnoreCase))
             {
-                var nodes = SubscriptionService.ParseSubscriptionYaml(text).Nodes;
-                if (nodes.Count == 1) return (text, true, "Один сервер · " + nodes[0].Protocol.ToUpperInvariant());
+                try
+                {
+                    var nodes = SubscriptionService.ParseSubscriptionYaml(text).Nodes;
+                    if (nodes.Count == 1) return (text, true, AppLocalization.F("sub.singleServerPreview", nodes[0].Protocol.ToUpperInvariant()));
+                    if (nodes.Count > 1 && scheme.Equals("mierus", StringComparison.OrdinalIgnoreCase))
+                        return (text, true, AppLocalization.F("sub.mieruServersPreview", nodes.Count));
+                }
+                catch { /* Do not forward parser output containing an imported secret. */ }
             }
-            catch { /* Do not forward parser output containing an imported secret. */ }
         }
-        throw new InvalidDataException("Не удалось распознать подписку или поддерживаемый сервер.");
+        throw new InvalidDataException(AppLocalization.T("sub.unrecognizedSource"));
     }
 
     public static string Key(string providerId, string name)
@@ -74,7 +90,7 @@ internal sealed class SubscriptionCatalog(string dataDir)
     public static CatalogEntry Create(SubscriptionProfile profile, SourcePayload source,
         List<ServerNode> nodes, SubscriptionMeta meta)
     {
-        if (!Guid.TryParseExact(profile.Id, "N", out _)) throw new InvalidDataException("Повреждён идентификатор подписки.");
+        if (!Guid.TryParseExact(profile.Id, "N", out _)) throw new InvalidDataException(AppLocalization.T("sub.corruptId"));
         var keys = nodes.ToDictionary(n => n.Name, n => Key(profile.Id, n.Name), StringComparer.Ordinal);
         foreach (var node in nodes)
         {
@@ -82,14 +98,13 @@ internal sealed class SubscriptionCatalog(string dataDir)
             node.ProviderId = profile.Id;
             node.Name = keys[node.Name];
             node.RawProxy["name"] = node.Name;
-            if (node.RawProxy.GetValueOrDefault("dialer-proxy") is string dialer && keys.TryGetValue(dialer, out var via))
-                node.RawProxy["dialer-proxy"] = via;
         }
+        nodes.FirstOrDefault()?.Routing?.Bind(nodes, profile.Id);
         var masked = Uri.TryCreate(source.Url, UriKind.Absolute, out var uri)
             ? $"{uri.Scheme}://{uri.Authority}/••••" : "";
         var cleanMeta = meta with
         {
-            Title = string.IsNullOrWhiteSpace(meta.Title) ? "Подписка VPN" : meta.Title,
+            Title = string.IsNullOrWhiteSpace(meta.Title) ? AppLocalization.T("sub.defaultTitle") : meta.Title,
             HasSourceUrl = source.Url.Length > 0, MaskedSourceUrl = masked,
             NodeCount = nodes.Count, LastError = null
         };
@@ -114,7 +129,7 @@ internal sealed class SubscriptionCatalog(string dataDir)
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             return new(profile with { Meta = profile.Meta with
-                { LastError = "Не удалось открыть сохранённую подписку. Добавьте ссылку заново.", NodeCount = 0, HasSourceUrl = false } }, null, []);
+                { LastError = AppLocalization.T("sub.openSavedFailed"), NodeCount = 0, HasSourceUrl = false } }, null, []);
         }
     }
 
@@ -148,5 +163,5 @@ internal sealed class SubscriptionCatalog(string dataDir)
 
     private string PayloadPath(string revision) => Guid.TryParseExact(revision, "N", out var guid)
         ? Path.Combine(_directory, guid.ToString("N") + ".dat")
-        : throw new InvalidDataException("Повреждён идентификатор кеша.");
+        : throw new InvalidDataException(AppLocalization.T("sub.corruptCacheId"));
 }

@@ -1,8 +1,8 @@
+import { formatNodeCount, translate } from './i18n';
 import type { AppStateSnapshot, SubscriptionChange, SubscriptionView } from './types';
 
 export function nodeCount(n: number) {
-  const end = n % 10, tail = n % 100;
-  return n + (tail > 10 && tail < 15 ? ' серверов' : end === 1 ? ' сервер' : end > 1 && end < 5 ? ' сервера' : ' серверов');
+  return formatNodeCount(n);
 }
 
 export function profilesOf(state: AppStateSnapshot): SubscriptionView[] {
@@ -26,7 +26,7 @@ export function editDemoProfile(state: AppStateSnapshot, change: SubscriptionCha
   });
   if (change.action === 'remove') next = next.filter(p => p.id !== change.id);
   if (change.action === 'add') {
-    const title = change.title || 'Новая подписка';
+    const title = change.title || translate('app.demo.newSubscription');
     next.push({ id: crypto.randomUUID(), title, enabled: true, isLocal: false, needsSource: false,
       intervalHours: 12, autoUpdate: false, meta: { ...state.subscription, title, hasSourceUrl: true,
         maskedSourceUrl: 'https://demo.invalid/••••', nodeCount: 0, uploadBytes: 0, downloadBytes: 0,
@@ -34,5 +34,5 @@ export function editDemoProfile(state: AppStateSnapshot, change: SubscriptionCha
   }
   const main = next.find(p => p.enabled) ?? next[0];
   return { ...state, subscriptions: next, subscription: main ? { ...main.meta, title: main.title } :
-    { ...state.subscription, hasSourceUrl: false, title: 'Нет подписок', nodeCount: 0 } };
+    { ...state.subscription, hasSourceUrl: false, title: translate('app.demo.noSubscriptions'), nodeCount: 0 } };
 }

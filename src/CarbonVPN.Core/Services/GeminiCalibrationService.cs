@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
@@ -1382,7 +1383,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                     _totalCandidates = 0;
                     _reserveNodes.Clear();
                     _lastCheckedAt = DateTimeOffset.UtcNow;
-                    _lastError = "В подписке нет подходящих статичных серверов (кроме RU, мостов и автовыбора).";
+                    _lastError = AppLocalization.T("gemini.noEligibleNodesDetailed");
                 }
 
                 onProgress?.Invoke();
@@ -1633,7 +1634,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 _reserveNodes.Clear();
                 _probedCount = probed;
                 _lastCheckedAt = finishedAt;
-                _lastError = $"Чистые серверы для Google Gemini не найдены (проверено {probed} узлов).";
+                _lastError = AppLocalization.F("gemini.noCleanNodes", probed);
             }
 
             onProgress?.Invoke();

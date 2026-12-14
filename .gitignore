@@ -10,6 +10,9 @@ src/CarbonVPN.App/wwwroot/
 ui/dist/
 ui/node_modules/
 *.tsbuildinfo
+.ruff_cache/
+__pycache__/
+*.pyc
 *.pdb
 *.nupkg
 *.snupkg
@@ -18,15 +21,13 @@ ui/node_modules/
 .vs/
 .vscode/
 *.user
+MEMORY.md
+AGENTS.md
 *.suo
 *.userosscache
 *.sln.docstates
 .DS_Store
 Thumbs.db
-
-# Internal docs
-MEMORY.md
-AGENTS.md
 
 # Secrets, subscriptions, runtime state, logs & dumps
 .env
@@ -34,6 +35,8 @@ AGENTS.md
 *.env
 *.yaml
 *.yml
+!.github/workflows/*.yml
+!.github/workflows/*.yaml
 *.dat
 *.log
 *.dmp

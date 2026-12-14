@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Windows.Forms;
+using CarbonVPN.Core.Localization;
 
 namespace CarbonVPN.App;
 
@@ -66,9 +67,10 @@ internal sealed class QrRegion : Form
     {
         base.OnPaint(e);
         var bounds = RectangleToClient(Screen.FromPoint(MousePosition).WorkingArea);
-        using var font = new Font("Segoe UI", 13, FontStyle.Bold);
+        string fontFamily = AppLocalization.CurrentLanguage == AppLanguages.ZhCn ? "Microsoft YaHei UI" : "Segoe UI";
+        using var font = new Font(fontFamily, 13, FontStyle.Bold);
         var hint = new Rectangle(bounds.Left, bounds.Top + 35, bounds.Width, 44);
-        TextRenderer.DrawText(e.Graphics, "Выделите QR-код     ·     Esc для отмены", font, hint,
+        TextRenderer.DrawText(e.Graphics, AppLocalization.T("app.qr.regionHint"), font, hint,
             Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         if (_anchor == null || _selection.IsEmpty) return;
         var rect = RectangleToClient(_selection);
@@ -82,7 +84,7 @@ internal sealed class QrRegion : Form
         using var overlay = new QrRegion();
         if (overlay.ShowDialog() != DialogResult.OK) return null;
         Rectangle r = overlay._selection;
-        if ((long)r.Width * r.Height > 24_000_000) throw new System.IO.InvalidDataException("Выделите меньшую область.");
+        if ((long)r.Width * r.Height > 24_000_000) throw new System.IO.InvalidDataException(AppLocalization.T("app.qr.regionTooLarge"));
         await Task.Delay(130);
         using var image = new Bitmap(r.Width, r.Height, PixelFormat.Format32bppArgb);
         using (var graphics = Graphics.FromImage(image))

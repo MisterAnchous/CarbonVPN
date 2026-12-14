@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: MisterAnchous.CarbonVPN
+PackageVersion: '@VERSION@'
+PackageLocale: en-US
+Publisher: MisterAnchous
+PackageName: CarbonVPN
+PackageUrl: https://github.com/MisterAnchous/CarbonVPN
+PublisherSupportUrl: https://github.com/MisterAnchous/CarbonVPN/issues
+License: MIT (client) and GPL-3.0-only (modified mihomo core)
+LicenseUrl: https://github.com/MisterAnchous/CarbonVPN/blob/v@VERSION@/README.md
+ShortDescription: Windows VPN client with visual split tunneling by app, domain and IP address.
+Description: Bring your own subscription. Route traffic through a Windows service or use System Proxy for compatible apps. Requires the Microsoft Edge WebView2 Runtime.
+ReleaseNotesUrl: https://github.com/MisterAnchous/CarbonVPN/releases/tag/v@VERSION@
+Tags:
+- proxy
+- split-tunneling
+- vpn
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

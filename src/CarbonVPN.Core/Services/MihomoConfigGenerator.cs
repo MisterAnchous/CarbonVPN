@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text;
+using System.Text.Json;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
+using CarbonVPN.Protection;
 using YamlDotNet.Serialization;
 
 namespace CarbonVPN.Core.Services;
@@ -18,7 +21,9 @@ public sealed record GeneratedMihomoConfig(
     string? FaceitWeb = null,
     string? FaceitFar = null,
     bool HasMoscowServers = false,
-    string ChromeUdpTarget = "MAIN-VPN")
+    string ChromeUdpTarget = "MAIN-VPN",
+    bool AdBlockApplied = false,
+    bool RuDirectApplied = false)
 {
     private string? ResolveRawTunnelTarget(string tunnelId)
     {
@@ -86,38 +91,20 @@ public static class MihomoConfigGenerator
     public const string ProbeSelectGroupName = "PROBE-SELECT";
     public const string ProbeListenerName = "carbonvpn-probe-http";
     public const string SmartGoogleAiGroupName = "SMART_GOOGLE_AI";
-    public const string FaceitServiceProcessName = "faceitservice.exe";
-    public const string FaceitDomain = "faceit.com";
+    public static string FaceitServiceProcessName => PresetCatalog.Faceit.ServiceProcessName;
+    public static string FaceitDomain => PresetCatalog.Faceit.SiteDomain;
     public const string FaceitFarUdpGroupName = "FACEIT-FAR-UDP";
     public const string FaceitMoscowGroupName = "FACEIT-MOSCOW";
     public const string FaceitDirectTarget = "DIRECT";
 
-    private static readonly HashSet<string> NativeUdpProtocols = new(StringComparer.OrdinalIgnoreCase)
+    public static IReadOnlyList<string> FaceitMoscowWhitelistResetDomains => PresetCatalog.Faceit.ResetDomains;
+
+    internal static bool IsFaceitDomain(string domain, FaceitPreset? preset = null)
     {
-        "hysteria2",
-        "hy2",
-        "tuic"
-    };
-
-    private static readonly HashSet<string> FaceitFarUdpPrimaryCountries = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "AU", "NZ", "AR", "CL", "BR", "PE"
-    };
-
-    private static readonly HashSet<string> FaceitFarUdpFallbackCountries = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "US", "CA", "SG", "JP"
-    };
-
-    public static readonly string[] FaceitMoscowWhitelistResetDomains =
-    [
-        "ping.faceit.com",
-        "visp.gg"
-    ];
-
-    internal static bool IsFaceitDomain(string domain) =>
-        domain.Equals(FaceitDomain, StringComparison.OrdinalIgnoreCase) ||
-        domain.EndsWith("." + FaceitDomain, StringComparison.OrdinalIgnoreCase);
+        string siteDomain = (preset ?? PresetCatalog.Faceit).SiteDomain;
+        return domain.Equals(siteDomain, StringComparison.OrdinalIgnoreCase) ||
+               domain.EndsWith("." + siteDomain, StringComparison.OrdinalIgnoreCase);
+    }
 
     public static string? NormalizeFaceitMoscowServer(string? raw)
     {
@@ -142,19 +129,20 @@ public static class MihomoConfigGenerator
         return raw.Trim();
     }
 
-    public static List<string> SelectFaceitFarUdpNodeNames(IEnumerable<ServerNode> nodes)
+    public static List<string> SelectFaceitFarUdpNodeNames(IEnumerable<ServerNode> nodes, FaceitPreset? preset = null)
     {
+        FaceitPreset faceit = preset ?? PresetCatalog.Faceit;
         List<ServerNode> udpNodes =
         [
             .. nodes.Where(n =>
                 !string.IsNullOrWhiteSpace(n.Name) &&
-                NativeUdpProtocols.Contains(n.Protocol))
+                faceit.FarUdpProtocolSet.Contains(n.Protocol))
         ];
 
         List<string> primary =
         [
             .. udpNodes
-                .Where(n => FaceitFarUdpPrimaryCountries.Contains(n.CountryCode))
+                .Where(n => faceit.FarPrimaryCountrySet.Contains(n.CountryCode))
                 .Select(n => n.Name)
                 .Distinct(StringComparer.Ordinal)
         ];
@@ -166,24 +154,33 @@ public static class MihomoConfigGenerator
         return
         [
             .. udpNodes
-                .Where(n => FaceitFarUdpFallbackCountries.Contains(n.CountryCode))
+                .Where(n => faceit.FarFallbackCountrySet.Contains(n.CountryCode))
                 .Select(n => n.Name)
                 .Distinct(StringComparer.Ordinal)
         ];
     }
 
-    public static string[] BuildFaceitMoscowWhitelistRules(string moscowTarget, string farTarget) =>
-    [
-        "AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015),(IP-CIDR,92.38.138.0/24,no-resolve)),DIRECT",
-        "AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015),(IP-CIDR,170.168.20.0/24,no-resolve)),DIRECT",
-        "AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015),(IP-CIDR,140.174.177.0/24,no-resolve)),DIRECT",
-        $"AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015)),{farTarget}",
-        $"DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,{moscowTarget}",
-        $"DOMAIN-SUFFIX,ping.faceit.com,{farTarget}",
+    public static string[] BuildFaceitMoscowWhitelistRules(string moscowTarget, string farTarget, FaceitPreset? preset = null)
+    {
+        FaceitPreset faceit = preset ?? PresetCatalog.Faceit;
+        List<string> list = new(faceit.MoscowDirectCidrs.Count + faceit.DirectDomains.Count + 4);
+        foreach (string cidr in faceit.MoscowDirectCidrs)
+        {
+            list.Add($"AND,((PROCESS-NAME,{faceit.ServiceProcessName}),(NETWORK,UDP),(DST-PORT,{faceit.UdpProbePort}),(IP-CIDR,{cidr},no-resolve)),DIRECT");
+        }
+
+        list.Add($"AND,((PROCESS-NAME,{faceit.ServiceProcessName}),(NETWORK,UDP),(DST-PORT,{faceit.UdpProbePort})),{farTarget}");
+        list.Add($"DOMAIN-SUFFIX,{faceit.MoscowPingDomain},{moscowTarget}");
+        list.Add($"DOMAIN-SUFFIX,{faceit.GlobalPingDomain},{farTarget}");
         // Keep the site and API below the more specific regional probe rules.
-        $"DOMAIN-SUFFIX,{FaceitDomain},{moscowTarget}",
-        "DOMAIN-SUFFIX,visp.gg,DIRECT"
-    ];
+        list.Add($"DOMAIN-SUFFIX,{faceit.SiteDomain},{moscowTarget}");
+        foreach (string directDomain in faceit.DirectDomains)
+        {
+            list.Add($"DOMAIN-SUFFIX,{directDomain},DIRECT");
+        }
+
+        return [.. list];
+    }
 
     public static string GetProbeSelectGroupName(int slotIndex) =>
         slotIndex <= 0 ? ProbeSelectGroupName : $"{ProbeSelectGroupName}-{slotIndex}";
@@ -235,6 +232,7 @@ public static class MihomoConfigGenerator
 
     private static readonly ISerializer YamlSerializer = new SerializerBuilder()
         .ConfigureDefaultValuesHandling(DefaultValuesHandling.Preserve)
+        .DisableAliases()
         .Build();
 
     public static GeneratedMihomoConfig Generate(
@@ -246,13 +244,19 @@ public static class MihomoConfigGenerator
         string? overrideInterfaceName = null,
         bool preferredInterfaceIsUp = true,
         int? overrideProbePort = null,
-        IReadOnlyList<int>? overrideProbePorts = null)
+        IReadOnlyList<int>? overrideProbePorts = null,
+        string? overrideApiSecret = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(nodes);
 
+        using IDisposable? langScope = AppLanguages.IsSupported(config.Language)
+            ? AppLocalization.PushScope(config.Language)
+            : null;
+
         int effectiveMixedPort = overrideMixedPort ?? config.MixedPort;
         int effectiveApiPort = overrideApiPort ?? config.ApiPort;
+        string effectiveApiSecret = string.IsNullOrWhiteSpace(overrideApiSecret) ? config.ApiSecret : overrideApiSecret;
         List<int> effectiveProbePorts = ResolveEffectiveProbePorts(
             config.ProbePort,
             overrideProbePort,
@@ -312,8 +316,14 @@ public static class MihomoConfigGenerator
         }
 
         // 2b. Service FACEIT groups (only emitted while FACEIT routing is enabled)
-        static string MissingLabel(string id) =>
-            id.StartsWith("cvpn-", StringComparison.Ordinal) ? "" : $" «{id}»";
+        static string MissingLabel(string id) => id.StartsWith("cvpn-", StringComparison.Ordinal)
+            ? ""
+            : AppLocalization.CurrentLanguage switch
+            {
+                AppLanguages.En => $" \"{id}\"",
+                AppLanguages.ZhCn => $"“{id}”",
+                _ => $" «{id}»"
+            };
         string faceitMoscowTarget = FaceitDirectTarget;
         string faceitFarTarget = "REJECT";
         if (config.FaceitMoscowWhitelistEnabled)
@@ -338,7 +348,7 @@ public static class MihomoConfigGenerator
             {
                 if (!string.IsNullOrWhiteSpace(configuredMoscow))
                 {
-                    warnings.Add($"FACEIT · выбранный сервер для Москвы{MissingLabel(configuredMoscow)} недоступен. Включён автовыбор.");
+                    warnings.Add(AppLocalization.F("mihomo.warn.faceitMoscowMissing", MissingLabel(configuredMoscow)));
                 }
 
                 faceitMoscowTarget = cleanMoscowNames.Count > 0 ? "MOSCOW-AUTO" : "REJECT";
@@ -360,7 +370,7 @@ public static class MihomoConfigGenerator
             {
                 if (!string.IsNullOrWhiteSpace(configuredFar))
                 {
-                    warnings.Add($"FACEIT · выбранный дальний сервер{MissingLabel(configuredFar)} недоступен. Включён автовыбор.");
+                    warnings.Add(AppLocalization.F("mihomo.warn.faceitFarMissing", MissingLabel(configuredFar)));
                 }
 
                 List<string> farUdpNames = SelectFaceitFarUdpNodeNames(nodes);
@@ -383,9 +393,8 @@ public static class MihomoConfigGenerator
         string mainNormalGroup = $"COUNTRY_{mainCc}";
         string mainLteGroup = $"COUNTRY_LTE_{mainCc}";
 
-        static bool GamingProtocolChanged(ServerNode node) => node.IsGaming &&
-            node.DisplayName.TrimEnd().EndsWith("Hysteria2", StringComparison.OrdinalIgnoreCase) &&
-            node.Protocol is not ("hy2" or "hysteria2");
+        static bool GamingProtocolChanged(ServerNode node) =>
+            PresetCatalog.ProviderHeuristics.EffectiveDefault.MatchesGamingProtocolViolation(node);
         string activeMainTarget;
         if (!config.MainVpnEnabled)
         {
@@ -399,12 +408,12 @@ public static class MihomoConfigGenerator
                 if (GamingProtocolChanged(pinnedNode))
                 {
                     activeMainTarget = "REJECT";
-                    warnings.Add("Протокол игрового сервера изменился. Выберите другой сервер.");
+                    warnings.Add(AppLocalization.T("mihomo.warn.gamingProtocolChanged"));
                 }
                 else if (config.HotspotLteMode && !pinnedNode.IsLte && countryLteGroupNames.Contains(mainLteGroup))
                 {
                     activeMainTarget = mainLteGroup;
-                    warnings.Add($"Режим LTE активен: выбранный узел '{pinnedNode.DisplayName}' не LTE, временно используется {mainLteGroup}.");
+                    warnings.Add(AppLocalization.F("mihomo.warn.ltePinnedNotLte", pinnedNode.DisplayName, mainLteGroup));
                 }
                 else
                 {
@@ -414,11 +423,11 @@ public static class MihomoConfigGenerator
             else if (config.MainPinnedServer.StartsWith("cvpn-", StringComparison.Ordinal))
             {
                 activeMainTarget = "REJECT";
-                warnings.Add("Закреплённый сервер недоступен. Подключите его подписку или выберите другой сервер.");
+                warnings.Add(AppLocalization.T("mihomo.warn.pinnedUnavailable"));
             }
             else
             {
-                warnings.Add($"Выбранный основной сервер отсутствует в подписке, переключено на авто-выбор {mainCc}.");
+                warnings.Add(AppLocalization.F("mihomo.warn.pinnedFallbackCountry", mainCc));
                 activeMainTarget = ResolveCountryGroupOrReject(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
             }
         }
@@ -428,7 +437,7 @@ public static class MihomoConfigGenerator
         }
         if (activeMainTarget == "REJECT" && !countryGroupNames.Contains(mainNormalGroup) && !countryLteGroupNames.Contains(mainLteGroup))
         {
-            warnings.Add($"Для страны {mainCc} нет серверов в подписке. Основной трафик заблокирован.");
+            warnings.Add(AppLocalization.F("mihomo.warn.countryNoServers", mainCc));
         }
 
         List<string> mainOptions = [];
@@ -540,29 +549,75 @@ public static class MihomoConfigGenerator
             "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
             "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve"
         ];
+        if (config.Ipv6Enabled)
+        {
+            rules.Add("IP-CIDR6,::1/128,DIRECT,no-resolve");
+            rules.Add("IP-CIDR6,fe80::/10,DIRECT,no-resolve");
+            rules.Add("IP-CIDR6,ff00::/8,DIRECT,no-resolve");
+        }
+        DnsPresetsCatalog dnsCatalog = PresetCatalog.Dns;
+        FaceitPreset faceitPreset = PresetCatalog.Faceit;
+        RegionalDnsPreset regionalDns = dnsCatalog.GetRegionalPreset(config.RegionalDnsPreset);
+        bool wfpGuardActive = config.GuardEnabled && !ConnectionModes.IsSystemProxy(config.ConnectionMode);
+        DnsSettings.ResolveEffectiveVpnDns(config, out List<string> vpnDnsBase, out List<string> profileBootstrap);
+        List<string> directDns = wfpGuardActive
+            ? GuardProtocol.Resolvers.Select(ip => $"https://{ip}/dns-query#DIRECT").ToList()
+            : regionalDns.DirectServers.Count > 0
+                ? [.. regionalDns.DirectServers]
+                : [.. dnsCatalog.DefaultDirect];
+        List<string> bootstrapDns = [];
+        HashSet<string> bootstrapSeen = new(StringComparer.OrdinalIgnoreCase);
+        IEnumerable<string> bootstrapCandidates = wfpGuardActive
+            ? profileBootstrap.Concat(dnsCatalog.DefaultBootstrap)
+            : regionalDns.BootstrapServers.Concat(profileBootstrap).Concat(dnsCatalog.DefaultBootstrap);
+        foreach (string ip in bootstrapCandidates)
+        {
+            if (!string.IsNullOrWhiteSpace(ip) && bootstrapSeen.Add(ip.Trim()))
+            {
+                bootstrapDns.Add(ip.Trim());
+            }
+        }
+        string primaryVpnDns = vpnDnsBase.FirstOrDefault() ?? "https://1.1.1.1/dns-query";
+        List<string> directTunnelDomainsForFakeIp = [];
+
         if (config.FaceitMoscowWhitelistEnabled)
         {
             // Placed immediately after loopback/link-local rules and strictly above all user tunnels
-            // (including PROCESS-NAME,faceitservice.exe and DOMAIN-SUFFIX,faceit.com).
-            rules.AddRange(BuildFaceitMoscowWhitelistRules(faceitMoscowTarget, faceitFarTarget));
-        }
-        Dictionary<string, object?> nameserverPolicy = new(StringComparer.Ordinal)
-        {
-            ["+.ru"] = new List<string> { "system", "77.88.8.8" },
-            ["+.xn--p1ai"] = new List<string> { "system", "77.88.8.8" },
-            ["+.su"] = new List<string> { "system", "77.88.8.8" }
-        };
-        var hosts = new HashSet<string>(config.SubscriptionHosts, StringComparer.OrdinalIgnoreCase);
-        if (Uri.TryCreate(config.SubscriptionUrl, UriKind.Absolute, out var subUri) && !string.IsNullOrWhiteSpace(subUri.Host))
-            hosts.Add(subUri.IdnHost);
-        foreach (var host in hosts)
-        {
-            rules.Add($"DOMAIN,{host},DIRECT");
-            nameserverPolicy[host] = new List<string> { "system", "77.88.8.8" };
+            // (including FACEIT service process and site domain).
+            rules.AddRange(BuildFaceitMoscowWhitelistRules(faceitMoscowTarget, faceitFarTarget, faceitPreset));
         }
 
-        // Built-in SMART_GOOGLE_AI rules are placed ABOVE user tunnels so Google AI routing
+        Dictionary<string, object?> nameserverPolicy = new(StringComparer.Ordinal);
+        var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!wfpGuardActive)
+        {
+            foreach (string regionalDomain in regionalDns.Domains)
+            {
+                if (!string.IsNullOrWhiteSpace(regionalDomain))
+                {
+                    nameserverPolicy[regionalDomain] = new List<string>(directDns);
+                }
+            }
+
+            foreach (string h in config.SubscriptionHosts)
+            {
+                if (!string.IsNullOrWhiteSpace(h))
+                {
+                    hosts.Add(h.Trim());
+                }
+            }
+            if (Uri.TryCreate(config.SubscriptionUrl, UriKind.Absolute, out var subUri) && !string.IsNullOrWhiteSpace(subUri.Host))
+                hosts.Add(subUri.IdnHost);
+            foreach (var host in hosts)
+            {
+                rules.Add($"DOMAIN,{host},DIRECT");
+                nameserverPolicy[host] = new List<string>(directDns);
+            }
+        }
+
+        // Built-in SMART_GOOGLE_AI rules are placed ABOVE user tunnels so Google Gemini routing
         // works reliably without sync issues or manual tunnel configuration.
+        // Kill-Switch protection is enforced by the SMART_GOOGLE_AI select group targeting REJECT when uncalibrated.
         if (config.GeminiCalibrationEnabled)
         {
             foreach (string proc in SmartGoogleAiProcesses)
@@ -574,18 +629,9 @@ public static class MihomoConfigGenerator
             {
                 rules.Add($"DOMAIN-SUFFIX,{domain},{SmartGoogleAiGroupName}");
             }
-
-            // Kill-Switch REJECT fallbacks immediately after SMART_GOOGLE_AI rules.
-            foreach (string proc in SmartGoogleAiProcesses)
-            {
-                rules.Add($"PROCESS-NAME,{proc},REJECT");
-            }
-
-            foreach (string domain in SmartGoogleAiDomains)
-            {
-                rules.Add($"DOMAIN-SUFFIX,{domain},REJECT");
-            }
         }
+
+        List<string> claimedTunnelDomains = [];
 
         foreach (TunnelRule tunnel in activeTunnels)
         {
@@ -593,7 +639,7 @@ public static class MihomoConfigGenerator
             List<string> tunnelProxies = [];
             bool isBlockedKillSwitch = false;
             string? tunnelWarning = null;
-            bool routesThroughRussianTunnel = false;
+            string? tunnelCountryCode = null;
             bool isVpnMode = tunnel.RouteMode is TunnelRouteMode.PinnedServer or TunnelRouteMode.CountryAuto or TunnelRouteMode.MoscowAuto or TunnelRouteMode.MainVpn;
 
             switch (tunnel.RouteMode)
@@ -612,7 +658,7 @@ public static class MihomoConfigGenerator
                     break;
 
                 case TunnelRouteMode.MoscowAuto:
-                    routesThroughRussianTunnel = true;
+                    tunnelCountryCode = "RU";
                     if (cleanMoscowNames.Count > 0)
                     {
                         tunnelProxies.Add("MOSCOW-AUTO");
@@ -626,7 +672,7 @@ public static class MihomoConfigGenerator
                         tunnelProxies.Add("REJECT");
                         isBlockedKillSwitch = true;
                         // This condition has a dedicated per-rule status, including when the core is off.
-                        tunnelWarning = "В подписке нет серверов Москвы. Выберите другой маршрут.";
+                        tunnelWarning = AppLocalization.T("mihomo.warn.tunnelNoMoscow");
                     }
                     break;
 
@@ -638,18 +684,18 @@ public static class MihomoConfigGenerator
                         {
                             tunnelProxies.Add("REJECT");
                             isBlockedKillSwitch = true;
-                            tunnelWarning = $"В туннеле «{tunnel.Name}» изменился протокол игрового сервера. Трафик заблокирован.";
+                            tunnelWarning = AppLocalization.F("mihomo.warn.tunnelGamingProtocolChanged", tunnel.Name);
                             warnings.Add(tunnelWarning);
                             break;
                         }
                         tunnelProxies.Add(pinnedNode.Name);
-                        routesThroughRussianTunnel = string.Equals(pinnedNode.CountryCode, "RU", StringComparison.OrdinalIgnoreCase);
+                        tunnelCountryCode = pinnedNode.CountryCode;
                     }
                     else if (tunnel.KillSwitch)
                     {
                         tunnelProxies.Add("REJECT");
                         isBlockedKillSwitch = true;
-                        tunnelWarning = $"Туннель '{tunnel.Name}': закреплённый сервер отсутствует в подписке. Kill-Switch заблокировал трафик (REJECT).";
+                        tunnelWarning = AppLocalization.F("mihomo.warn.tunnelPinnedKillSwitch", tunnel.Name);
                         warnings.Add(tunnelWarning);
                     }
                     else
@@ -657,7 +703,7 @@ public static class MihomoConfigGenerator
                         string fallback = ResolveCountryGroupOrReject(config.HotspotLteMode, mainLteGroup, mainNormalGroup, countryLteGroupNames, countryGroupNames);
                         tunnelProxies.Add(fallback);
                         isBlockedKillSwitch = fallback == "REJECT";
-                        tunnelWarning = $"Туннель '{tunnel.Name}': закреплённый сервер не найден в подписке, переключено на {fallback}.";
+                        tunnelWarning = AppLocalization.F("mihomo.warn.tunnelPinnedFallback", tunnel.Name, fallback);
                         warnings.Add(tunnelWarning);
                     }
                     break;
@@ -666,7 +712,7 @@ public static class MihomoConfigGenerator
                     string cc = string.IsNullOrWhiteSpace(tunnel.TargetKey)
                         ? mainCc
                         : tunnel.TargetKey.Trim().ToUpperInvariant();
-                    routesThroughRussianTunnel = string.Equals(cc, "RU", StringComparison.OrdinalIgnoreCase);
+                    tunnelCountryCode = cc;
                     string targetGroup = ResolveCountryGroupOrReject(
                         config.HotspotLteMode,
                         $"COUNTRY_LTE_{cc}",
@@ -677,7 +723,7 @@ public static class MihomoConfigGenerator
                     if (targetGroup == "REJECT")
                     {
                         isBlockedKillSwitch = true;
-                        tunnelWarning = $"Туннель '{tunnel.Name}': для страны {cc} нет серверов. Трафик заблокирован.";
+                        tunnelWarning = AppLocalization.F("mihomo.warn.tunnelCountryNoServers", tunnel.Name, cc);
                         warnings.Add(tunnelWarning);
                     }
                     break;
@@ -730,31 +776,11 @@ public static class MihomoConfigGenerator
 
             foreach (string cidr in normalizedCidrs)
             {
-                rules.Add($"IP-CIDR,{cidr},{groupName},no-resolve");
+                string cidrRuleType = cidr.Contains(':', StringComparison.Ordinal) ? "IP-CIDR6" : "IP-CIDR";
+                rules.Add($"{cidrRuleType},{cidr},{groupName},no-resolve");
             }
 
-            // Safety Kill-Switch fallback rules immediately after tunnel rules
-            if (tunnel.KillSwitch &&
-                (tunnel.AlwaysOn || config.MainVpnEnabled) &&
-                tunnel.RouteMode is TunnelRouteMode.PinnedServer or TunnelRouteMode.CountryAuto or TunnelRouteMode.MoscowAuto)
-            {
-                foreach (string proc in normalizedProcs)
-                {
-                    rules.Add($"PROCESS-NAME,{proc},REJECT");
-                }
-
-                foreach (string domain in normalizedDomains)
-                {
-                    rules.Add($"DOMAIN-SUFFIX,{domain},REJECT");
-                }
-
-                foreach (string cidr in normalizedCidrs)
-                {
-                    rules.Add($"IP-CIDR,{cidr},REJECT,no-resolve");
-                }
-            }
-
-            // DNS policy for tunnel domains
+            // DNS policy for tunnel domains (first matching tunnel wins, matching `rules:` priority).
             if (normalizedDomains.Count > 0)
             {
                 List<string>? dnsServers = null;
@@ -762,26 +788,47 @@ public static class MihomoConfigGenerator
                     (tunnel.RouteMode == TunnelRouteMode.MainVpn && !config.MainVpnEnabled) ||
                     (!tunnel.AlwaysOn && !config.MainVpnEnabled))
                 {
-                    dnsServers = ["system", "77.88.8.8"];
+                    dnsServers = [.. directDns];
                 }
                 else if (isVpnMode && !isBlockedKillSwitch && effectiveTarget is not "DIRECT" and not "REJECT")
                 {
                     string policyGroup = tunnel.RouteMode == TunnelRouteMode.MainVpn ? "MAIN-VPN" : groupName;
-                    dnsServers = routesThroughRussianTunnel
-                        ? [$"https://1.1.1.1/dns-query#{policyGroup}", $"77.88.8.8#{policyGroup}"]
-                        : [$"https://1.1.1.1/dns-query#{policyGroup}"];
+                    bool useRegionalTunnelFallback =
+                        !string.IsNullOrWhiteSpace(regionalDns.TunnelCountryCode) &&
+                        !string.IsNullOrWhiteSpace(regionalDns.TunnelFallbackResolver) &&
+                        string.Equals(tunnelCountryCode, regionalDns.TunnelCountryCode, StringComparison.OrdinalIgnoreCase);
+                    dnsServers = [.. vpnDnsBase.Select(s => $"{s}#{policyGroup}")];
+                    if (useRegionalTunnelFallback)
+                    {
+                        dnsServers.Add($"{regionalDns.TunnelFallbackResolver}#{policyGroup}");
+                    }
                 }
 
-                if (dnsServers is not null)
+                foreach (string domain in normalizedDomains)
                 {
-                    foreach (string domain in normalizedDomains)
+                    // A more specific user DNS suffix would override higher-priority policies.
+                    if (config.FaceitMoscowWhitelistEnabled && IsFaceitDomain(domain, faceitPreset))
                     {
-                        // A more specific user DNS suffix would override the built-in site policy.
-                        if (config.FaceitMoscowWhitelistEnabled && IsFaceitDomain(domain))
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
+                    if (config.GeminiCalibrationEnabled && smartGoogleAiHasValidNode &&
+                        IsDomainCoveredByAny(domain, SmartGoogleAiDomains))
+                    {
+                        continue;
+                    }
+                    if (IsDomainCoveredByAny(domain, claimedTunnelDomains))
+                    {
+                        continue;
+                    }
+
+                    claimedTunnelDomains.Add(domain);
+                    if (dnsServers is not null)
+                    {
                         nameserverPolicy[$"+.{domain}"] = dnsServers;
+                        if (tunnel.RouteMode == TunnelRouteMode.Direct)
+                        {
+                            directTunnelDomainsForFakeIp.Add(domain);
+                        }
                     }
                 }
             }
@@ -790,7 +837,7 @@ public static class MihomoConfigGenerator
         // Enforce SMART_GOOGLE_AI DNS policy last so it always wins over overlapping user tunnels.
         if (config.GeminiCalibrationEnabled && smartGoogleAiHasValidNode)
         {
-            List<string> smartDns = [$"https://1.1.1.1/dns-query#{SmartGoogleAiGroupName}"];
+            List<string> smartDns = [$"{primaryVpnDns}#{SmartGoogleAiGroupName}"];
             foreach (string domain in SmartGoogleAiDomains)
             {
                 nameserverPolicy[$"+.{domain}"] = smartDns;
@@ -800,24 +847,35 @@ public static class MihomoConfigGenerator
         // Enforce FACEIT DNS policy at the very end so it always wins over user tunnels.
         if (config.FaceitMoscowWhitelistEnabled)
         {
-            nameserverPolicy["+.visp.gg"] = new List<string> { "system", "77.88.8.8" };
+            foreach (string directDomain in faceitPreset.DirectDomains)
+            {
+                nameserverPolicy[$"+.{directDomain}"] = new List<string>(directDns);
+            }
+
             if (faceitMoscowTarget != "REJECT")
             {
-                List<string> moscowDns = string.Equals(faceitMoscowTarget, FaceitDirectTarget, StringComparison.Ordinal)
-                    ? new List<string> { "system", "77.88.8.8" }
-                    : new List<string>
+                List<string> moscowDns;
+                if (string.Equals(faceitMoscowTarget, FaceitDirectTarget, StringComparison.Ordinal))
+                {
+                    moscowDns = new List<string>(directDns);
+                }
+                else
+                {
+                    moscowDns = [$"{primaryVpnDns}#{faceitMoscowTarget}"];
+                    if (!string.IsNullOrWhiteSpace(faceitPreset.MoscowDnsFallbackResolver))
                     {
-                        $"https://1.1.1.1/dns-query#{faceitMoscowTarget}",
-                        $"77.88.8.8#{faceitMoscowTarget}"
-                    };
-                nameserverPolicy[$"+.{FaceitDomain}"] = moscowDns;
-                nameserverPolicy["+.moscow.eu.ping.faceit.com"] = moscowDns;
+                        moscowDns.Add($"{faceitPreset.MoscowDnsFallbackResolver}#{faceitMoscowTarget}");
+                    }
+                }
+
+                nameserverPolicy[$"+.{faceitPreset.SiteDomain}"] = moscowDns;
+                nameserverPolicy[$"+.{faceitPreset.MoscowPingDomain}"] = moscowDns;
             }
             if (!string.Equals(faceitFarTarget, "REJECT", StringComparison.Ordinal))
             {
-                nameserverPolicy["+.ping.faceit.com"] = new List<string>
+                nameserverPolicy[$"+.{faceitPreset.GlobalPingDomain}"] = new List<string>
                 {
-                    $"https://1.1.1.1/dns-query#{faceitFarTarget}"
+                    $"{primaryVpnDns}#{faceitFarTarget}"
                 };
             }
         }
@@ -826,6 +884,10 @@ public static class MihomoConfigGenerator
         rules.Add("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
         rules.Add("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve");
         rules.Add("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
+        if (config.Ipv6Enabled)
+        {
+            rules.Add("IP-CIDR6,fc00::/7,DIRECT,no-resolve");
+        }
         // Chrome may fail with ERR_QUIC_PROTOCOL_ERROR when the exit cannot carry QUIC.
         // Leave explicit rules and LAN alone. HTTPS over TCP still follows the normal route.
         string chromeTarget = ChromeTarget(config.MainVpnEnabled, config.ChromeCompatibilityEnabled);
@@ -839,7 +901,6 @@ public static class MihomoConfigGenerator
                 : new List<string> { "MAIN-VPN", "REJECT" }
         });
         rules.Add($"AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,chrome.exe)),{ChromeUdpGroup}");
-        rules.Add("MATCH,MAIN-VPN");
 
         string? effectiveInterfaceName = null;
         if (!string.IsNullOrWhiteSpace(overrideInterfaceName))
@@ -854,7 +915,7 @@ public static class MihomoConfigGenerator
             }
             else
             {
-                warnings.Add($"Выбранный адаптер '{config.PreferredHotspotInterface}' отключён — используется автоопределение интерфейса.");
+                warnings.Add(AppLocalization.F("mihomo.warn.adapterDisconnected", config.PreferredHotspotInterface));
             }
         }
         bool bindCustomInterface = !string.IsNullOrWhiteSpace(effectiveInterfaceName);
@@ -862,19 +923,68 @@ public static class MihomoConfigGenerator
         Dictionary<string, object?> dnsConfig = new(StringComparer.Ordinal)
         {
             ["enable"] = true,
-            ["ipv6"] = false,
-            ["enhanced-mode"] = "redir-host",
+            ["ipv6"] = config.Ipv6Enabled,
+            ["enhanced-mode"] = config.DnsFakeIpEnabled ? "fake-ip" : "redir-host",
             ["respect-rules"] = true,
-            ["default-nameserver"] = new List<string> { "77.88.8.8", "1.1.1.1" },
-            ["proxy-server-nameserver"] = config.GuardEnabled
-                ? CarbonVPN.Protection.GuardProtocol.Resolvers.Select(ip => $"https://{ip}/dns-query#DIRECT").ToList()
-                : new List<string> { "system", "77.88.8.8" },
-            ["direct-nameserver"] = new List<string> { "system", "77.88.8.8" },
+            ["default-nameserver"] = bootstrapDns,
+            ["proxy-server-nameserver"] = wfpGuardActive
+                ? GuardProtocol.Resolvers.Select(ip => $"https://{ip}/dns-query#DIRECT").ToList()
+                : new List<string>(directDns),
+            ["direct-nameserver"] = new List<string>(directDns),
             ["direct-nameserver-follow-policy"] = true,
             ["nameserver"] = config.MainVpnEnabled
-                ? new List<string> { "https://1.1.1.1/dns-query#MAIN-VPN", "https://8.8.8.8/dns-query#MAIN-VPN" }
-                : new List<string> { "system", "77.88.8.8" }
+                ? vpnDnsBase.Select(s => $"{s}#MAIN-VPN").ToList()
+                : new List<string>(directDns)
         };
+
+        if (config.DnsFakeIpEnabled)
+        {
+            dnsConfig["fake-ip-range"] = dnsCatalog.FakeIpRange;
+            if (config.Ipv6Enabled && !string.IsNullOrWhiteSpace(dnsCatalog.FakeIpRange6))
+            {
+                dnsConfig["fake-ip-range6"] = dnsCatalog.FakeIpRange6;
+            }
+
+            List<string> fakeIpFilter = [];
+            HashSet<string> fakeFilterSeen = new(StringComparer.OrdinalIgnoreCase);
+            void AddFakeIpFilter(string pattern)
+            {
+                if (!string.IsNullOrWhiteSpace(pattern) && fakeFilterSeen.Add(pattern.Trim()))
+                {
+                    fakeIpFilter.Add(pattern.Trim());
+                }
+            }
+
+            foreach (string pattern in dnsCatalog.FakeIpFilter)
+            {
+                AddFakeIpFilter(pattern);
+            }
+
+            foreach (string host in hosts)
+            {
+                AddFakeIpFilter(host);
+            }
+
+            if (config.FaceitMoscowWhitelistEnabled)
+            {
+                AddFakeIpFilter($"+.{faceitPreset.MoscowPingDomain}");
+                AddFakeIpFilter($"+.{faceitPreset.GlobalPingDomain}");
+                foreach (string directDomain in faceitPreset.DirectDomains)
+                {
+                    AddFakeIpFilter($"+.{directDomain}");
+                }
+            }
+
+            foreach (string directDomain in directTunnelDomainsForFakeIp)
+            {
+                AddFakeIpFilter($"+.{directDomain}");
+            }
+
+            if (fakeIpFilter.Count > 0)
+            {
+                dnsConfig["fake-ip-filter"] = fakeIpFilter;
+            }
+        }
 
         if (nameserverPolicy.Count > 0)
         {
@@ -918,25 +1028,36 @@ public static class MihomoConfigGenerator
             ["skip-domain"] = new List<string> { "Mijia Cloud", "+.push.apple.com" }
         };
 
+        Dictionary<string, object?> profileConfig = new(StringComparer.Ordinal)
+        {
+            ["store-selected"] = false
+        };
+        if (config.DnsFakeIpEnabled)
+        {
+            profileConfig["store-fake-ip"] = false;
+        }
+
         Dictionary<string, object?> root = new(StringComparer.Ordinal)
         {
             ["mixed-port"] = effectiveMixedPort,
-            ["allow-lan"] = false,
-            ["bind-address"] = "127.0.0.1",
+            ["allow-lan"] = config.AllowLanEnabled,
+            ["bind-address"] = config.AllowLanEnabled ? "*" : "127.0.0.1",
             ["mode"] = "rule",
             ["log-level"] = "info",
-            ["ipv6"] = false,
+            ["ipv6"] = config.Ipv6Enabled,
             ["find-process-mode"] = "always",
             ["external-controller"] = $"127.0.0.1:{effectiveApiPort}",
-            ["secret"] = config.ApiSecret,
+            ["external-controller-cors"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["allow-origins"] = new List<string>(),
+                ["allow-private-network"] = false
+            },
+            ["secret"] = effectiveApiSecret,
             ["unified-delay"] = true,
             ["tcp-concurrent"] = true,
             ["keep-alive-interval"] = 30,
             ["geo-auto-update"] = false,
-            ["profile"] = new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["store-selected"] = false
-            }
+            ["profile"] = profileConfig
         };
 
         if (effectiveProbePorts.Count > 0)
@@ -965,11 +1086,66 @@ public static class MihomoConfigGenerator
         root["sniffer"] = snifferConfig;
         root["tun"] = tunConfig;
         root["dns"] = dnsConfig;
-        root["proxies"] = nodes.Select(n => n.RawProxy).ToList();
+        root["proxies"] = AntiDpiSettings.BuildProxiesForMihomo(config, nodes);
         root["proxy-groups"] = proxyGroups;
+        // Inline data works in both the user and LocalSystem work directories.
+        // Match only after explicit policies, including every tunnel's Kill-Switch selector.
+        bool usableMain = activeMainTarget is not ("DIRECT" or "REJECT");
+        Dictionary<string, object> providers = new();
+        int beforeSmart = rules.Count;
+        void AddList(string name, SmartList? list, string target)
+        {
+            if (list is null) return;
+            providers[name] = new Dictionary<string, object>
+            {
+                ["type"] = "inline", ["behavior"] = "domain", ["payload"] = list.Domains
+            };
+            rules.Add($"RULE-SET,{name},{target}");
+        }
+        if (usableMain && config.AdBlockEnabled)
+            AddList("carbon-ads", config.SmartLists.AdBlock, "REJECT");
+        if (usableMain && config.RuDirectEnabled && !config.GuardEnabled)
+            AddList("carbon-ru", config.SmartLists.RuDirect, "DIRECT");
+        if (providers.Count != 0) root["rule-providers"] = providers;
         root["rules"] = rules;
 
-        string yaml = YamlSerializer.Serialize(root);
+        // Only traffic left over after CarbonVPN's policies can reach subscription rules.
+        var plans = nodes.Select(n => n.Routing).OfType<ClashRouting>().Distinct().ToArray();
+        int baseGroups = proxyGroups.Count, baseRules = rules.Count, baseWarnings = warnings.Count;
+        string Serialize(bool applyRules)
+        {
+            foreach (var plan in plans)
+                plan.Append(applyRules, config.GuardEnabled, proxyGroups, rules, warnings);
+            rules.Add("MATCH,MAIN-VPN");
+            return YamlSerializer.Serialize(root);
+        }
+
+        bool applyRules = config.ProviderRulesEnabled && usableMain;
+        string yaml = Serialize(applyRules);
+        // Respect the escaped JSON pipe budget. Never sacrifice explicit policies.
+        bool TooLarge() => yaml.Length > CoreProtocol.MaxRequestBytes / 6 &&
+            JsonEncodedText.Encode(yaml).EncodedUtf8Bytes.Length > CoreProtocol.MaxRequestBytes - 4096;
+        void ResetPlans(int keepRules)
+        {
+            proxyGroups.RemoveRange(baseGroups, proxyGroups.Count - baseGroups);
+            rules.RemoveRange(keepRules, rules.Count - keepRules);
+            warnings.RemoveRange(baseWarnings, warnings.Count - baseWarnings);
+        }
+        if (applyRules && TooLarge())
+        {
+            ResetPlans(baseRules);
+            warnings.Add(AppLocalization.T("mihomo.warn.providerRulesSizeLimit"));
+            baseWarnings = warnings.Count;
+            yaml = Serialize(false);
+        }
+        if (providers.Count != 0 && TooLarge())
+        {
+            ResetPlans(beforeSmart);
+            root.Remove("rule-providers");
+            providers.Clear();
+            warnings.Add(AppLocalization.T("mihomo.warn.smartRulesSizeLimit"));
+            yaml = Serialize(false);
+        }
         Dictionary<string, string> rawTunnelTargets = tunnelStatuses.ToDictionary(
             kvp => kvp.Key,
             kvp => kvp.Value.EffectiveTarget,
@@ -985,7 +1161,8 @@ public static class MihomoConfigGenerator
             rawTunnelTargets,
             config.FaceitMoscowWhitelistEnabled ? faceitMoscowTarget : null,
             config.FaceitMoscowWhitelistEnabled ? faceitFarTarget : null,
-            cleanMoscowNames.Count > 0, chromeTarget);
+            cleanMoscowNames.Count > 0, chromeTarget,
+            providers.ContainsKey("carbon-ads"), providers.ContainsKey("carbon-ru"));
     }
 
     public static async Task ValidateWithMihomoAsync(
@@ -1019,23 +1196,71 @@ public static class MihomoConfigGenerator
         using Process proc = new() { StartInfo = psi };
         proc.Start();
 
-        await proc.StandardInput.WriteAsync(yaml.AsMemory(), ct).ConfigureAwait(false);
-        await proc.StandardInput.FlushAsync(ct).ConfigureAwait(false);
-        proc.StandardInput.Close();
-
-        Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-        Task<string> stderrTask = proc.StandardError.ReadToEndAsync(ct);
-
-        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
-        string stdout = await stdoutTask.ConfigureAwait(false);
-        string stderr = await stderrTask.ConfigureAwait(false);
-
-        if (proc.ExitCode != 0)
+        using CancellationTokenRegistration cancelKill = ct.Register(static state =>
         {
-            string combined = string.Join(Environment.NewLine,
-                new[] { stderr.Trim(), stdout.Trim() }.Where(s => !string.IsNullOrWhiteSpace(s)));
-            throw new InvalidOperationException(
-                $"Mihomo config validation failed (exit code {proc.ExitCode}): {combined}");
+            Process p = (Process)state!;
+            try
+            {
+                if (!p.HasExited)
+                {
+                    p.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Ignore race with process exit.
+            }
+        }, proc);
+
+        try
+        {
+            // Drain stdout and stderr concurrently before writing stdin to prevent
+            // OS pipe buffer deadlocks on large configs or verbose validation errors.
+            Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+            Task<string> stderrTask = proc.StandardError.ReadToEndAsync(ct);
+
+            try
+            {
+                await proc.StandardInput.WriteAsync(yaml.AsMemory(), ct).ConfigureAwait(false);
+                await proc.StandardInput.FlushAsync(ct).ConfigureAwait(false);
+            }
+            catch (IOException) when (!ct.IsCancellationRequested)
+            {
+                // Child may exit early on syntax error before consuming all of stdin;
+                // fall through to read exit code and diagnostics.
+            }
+            finally
+            {
+                try { proc.StandardInput.Close(); } catch { }
+            }
+
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            string stdout = await stdoutTask.ConfigureAwait(false);
+            string stderr = await stderrTask.ConfigureAwait(false);
+
+            if (proc.ExitCode != 0)
+            {
+                string combined = string.Join(Environment.NewLine,
+                    new[] { stderr.Trim(), stdout.Trim() }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                throw new InvalidOperationException(
+                    $"Mihomo config validation failed (exit code {proc.ExitCode}): {combined}");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Ignore race with process exit.
+            }
+
+            throw;
         }
     }
 
@@ -1110,6 +1335,20 @@ public static class MihomoConfigGenerator
         }
 
         return s;
+    }
+
+    private static bool IsDomainCoveredByAny(string domain, IReadOnlyList<string> higherPriorityDomains)
+    {
+        foreach (string existing in higherPriorityDomains)
+        {
+            if (string.Equals(domain, existing, StringComparison.OrdinalIgnoreCase) ||
+                domain.EndsWith("." + existing, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static List<string> NormalizeDistinct(IEnumerable<string> items, Func<string, string> normalizer)

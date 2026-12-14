@@ -1,17 +1,38 @@
+using CarbonVPN.Core.Localization;
+
 namespace CarbonVPN.Core.Services;
 
-public sealed partial class VpnController
+/// <summary>
+/// Manages persistent SQLite traffic history collection/reporting and on-demand core DNS query watch leases.
+/// </summary>
+internal sealed class TrafficInsightsService
 {
     private readonly TrafficHistory _history;
+    private readonly Func<bool> _isPreviewMode;
+    private readonly Func<bool> _isCoreRunning;
+    private readonly Func<MihomoApiClient?> _getApiClient;
     private readonly SemaphoreSlim _historyGate = new(1, 1);
+
     private string? _trafficWarning;
     private DateTimeOffset _lastCollection;
     private string? _trafficSession;
     private long _trafficCursor;
 
-    private async Task CollectTrafficAsync(CancellationToken ct, bool final = false)
+    public TrafficInsightsService(
+        string baseDataDir,
+        Func<bool> isPreviewMode,
+        Func<bool> isCoreRunning,
+        Func<MihomoApiClient?> getApiClient)
     {
-        if (IsPreviewMode || !_supervisor.IsRunning) return;
+        _history = new TrafficHistory(baseDataDir);
+        _isPreviewMode = isPreviewMode;
+        _isCoreRunning = isCoreRunning;
+        _getApiClient = getApiClient;
+    }
+
+    public async Task CollectTrafficAsync(CancellationToken ct, bool final = false)
+    {
+        if (_isPreviewMode() || !_isCoreRunning()) return;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromMilliseconds(final ? 1800 : 1100));
         try
@@ -19,7 +40,7 @@ public sealed partial class VpnController
             await _historyGate.WaitAsync(limit.Token).ConfigureAwait(false);
             try
             {
-                if (_supervisor.ApiClient is not { } api ||
+                if (_getApiClient() is not { } api ||
                     (!final && DateTimeOffset.UtcNow - _lastCollection < TimeSpan.FromSeconds(1))) return;
                 var snapshot = await api.ReadTrafficAsync(limit.Token, _trafficSession, _trafficCursor).ConfigureAwait(false);
                 _history.Record(snapshot, DateTime.Today);
@@ -33,11 +54,11 @@ public sealed partial class VpnController
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
-            _trafficWarning = "Установленное ядро не поддерживает точный учёт трафика.";
+            _trafficWarning = AppLocalization.T("insights.coreNoTrafficSupport");
         }
         catch
         {
-            _trafficWarning = "Сейчас статистика недоступна. Показаны последние сохранённые данные.";
+            _trafficWarning = AppLocalization.T("insights.trafficUnavailableCached");
         }
     }
 
@@ -50,7 +71,7 @@ public sealed partial class VpnController
             var rows = await Task.Run(() => _history.Read(today, year), ct).ConfigureAwait(false);
             return new(TrafficHistory.Day(today), rows, _trafficWarning);
         }
-        catch { throw new InvalidOperationException("Не удалось прочитать локальную статистику."); }
+        catch { throw new InvalidOperationException(AppLocalization.T("insights.readLocalFailed")); }
     }
 
     public async Task ClearTrafficAsync(CancellationToken ct = default)
@@ -58,7 +79,7 @@ public sealed partial class VpnController
         await _historyGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_supervisor.ApiClient is { } api)
+            if (_getApiClient() is { } api)
             {
                 try { await api.ResetTrafficAsync(ct).ConfigureAwait(false); }
                 catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { }
@@ -68,26 +89,26 @@ public sealed partial class VpnController
             _trafficSession = null;
             _trafficCursor = 0;
         }
-        catch { throw new InvalidOperationException("Не удалось сбросить счётчики. Попробуйте ещё раз."); }
+        catch { throw new InvalidOperationException(AppLocalization.T("insights.resetFailed")); }
         finally { _historyGate.Release(); }
     }
 
     public async Task<string> StartDnsAsync(CancellationToken ct = default)
     {
-        var api = _supervisor.ApiClient ?? throw new InvalidOperationException("Для просмотра DNS запустите ядро.");
+        var api = _getApiClient() ?? throw new InvalidOperationException(AppLocalization.T("insights.dnsStartCoreFirst"));
         try { return await api.StartDnsWatchAsync(ct).ConfigureAwait(false); }
-        catch { throw new InvalidOperationException("Журнал DNS недоступен. Проверьте версию ядра."); }
+        catch { throw new InvalidOperationException(AppLocalization.T("insights.dnsUnavailable")); }
     }
 
     public async Task<DnsQuery[]?> GetDnsAsync(Guid watch, long after, CancellationToken ct = default)
     {
-        if (_supervisor.ApiClient is not { } api) return null;
+        if (_getApiClient() is not { } api) return null;
         return await api.ReadDnsAsync(watch, Math.Max(0, after), ct).ConfigureAwait(false);
     }
 
     public async Task StopDnsAsync(Guid watch)
     {
-        if (_supervisor.ApiClient is not { } api) return;
+        if (_getApiClient() is not { } api) return;
         try { await api.EndDnsWatchAsync(watch).ConfigureAwait(false); }
         catch { /* The core drops an abandoned journal after five seconds. */ }
     }

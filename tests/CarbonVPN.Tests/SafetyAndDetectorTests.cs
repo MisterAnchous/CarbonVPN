@@ -5,6 +5,7 @@ using Xunit;
 
 namespace CarbonVPN.Tests;
 
+[Collection("ClashLoopback")]
 public sealed class SafetyAndDetectorTests
 {
     [Fact]
@@ -21,8 +22,8 @@ public sealed class SafetyAndDetectorTests
             Assert.Equal("DE", cfg.MainCountryCode);
             Assert.Equal("CountryAuto", cfg.MainSelectionMode);
             Assert.True(cfg.MainVpnEnabled);
-            Assert.Equal(32, cfg.ApiSecret.Length);
-            Assert.Matches("^[0-9a-f]{32}$", cfg.ApiSecret);
+            Assert.Equal(64, cfg.ApiSecret.Length);
+            Assert.Matches("^[0-9a-f]{64}$", cfg.ApiSecret);
 
             Assert.Empty(cfg.Tunnels);
             Assert.Equal(string.Empty, cfg.SubscriptionUrl);
@@ -30,6 +31,14 @@ public sealed class SafetyAndDetectorTests
 
             string persistedConfigJson = File.ReadAllText(store.ConfigPath, Encoding.UTF8);
             Assert.DoesNotContain("subscriptionUrl", persistedConfigJson, StringComparison.OrdinalIgnoreCase);
+            // ApiSecret must remain strictly ephemeral in RAM and never be persisted to config.json.
+            Assert.DoesNotContain("apiSecret", persistedConfigJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(cfg.ApiSecret, persistedConfigJson, StringComparison.OrdinalIgnoreCase);
+
+            // Second Load generates a brand-new ephemeral RAM secret.
+            AppConfig secondLoad = store.Load();
+            Assert.Equal(64, secondLoad.ApiSecret.Length);
+            Assert.NotEqual(cfg.ApiSecret, secondLoad.ApiSecret);
         }
         finally
         {
@@ -154,11 +163,15 @@ public sealed class SafetyAndDetectorTests
             byte[] encryptedBytes = File.ReadAllBytes(store.SubscriptionDataPath);
             Assert.DoesNotContain("legacySecretToken42", Encoding.UTF8.GetString(encryptedBytes), StringComparison.Ordinal);
 
-            // 2. Plaintext subscriptionUrl stripped from config.json on disk
+            // 2. Plaintext subscriptionUrl and legacy static apiSecret stripped from config.json on disk
             string updatedConfigJson = File.ReadAllText(store.ConfigPath, Encoding.UTF8);
             Assert.DoesNotContain("legacySecretToken42", updatedConfigJson, StringComparison.Ordinal);
             Assert.DoesNotContain("legacy.example.org", updatedConfigJson, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("subscriptionUrl", updatedConfigJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("apiSecret", updatedConfigJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("0123456789abcdef0123456789abcdef", updatedConfigJson, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(64, migrated.ApiSecret.Length);
+            Assert.NotEqual("0123456789abcdef0123456789abcdef", migrated.ApiSecret);
 
             // 3. All user tunnels and settings preserved untouched
             Assert.False(migrated.MainVpnEnabled);
@@ -371,7 +384,7 @@ public sealed class SafetyAndDetectorTests
                 AlwaysOn = true,
                 RouteMode = TunnelRouteMode.Direct,
                 Processes = ["game.exe"],
-                Domains = ["example.com", "chatgpt.com"]
+                Domains = ["example.com", "news.example.org"]
             });
 
             await controller.SaveTunnelAsync(new TunnelRule
@@ -393,12 +406,12 @@ public sealed class SafetyAndDetectorTests
             Assert.Contains("example.com", dst1.Domains, StringComparer.OrdinalIgnoreCase);
 
             // Browser process should not be captured into dst_tunnel, but domain must move from src_tunnel
-            AppStateSnapshot snap2 = await controller.ReassignRadarItemAsync("chrome.exe", "chatgpt.com", "dst_tunnel");
+            AppStateSnapshot snap2 = await controller.ReassignRadarItemAsync("chrome.exe", "news.example.org", "dst_tunnel");
             TunnelRule src2 = snap2.Tunnels.Single(t => t.Id == "src_tunnel");
             TunnelRule dst2 = snap2.Tunnels.Single(t => t.Id == "dst_tunnel");
 
-            Assert.DoesNotContain("chatgpt.com", src2.Domains, StringComparer.OrdinalIgnoreCase);
-            Assert.Contains("chatgpt.com", dst2.Domains, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain("news.example.org", src2.Domains, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("news.example.org", dst2.Domains, StringComparer.OrdinalIgnoreCase);
             Assert.DoesNotContain("chrome.exe", dst2.Processes, StringComparer.OrdinalIgnoreCase);
         }
         finally
@@ -535,7 +548,8 @@ public sealed class SafetyAndDetectorTests
                 new ServerNode { Name = "🇩🇪 Тест", CountryCode = "DE", CountryNameRu = "Германия", Protocol = "vless" }
             ];
             ConfigStore checkStore = new(tempDir);
-            string yamlBefore = MihomoConfigGenerator.Generate(checkStore.Load(), sampleNodes).Yaml;
+            const string fixedSecretForDiff = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            string yamlBefore = MihomoConfigGenerator.Generate(checkStore.Load(), sampleNodes, overrideApiSecret: fixedSecretForDiff).Yaml;
 
             AppStateSnapshot afterPin = await controller.SetTunnelFavoriteAsync(targetId, true);
             Assert.Equal(baselineIds, [.. afterPin.Tunnels.Select(t => t.Id)]);
@@ -545,7 +559,7 @@ public sealed class SafetyAndDetectorTests
             AppConfig reloaded = new ConfigStore(tempDir).Load();
             Assert.Equal(baselineIds, [.. reloaded.Tunnels.Select(t => t.Id)]);
             Assert.True(reloaded.Tunnels.Single(t => t.Id == targetId).IsFavorite);
-            Assert.Equal(yamlBefore, MihomoConfigGenerator.Generate(reloaded, sampleNodes).Yaml);
+            Assert.Equal(yamlBefore, MihomoConfigGenerator.Generate(reloaded, sampleNodes, overrideApiSecret: fixedSecretForDiff).Yaml);
 
             AppStateSnapshot afterUnpin = await controller.SetTunnelFavoriteAsync(targetId, false);
             Assert.False(afterUnpin.Tunnels.Single(t => t.Id == targetId).IsFavorite);
@@ -1160,7 +1174,7 @@ public sealed class SafetyAndDetectorTests
             Assert.True(controller.GetSnapshot().FaceitHasAutoFarUdpNodes);
 
             await controller.StartCoreAsync(bypassForeignCheck: true);
-            using MihomoApiClient api = new(apiPort, cfg.ApiSecret);
+            using MihomoApiClient api = new(Assert.IsType<int>(controller.ActiveApiPort), Assert.IsType<string>(controller.ActiveApiSecret));
 
             // Initially OFF -> no FACEIT rules.
             List<MihomoRuleInfo> initialRules = await api.GetRulesAsync();
@@ -1388,7 +1402,7 @@ public sealed class SafetyAndDetectorTests
         string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_DirectSurvive_" + Guid.NewGuid().ToString("N"));
         using CancellationTokenSource bgCts = new();
 
-        int echoPort = GetFreeLoopbackPort();
+        int echoPort = GetFreeTcpUdpPort(lanIp!);
         int subPort = GetFreeLoopbackPort();
         int mixedPort = GetFreeLoopbackPort();
         int apiPort = GetFreeLoopbackPort();
@@ -1528,7 +1542,7 @@ public sealed class SafetyAndDetectorTests
             await controller.InitializeAsync();
             await controller.StartCoreAsync(bypassForeignCheck: true);
 
-            using MihomoApiClient api = new(apiPort, cfg.ApiSecret);
+            using MihomoApiClient api = new(Assert.IsType<int>(controller.ActiveApiPort), Assert.IsType<string>(controller.ActiveApiSecret));
 
             // 1. Open persistent TCP connection routed through TUNNEL_cs2 -> DIRECT
             using System.Net.Sockets.TcpClient tcpClient = new();
@@ -1820,10 +1834,26 @@ public sealed class SafetyAndDetectorTests
         return null;
     }
 
-    private static int GetFreeLoopbackPort()
+    private static int GetFreeLoopbackPort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
+
+    private static int GetFreeTcpUdpPort(System.Net.IPAddress address)
     {
-        using System.Net.Sockets.TcpListener listener = new(System.Net.IPAddress.Loopback, 0);
-        listener.Start();
-        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        for (int attempt = 0; attempt < 16; attempt++)
+        {
+            try
+            {
+                using System.Net.Sockets.UdpClient udp = new(new System.Net.IPEndPoint(address, 0));
+                int port = ((System.Net.IPEndPoint)udp.Client.LocalEndPoint!).Port;
+                using System.Net.Sockets.TcpListener tcp = new(address, port);
+                tcp.Start();
+                return port;
+            }
+            catch (System.Net.Sockets.SocketException)
+            {
+                // Skip ports excluded on TCP or already bound.
+            }
+        }
+
+        return CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
     }
 }

@@ -1,0 +1,225 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 2.0.0). Leave empty to read from CarbonVPN.App.csproj.'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Create a GitHub Release for v<version> (leave false for dry-run artifact build)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  package-and-release:
+    name: Build Reproducible Release Packages (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $raw = ''
+          if ($env:REF_TYPE -eq 'tag') {
+            $raw = $env:REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $raw = $env:INPUT_VERSION
+          } else {
+            [xml]$csproj = Get-Content -LiteralPath 'src\CarbonVPN.App\CarbonVPN.App.csproj' -Raw
+            $raw = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
+          }
+          $version = $raw.Trim().TrimStart('v', 'V')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Release version must match X.Y.Z (got '$raw')."
+          }
+          $tag = "v$version"
+          foreach ($project in Get-ChildItem src/*/*.csproj) {
+            [xml]$xml = Get-Content -LiteralPath $project.FullName -Raw
+            if ($xml.SelectSingleNode('/Project/PropertyGroup/Version').InnerText -cne $version) {
+              throw "Project version mismatch in $project"
+            }
+          }
+          $ui = Get-Content ui/package.json -Raw | ConvertFrom-Json
+          $lock = Get-Content ui/package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          if ($ui.version -cne $version -or $lock.version -cne $version -or $lock.packages[''].version -cne $version) {
+            throw 'UI version mismatch'
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release version: $version (tag: $tag)"
+
+      - name: Setup Go 1.26.11
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.11'
+          cache: false
+
+      - name: Cache Go module downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\go\pkg\mod
+          key: ${{ runner.os }}-gomod-${{ hashFiles('core/hooks.patch', 'scripts/Build-CarbonCore.ps1') }}
+          restore-keys: |
+            ${{ runner.os }}-gomod-
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.15.0'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.405'
+
+      - name: Ensure Inno Setup 6
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidates = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe',
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )
+            $found = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $found) {
+              choco install innosetup --version=6.7.3 -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup 6 via Chocolatey." }
+            }
+          }
+
+      - name: Build modified Go core and GPL-3.0 source archive
+        run: |
+          .\scripts\Build-CarbonCore.ps1 -SourcePackage
+
+      - name: Run isolated Go core loopback tests
+        run: |
+          python scripts/Test-CarbonCore.py
+
+      - name: Build React UI
+        run: |
+          npm --prefix ui ci
+          if ($LASTEXITCODE) { throw "npm ci failed" }
+          npm --prefix ui run build
+
+      - name: Build .NET solution and run isolated tests
+        run: |
+          $version = '${{ steps.meta.outputs.version }}'
+          dotnet build CarbonVPN.sln -c Release -p:Platform=x64 -p:Version=$version
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+          $env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path 'src\CarbonVPN.App\bin\x64\Release\net10.0-windows\runtime').Path
+          dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated"
+          if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
+          .\scripts\Test-UpdateIsolation.ps1
+
+      - name: Build Setup.exe, portable ZIP, GPL-3.0 core source asset, and SHA256SUMS.txt
+        run: |
+          $version = '${{ steps.meta.outputs.version }}'
+          $outDir = Join-Path (Get-Location).Path "out\$version"
+          .\scripts\Build-Installer.ps1 -Version $version -OutputDir $outDir -SkipUiBuild
+
+      - name: Verify SHA256SUMS.txt and release bundle completeness
+        run: |
+          $version = '${{ steps.meta.outputs.version }}'
+          $outDir = Join-Path (Get-Location).Path "out\$version"
+          $expectedFiles = @(
+            "CarbonVPN-Setup-$version-win-x64.exe",
+            "CarbonVPN-v$version-win-x64.zip",
+            "mihomo-carbon-source.zip"
+          ) | Sort-Object
+
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+          if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) {
+            throw "Missing SHA256SUMS.txt"
+          }
+          $lines = Get-Content -LiteralPath $sumsPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          if ($lines.Count -ne $expectedFiles.Count) {
+            throw "SHA256SUMS.txt line count mismatch (expected $($expectedFiles.Count), got $($lines.Count))"
+          }
+
+          $seen = @()
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+              throw "Invalid SHA256SUMS.txt line: $line"
+            }
+            $expectedHash = $Matches[1]
+            $fileName = $Matches[2]
+            $fullPath = Join-Path $outDir $fileName
+            if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+              throw "Listed file missing: $fileName"
+            }
+            $actualHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "SHA-256 mismatch for ${fileName}: expected $expectedHash, got $actualHash"
+            }
+            $seen += $fileName
+          }
+          if (($seen | Sort-Object) -join ',' -ne ($expectedFiles -join ',')) {
+            throw "SHA256SUMS.txt file list mismatch."
+          }
+          ./scripts/New-PackageManifests.ps1 -Version $version -ReleaseDir $outDir
+          Write-Host "SHA256SUMS.txt verified:"
+          Get-Content -LiteralPath $sumsPath | ForEach-Object { Write-Host "  $_" }
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: carbonvpn-v${{ steps.meta.outputs.version }}-win-x64
+          path: out/${{ steps.meta.outputs.version }}/*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          $version = $env:RELEASE_VERSION
+          $tag = $env:RELEASE_TAG
+          $outDir = Join-Path (Get-Location).Path "out\$version"
+          $assets = @(
+            (Join-Path $outDir "CarbonVPN-Setup-$version-win-x64.exe"),
+            (Join-Path $outDir "CarbonVPN-v$version-win-x64.zip"),
+            (Join-Path $outDir "mihomo-carbon-source.zip"),
+            (Join-Path $outDir "SHA256SUMS.txt")
+          )
+
+          $notes = "docs/releases/$tag.md"
+          if (Test-Path -LiteralPath $notes) {
+            $title = (Get-Content -LiteralPath $notes -TotalCount 1) -replace '^# ', ''
+            $body = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+            (Get-Content -LiteralPath $notes | Select-Object -Skip 2) | Set-Content -LiteralPath $body -Encoding utf8
+            gh release create $tag @assets --target $env:RELEASE_SHA --title $title --notes-file $body
+          } else {
+            gh release create $tag @assets --target $env:RELEASE_SHA --title "CarbonVPN $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release command failed ($LASTEXITCODE)" }

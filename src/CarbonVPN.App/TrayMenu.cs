@@ -1,19 +1,30 @@
 using System.ComponentModel;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using CarbonVPN.Core.Localization;
 using Forms = System.Windows.Forms;
 
 namespace CarbonVPN.App;
 
+internal readonly record struct TrayMenuState(bool CoreRunning, bool MainVpnEnabled, bool Busy = false);
+
+internal readonly record struct TrayMenuEntry(uint Command, string? Label, bool IsDefault = false, bool Disabled = false);
+
 internal static class TrayMenu
 {
-    internal const uint RefreshSubscription = 1;
-    internal const uint Exit = 2;
+    internal const uint OpenWindow = 1;
+    internal const uint ConnectVpn = 2;
+    internal const uint DisconnectVpn = 3;
+    internal const uint RefreshSubscription = 4;
+    internal const uint Exit = 5;
 
+    private const uint MiimState = 0x0001;
     private const uint MiimId = 0x0002;
     private const uint MiimString = 0x0040;
     private const uint MiimFType = 0x0100;
     private const uint MftSeparator = 0x0800;
+    private const uint MfsDisabled = 0x0003;
+    private const uint MfsDefault = 0x1000;
     private const uint TpmRightButton = 0x0002;
     private const uint TpmRightAlign = 0x0008;
     private const uint TpmBottomAlign = 0x0020;
@@ -25,7 +36,36 @@ internal static class TrayMenu
     private const uint SwpNoActivate = 0x0010;
     private const uint WmNull = 0;
 
-    internal static uint Show(nint owner, Rectangle iconBounds)
+    internal static IReadOnlyList<TrayMenuEntry> BuildEntries(TrayMenuState state)
+    {
+        List<TrayMenuEntry> entries =
+        [
+            new(OpenWindow, AppLocalization.T("app.tray.openWindow"), IsDefault: true),
+            new(0, null)
+        ];
+
+        if (!state.CoreRunning)
+        {
+            entries.Add(new(ConnectVpn, AppLocalization.T("app.tray.connectVpn"), Disabled: state.Busy));
+        }
+        else if (!state.MainVpnEnabled)
+        {
+            entries.Add(new(ConnectVpn, AppLocalization.T("app.tray.connectVpn"), Disabled: state.Busy));
+            entries.Add(new(DisconnectVpn, AppLocalization.T("app.tray.disconnectVpn"), Disabled: state.Busy));
+        }
+        else
+        {
+            entries.Add(new(DisconnectVpn, AppLocalization.T("app.tray.disconnectVpn"), Disabled: state.Busy));
+        }
+
+        entries.Add(new(0, null));
+        entries.Add(new(RefreshSubscription, AppLocalization.T("app.tray.refreshSubscriptions")));
+        entries.Add(new(0, null));
+        entries.Add(new(Exit, AppLocalization.T("app.tray.exit")));
+        return entries;
+    }
+
+    internal static uint Show(nint owner, Rectangle iconBounds, TrayMenuState state)
     {
         var menu = CreatePopupMenu();
         if (menu == 0)
@@ -35,9 +75,12 @@ internal static class TrayMenu
 
         try
         {
-            InsertItem(menu, 0, RefreshSubscription, "Обновить подписки");
-            InsertItem(menu, 1, 0, null);
-            InsertItem(menu, 2, Exit, "Выход");
+            var entries = BuildEntries(state);
+            for (uint i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[(int)i];
+                InsertItem(menu, i, entry.Command, entry.Label, entry.IsDefault, entry.Disabled);
+            }
 
             var alignment = Forms.SystemInformation.RightAlignedMenus ? TpmRightAlign : 0;
             var x = alignment == TpmRightAlign ? iconBounds.Right : iconBounds.Left;
@@ -83,13 +126,20 @@ internal static class TrayMenu
         }
     }
 
-    private static void InsertItem(nint menu, uint position, uint command, string? label)
+    private static void InsertItem(nint menu, uint position, uint command, string? label, bool isDefault = false, bool disabled = false)
     {
+        uint state = 0;
+        if (isDefault) state |= MfsDefault;
+        if (disabled) state |= MfsDisabled;
+
         var item = new MenuItemInfo
         {
             Size = (uint)Marshal.SizeOf<MenuItemInfo>(),
-            Mask = label is null ? MiimFType : MiimString | MiimId,
+            Mask = label is null
+                ? MiimFType
+                : MiimString | MiimId | (state != 0 ? MiimState : 0),
             Type = label is null ? MftSeparator : 0,
+            State = state,
             Id = command,
             Text = label
         };

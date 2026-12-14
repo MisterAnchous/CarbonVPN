@@ -51,14 +51,14 @@ try {
     Assert-ToolResult 'go mod verify'
     go mod vendor
     Assert-ToolResult 'go mod vendor'
-    go test -mod=vendor -tags with_gvisor ./component/carbon
-    Assert-ToolResult 'counter and DNS tests'
-    go build -mod=vendor -buildvcs=false -tags with_gvisor -trimpath -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.34-carbon.1 -w -s -buildid=' -o "$stage\mihomo.next.exe" .
+    go test -mod=vendor -tags with_gvisor ./component/carbon ./hub/route
+    Assert-ToolResult 'counter, DNS, and controller security tests'
+    go build -mod=vendor -buildvcs=false -tags with_gvisor -trimpath -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.34-carbon.5 -w -s -buildid=' -o "$stage\mihomo.next.exe" .
     Assert-ToolResult 'go build'
     if ($SourcePackage) {
         Copy-Item -LiteralPath "$root\core\BUILD.md" -Destination 'CARBONVPN.md'
-        tar.exe -a -cf "$stage\mihomo-carbon-source.next.zip" .
-        Assert-ToolResult 'source package'
+        . "$PSScriptRoot/New-DeterministicZip.ps1"
+        New-DeterministicZip $src "$stage\mihomo-carbon-source.next.zip"
         Move-Item -LiteralPath "$stage\mihomo-carbon-source.next.zip" -Destination "$stage\mihomo-carbon-source.zip" -Force
     }
     Copy-Item -LiteralPath 'LICENSE' -Destination "$stage\mihomo-LICENSE.txt"

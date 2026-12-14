@@ -1,3 +1,63 @@
+diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
+index d6942ba..54021bd 100644
+--- a/adapter/outbound/base.go
++++ b/adapter/outbound/base.go
+@@ -11,6 +11,7 @@ import (
+ 
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/carbon"
+ 	"github.com/metacubex/mihomo/component/dialer"
+ 	"github.com/metacubex/mihomo/component/proxydialer"
+ 	"github.com/metacubex/mihomo/component/resolver"
+@@ -191,12 +192,13 @@ func (b *Base) Close() error {
+ }
+ 
+ type BasicOption struct {
+-	TFO         bool        `proxy:"tfo,omitempty"`
+-	MPTCP       bool        `proxy:"mptcp,omitempty"`
+-	Interface   string      `proxy:"interface-name,omitempty"`
+-	RoutingMark int         `proxy:"routing-mark,omitempty"`
+-	IPVersion   C.DNSPrefer `proxy:"ip-version,omitempty"`
+-	DialerProxy string      `proxy:"dialer-proxy,omitempty"` // don't apply this option into groups, but can set a group name in a proxy
++	TFO         bool                     `proxy:"tfo,omitempty"`
++	MPTCP       bool                     `proxy:"mptcp,omitempty"`
++	Interface   string                   `proxy:"interface-name,omitempty"`
++	RoutingMark int                      `proxy:"routing-mark,omitempty"`
++	IPVersion   C.DNSPrefer              `proxy:"ip-version,omitempty"`
++	DialerProxy string                   `proxy:"dialer-proxy,omitempty"` // don't apply this option into groups, but can set a group name in a proxy
++	TLSFragment carbon.TLSFragmentOption `proxy:"tls-fragment,omitempty"`
+ 
+ 	//
+ 	// The following parameters are used internally, assign value by the structure decoder are disallowed
+@@ -215,6 +217,9 @@ func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
+ 			cDialer = dialer.NewDialer(opts...)
+ 		}
+ 	}
++	if b.TLSFragment.Enabled {
++		cDialer = carbon.WrapTLSFragmentDialer(cDialer, b.TLSFragment)
++	}
+ 	return cDialer
+ }
+ 
+diff --git a/config/config.go b/config/config.go
+index cc8c101..b63060a 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -597,10 +597,10 @@ func DefaultRawConfig() *RawConfig {
+ 			ParsePureIp:     true,
+ 			OverrideDest:    true,
+ 		},
+-		ExternalUIURL: "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip",
++		ExternalUIURL: "",
+ 		ExternalControllerCors: RawCors{
+-			AllowOrigins:        []string{"*"},
+-			AllowPrivateNetwork: true,
++			AllowOrigins:        nil,
++			AllowPrivateNetwork: false,
+ 		},
+ 	}
+ }
 diff --git a/dns/resolver.go b/dns/resolver.go
 index b8742f2..a54af63 100644
 --- a/dns/resolver.go
@@ -91,20 +151,285 @@ index 0a0c6e4..52a6063 100644
  			log.Debugln("[DNS] %s --> %s from %s", domain, msgToLogString(m), client.Address())
  			return m, nil
  		})
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index 796face..1722cdb 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -228,7 +228,7 @@ func updateNTP(c *config.NTP) {
+ 			time.Duration(c.Interval),
+ 			c.DialerProxy,
+ 			tunnel.Tunnel,
+-			c.WriteToSystem,
++			false,
+ 		)
+ 	} else {
+ 		ntp.ReCreateNTPService("", 0, "", nil, false)
+@@ -372,13 +372,9 @@ func updateTunnels(tunnels []LC.Tunnel) {
+ }
+ 
+ func updateUpdater(cfg *config.Config) {
+-	general := cfg.General
+-	updater.SetGeoAutoUpdate(general.GeoAutoUpdate)
+-	updater.SetGeoUpdateInterval(general.GeoUpdateInterval)
+-
+-	controller := cfg.Controller
+-	updater.DefaultUiUpdater = updater.NewUiUpdater(controller.ExternalUI, controller.ExternalUIURL, controller.ExternalUIName)
+-	updater.DefaultUiUpdater.AutoDownloadUI()
++	updater.SetGeoAutoUpdate(false)
++	updater.SetGeoUpdateInterval(cfg.General.GeoUpdateInterval)
++	updater.DefaultUiUpdater = updater.NewUiUpdater("", "", "")
+ }
+ 
+ //go:linkname temporaryUpdateGeneral github.com/metacubex/mihomo/config.temporaryUpdateGeneral
+diff --git a/hub/route/configs.go b/hub/route/configs.go
+index 75c2756..04ac744 100644
+--- a/hub/route/configs.go
++++ b/hub/route/configs.go
+@@ -25,10 +25,8 @@ import (
+ func configRouter() http.Handler {
+ 	r := chi.NewRouter()
+ 	r.Get("/", getConfigs)
+-	if !embedMode { // disallow update/patch configs in embed mode
++	if !embedMode { // disallow update configs in embed mode
+ 		r.Put("/", updateConfigs)
+-		r.Post("/geo", updateGeoDatabases)
+-		r.Patch("/", patchConfigs)
+ 	}
+ 	return r
+ }
+@@ -418,37 +416,33 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
+ 	var err error
+ 
+ 	if req.Payload != "" {
+-		cfg, err = executor.ParseWithBytes([]byte(req.Payload))
+-		if err != nil {
++		render.Status(r, http.StatusForbidden)
++		render.JSON(w, r, newError("inline config payload is disabled"))
++		return
++	}
++
++	activeConfig := filepath.Clean(C.Path.Config())
++	if req.Path != "" {
++		if !filepath.IsAbs(req.Path) {
+ 			render.Status(r, http.StatusBadRequest)
+-			render.JSON(w, r, newError(err.Error()))
++			render.JSON(w, r, newError("path is not a absolute path"))
+ 			return
+ 		}
+-	} else {
+-		if req.Path == "" { // default path unneeded any safe check
+-			req.Path = C.Path.Config()
+-		} else {
+-			if !filepath.IsAbs(req.Path) {
+-				render.Status(r, http.StatusBadRequest)
+-				render.JSON(w, r, newError("path is not a absolute path"))
+-				return
+-			}
+-
+-			if !C.Path.IsSafePath(req.Path) {
+-				render.Status(r, http.StatusBadRequest)
+-				render.JSON(w, r, newError(C.Path.ErrNotSafePath(req.Path).Error()))
+-				return
+-			}
+-		}
+-
+-		cfg, err = executor.ParseWithPath(req.Path)
+-		if err != nil {
+-			render.Status(r, http.StatusBadRequest)
+-			render.JSON(w, r, newError(err.Error()))
++
++		if !isSameConfigPath(req.Path, activeConfig) {
++			render.Status(r, http.StatusForbidden)
++			render.JSON(w, r, newError("only the active config file may be reloaded"))
+ 			return
+ 		}
+ 	}
+ 
++	cfg, err = executor.ParseWithPath(activeConfig)
++	if err != nil {
++		render.Status(r, http.StatusBadRequest)
++		render.JSON(w, r, newError(err.Error()))
++		return
++	}
++
+ 	executor.ApplyConfig(cfg, force)
+ 	render.NoContent(w, r)
+ }
 diff --git a/hub/route/server.go b/hub/route/server.go
-index 6d37d48..83ee119 100644
+index 6d37d48..0968efc 100644
 --- a/hub/route/server.go
 +++ b/hub/route/server.go
-@@ -119,6 +119,7 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+@@ -8,7 +8,6 @@ import (
+ 	"net"
+ 	"os"
+ 	"path/filepath"
+-	"runtime/debug"
+ 	"strings"
+ 	"syscall"
+ 	"time"
+@@ -23,8 +22,6 @@ import (
+ 	"github.com/metacubex/mihomo/tunnel/statistic"
+ 
+ 	"github.com/metacubex/chi"
+-	"github.com/metacubex/chi/cors"
+-	"github.com/metacubex/chi/middleware"
+ 	"github.com/metacubex/chi/render"
+ 	"github.com/metacubex/http"
+ 	"github.com/metacubex/tls"
+@@ -80,46 +77,23 @@ type Cors struct {
+ }
+ 
+ func (c Cors) Apply(r chi.Router) {
+-	r.Use(cors.New(cors.Options{
+-		AllowedOrigins:      c.AllowOrigins,
+-		AllowedMethods:      []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
+-		AllowedHeaders:      []string{"Content-Type", "Authorization"},
+-		AllowPrivateNetwork: c.AllowPrivateNetwork,
+-		MaxAge:              300,
+-	}).Handler)
++	// Cross-origin browser access is unconditionally disabled in CarbonVPN core.
+ }
+ 
+ func ReCreateServer(cfg *Config) {
+ 	go start(cfg)
+-	go startTLS(cfg)
+-	go startUnix(cfg)
+-	if inbound.SupportNamedPipe {
+-		go startPipe(cfg)
+-	}
+ }
+ 
+ func SetUIPath(path string) {
+-	uiPath = C.Path.Resolve(path)
++	uiPath = ""
+ }
+ 
+-func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
++func router(isDebug bool, secret string, dohServer string, cors Cors, listenAddr string) *chi.Mux {
+ 	r := chi.NewRouter()
+-	cors.Apply(r)
+-	if isDebug {
+-		r.Mount("/debug", func() http.Handler {
+-			r := chi.NewRouter()
+-			r.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
+-				debug.FreeOSMemory()
+-			})
+-			handler := middleware.Profiler
+-			r.Mount("/", handler())
+-			return r
+-		}())
+-	}
++	r.Use(carbonControllerGuard(listenAddr))
  	r.Group(func(r chi.Router) {
- 		if secret != "" {
- 			r.Use(authentication(secret))
-+			r.Mount("/carbon", carbonRouter())
- 		}
+-		if secret != "" {
+-			r.Use(authentication(secret))
+-		}
++		r.Use(authentication(secret))
++		r.Mount("/carbon", carbonRouter())
  		r.Get("/", hello)
  		r.Get("/logs", getLogs)
+ 		r.Get("/traffic", traffic)
+@@ -130,32 +104,11 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+ 		r.Mount("/group", groupRouter())
+ 		r.Mount("/rules", ruleRouter())
+ 		r.Mount("/connections", connectionRouter())
+-		r.Mount("/providers/proxies", proxyProviderRouter())
+-		r.Mount("/providers/rules", ruleProviderRouter())
+ 		r.Mount("/cache", cacheRouter())
+ 		r.Mount("/dns", dnsRouter())
+-		r.Mount("/storage", storageRouter())
+-		if !embedMode { // disallow restart in embed mode
+-			r.Mount("/restart", restartRouter())
+-		}
+-		r.Mount("/upgrade", upgradeRouter())
+ 		addExternalRouters(r)
+-
+ 	})
+ 
+-	if uiPath != "" {
+-		r.Group(func(r chi.Router) {
+-			fs := http.StripPrefix("/ui", http.FileServer(http.Dir(uiPath)))
+-			r.Get("/ui", http.RedirectHandler("/ui/", http.StatusTemporaryRedirect).ServeHTTP)
+-			r.Get("/ui/*", func(w http.ResponseWriter, r *http.Request) {
+-				fs.ServeHTTP(w, r)
+-			})
+-		})
+-	}
+-	if len(dohServer) > 0 && dohServer[0] == '/' {
+-		r.Mount(dohServer, dohRouter())
+-	}
+-
+ 	return r
+ }
+ 
+@@ -168,6 +121,10 @@ func start(cfg *Config) {
+ 
+ 	// handle addr
+ 	if len(cfg.Addr) > 0 {
++		if !isLoopbackListenAddr(cfg.Addr) {
++			log.Errorln("External controller listen rejected (loopback required): %s", cfg.Addr)
++			return
++		}
+ 		lc := inbound.NewListenConfig()
+ 		lc.SetRouteMark(cfg.RoutingMark)
+ 		l, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
+@@ -178,7 +135,7 @@ func start(cfg *Config) {
+ 		log.Infoln("RESTful API listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, l.Addr().String()),
+ 		}
+ 		httpServer = server
+ 		if err = server.Serve(l); err != nil {
+@@ -239,7 +196,7 @@ func startTLS(cfg *Config) {
+ 			}
+ 		}
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, l.Addr().String()),
+ 		}
+ 		tlsServer = server
+ 		if err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
+@@ -287,7 +244,7 @@ func startUnix(cfg *Config) {
+ 		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors, ""),
+ 		}
+ 		unixServer = server
+ 		if err = server.Serve(l); err != nil {
+@@ -318,7 +275,7 @@ func startPipe(cfg *Config) {
+ 		log.Infoln("RESTful API pipe listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors, ""),
+ 		}
+ 		pipeServer = server
+ 		if err = server.Serve(l); err != nil {
+@@ -336,15 +293,9 @@ func safeEqual(a, b string) bool {
+ func authentication(secret string) func(http.Handler) http.Handler {
+ 	return func(next http.Handler) http.Handler {
+ 		fn := func(w http.ResponseWriter, r *http.Request) {
+-			// Browser websocket not support custom header
+-			if r.Header.Get("Upgrade") == "websocket" && r.URL.Query().Get("token") != "" {
+-				token := r.URL.Query().Get("token")
+-				if !safeEqual(token, secret) {
+-					render.Status(r, http.StatusUnauthorized)
+-					render.JSON(w, r, ErrUnauthorized)
+-					return
+-				}
+-				next.ServeHTTP(w, r)
++			if secret == "" {
++				render.Status(r, http.StatusUnauthorized)
++				render.JSON(w, r, ErrUnauthorized)
+ 				return
+ 			}
+ 
 diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
-index 2fbb1cf..8f28270 100644
+index 2fbb1cf..561e2a4 100644
 --- a/tunnel/statistic/tracker.go
 +++ b/tunnel/statistic/tracker.go
 @@ -9,6 +9,7 @@ import (
@@ -147,7 +472,7 @@ index 2fbb1cf..8f28270 100644
  	}}
  }
  
-@@ -85,16 +90,20 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
+@@ -85,6 +90,7 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
  		tt.manager.PushUploaded(upload)
  	}
  	tt.UploadTotal.Add(upload)
@@ -155,10 +480,7 @@ index 2fbb1cf..8f28270 100644
  	return n, err
  }
  
- func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
- 	upload := int64(buffer.Len())
- 	err = tt.Conn.WriteBuffer(buffer)
- 	if tt.pushToManager {
+@@ -95,6 +101,9 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
  		tt.manager.PushUploaded(upload)
  	}
  	tt.UploadTotal.Add(upload)

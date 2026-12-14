@@ -1,3 +1,4 @@
+import { translate } from '../i18n';
 import type { ServerNodeDto } from '../types';
 
 export const serverId = (node: ServerNodeDto) => node.id || node.name;
@@ -12,5 +13,5 @@ export function targetLabel(nodes: ServerNodeDto[], name?: string | null) {
     index = new Map(nodes.map((n) => [serverId(n), serverLabel(n)]));
     indexes.set(nodes, index);
   }
-  return index.get(name) ?? 'Сервер недоступен';
+  return index.get(name) ?? translate('common.serverUnavailable');
 }

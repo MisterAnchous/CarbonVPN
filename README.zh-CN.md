@@ -1,0 +1,77 @@
+<p align="center">
+  <a href="README.md">English</a> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <strong>简体中文</strong>
+</p>
+
+<h1 align="center"><img src="docs/carbonvpn.svg" width="36" height="36" alt=""> CarbonVPN</h1>
+
+<p align="center">
+  <strong>为 Windows 打造的可视化分流工具</strong><br>
+  编辑器走赫尔辛基节点，办公网络保持直连。打开「流量监控」，每条连接的去向一目了然。
+</p>
+
+<p align="center">
+  <a href="https://github.com/MisterAnchous/CarbonVPN/releases/latest"><img alt="GitHub release" src="https://img.shields.io/github/v/release/MisterAnchous/CarbonVPN?label=release&amp;color=46dfab"></a>
+  <a href="https://github.com/MisterAnchous/CarbonVPN/actions/workflows/ci.yml"><img alt="Windows CI" src="https://github.com/MisterAnchous/CarbonVPN/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-73c7ff">
+  <a href="LICENSE"><img alt="Client · MIT" src="https://img.shields.io/badge/client-MIT-46dfab"></a>
+  <a href="core/BUILD.md"><img alt="mihomo · GPLv3" src="https://img.shields.io/badge/core-GPLv3-b49aff"></a>
+</p>
+
+<p align="center">
+  <strong><a href="https://github.com/MisterAnchous/CarbonVPN/releases/latest">下载 Windows 版</a></strong> &nbsp;·&nbsp;
+  <a href="docs/build.md">从源码构建</a> &nbsp;·&nbsp;
+  <a href="https://github.com/MisterAnchous/CarbonVPN/issues">反馈问题</a>
+</p>
+
+| 功能 | 使用方式 |
+| :--- | :--- |
+| **流量监控** | 查看连接命中的规则，直接把应用或网站加入其他分流。 |
+| **智能规则** | 一键拦截已知广告域名，或让列表中的俄罗斯网站直连。 |
+| **后台服务** | 安装时授权一次，日常连接系统 VPN（TUN）无需反复确认 UAC。 |
+| **系统代理** | 无需管理员权限，适用于遵循 Windows 代理设置的应用。 |
+| **定制内核** | 在 mihomo 基础上加入 TLS 分片，帮助绕过 DPI 检测。 |
+| **WebDAV** | 备份在本机加密后再上传到云端。 |
+| **公开构建** | 按[公开流程](.github/workflows/release.yml)从源码复现构建，用 SHA-256 校验下载文件。 |
+
+![流量监控显示每条连接命中的规则、出口节点和切换路由的菜单](docs/screenshots/zh-CN/monitor.png)
+
+*截图展示 CarbonVPN 2.0.0，使用虚构的演示数据。连接前请自备订阅或服务器配置。*
+
+## 从一条连接开始分流
+
+1. **导入订阅。** 打开「设置 → 订阅」，粘贴链接或扫描二维码。确认来源后再导入。可以同时添加多个订阅。
+2. **选择默认节点。** 在首页测试延迟，点击节点即可连接。图中，未命中其他规则的流量都走阿姆斯特丹节点。
+3. **添加例外。** 打开「流量监控 → 实时连接」，按住 <kbd>Ctrl</kbd> 暂停列表刷新。点击连接右侧的双箭头，新建规则或加入已有分流。切换路由时，相关连接可能会断开重连。
+
+![首页显示当前的阿姆斯特丹节点、实时上下行速率和五个节点的延迟](docs/screenshots/zh-CN/home.png)
+
+## 为不同应用选择出口
+
+打开「我的分流 → 添加分流」，按进程名、域名、IP 地址或 CIDR 网段匹配流量。图中，`Atelier.exe` 固定走赫尔辛基节点，团队聊天自动选择德国节点，办公网络则保持直连。还可以为单条分流开启 Kill-Switch，在指定节点不可用时阻断相应流量。
+
+![我的分流中分别设置了固定节点、按国家自动选择和直连](docs/screenshots/zh-CN/tunnels.png)
+
+在「设置 → 路由」的 **智能规则** 中，可一键开启「广告拦截」或「俄罗斯网站直连」。直连时，网站可以看到你的真实出口 IP。自定义分流优先于智能规则和订阅中的规则。
+
+## 安装版与便携版
+
+[下载安装包或便携版 ZIP](https://github.com/MisterAnchous/CarbonVPN/releases/latest)。两者均适用于 Windows 10 或 11 x64，界面需要 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)。
+
+| 版本 | 适用场景 | 使用条件 |
+| :--- | :--- | :--- |
+| **安装版（Setup）** | 系统 VPN（TUN） | 授权安装到默认的 Program Files 目录。安装包自带 .NET 并配置后台服务，界面以普通用户身份运行。 |
+| **便携版 ZIP** | 没有管理员权限的电脑 | 解压后运行 `CarbonVPN.exe`，在「设置 → 常规」中选择「系统代理」。需要 [.NET 10 桌面运行时 x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)。便携版使用 TUN 仍需管理员权限。 |
+
+![常规设置中的连接模式、增强 VPN 防泄漏保护和备份与恢复](docs/screenshots/zh-CN/settings.png)
+
+- **增强 VPN 防泄漏保护** 需在安装版的 TUN 模式下手动开启。一旦无法确认主 VPN 连接正常，整台电脑的互联网访问都会被阻断，退出应用或重启后仍然生效。重新连接 VPN 或关闭保护即可恢复访问。详见[应急恢复说明](docs/guide.zh-CN.md#guard)。
+- **备份与恢复** 使用独立密码和 AES-256-GCM 在本机加密备份，再上传到 WebDAV。备份不包含订阅链接或登录凭据。换电脑后，请重新关联订阅源。
+- **高级设置** 集中了 DNS、Fake-IP、IPv6 和抗 DPI 选项。建议先使用默认设置。TLS 分片、ECH 和 smux 是否可用取决于协议和服务器。
+
+## 构建与校验
+
+[构建指南](docs/build.md)与 [Windows CI](.github/workflows/ci.yml) 采用相同的步骤。[发布流程](.github/workflows/release.yml)生成安装包、便携版 ZIP、对应的内核源码压缩包和 `SHA256SUMS.txt`。请将下载文件的 SHA-256 与同一版本中对应文件的校验值进行比对。可从源码复现构建流程，但每次生成的安装包可能存在字节差异。
+
+Windows 客户端采用 [MIT 许可证](LICENSE)。独立运行的 [mihomo 内核及 CarbonVPN 对它的修改](core/BUILD.md)采用 [GNU GPL v3](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE)。新版软件包内含 `runtime/mihomo-LICENSE.txt`，对应的内核源码以 `mihomo-carbon-source.zip` 单独附在同一版本的发布页。
+
+[分流、隐私与恢复](docs/guide.zh-CN.md) · [WinGet 和 Scoop 模板](packaging/README.md) · [重新截取界面](scripts/Capture-Readme.py)

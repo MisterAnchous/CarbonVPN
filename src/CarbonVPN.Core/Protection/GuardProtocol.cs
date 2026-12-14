@@ -5,12 +5,17 @@ namespace CarbonVPN.Protection;
 
 // Shared source only. The LocalSystem service has no dependency on UI,
 // subscription or YAML code. No filenames, proxy URLs or secrets cross the pipe.
-internal enum GuardMode : byte { Lock, Resolve, Probe, Connected }
+internal enum GuardMode : byte { Lock, Resolve, Probe, Connected, Validate }
 
 internal static class GuardProtocol
 {
     internal const string Service = "CarbonVPNGuard";
     internal const string Pipe = "CarbonVPN.Guard.v1";
+    internal const string CorePipe = "CarbonVPN.Core.v1";
+    internal const string HelperPipePrefix = "CarbonVPN.Core.Helper.";
+    internal const string ServiceRegistrySubKey = @"SYSTEM\CurrentControlSet\Services\" + Service;
+    internal const string ParametersRegistrySubKey = ServiceRegistrySubKey + @"\Parameters";
+    internal const string WfpGuardEnabledValue = "WfpGuardEnabled";
     internal const int LeaseMs = 6500;
     internal const int MaxAddresses = 16;
     internal const int FrameSize = 32 + 16 * MaxAddresses;
@@ -20,6 +25,11 @@ internal static class GuardProtocol
     internal static readonly string Agent = Path.Combine(Root, "guard", "CarbonVPN.Guard.exe");
     internal static readonly string Client = Path.Combine(Root, "CarbonVPN.exe");
     internal static readonly string Core = Path.Combine(Root, "runtime", "mihomo.exe");
+    internal static readonly string ServiceImagePath = "\"" + Agent + "\" --service";
+    internal static readonly string CoreWorkRoot = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "CarbonVPN", "core");
+    internal static readonly string PortableWorkRoot = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "CarbonVPN", "core-portable");
 
     internal static bool MatchesPath(string? path, string expected) =>
         path is not null && Path.GetFullPath(path).Equals(expected, StringComparison.OrdinalIgnoreCase);
@@ -40,7 +50,7 @@ internal sealed record GuardRequest(GuardMode Mode, int ProcessId, long Token, b
                     !a.IsIPv6LinkLocal && !a.Equals(IPAddress.Any) && !a.Equals(IPAddress.IPv6Any) &&
                     !a.Equals(IPAddress.Broadcast) && !a.IsIPv4MappedToIPv6 &&
                     (a.AddressFamily != AddressFamily.InterNetwork || a.GetAddressBytes()[0] is > 0 and < 224)),
-            GuardMode.Connected => ProcessId > 0 && Token != 0 && !Resolve && Port == 0 && Addresses.Length == 0,
+            GuardMode.Connected or GuardMode.Validate => ProcessId > 0 && Token != 0 && !Resolve && Port == 0 && Addresses.Length == 0,
             _ => false
         });
 

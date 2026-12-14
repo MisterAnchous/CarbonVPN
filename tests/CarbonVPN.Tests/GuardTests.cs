@@ -1,5 +1,7 @@
 extern alias guard;
 using System.Net;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using CarbonVPN.Protection;
@@ -85,15 +87,19 @@ public sealed class GuardTests
         Assert.Equal(2, rules.Count(r => r.Protocol == 6 && r.Remote == 443));
         Assert.Equal(2, rules.Count(r => r.Protocol == 17 && r.Remote == 10443));
         FWP_BYTE_BLOB blob = new() { size = 8 };
+        var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
         foreach (var rule in rules)
         {
             Assert.True(rule.Scope == Scope.Endpoint && !rule.Receive && rule.Lifetime == Lifetime.Dynamic);
             FilteringEngine.Compile(rule, &blob, f =>
             {
-                Assert.Equal(4u, f->numFilterConditions);
+                Assert.Equal(5u, f->numFilterConditions);
                 Assert.Equal(W.FWPM_CONDITION_ALE_APP_ID, f->filterCondition[0].fieldKey);
-                Assert.Equal(W.FWPM_CONDITION_IP_REMOTE_ADDRESS, f->filterCondition[3].fieldKey);
-                var value = f->filterCondition[3].conditionValue;
+                Assert.Equal(W.FWPM_CONDITION_ALE_USER_ID, f->filterCondition[1].fieldKey);
+                Assert.Equal(FWP_DATA_TYPE.FWP_SECURITY_DESCRIPTOR_TYPE, f->filterCondition[1].conditionValue.type);
+                AssertSystemOnlySecurityDescriptor(f->filterCondition[1].conditionValue.Anonymous.sd, systemSid);
+                Assert.Equal(W.FWPM_CONDITION_IP_REMOTE_ADDRESS, f->filterCondition[4].fieldKey);
+                var value = f->filterCondition[4].conditionValue;
                 if (rule.V6)
                     Assert.Equal(rule.Address!.GetAddressBytes(), new ReadOnlySpan<byte>(value.byteArray16, 16).ToArray());
                 else if (rule.Remote == 10443)
@@ -106,16 +112,20 @@ public sealed class GuardTests
         {
             FilteringEngine.Compile(rule, &blob, f =>
             {
-                Assert.Equal(1u, f->numFilterConditions);
                 if (rule.Scope == Scope.Tunnel)
                 {
+                    Assert.Equal(1u, f->numFilterConditions);
                     Assert.Equal(W.FWPM_CONDITION_IP_LOCAL_INTERFACE, f->filterCondition->fieldKey);
                     Assert.Equal(987UL, *f->filterCondition->conditionValue.uint64);
                 }
                 else
                 {
                     Assert.True(rule.Scope == Scope.Core && !rule.Receive);
-                    Assert.Equal(W.FWPM_CONDITION_ALE_APP_ID, f->filterCondition->fieldKey);
+                    Assert.Equal(2u, f->numFilterConditions);
+                    Assert.Equal(W.FWPM_CONDITION_ALE_APP_ID, f->filterCondition[0].fieldKey);
+                    Assert.Equal(W.FWPM_CONDITION_ALE_USER_ID, f->filterCondition[1].fieldKey);
+                    Assert.Equal(FWP_DATA_TYPE.FWP_SECURITY_DESCRIPTOR_TYPE, f->filterCondition[1].conditionValue.type);
+                    AssertSystemOnlySecurityDescriptor(f->filterCondition[1].conditionValue.Anonymous.sd, systemSid);
                 }
             });
         }
@@ -174,7 +184,7 @@ public sealed class GuardTests
         calls.Clear();
         healthy = false;
         Assert.False(await monitor.CheckAsync(default));
-        Assert.Equal([GuardMode.Lock], calls);
+        Assert.Equal([GuardMode.Validate, GuardMode.Lock], calls);
         calls.Clear();
         healthy = switchMidCheck = true;
         Assert.False(await monitor.CheckAsync(default));
@@ -193,5 +203,20 @@ public sealed class GuardTests
             await Assert.ThrowsAsync<InvalidOperationException>(() => app.SetGuardAsync(true));
             await Assert.ThrowsAsync<InvalidOperationException>(() => app.SetGuardAsync(false));
         }
+    }
+
+    private static unsafe void AssertSystemOnlySecurityDescriptor(FWP_BYTE_BLOB* sdBlob, SecurityIdentifier systemSid)
+    {
+        Assert.True(sdBlob != null && sdBlob->data != null && sdBlob->size > 0);
+        byte[] bytes = new ReadOnlySpan<byte>(sdBlob->data, checked((int)sdBlob->size)).ToArray();
+        RawSecurityDescriptor sd = new(bytes, 0);
+        Assert.Equal(systemSid, sd.Owner);
+        Assert.Equal(systemSid, sd.Group);
+        Assert.NotNull(sd.DiscretionaryAcl);
+        Assert.Equal(1, sd.DiscretionaryAcl!.Count);
+        CommonAce ace = Assert.IsType<CommonAce>(sd.DiscretionaryAcl[0]);
+        Assert.Equal(AceQualifier.AccessAllowed, ace.AceQualifier);
+        Assert.Equal(systemSid, ace.SecurityIdentifier);
+        Assert.Equal(1, ace.AccessMask); // FWP_ACTRL_MATCH_FILTER
     }
 }

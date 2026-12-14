@@ -1,3 +1,5 @@
+using CarbonVPN.Core.Localization;
+
 namespace CarbonVPN.Core.Services;
 
 public sealed record PingResult(string Name, int? PingMs);
@@ -128,7 +130,7 @@ internal sealed class PingRun(string id, string[] names, Action<PingProgress> pu
             foreach (var waiter in _listeners.Values) waiter.TrySetResult(null);
             _listeners.Clear();
             _phase = token.IsCancellationRequested ? "cancelled" : failed ? "failed" : "finished";
-            if (failed) _reason ??= "Не удалось завершить проверку";
+            if (failed) _reason ??= AppLocalization.T("ping.failedToComplete");
             _ended = true;
         }
         Flush();

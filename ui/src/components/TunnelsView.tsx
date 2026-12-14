@@ -29,11 +29,12 @@ import type {
   TunnelRouteMode,
   TunnelRule,
 } from '../types';
+import { matchesCountryQuery, useI18n } from '../i18n';
 import {
   formatPing,
   getPingTone,
+  getRouteModeLabel,
   inferCountryCodeFromName,
-  ROUTE_MODE_LABELS,
   stripFlagEmojis,
 } from '../utils/formatters';
 import { tunnelHasGoogleAiConflict } from '../utils/googleAiConflicts';
@@ -68,6 +69,7 @@ interface InlineServerPickerProps {
 }
 
 const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers, onChange }) => {
+  const { t, language } = useI18n();
   const [open, setOpen] = useState(false);
   const [above, setAbove] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -83,13 +85,12 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
       ? servers.filter(
           (s) =>
             stripFlagEmojis(serverLabel(s)).toLowerCase().includes(q) ||
-            s.countryNameRu.toLowerCase().includes(q) ||
-            s.countryCode.toLowerCase().includes(q) ||
+            matchesCountryQuery(s.countryCode, s.countryNameRu, q, language) ||
             (s.section ?? '').toLowerCase().includes(q),
         )
       : servers;
     return list;
-  }, [servers, search]);
+  }, [servers, search, language]);
 
   const flagCode = selectedServer?.countryCode || inferCountryCodeFromName(value);
 
@@ -116,7 +117,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
         <div className="flex items-center gap-2 min-w-0">
           <CountryFlag code={flagCode} size="xs" />
           <span className="truncate font-medium">
-            {value ? stripFlagEmojis(targetLabel(servers, value)) : 'Выбрать сервер...'}
+            {value ? stripFlagEmojis(targetLabel(servers, value)) : t('tunnels.pickServer')}
           </span>
         </div>
         <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
@@ -138,14 +139,14 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
                   autoFocus
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Поиск сервера или страны..."
+                  placeholder={t('tunnels.searchServerPlaceholder')}
                   className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-[#0a0a0d] border border-[#2a2a32] focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
                 />
               </div>
             </div>
             <div className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
               {filteredServers.length === 0 ? (
-                <div className="py-4 text-center text-xs text-zinc-500">Ничего не найдено</div>
+                <div className="py-4 text-center text-xs text-zinc-500">{t('common.nothingFound')}</div>
               ) : (
                 filteredServers.map((srv, idx) => {
                   const prevSection = idx > 0 ? filteredServers[idx - 1].section : null;
@@ -178,7 +179,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
                             serverId(srv) === value ? 'text-zinc-800' : 'text-zinc-500'
                           }`}
                         >
-                          {formatPing(srv.pingMs)}
+                          {formatPing(srv.pingMs, language)}
                         </span>
                       </button>
                     </React.Fragment>
@@ -193,7 +194,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
   );
 };
 
-export const TunnelsView: React.FC<TunnelsViewProps> = ({
+export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
   state,
   onSaveTunnel,
   onToggleFavorite,
@@ -203,6 +204,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
   onLoadRunningApps,
   onPingTunnelTarget,
 }) => {
+  const { t, language, getCountryName } = useI18n();
   const [modalRule, setModalRule] = useState<TunnelRule | null | undefined>(undefined);
   const [pingingTunnelIds, setPingingTunnelIds] = useState<Record<string, boolean>>({});
   const [draggingTunnelId, setDraggingTunnelId] = useState<string | null>(null);
@@ -408,7 +410,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
     <div className="space-y-5 pb-8">
       {/* Header */}
       <div className="flex items-center justify-between gap-4">
-        <h1 className="text-lg font-bold text-zinc-100">Мои туннели</h1>
+        <h1 className="text-lg font-bold text-zinc-100">{t('tunnels.title')}</h1>
 
         <button type="button" onClick={openCreateModal} className="primary">
           {confirmed && !confirmed.id ? (
@@ -416,15 +418,15 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
           ) : (
             <Plus className="w-4 h-4" />
           )}
-          <span>Добавить туннель</span>
+          <span>{t('tunnels.addTunnel')}</span>
         </button>
       </div>
 
       <div className="field w-full">
         <Search size={16} />
         <input
-          aria-label="Поиск туннелей"
-          placeholder="Найти туннель, приложение или сайт"
+          aria-label={t('tunnels.searchAria')}
+          placeholder={t('tunnels.searchPlaceholder')}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
@@ -432,18 +434,16 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
           }}
         />
       </div>
-      {query && filtered.length === 0 && <p className="muted">По запросу ничего не найдено</p>}
+      {query && filtered.length === 0 && <p className="muted">{t('tunnels.emptySearch')}</p>}
       {confirm && (
         <Confirm
-          title={confirm.remove ? 'Удалить туннель?' : 'Убрать в архив?'}
+          title={confirm.remove ? t('tunnels.confirmDeleteTitle') : t('tunnels.confirmArchiveTitle')}
           body={
             confirm.remove
-              ? 'Правило «' + confirm.rule.name + '» будет удалено без возможности восстановления.'
-              : 'Правило «' +
-                confirm.rule.name +
-                '» будет отключено. Вернуть его можно в настройках маршрутов.'
+              ? t('tunnels.confirmDeleteBody', { name: confirm.rule.name })
+              : t('tunnels.confirmArchiveBody', { name: confirm.rule.name })
           }
-          action={confirm.remove ? 'Удалить' : 'В архив'}
+          action={confirm.remove ? t('common.delete') : t('tunnels.archiveAction')}
           accept={() => {
             if (confirm.remove) void onDeleteTunnel(confirm.rule.id);
             else void onToggleHidden(confirm.rule);
@@ -455,8 +455,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
       <div ref={rows.list} className="relative space-y-3.5">
         {orderedTunnels.length === 0 && (
           <div className="rounded-2xl border border-[#24242a] bg-[#121215] p-6 text-center text-xs text-zinc-400">
-            Нет активных туннелей. Создайте правило кнопкой выше или верните скрытые в разделе
-            «Настройки».
+            {t('tunnels.emptyList')}
           </div>
         )}
         <AnimatePresence initial={false}>
@@ -493,7 +492,9 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                   className={'tunnel-card ' + (rule.enabled ? '' : 'inactive')}
                 >
                   {group && (
-                    <div className="group-name">{rule.isFavorite ? 'Избранное' : 'Мои правила'}</div>
+                    <div className="group-name">
+                      {rule.isFavorite ? t('tunnels.groupFavorites') : t('tunnels.groupRules')}
+                    </div>
                   )}
                   {/* Card Header */}
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -504,7 +505,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
 
                         <p className="truncate muted" title={targets.join(', ')}>
                           {targets.slice(0, 2).join(' · ')}
-                          {targets.length > 2 ? ' · ещё ' + (targets.length - 2) : ''}
+                          {targets.length > 2 ? t('tunnels.moreTargets', { count: targets.length - 2 }) : ''}
                         </p>
                         {runtime?.warning && !needsServer && (
                           <div className="flex items-center gap-1.5 text-[11px] text-amber-300">
@@ -519,7 +520,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                     <div className="flex items-center gap-2 shrink-0">
                       {state.coreRunning && runtime && runtime.activeConnectionsCount > 0 && (
                         <span className="px-2 py-1 rounded-lg text-[11px] font-medium bg-[#1b1b20] text-zinc-200 border border-[#2f2f37] tabular-nums">
-                          {runtime.activeConnectionsCount} соед.
+                          {t('tunnels.connectionsShort', { count: runtime.activeConnectionsCount })}
                         </span>
                       )}
 
@@ -528,7 +529,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                           type="button"
                           onClick={() => void handlePingCard(rule)}
                           disabled={Boolean(pingingTunnelIds[rule.id])}
-                          title="Нажмите, чтобы измерить пинг до выбранного сервера туннеля"
+                          title={t('ping.measureTunnelTitle')}
                           className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border tabular-nums transition-colors cursor-pointer ${getPingTone(
                             runtime?.pingMs,
                           )}`}
@@ -537,8 +538,8 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                             {pingingTunnelIds[rule.id]
                               ? '...'
                               : runtime?.pingMs
-                                ? formatPing(runtime.pingMs)
-                                : 'Пинг'}
+                                ? formatPing(runtime.pingMs, language)
+                                : t('common.ping')}
                           </PingResult>
                         </button>
                       )}
@@ -548,7 +549,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                         onClick={() => handleStarClick(rule)}
                         onPointerDown={(e) => handleStarPointerDown(e, rule)}
                         aria-pressed={Boolean(rule.isFavorite)}
-                        aria-label={'Избранное · ' + rule.name}
+                        aria-label={t('dashboard.favoriteAria', { name: rule.name })}
                         onKeyDown={(e) => {
                           if (e.altKey && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
                             e.preventDefault();
@@ -557,8 +558,8 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                         }}
                         title={
                           rule.isFavorite
-                            ? 'Открепить туннель от верха списка (или потяните для смены порядка)'
-                            : 'Закрепить туннель вверху списка (или потяните для смены порядка)'
+                            ? t('tunnels.favoriteUnpinTitle')
+                            : t('tunnels.favoritePinTitle')
                         }
                         className={`w-8 h-8 rounded-lg border flex items-center justify-center transition-colors select-none touch-none cursor-grab active:cursor-grabbing ${
                           rule.isFavorite
@@ -580,7 +581,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                       >
                         <button
                           className="icon-btn"
-                          aria-label={'Действия · ' + rule.name}
+                          aria-label={t('tunnels.actionsAria', { name: rule.name })}
                           aria-expanded={menu?.id === rule.id}
                           onClick={(e) =>
                             setMenu({
@@ -605,11 +606,11 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                             >
                               <button autoFocus onClick={() => setModalRule(rule)}>
                                 <Pencil />
-                                Редактировать
+                                {t('tunnels.actionEdit')}
                               </button>
                               <button onClick={() => move(rule, -1)} disabled={!index || group}>
                                 <ArrowUp />
-                                Выше
+                                {t('tunnels.actionMoveUp')}
                               </button>
                               <button
                                 onClick={() => move(rule, 1)}
@@ -619,17 +620,18 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                                 }
                               >
                                 <ArrowDown />
-                                Ниже
+                                {t('tunnels.actionMoveDown')}
                               </button>
                               <button onClick={() => setConfirm({ rule, remove: false })}>
-                                <EyeOff />В архив
+                                <EyeOff />
+                                {t('tunnels.actionArchive')}
                               </button>
                               <button
                                 className="danger"
                                 onClick={() => setConfirm({ rule, remove: true })}
                               >
                                 <Trash2 />
-                                Удалить
+                                {t('common.delete')}
                               </button>
                             </div>
                           </>
@@ -651,34 +653,31 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Smart Google AI conflict notice */}
+                  {/* Smart Google Gemini conflict notice */}
                   {hasGoogleAiOverlap && (
                     <div
                       data-testid="tunnel-google-ai-conflict"
                       className="px-3.5 py-2.5 rounded-xl bg-[#18140d] border border-amber-800/60 flex items-start gap-2 text-xs text-amber-200/95 leading-relaxed"
                     >
                       <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                      <span>
-                        Для доменов Google AI действует отдельный маршрут. Изменить его можно в разделе
-                        «Настройки → Маршруты».
-                      </span>
+                      <span>{t('tunnels.googleAiConflict')}</span>
                     </div>
                   )}
 
                   <div className="effective">
                     <span className="truncate" title={targetLabel(state.servers, runtime?.effectiveTarget)}>
                       {!rule.enabled
-                        ? 'Выключен'
+                        ? t('tunnels.statusDisabled')
                         : !state.coreRunning
-                          ? 'Ядро остановлено'
+                          ? t('tunnels.statusCoreStopped')
                           : rule.routeMode === 'Direct'
-                            ? 'Напрямую'
+                            ? t('common.direct')
                             : stripFlagEmojis(targetLabel(state.servers, runtime?.effectiveTarget)).replace(/^⭐\s*/, '') ||
-                              ROUTE_MODE_LABELS[rule.routeMode]}
+                              getRouteModeLabel(rule.routeMode, language)}
                     </span>
                     {rule.alwaysOn && rule.enabled && (
                       <small>
-                        <Lock size={12} /> И в режиме «Только туннели»
+                        <Lock size={12} /> {t('tunnels.alwaysOnBadge')}
                       </small>
                     )}
                     {rule.killSwitch && (
@@ -688,7 +687,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                     )}
                     <button
                       className="icon-btn"
-                      aria-label="Подробности туннеля"
+                      aria-label={t('tunnels.detailsAria')}
                       aria-expanded={show}
                       onClick={() => setExpanded(show ? null : rule.id)}
                     >
@@ -698,15 +697,15 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                   {needsServer && (
                     <p className="text-xs muted">
                       {state.coreRunning && runtime?.isBlockedKillSwitch
-                        ? 'Трафик этого правила заблокирован. '
+                        ? t('tunnels.noMoscowBlockedPrefix')
                         : ''}
-                      В подписке нет серверов Москвы. Выберите другой маршрут ниже.
+                      {t('tunnels.noMoscowHint')}
                     </p>
                   )}
                   <div className="quick-route">
                     <div className="relative">
                       <select
-                        aria-label={`Маршрут · ${rule.name}`}
+                        aria-label={t('tunnels.routeSelectAria', { name: rule.name })}
                         value={rule.routeMode}
                         onChange={(e) => handleRouteModeChange(rule, e.target.value as TunnelRouteMode)}
                         className="appearance-none bg-[#0a0a0d] hover:bg-[#15151a] border border-[#2a2a32] focus:border-zinc-500 focus:outline-none rounded-xl pl-3 pr-8 py-2 text-xs font-medium text-zinc-200 cursor-pointer"
@@ -715,7 +714,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                           (m) => m !== 'MoscowAuto' || state.hasMoscowServers || rule.routeMode === m,
                         ).map((m) => (
                           <option key={m} value={m} className="bg-[#121215]">
-                            {ROUTE_MODE_LABELS[m]}
+                            {getRouteModeLabel(m, language)}
                           </option>
                         ))}
                       </select>
@@ -733,7 +732,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                     {rule.routeMode === 'CountryAuto' && (
                       <div className="relative min-w-[200px]">
                         <select
-                          aria-label={`Страна · ${rule.name}`}
+                          aria-label={t('tunnels.countrySelectAria', { name: rule.name })}
                           value={rule.targetKey}
                           onChange={(e) =>
                             void saveQuick({
@@ -745,8 +744,8 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                         >
                           {state.countries.map((c: CountrySummary) => (
                             <option key={c.countryCode} value={c.countryCode} className="bg-[#121215]">
-                              {c.countryNameRu} ({c.countryCode})
-                              {c.bestPingMs ? ` · ${Math.round(c.bestPingMs)} мс` : ''}
+                              {getCountryName(c.countryCode, c.countryNameRu)} ({c.countryCode})
+                              {c.bestPingMs ? ` · ${formatPing(c.bestPingMs, language)}` : ''}
                             </option>
                           ))}
                         </select>
@@ -759,7 +758,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                       {/* Matte Platinum / Graphite Pill Toggles */}
                       <button
                         type="button"
-                        title="Не пускать трафик мимо VPN, даже если целевой сервер недоступен"
+                        title={t('tunnels.killSwitchTitle')}
                         onClick={() => void saveQuick({ ...rule, killSwitch: !rule.killSwitch })}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
                           rule.killSwitch
@@ -773,7 +772,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
 
                       <button
                         type="button"
-                        title="Правило действует и в режиме «Только туннели»"
+                        title={t('tunnels.alwaysOnTitle')}
                         onClick={() => void saveQuick({ ...rule, alwaysOn: !rule.alwaysOn })}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
                           rule.alwaysOn
@@ -782,7 +781,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
                         }`}
                       >
                         <Lock className="w-3.5 h-3.5" />
-                        <span>И в режиме «Только туннели»</span>
+                        <span>{t('tunnels.alwaysOnBadge')}</span>
                       </button>
                     </div>
 
@@ -852,4 +851,4 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
       </AnimatePresence>
     </div>
   );
-};
+});

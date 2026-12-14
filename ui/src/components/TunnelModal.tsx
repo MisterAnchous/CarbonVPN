@@ -23,7 +23,8 @@ import type {
   TunnelRouteMode,
   TunnelRule,
 } from '../types';
-import { cleanDomainInput, formatPing, ROUTE_MODE_LABELS, stripFlagEmojis } from '../utils/formatters';
+import { matchesCountryQuery, useI18n } from '../i18n';
+import { cleanDomainInput, formatPing, getRouteModeLabel, stripFlagEmojis } from '../utils/formatters';
 import { hasGoogleAiConflict } from '../utils/googleAiConflicts';
 import { CountryFlag } from './CountryFlag';
 import { TUNNEL_ICON_OPTIONS, TunnelIcon } from './TunnelIcon';
@@ -58,6 +59,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   onSave,
   onClose,
 }) => {
+  const { t, language, getCountryName } = useI18n();
   const isEditing = Boolean(initialRule?.id);
 
   const [name, setName] = useState(initialRule?.name ?? '');
@@ -131,29 +133,30 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
     if (original.current !== changes) setLeaving(true);
     else onClose();
   };
+  const targetCountry = countries.find((c) => c.countryCode === targetKey);
   const route =
     routeMode === 'CountryAuto'
-      ? countries.find((c) => c.countryCode === targetKey)?.countryNameRu
+      ? targetCountry
+        ? getCountryName(targetCountry.countryCode, targetCountry.countryNameRu)
+        : undefined
       : routeMode === 'PinnedServer'
         ? stripFlagEmojis(targetLabel(servers, targetKey))
-        : 'Москва · авто';
+        : t('tunnelModal.moscowAutoShort');
   const description = !enabled
-    ? 'Правило выключено.'
+    ? t('tunnelModal.descDisabled')
     : routeMode === 'MainVpn'
-      ? 'Приложения и сайты будут следовать основному маршруту.'
+      ? t('tunnelModal.descMainVpn')
       : routeMode === 'Direct'
-        ? 'Соединения пойдут напрямую, мимо VPN.'
+        ? t('tunnelModal.descDirect')
         : (routeMode === 'Block'
-            ? 'Соединения будут заблокированы.'
+            ? t('tunnelModal.descBlock')
             : routeMode === 'MoscowAuto'
               ? hasMoscowServers
-                ? 'Сервер в Москве выбирается автоматически.'
-                : 'Нет серверов Москвы. Выберите другой маршрут, иначе правило заблокирует трафик.'
-              : 'Выбранный маршрут — ' + (route || 'сервер') + '.') +
-          (alwaysOn
-            ? ' Правило действует и в режиме «Только туннели».'
-            : ' Без основного VPN трафик пойдёт напрямую.') +
-          (killSwitch && routeMode !== 'Block' ? ' При недоступной цели трафик блокируется.' : '');
+                ? t('tunnelModal.descMoscowAuto')
+                : t('tunnelModal.descNoMoscow')
+              : t('tunnelModal.descSelectedRoute', { route: route || t('tunnelModal.serverFallback') })) +
+          (alwaysOn ? t('tunnelModal.descAlwaysOn') : t('tunnelModal.descOnlyWithMain')) +
+          (killSwitch && routeMode !== 'Block' ? t('tunnelModal.descKillSwitch') : '');
 
   useEffect(() => {
     if (routeMode === 'CountryAuto') {
@@ -176,13 +179,12 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
       ? servers.filter(
           (s) =>
             stripFlagEmojis(serverLabel(s)).toLowerCase().includes(q) ||
-            s.countryNameRu.toLowerCase().includes(q) ||
-            s.countryCode.toLowerCase().includes(q) ||
+            matchesCountryQuery(s.countryCode, s.countryNameRu, q, language) ||
             (s.section ?? '').toLowerCase().includes(q),
         )
       : servers;
     return filtered;
-  }, [servers, serverSearch]);
+  }, [servers, serverSearch, language]);
 
   const filteredApps = useMemo(() => {
     const q = appSearch.trim().toLowerCase();
@@ -286,7 +288,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
 
   return createPortal(
     <dialog
-      aria-label={isEditing ? 'Изменить туннель' : 'Новый туннель'}
+      aria-label={isEditing ? t('tunnelModal.editAria') : t('tunnelModal.newTitle')}
       ref={panel}
       className="drawer-shell"
       onCancel={(e) => {
@@ -320,14 +322,16 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
               </div>
               <div>
                 <h3 className="text-base font-bold text-zinc-100">
-                  {isEditing ? `Редактировать: ${initialRule?.name}` : 'Новый туннель'}
+                  {isEditing
+                    ? t('tunnelModal.editTitle', { name: initialRule?.name ?? '' })
+                    : t('tunnelModal.newTitle')}
                 </h3>
-                <p className="text-xs text-zinc-400">Укажите маршрут и выберите приложения или сайты</p>
+                <p className="text-xs text-zinc-400">{t('tunnelModal.subtitle')}</p>
               </div>
             </div>
             <button
               type="button"
-              aria-label="Закрыть"
+              aria-label={t('common.close')}
               onClick={requestClose}
               className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#1c1c22] transition-colors cursor-pointer"
             >
@@ -348,36 +352,37 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                 className="p-3.5 rounded-xl bg-[#18140d] border border-amber-800/60 flex items-start gap-2.5 text-xs text-amber-200/95 leading-relaxed"
               >
                 <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                <span>
-                  Для доменов Google AI действует отдельный маршрут. Изменить его можно в разделе
-                  «Настройки → Маршруты».
-                </span>
+                <span>{t('tunnels.googleAiConflict')}</span>
               </div>
             )}
 
             {/* Name & Icon */}
             <div className="grid gap-3">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-zinc-300">Название туннеля</label>
+                <label className="block text-xs font-medium text-zinc-300">
+                  {t('tunnelModal.nameLabel')}
+                </label>
                 <input
                   type="text"
                   required
-                  aria-label="Название туннеля"
+                  aria-label={t('tunnelModal.nameLabel')}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Например: Discord, YouTube или Моя игра"
+                  placeholder={t('tunnelModal.namePlaceholder')}
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#0a0a0d] border border-[#2a2a32] focus:border-zinc-500 focus:outline-none text-sm text-zinc-100 placeholder:text-zinc-500"
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-zinc-300">Иконка</label>
+                <label className="block text-xs font-medium text-zinc-300">
+                  {t('tunnelModal.iconLabel')}
+                </label>
                 <div className="grid grid-cols-12 gap-1 p-1.5 rounded-xl bg-[#0a0a0d] border border-[#2a2a32]">
                   {TUNNEL_ICON_OPTIONS.map((opt) => (
                     <button
                       key={opt.key}
                       type="button"
-                      title={opt.label}
+                      title={t(opt.labelKey)}
                       onClick={() => setIcon(opt.key)}
                       className={`h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
                         icon === opt.key
@@ -397,7 +402,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
               <div className="grid grid-cols-1 gap-3">
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-zinc-300">
-                    Как направлять трафик?
+                    {t('tunnelModal.routeModeLabel')}
                   </label>
                   <select
                     value={routeMode}
@@ -411,7 +416,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                       (m) => m !== 'MoscowAuto' || hasMoscowServers || routeMode === m,
                     ).map((m) => (
                       <option key={m} value={m}>
-                        {ROUTE_MODE_LABELS[m]}
+                        {getRouteModeLabel(m, language)}
                       </option>
                     ))}
                   </select>
@@ -419,7 +424,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
 
                 {routeMode === 'CountryAuto' && (
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-zinc-300">Целевая страна</label>
+                    <label className="block text-xs font-medium text-zinc-300">
+                      {t('tunnelModal.countryLabel')}
+                    </label>
                     <select
                       value={targetKey}
                       onChange={(e) => setTargetKey(e.target.value)}
@@ -427,8 +434,8 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     >
                       {countries.map((c) => (
                         <option key={c.countryCode} value={c.countryCode}>
-                          {c.countryNameRu} ({c.countryCode})
-                          {c.bestPingMs ? ` — ${Math.round(c.bestPingMs)} мс` : ''}
+                          {getCountryName(c.countryCode, c.countryNameRu)} ({c.countryCode})
+                          {c.bestPingMs ? ` — ${formatPing(c.bestPingMs, language)}` : ''}
                         </option>
                       ))}
                     </select>
@@ -437,14 +444,16 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
 
                 {routeMode === 'PinnedServer' && (
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-zinc-300">Поиск сервера</label>
+                    <label className="block text-xs font-medium text-zinc-300">
+                      {t('tunnelModal.serverSearchLabel')}
+                    </label>
                     <div className="relative">
                       <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
                       <input
                         type="text"
                         value={serverSearch}
                         onChange={(e) => setServerSearch(e.target.value)}
-                        placeholder="Москва, Hysteria2, Германия..."
+                        placeholder={t('tunnelModal.serverSearchPlaceholder')}
                         className="w-full pl-8 pr-3 py-2.5 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
                       />
                     </div>
@@ -455,12 +464,12 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
               {routeMode === 'PinnedServer' && (
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-zinc-400">
-                    Выбор конкретного сервера (в порядке подписки, {servers.length} узлов)
+                    {t('tunnelModal.serverListLabel', { count: servers.length })}
                   </label>
                   <div className="max-h-40 overflow-y-auto rounded-xl bg-[#121215] border border-[#24242a] p-1 space-y-0.5">
                     {orderedServers.length === 0 ? (
                       <div className="p-3 text-xs text-zinc-500 text-center">
-                        Серверы по запросу не найдены
+                        {t('tunnelModal.serversEmpty')}
                       </div>
                     ) : (
                       orderedServers.map((srv, idx) => {
@@ -492,7 +501,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                                   selected ? 'text-zinc-800' : 'text-zinc-500'
                                 }`}
                               >
-                                {formatPing(srv.pingMs)}
+                                {formatPing(srv.pingMs, language)}
                               </span>
                             </button>
                           </React.Fragment>
@@ -504,7 +513,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
               )}
 
               <details>
-                <summary>Дополнительные параметры</summary>
+                <summary>{t('tunnelModal.extraParams')}</summary>
                 <div className="flex flex-wrap gap-2 pt-1">
                   <label className="flex items-center gap-2 px-3 py-2 rounded-xl bg-[#141418] border border-[#26262e] cursor-pointer hover:border-[#363640] transition-colors">
                     <input
@@ -515,7 +524,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     />
                     <ShieldAlert className="w-3.5 h-3.5 text-zinc-300" />
                     <span className="text-xs font-medium text-zinc-200">
-                      Блокировать при недоступности сервера (Kill-Switch)
+                      {t('tunnelModal.killSwitchLabel')}
                     </span>
                   </label>
 
@@ -528,7 +537,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     />
                     <Lock className="w-3.5 h-3.5 text-zinc-300" />
                     <span className="text-xs font-medium text-zinc-200">
-                      И в режиме «Только туннели»
+                      {t('tunnels.alwaysOnBadge')}
                     </span>
                   </label>
 
@@ -539,7 +548,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                       onChange={(e) => setEnabled(e.target.checked)}
                       className="accent-zinc-200 w-4 h-4 rounded"
                     />
-                    <span className="text-xs font-medium text-zinc-200">Правило активно</span>
+                    <span className="text-xs font-medium text-zinc-200">
+                      {t('tunnelModal.ruleActiveLabel')}
+                    </span>
                   </label>
                 </div>
               </details>
@@ -559,7 +570,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     }`}
                   >
                     <AppWindow className="w-3.5 h-3.5" />
-                    <span>Программы ({processes.length})</span>
+                    <span>{t('tunnelModal.tabApps', { count: processes.length })}</span>
                   </button>
                   <button
                     type="button"
@@ -571,7 +582,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     }`}
                   >
                     <Globe className="w-3.5 h-3.5" />
-                    <span>Сайты ({domains.length})</span>
+                    <span>{t('tunnelModal.tabDomains', { count: domains.length })}</span>
                   </button>
                 </div>
               </div>
@@ -610,13 +621,13 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                             addManualExe();
                           }
                         }}
-                        placeholder="Вручную: например app.exe"
+                        placeholder={t('tunnelModal.manualExePlaceholder')}
                         className="flex-1 px-3 py-2 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
                       />
                       <button
                         type="button"
                         onClick={addManualExe}
-                        aria-label="Добавить приложение"
+                        aria-label={t('tunnelModal.addAppAria')}
                         className="px-3 py-2 rounded-xl bg-[#1e1e24] hover:bg-[#282830] text-xs font-medium text-zinc-200 cursor-pointer"
                       >
                         <Plus className="w-4 h-4" />
@@ -630,7 +641,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                           type="text"
                           value={appSearch}
                           onChange={(e) => setAppSearch(e.target.value)}
-                          placeholder="Поиск среди запущенных..."
+                          placeholder={t('tunnelModal.searchRunningPlaceholder')}
                           className="w-full pl-8 pr-3 py-2 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
                         />
                       </div>
@@ -638,7 +649,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                         type="button"
                         onClick={refreshApps}
                         disabled={isLoadingApps}
-                        title="Обновить список запущенных программ"
+                        title={t('tunnelModal.refreshRunningTitle')}
                         className="px-2.5 py-2 rounded-xl bg-[#141418] hover:bg-[#1c1c22] border border-[#2b2b33] text-zinc-300 cursor-pointer"
                       >
                         <RefreshGlyph busy={isLoadingApps} size={15} />
@@ -689,8 +700,8 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     {filteredApps.length === 0 && (
                       <div className="col-span-2 py-6 text-center text-xs text-zinc-500">
                         {isLoadingApps
-                          ? 'Сканируем запущенные программы...'
-                          : 'Программы не найдены. Введите имя .exe вручную выше.'}
+                          ? t('tunnelModal.scanningApps')
+                          : t('tunnelModal.noAppsFound')}
                       </div>
                     )}
                   </div>
@@ -713,7 +724,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                           addDomain();
                         }
                       }}
-                      placeholder="Вставьте ссылку или домен (например https://www.youtube.com/watch?v=...)"
+                      placeholder={t('tunnelModal.domainPlaceholder')}
                       className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
                     />
                     <button
@@ -721,16 +732,16 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                       onClick={() => addDomain()}
                       className="px-4 py-2 rounded-xl bg-zinc-200 hover:bg-white text-xs font-semibold text-zinc-950 cursor-pointer"
                     >
-                      Добавить
+                      {t('common.add')}
                     </button>
                   </div>
                   <p className="text-[11px] text-zinc-500">
                     {invalidDomain && (
                       <span role="alert" className="text-red-300">
-                        Введите домен или IP-адрес.{' '}
+                        {t('tunnelModal.invalidDomain')}{' '}
                       </span>
                     )}
-                    Из ссылки сохраняется только домен. Правило распространяется и на его поддомены.
+                    {t('tunnelModal.domainHint')}
                   </p>
 
                   {domains.length > 0 ? (
@@ -753,7 +764,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     </div>
                   ) : (
                     <div className="py-4 text-center text-xs text-zinc-500">
-                      Список доменов пока пуст
+                      {t('tunnelModal.domainsEmpty')}
                     </div>
                   )}
                 </div>
@@ -766,7 +777,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
             </p>
             <div className="flex items-center justify-end gap-3 mt-4">
               <button type="button" className="soft" onClick={requestClose}>
-                Отмена
+                {t('common.cancel')}
               </button>
               <button
                 className="primary"
@@ -775,19 +786,23 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                 disabled={isSaving || !name.trim()}
               >
                 <SaveLabel busy={isSaving}>
-                  {isSaving ? 'Сохранение…' : isEditing ? 'Сохранить изменения' : 'Создать туннель'}
+                  {isSaving
+                    ? t('common.saving')
+                    : isEditing
+                      ? t('tunnelModal.saveChanges')
+                      : t('tunnelModal.createTunnel')}
                 </SaveLabel>
               </button>
             </div>
           </footer>
           {leaving && (
-            <Dialog title="Сохранить изменения?" close={() => setLeaving(false)}>
+            <Dialog title={t('tunnelModal.unsavedTitle')} close={() => setLeaving(false)}>
               <div className="flex flex-wrap gap-2">
                 <button className="soft" onClick={() => setLeaving(false)}>
-                  Продолжить
+                  {t('tunnelModal.continueEditing')}
                 </button>
                 <button className="soft danger" onClick={onClose}>
-                  Не сохранять
+                  {t('tunnelModal.discardChanges')}
                 </button>
                 <button
                   className="primary"
@@ -797,7 +812,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     form.current?.requestSubmit();
                   }}
                 >
-                  Сохранить
+                  {t('common.save')}
                 </button>
               </div>
             </Dialog>

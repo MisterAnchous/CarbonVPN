@@ -627,7 +627,7 @@ button.machine:enabled:active {
 }
 .server-rows [data-server-row] > div:last-child {
   display: grid;
-  grid-template-columns: 16px 76px 32px;
+  grid-template-columns: 16px 82px 32px;
   text-align: right;
 }
 .server-rows .ping-cell {

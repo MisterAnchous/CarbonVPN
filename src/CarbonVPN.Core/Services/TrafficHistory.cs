@@ -1,3 +1,4 @@
+using CarbonVPN.Core.Localization;
 using Microsoft.Data.Sqlite;
 
 namespace CarbonVPN.Core.Services;
@@ -56,7 +57,7 @@ internal sealed class TrafficHistory(string directory)
     private int _lastPrune;
     internal void Record(CoreTraffic snapshot, DateTime localDay)
     {
-        if (!Guid.TryParse(snapshot.Session, out _)) throw new InvalidDataException("Неверная сессия ядра.");
+        if (!Guid.TryParse(snapshot.Session, out _)) throw new InvalidDataException(AppLocalization.T("insights.invalidSession"));
         int earliest = Day(localDay.AddMonths(-12).AddDays(1));
         lock (_gate)
         {

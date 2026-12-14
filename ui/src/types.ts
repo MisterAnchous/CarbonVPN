@@ -1,5 +1,7 @@
 export type NavTabId = 'dashboard' | 'tunnels' | 'radar' | 'settings';
 
+export type ConnectionMode = 'Tun' | 'SystemProxy';
+
 export type TunnelRouteMode =
   | 'PinnedServer'
   | 'CountryAuto'
@@ -35,6 +37,9 @@ export interface ServerNodeDto {
   protocol: string;
   transport?: string | null;
   security?: string | null;
+  hasTlsFragment?: boolean;
+  hasEch?: boolean;
+  hasSmux?: boolean;
   sourceFormat?: string | null;
   port: number;
   isGaming: boolean;
@@ -75,6 +80,14 @@ export interface SubscriptionMeta {
   updatedAt?: string | null;
   nodeCount: number;
   lastError?: string | null;
+  providerWebPageUrl?: string | null;
+  supportUrl?: string | null;
+  renewLabel?: string | null;
+  deviceLimit?: number | null;
+  activeDevices?: number | null;
+  deviceLimitReached?: boolean;
+  suggestedUpdateIntervalHours?: number | null;
+  refillUnix?: number | null;
 }
 
 export interface SubscriptionView {
@@ -100,10 +113,82 @@ export interface SubscriptionChange {
   matchId?: string;
 }
 export type EditSubscription = (change: SubscriptionChange) => Promise<void>;
-export type ImportPreview = { token: string; description: string; isLocal: boolean };
+export type ImportPreview = {
+  token: string;
+  description: string;
+  isLocal: boolean;
+  suggestedTitle?: string | null;
+  scheme?: string | null;
+};
+export interface ProtocolRegistrationStatus {
+  carbonVpnRegistered: boolean;
+  clashRegistered: boolean;
+  clashClaimedByOther: boolean;
+  clashCurrentHandler?: string | null;
+}
+export interface SmartRuleStatus {
+  enabled: boolean;
+  updatedAt?: string | null;
+  updating?: boolean;
+  updateFailed?: boolean;
+  applied?: boolean;
+}
+
+export type SmartRuleKey = 'ruDirect' | 'adBlock';
+
+export interface AntiDpiSettingsPayload {
+  tlsFragmentEnabled?: boolean;
+  tlsFragmentPreset?: string;
+  tlsFragmentLength?: string;
+  tlsFragmentInterval?: string;
+  echEnabled?: boolean;
+  echQueryServerName?: string;
+  echConfig?: string;
+  smuxEnabled?: boolean;
+  smuxProtocol?: string;
+  smuxMaxConnections?: number;
+  smuxPadding?: boolean;
+  smuxOnlyTcp?: boolean;
+}
+export type CloudBackupProvider = 'yandex' | 'nextcloud' | 'koofr' | 'custom';
+
+export interface CloudBackupStatus {
+  configured: boolean;
+  provider: CloudBackupProvider | string;
+  serverUrl: string;
+  remotePath: string;
+  hasUsername: boolean;
+  maskedUsername: string;
+  hasPassword: boolean;
+  hasEncryptionPassword: boolean;
+  lastSyncAt?: string | null;
+  lastSyncAction?: 'upload' | 'restore' | 'test' | string | null;
+  lastSyncOk?: boolean | null;
+  lastSyncMessage?: string | null;
+  lastBackupCreatedAt?: string | null;
+  loadError?: string | null;
+}
+
+export interface CloudBackupSaveRequest {
+  provider: CloudBackupProvider | string;
+  serverUrl: string;
+  remotePath: string;
+  username?: string;
+  password?: string;
+  encryptionPassword?: string;
+}
+
+export interface CloudBackupTestResult {
+  ok: boolean;
+  remoteBackupExists: boolean;
+  remoteBackupSizeBytes?: number | null;
+  remoteBackupModifiedAt?: string | null;
+  message: string;
+}
+
 export type BackupSummary = {
   createdAt: string; tunnels: number; previousTunnels: number; favorites: number; profiles: number;
-  missingSources: number; accent: string; changesRouting: boolean; undo: boolean;
+  missingSources: number; accent: string; language?: string | null; changesRouting: boolean; undo: boolean; source?: 'file' | 'undo' | 'cloud' | string;
 };
 export type TrafficRow = { day: number; provider: string; app: string; upload: number; download: number };
 export type TrafficReport = { today: number; rows: TrafficRow[]; warning?: string };
@@ -206,9 +291,16 @@ export interface GeminiCalibrationStatus {
 }
 
 export interface AppStateSnapshot {
+  language?: string;
   coreRunning: boolean;
   connectedSinceUtc?: string | null;
+  connectionMode?: ConnectionMode | string;
+  activeConnectionMode?: ConnectionMode | string | null;
+  systemProxyActive?: boolean;
+  systemProxyPort?: number | null;
+  suggestSystemProxyFallback?: boolean;
   isElevated: boolean;
+  serviceModeAvailable?: boolean;
   isSelfTestMode: boolean;
   isPreviewMode?: boolean;
   mainVpnEnabled: boolean;
@@ -226,6 +318,29 @@ export interface AppStateSnapshot {
   autostartEnabled: boolean;
   startMinimizedToTray: boolean;
   chromeCompatibilityEnabled: boolean;
+  providerRulesEnabled: boolean;
+  ruDirect: SmartRuleStatus;
+  adBlock: SmartRuleStatus;
+  dnsPreset?: string;
+  customDnsServers?: string[];
+  regionalDnsPreset?: string;
+  dnsFakeIpEnabled?: boolean;
+  ipv6Enabled?: boolean;
+  allowLanEnabled?: boolean;
+  hideDeviceHwid?: boolean;
+  tlsFragmentEnabled?: boolean;
+  tlsFragmentPreset?: string;
+  tlsFragmentLength?: string;
+  tlsFragmentInterval?: string;
+  echEnabled?: boolean;
+  echQueryServerName?: string;
+  echConfig?: string;
+  smuxEnabled?: boolean;
+  smuxProtocol?: string;
+  smuxMaxConnections?: number;
+  smuxPadding?: boolean;
+  smuxOnlyTcp?: boolean;
+  mixedPort?: number;
   guardEnabled: boolean;
   guardState: 'off' | 'checking' | 'locked' | 'connected' | 'error';
   autoPingEnabled: boolean;
@@ -254,6 +369,7 @@ export interface AppStateSnapshot {
   downloadSpeedBps: number;
   appUpdate?: AppUpdateInfo;
   geminiCalibration?: GeminiCalibrationStatus;
+  cloudBackup?: CloudBackupStatus;
   lastError?: string | null;
   lastToast?: string | null;
 }

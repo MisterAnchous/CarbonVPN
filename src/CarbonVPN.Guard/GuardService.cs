@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net.NetworkInformation;
-using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.ServiceProcess;
@@ -9,6 +8,7 @@ using CarbonVPN.Protection;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.NetworkManagement.Ndis;
+using Windows.Win32.NetworkManagement.IpHelper;
 
 namespace CarbonVPN.Guard;
 
@@ -19,7 +19,8 @@ internal sealed record Lease(int Owner, int Core, ulong Luid, GuardMode Mode, lo
 
     internal static Lease? Next(Lease? previous, GuardRequest request, int owner, ulong luid, long now)
     {
-        if (owner <= 0 || !request.Valid || request.Mode == GuardMode.Lock || luid == 0) return null;
+        if (owner <= 0 || !request.Valid || luid == 0 ||
+            request.Mode is not (GuardMode.Resolve or GuardMode.Probe or GuardMode.Connected)) return null;
         // A delayed success from before sleep, expiry, adapter replacement or
         // a disconnect cannot reopen the filter. Every proof is single-use.
         if (request.Mode == GuardMode.Connected &&
@@ -34,10 +35,15 @@ internal sealed record Lease(int Owner, int Core, ulong Luid, GuardMode Mode, lo
 
 internal sealed class GuardService : ServiceBase
 {
-    private readonly object _gate = new();
+    private const int GuardPipeInstances = 4;
+    private static readonly string LocalSystemSidValue =
+        new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null).Value;
+
     private readonly CancellationTokenSource _stop = new();
-    private FilteringEngine? _permits;
-    private Lease? _lease;
+    private bool _wfpActive;
+    private CoreHost? _coreHost;
+    private CorePipeServer? _coreServer;
+    private GuardSession? _session;
     private Process? _owner, _core;
     private System.Threading.Timer? _timer;
     private Task? _server;
@@ -50,163 +56,245 @@ internal sealed class GuardService : ServiceBase
         AutoLog = false;
     }
 
+    internal static bool RestoreBaseline(bool installed, bool requested, Action rebuild, Action<bool> sync)
+    {
+        // A missing cache value must not disable a legacy provider. A missing
+        // provider must not silently cancel an explicit opt-in either.
+        bool enabled = installed || requested;
+        if (enabled) rebuild();
+        sync(enabled);
+        return enabled;
+    }
+
     protected override void OnStart(string[] args)
     {
+        CorePipeSecurity.EnsureProtectedDirectory(GuardProtocol.CoreWorkRoot, enforceSystemAcl: true);
+
         using var baseline = new FilteringEngine(false);
-        if (!baseline.Installed()) throw new InvalidOperationException();
-        baseline.SetBaseline(true);
-        var acl = new PipeSecurity();
-        acl.SetAccessRuleProtection(true, false);
-        acl.AddAccessRule(new(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Deny));
-        acl.AddAccessRule(new(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Allow));
-        acl.AddAccessRule(new(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-            PipeAccessRights.ReadWrite, AccessControlType.Allow));
-        var pipe = NamedPipeServerStreamAcl.Create(GuardProtocol.Pipe, PipeDirection.InOut, 1,
-            PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 512, 512, acl);
-        _server = ServeAsync(pipe, _stop.Token);
+        _wfpActive = RestoreBaseline(baseline.Installed(), Program.GuardRequested(),
+            () => baseline.SetBaseline(true), Program.WriteWfpGuardState);
+        if (_wfpActive)
+        {
+            _session = new GuardSession(() => Environment.TickCount64, ReadNetwork,
+                () => new(_server?.IsCompleted == false, _owner?.HasExited == false, _core?.HasExited == false),
+                VerifyPeers, ReleasePeers, () => new FilteringEngine(true));
+        }
+
+        _coreHost = new CoreHost(
+            GuardProtocol.Core,
+            GuardProtocol.CoreWorkRoot,
+            () => _wfpActive,
+            onCoreStopped: () => _session?.Revoke(),
+            enforceProtectedAcl: true,
+            cleanupWorkDirOnDispose: false);
+
+        _coreServer = new CorePipeServer(
+            GuardProtocol.CorePipe,
+            CorePipeSecurity.CreateLocalSystemPipeSecurity(),
+            _coreHost,
+            pipe => CorePipeServer.VerifyServiceClient(pipe, GuardProtocol.Client, requireTrustedInstall: true));
+        _coreServer.Start();
+
+        if (_wfpActive)
+        {
+            var acl = CorePipeSecurity.CreateLocalSystemPipeSecurity();
+            var tasks = new Task[GuardPipeInstances];
+            for (int i = 0; i < GuardPipeInstances; i++)
+            {
+                PipeOptions opts = PipeOptions.Asynchronous | (i == 0 ? PipeOptions.FirstPipeInstance : PipeOptions.None);
+                var pipe = NamedPipeServerStreamAcl.Create(GuardProtocol.Pipe, PipeDirection.InOut, GuardPipeInstances,
+                    PipeTransmissionMode.Byte, opts, 512, 512, acl);
+                tasks[i] = ServeAsync(pipe, _stop.Token);
+            }
+            _server = Task.WhenAll(tasks);
+            NetworkChange.NetworkAddressChanged += OnNetworkChange;
+            NetworkChange.NetworkAvailabilityChanged += OnAvailabilityChange;
+        }
+
         _timer = new System.Threading.Timer(Check, null, 250, 250);
-        NetworkChange.NetworkAddressChanged += OnNetworkChange;
     }
 
-    private static unsafe int ClientId(NamedPipeServerStream pipe)
-    {
-        uint pid;
-        if (!PInvoke.GetNamedPipeClientProcessId((HANDLE)pipe.SafePipeHandle.DangerousGetHandle(), &pid))
-            throw new UnauthorizedAccessException();
-        return checked((int)pid);
-    }
+    private Task ServeAsync(NamedPipeServerStream pipe, CancellationToken ct) =>
+        ServePipeLoopAsync(
+            pipe,
+            p => CorePipeServer.VerifyServiceClient(p, GuardProtocol.Client, requireTrustedInstall: true).ProcessId,
+            _session!,
+            ct);
 
-    private async Task ServeAsync(NamedPipeServerStream pipe, CancellationToken ct)
+    internal static async Task ServePipeLoopAsync(
+        NamedPipeServerStream pipe,
+        Func<NamedPipeServerStream, int> verifyClientPid,
+        GuardSession session,
+        CancellationToken ct)
     {
         using (pipe)
         {
             while (!ct.IsCancellationRequested)
             {
+                int verifiedOwner = 0;
                 try
                 {
                     await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
+
+                    // Authenticate client identity BEFORE reading any bytes or mutating session state.
+                    // An unauthorized process connecting, stalling, or disconnecting must never revoke an active VPN lease.
+                    try
+                    {
+                        verifiedOwner = verifyClientPid(pipe);
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        continue;
+                    }
+
+                    if (verifiedOwner <= 0 || session.IsOwnedByAnotherLiveClient(verifiedOwner))
+                    {
+                        continue;
+                    }
+
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(1400);
                     var frame = new byte[GuardProtocol.FrameSize];
                     await pipe.ReadExactlyAsync(frame, timeout.Token).ConfigureAwait(false);
-                    int owner = ClientId(pipe);
                     var request = GuardRequest.Decode(frame);
-                    long token = Apply(owner, request);
+                    long token = session.Apply(verifiedOwner, request);
                     await pipe.WriteAsync(BitConverter.GetBytes(token), timeout.Token).ConfigureAwait(false);
+                    await CorePipeServer.WaitForClientCloseAsync(pipe, timeout.Token).ConfigureAwait(false);
                 }
                 catch (Exception) when (!ct.IsCancellationRequested)
                 {
-                    Revoke();
+                    if (verifiedOwner > 0)
+                    {
+                        session.RevokeForOwner(verifiedOwner);
+                    }
                 }
                 catch (Exception) when (ct.IsCancellationRequested) { break; }
                 finally
                 {
-                    if (pipe.IsConnected) pipe.Disconnect();
+                    try { pipe.Disconnect(); } catch { }
                 }
             }
         }
     }
 
-    private static Process Verified(int id, string expected)
+    private static Process Verified(int id, string expected, bool requireNonZeroSession, bool requireSystemUser = false)
     {
+        var identity = CorePipeServer.VerifyProcessIdentity(id, expected, requireNonZeroSession: requireNonZeroSession);
+        if (requireSystemUser &&
+            (identity.SessionId != 0 || !string.Equals(identity.UserSid, LocalSystemSidValue, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new UnauthorizedAccessException();
+        }
         var process = Process.GetProcessById(id);
         try
         {
-            if (process.HasExited || !GuardProtocol.MatchesPath(process.MainModule?.FileName, expected))
-                throw new UnauthorizedAccessException();
+            if (process.HasExited) throw new UnauthorizedAccessException();
             return process;
         }
         catch { process.Dispose(); throw; }
     }
 
-    private static unsafe ulong Tunnel()
+    private static unsafe NetworkPath ReadNetwork()
     {
-        var adapter = NetworkInterface.GetAllNetworkInterfaces().SingleOrDefault(n =>
+        var adapters = NetworkInterface.GetAllNetworkInterfaces();
+        var tunnel = adapters.SingleOrDefault(n =>
             n.Name == GuardProtocol.Adapter && n.OperationalStatus == OperationalStatus.Up &&
             (int)n.NetworkInterfaceType == 53 && n.Description.StartsWith("Meta Tunnel", StringComparison.OrdinalIgnoreCase));
-        if (adapter == null || !Guid.TryParse(adapter.Id, out Guid id)) return 0;
+        if (tunnel == null || !Guid.TryParse(tunnel.Id, out Guid id)) return default;
         NET_LUID_LH luid;
-        return PInvoke.ConvertInterfaceGuidToLuid(&id, &luid) == 0 ? luid.Value : 0;
-    }
+        if (PInvoke.ConvertInterfaceGuidToLuid(&id, &luid) != 0) return default;
 
-    private long Apply(int client, GuardRequest request)
-    {
-        lock (_gate)
+        var uplinks = new List<string>();
+        var onLink = new List<string>();
+        foreach (var adapter in adapters)
         {
-            _stop.Token.ThrowIfCancellationRequested();
-            if (_owner?.Id != client || _owner.HasExited)
+            if (adapter == tunnel || adapter.OperationalStatus != OperationalStatus.Up ||
+                adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+            var properties = adapter.GetIPProperties();
+            if (properties.UnicastAddresses.Count == 0) continue;
+            onLink.Add(adapter.Id);
+            // Different Wi-Fi networks can use the same private gateway IP.
+            Guid networkId = default;
+            if (adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
             {
-                Revoke();
-                _owner = Verified(client, GuardProtocol.Client);
+                if (!Guid.TryParse(adapter.Id, out var wifi)) return default;
+                MIB_IF_ROW2 row = default;
+                if (PInvoke.ConvertInterfaceGuidToLuid(&wifi, &row.InterfaceLuid) != 0 ||
+                    PInvoke.GetIfEntry2(&row) != 0) return default;
+                networkId = row.NetworkGuid;
+                uplinks.Add($"{adapter.Id}/{networkId}");
             }
-            if (request.Mode == GuardMode.Lock)
-            {
-                Revoke();
-                return 1;
-            }
-            if (_core?.Id != request.ProcessId || _core.HasExited)
-            {
-                if (_core != null || _lease != null) { Revoke(); return 0; }
-                _core = Verified(request.ProcessId, GuardProtocol.Core);
-            }
-            if (_owner.SessionId != _core.SessionId) throw new UnauthorizedAccessException();
-            ulong luid = Tunnel();
-            var next = Lease.Next(_lease, request, client, luid, Environment.TickCount64);
-            if (next == null) { Revoke(); return 0; }
-            _permits ??= new FilteringEngine(true);
-            _permits.ReplacePermits(Policy.ForLease(request, luid));
-            _lease = next;
-            return next.Token;
+            foreach (var gateway in properties.GatewayAddresses)
+                uplinks.Add($"{adapter.Id}/{networkId}/{gateway.Address}");
         }
+        // A static on-link route need not have a default gateway.
+        return NetworkPath.Create(luid.Value, uplinks.Count == 0 ? onLink : uplinks);
     }
 
-    private int _tick;
-    private void Check(object? _)
+    // Called only under the session lock. Keep the original process handles
+    // for the whole lease so a recycled PID cannot inherit its proof.
+    private void VerifyPeers(int client, GuardRequest request)
     {
-        if (!Monitor.TryEnter(_gate)) return;
-        try
+        if (_owner is not null && _owner.Id != client)
         {
-            if (_lease == null) return;
-            ulong luid = ++_tick % 4 == 0 ? Tunnel() : _lease.Luid;
-            if (_server?.IsCompleted != false ||
-                !_lease.IsAlive(Environment.TickCount64, _owner?.HasExited == false, _core?.HasExited == false, luid))
-                Revoke();
+            throw new UnauthorizedAccessException();
         }
-        catch { Revoke(); }
-        finally { Monitor.Exit(_gate); }
-    }
-
-    private void Revoke()
-    {
-        lock (_gate)
+        _owner ??= Verified(client, GuardProtocol.Client, requireNonZeroSession: true);
+        if (request.Mode == GuardMode.Lock) return;
+        // WFP Guard permits only the service-managed LocalSystem mihomo.exe owned by this client.
+        if (_coreHost?.IsManagedCoreForOwner(client, request.ProcessId) != true)
         {
-            _permits?.Dispose();
-            _permits = null;
-            _lease = null;
-            _owner?.Dispose();
-            _owner = null;
-            _core?.Dispose();
+            throw new UnauthorizedAccessException();
+        }
+        if (_core is not null && _core.Id != request.ProcessId)
+        {
+            _core.Dispose();
             _core = null;
         }
+        _core ??= Verified(request.ProcessId, GuardProtocol.Core, requireNonZeroSession: false, requireSystemUser: true);
     }
 
-    private void OnNetworkChange(object? sender, EventArgs e) => Revoke();
+    private void ReleasePeers()
+    {
+        _owner?.Dispose();
+        _owner = null;
+        _core?.Dispose();
+        _core = null;
+    }
+
+    private void Check(object? _)
+    {
+        _session?.Check();
+        try { _coreHost?.CheckHealth(); }
+        catch { _session?.Revoke(); }
+    }
+
+    private void OnNetworkChange(object? sender, EventArgs e) => _session?.Check(networkChanged: true);
+
+    private void OnAvailabilityChange(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (e.IsAvailable) _session?.Check(networkChanged: true);
+        else _session?.Revoke();
+    }
 
     protected override bool OnPowerEvent(PowerBroadcastStatus status)
     {
-        if (status is PowerBroadcastStatus.Suspend or PowerBroadcastStatus.ResumeAutomatic or
-            PowerBroadcastStatus.ResumeCritical or PowerBroadcastStatus.ResumeSuspend) Revoke();
+        _session?.Power(status);
         return true;
     }
 
     protected override void OnStop()
     {
-        NetworkChange.NetworkAddressChanged -= OnNetworkChange;
+        _session?.Stop();
+        if (_wfpActive)
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkChange;
+            NetworkChange.NetworkAvailabilityChanged -= OnAvailabilityChange;
+        }
         _stop.Cancel();
         _timer?.Dispose();
-        Revoke();
+        _coreServer?.Dispose();
+        _coreHost?.Dispose();
         try { _server?.Wait(1600); } catch (AggregateException) { }
     }
 

@@ -90,7 +90,7 @@ try {
     }
 
     Write-UpdateLog '[2/4] Copying release and verifying file hashes.'
-    & robocopy.exe $releaseDir $distDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP |
+    & "$env:SystemRoot\System32\robocopy.exe" $releaseDir $distDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP |
         ForEach-Object { Write-UpdateLog $_ }
     if ($LASTEXITCODE -ge 8) {
         throw "Robocopy failed with code $LASTEXITCODE."

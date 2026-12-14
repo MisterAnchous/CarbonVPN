@@ -31,6 +31,7 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, IDisposable
 
     private static readonly uint TaskbarCreated = RegisterWindowMessageW("TaskbarCreated");
     private readonly Action _activate;
+    private readonly Func<TrayMenuState> _getMenuState;
     private readonly Action<uint> _menuSelected;
     private Icon _icon;
     private string _tooltip = "CarbonVPN";
@@ -38,10 +39,16 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, IDisposable
     private bool _menuOpen;
     private bool _disposed;
 
-    internal NativeTrayIcon(Icon icon, Action activate, Action<uint> menuSelected, string caption = "CarbonVPN")
+    internal NativeTrayIcon(
+        Icon icon,
+        Action activate,
+        Func<TrayMenuState> getMenuState,
+        Action<uint> menuSelected,
+        string caption = "CarbonVPN")
     {
         _icon = icon;
         _activate = activate;
+        _getMenuState = getMenuState;
         _menuSelected = menuSelected;
         // A hidden top-level HWND receives Explorer broadcasts and owns the native menu.
         CreateHandle(new Forms.CreateParams { Caption = caption, ExStyle = WsExToolWindow });
@@ -149,7 +156,7 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, IDisposable
                 && rect.Right > rect.Left && rect.Bottom > rect.Top
                 ? Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom)
                 : new Rectangle(Forms.Cursor.Position, Size.Empty);
-            var command = TrayMenu.Show(Handle, iconBounds);
+            var command = TrayMenu.Show(Handle, iconBounds, _getMenuState());
             if (_disposed)
             {
                 return;

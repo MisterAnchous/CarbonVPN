@@ -1,7 +1,7 @@
 ; CarbonVPN Windows 10/11 (x64) Installer Script for Inno Setup 6
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "2.0.0"
 #endif
 
 #ifndef SourceDir
@@ -37,6 +37,7 @@ UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
 Compression=lzma2/ultra64
 SolidCompression=yes
+TimeStampsInUTC=yes
 LZMAUseSeparateProcess=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -61,11 +62,24 @@ russian.LaunchApp=Запустить {#AppName} после установки
 english.LaunchApp=Launch {#AppName} after installation
 russian.CreateDesktopIcon=Создать ярлык на Рабочем столе
 english.CreateDesktopIcon=Create a desktop shortcut
+russian.RegisterClashProtocol=Открывать ссылки clash:// в CarbonVPN (импорт в 1 клик)
+english.RegisterClashProtocol=Associate clash:// links with CarbonVPN (one-click import)
 russian.RemoveUserData=Удалить сохранённые настройки и зашифрованную подписку {#AppName} (%LOCALAPPDATA%\CarbonVPN)?
 english.RemoveUserData=Remove saved {#AppName} settings and encrypted subscription (%LOCALAPPDATA%\CarbonVPN)?
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "registerclash"; Description: "{cm:RegisterClashProtocol}"; GroupDescription: "{cm:AdditionalIcons}"
+
+[Registry]
+Root: HKLM; Subkey: "Software\Classes\carbonvpn"; ValueType: string; ValueName: ""; ValueData: "URL:CarbonVPN Protocol"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\carbonvpn"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\carbonvpn\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\carbonvpn\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\clash"; ValueType: string; ValueName: ""; ValueData: "URL:Clash Protocol"; Tasks: registerclash; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\clash"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: registerclash
+Root: HKLM; Subkey: "Software\Classes\clash\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"",0"; Tasks: registerclash
+Root: HKLM; Subkey: "Software\Classes\clash\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: registerclash
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -75,7 +89,7 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: 
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""CarbonVPN"" /F"; Flags: runhidden; RunOnceId: "DeleteCarbonVPNAutostartTask"
@@ -83,14 +97,20 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""CarbonVPN"" /F"; Flag
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\_work"
 Type: filesandordirs; Name: "{app}\probe_work"
+Type: filesandordirs; Name: "{commonappdata}\CarbonVPN"
 
 [Code]
 var
-  ResumeGuard: Boolean;
+  ResumeService: Boolean;
 
-function HasGuard: Boolean;
+function IsTrustedProgramFilesDir: Boolean;
 begin
-  Result := (CompareText(ExpandConstant('{app}'), ExpandConstant('{pf64}\CarbonVPN')) = 0)
+  Result := CompareText(ExpandConstant('{app}'), ExpandConstant('{pf64}\CarbonVPN')) = 0;
+end;
+
+function HasService: Boolean;
+begin
+  Result := IsTrustedProgramFilesDir
     and RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\CarbonVPNGuard');
 end;
 
@@ -102,36 +122,57 @@ begin
     SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
 end;
 
+procedure DowngradeLegacyAutostartTask;
+var
+  ExitCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoLogo -NoProfile -NonInteractive -Command "$t = Get-ScheduledTask -TaskName ''CarbonVPN'' -ErrorAction SilentlyContinue; if ($t -and $t.Principal.RunLevel -ne ''Limited'') { $t.Principal.RunLevel = ''Limited''; Set-ScheduledTask -InputObject $t | Out-Null }"',
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if HasGuard then
+  if HasService then
   begin
-    ResumeGuard := RunGuard('--prepare-update');
-    if not ResumeGuard then Result := 'CarbonVPN Guard could not be prepared for an update.';
+    ResumeService := RunGuard('--prepare-update');
+    if not ResumeService then Result := 'CarbonVPN Service could not be prepared for an update.';
   end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and ResumeGuard then
+  if CurStep = ssPostInstall then
   begin
-    if not RunGuard('--resume') then RaiseException('Could not restart CarbonVPN Guard.');
-    ResumeGuard := False;
+    if IsTrustedProgramFilesDir then
+    begin
+      // --install-service atomically pre-creates %ProgramData%\CarbonVPN\core with Admins/SYSTEM-only ACL
+      // before registering and starting the LocalSystem CarbonVPNGuard service.
+      if not RunGuard('--install-service') then
+        RaiseException('Could not install or start CarbonVPN Service.');
+      ResumeService := False;
+      DowngradeLegacyAutostartTask;
+    end
+    else if ResumeService then
+    begin
+      if not RunGuard('--resume') then RaiseException('Could not restart CarbonVPN Service.');
+      ResumeService := False;
+    end;
   end;
 end;
 
 procedure DeinitializeSetup();
 begin
-  if ResumeGuard then RunGuard('--resume');
+  if ResumeService then RunGuard('--resume');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   UserDataDir: String;
 begin
-  if (CurUninstallStep = usUninstall) and HasGuard then
-    if not RunGuard('--unlock') then RaiseException('Could not remove CarbonVPN Guard. Run Unlock-CarbonVPN.bat and try again.');
+  if (CurUninstallStep = usUninstall) and HasService then
+    if not RunGuard('--uninstall') then RaiseException('Could not remove CarbonVPN Service. Run Unlock-CarbonVPN.bat and try again.');
   if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'CarbonVPN');

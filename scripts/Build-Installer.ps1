@@ -1,9 +1,10 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "1.2.0",
+    [string]$Version = "2.0.0",
     [string]$OutputDir = "",
     [switch]$SkipUiBuild,
-    [switch]$FrameworkDependent
+    [switch]$FrameworkDependent,
+    [switch]$SkipPortableZip
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,6 +31,70 @@ function Find-Iscc {
     throw "Inno Setup 6 compiler (ISCC.exe) not found. Install Inno Setup 6 and retry."
 }
 
+function Remove-NonRuntimeFiles([string]$publishDir) {
+    Get-ChildItem -Path $publishDir -Include "*.pdb", "*.xml" -Recurse -File | Remove-Item -Force
+    foreach ($forbidden in @("artifacts", "WebView2", "WebView2-Preview", "_work", "probe_work", "config.json", "subscription.dat", "subscription.txt")) {
+        $p = Join-Path $publishDir $forbidden
+        if (Test-Path -LiteralPath $p) {
+            Remove-Item -LiteralPath $p -Recurse -Force
+        }
+    }
+}
+
+function Assert-PublishLayout([string]$publishDir, [bool]$expectSelfContained) {
+    foreach ($check in @(
+        "CarbonVPN.exe", "CarbonVPN.dll", "CarbonVPN.Core.dll",
+        "CarbonVPN.deps.json", "CarbonVPN.runtimeconfig.json",
+        "CarbonVPN.Guard.dll", "CarbonVPN.Guard.deps.json", "CarbonVPN.Guard.runtimeconfig.json",
+        "guard\CarbonVPN.Guard.exe", "wwwroot\index.html",
+        "runtime\mihomo.exe", "runtime\mihomo-LICENSE.txt", "Unlock-CarbonVPN.bat"
+    )) {
+        $p = Join-Path $publishDir $check
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            throw "Published staging folder is missing expected file: $check"
+        }
+    }
+
+    foreach ($unexpected in @(
+        "runtime\geoip.dat", "runtime\geosite.dat", "runtime\Country.mmdb", "runtime\ASN.mmdb",
+        "runtime\mihomo-carbon-source.zip",
+        "guard\CarbonVPN.Guard.dll", "guard\coreclr.dll", "guard\hostfxr.dll", "guard\hostpolicy.dll"
+    )) {
+        $p = Join-Path $publishDir $unexpected
+        if (Test-Path -LiteralPath $p) {
+            throw "Published staging folder contains disallowed bloat or duplicate file: $unexpected"
+        }
+    }
+
+    $guardEntries = @(Get-ChildItem -LiteralPath (Join-Path $publishDir "guard") -Recurse -File)
+    if ($guardEntries.Count -ne 1 -or $guardEntries[0].Name -ine "CarbonVPN.Guard.exe") {
+        $names = ($guardEntries | ForEach-Object { $_.Name }) -join ", "
+        throw "guard/ must contain only the shared-runtime CarbonVPN.Guard.exe apphost, found: $names"
+    }
+
+    # Verify the shared-runtime Guard apphost actually boots from guard/ using the parent runtime.
+    $guardExe = Join-Path $publishDir "guard\CarbonVPN.Guard.exe"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo($guardExe)
+    $psi.WorkingDirectory = [Environment]::SystemDirectory
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardError = $true
+    if ($expectSelfContained) {
+        $psi.Environment["DOTNET_ROOT"] = "C:\NonExistentDotnetRoot"
+    }
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) { throw "Failed to launch Guard apphost verification process." }
+    $stderr = $proc.StandardError.ReadToEnd()
+    if (-not $proc.WaitForExit(15000)) {
+        try { $proc.Kill() } catch {}
+        throw "Guard apphost verification timed out."
+    }
+    if ($proc.ExitCode -ne 87) {
+        throw "Guard apphost verification failed (expected exit code 87 for 0 args, got $($proc.ExitCode)): $stderr"
+    }
+}
+
+. "$PSScriptRoot/New-DeterministicZip.ps1"
+
 $isccPath = Find-Iscc
 Write-Host "Using ISCC: $isccPath"
 
@@ -45,75 +110,110 @@ if (-not $SkipUiBuild) {
     }
 }
 
-# 2. Verify runtime assets
-$runtimeDir = Join-Path $repoRoot "runtime"
-$requiredRuntime = @("geoip.dat", "geosite.dat", "Country.mmdb", "ASN.mmdb")
-foreach ($file in $requiredRuntime) {
-    $path = Join-Path $runtimeDir $file
-    if (-not (Test-Path -LiteralPath $path)) {
-        throw "Missing required runtime asset: $path"
+# 2. Verify separately built modified mihomo core & GPL-3.0 source bundle
+$coreDir = Join-Path $repoRoot "artifacts\core"
+foreach ($file in 'mihomo.exe', 'mihomo-LICENSE.txt', 'mihomo-carbon-source.zip') {
+    if (-not (Test-Path -LiteralPath (Join-Path $coreDir $file) -PathType Leaf)) {
+        throw "Build the instrumented core and its sources with scripts/Build-CarbonCore.ps1 -SourcePackage first (missing artifacts\core\$file)."
     }
 }
 
-foreach ($file in 'mihomo.exe','mihomo-LICENSE.txt','mihomo-carbon-source.zip') {
-    if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "artifacts\core\$file") -PathType Leaf)) {
-        throw 'Build the instrumented core and its sources with scripts/Build-CarbonCore.ps1 -SourcePackage first.'
-    }
-}
-
-# 3. Publish clean win-x64 build to a temporary staging directory
-$selfContained = if ($FrameworkDependent) { "false" } else { "true" }
+# 3. Publish clean win-x64 build(s) in a temporary staging directory
+$installerSelfContained = if ($FrameworkDependent) { "false" } else { "true" }
 $stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("CarbonVPN-Installer-Stage-" + [Guid]::NewGuid().ToString("N"))
-$publishDir = Join-Path $stageRoot "app"
-New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
+$installerPublishDir = Join-Path $stageRoot "installer-app"
+$portablePublishDir = Join-Path $stageRoot "portable-app"
+New-Item -ItemType Directory -Path $installerPublishDir -Force | Out-Null
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
 try {
     $csproj = Join-Path $repoRoot "src\CarbonVPN.App\CarbonVPN.App.csproj"
-    Write-Host "Publishing CarbonVPN ($Version, win-x64, self-contained=$selfContained)..."
+    Write-Host "Publishing CarbonVPN installer payload ($Version, win-x64, self-contained=$installerSelfContained)..."
     dotnet publish $csproj `
-        --artifacts-path (Join-Path $stageRoot "artifacts") `
+        --artifacts-path (Join-Path $stageRoot "artifacts-installer") `
         -c Release `
         -r win-x64 `
-        --self-contained $selfContained `
+        --self-contained $installerSelfContained `
         -p:Platform=x64 `
         -p:Version=$Version `
+        "-p:PathMap=$stageRoot=/_build" `
         -p:DebugType=none `
         -p:DebugSymbols=false `
-        -o $publishDir
-    if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+        -o $installerPublishDir
+    if ($LASTEXITCODE -ne 0) { throw "dotnet publish (installer) failed with exit code $LASTEXITCODE" }
 
-    # Strip non-runtime artifacts if any were emitted
-    Get-ChildItem -Path $publishDir -Include "*.pdb", "*.xml" -Recurse -File | Remove-Item -Force
-    foreach ($forbidden in @("artifacts", "WebView2", "WebView2-Preview", "_work", "probe_work", "config.json", "subscription.dat", "subscription.txt")) {
-        $p = Join-Path $publishDir $forbidden
-        if (Test-Path -LiteralPath $p) {
-            Remove-Item -LiteralPath $p -Recurse -Force
-        }
-    }
+    Remove-NonRuntimeFiles $installerPublishDir
+    Assert-PublishLayout $installerPublishDir ($installerSelfContained -eq "true")
 
-    # Sanity-check critical files
-    foreach ($check in @("CarbonVPN.exe", "wwwroot\index.html", "runtime\mihomo.exe", "runtime\geoip.dat", "runtime\geosite.dat",
-        "guard\CarbonVPN.Guard.exe", "guard\CarbonVPN.Guard.dll", "Unlock-CarbonVPN.bat", "runtime\mihomo-carbon-source.zip", "runtime\mihomo-LICENSE.txt")) {
-        $p = Join-Path $publishDir $check
-        if (-not (Test-Path -LiteralPath $p)) {
-            throw "Published staging folder is missing expected file: $check"
-        }
+    # Pin payload timestamps in the disposable staging tree only.
+    $stamp = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    Get-ChildItem -LiteralPath $installerPublishDir -Recurse -File | ForEach-Object {
+        $_.LastWriteTimeUtc = $stamp
     }
 
     # 4. Compile Inno Setup installer
     $issPath = Join-Path $repoRoot "installer\CarbonVPN.iss"
     Write-Host "Compiling installer with Inno Setup..."
-    & $isccPath "/DAppVersion=$Version" "/DSourceDir=$publishDir" "/DOutputDir=$OutputDir" $issPath
+    & $isccPath "/DAppVersion=$Version" "/DSourceDir=$installerPublishDir" "/DOutputDir=$OutputDir" $issPath
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
     $expectedExe = Join-Path $OutputDir "CarbonVPN-Setup-$Version-win-x64.exe"
-    if (-not (Test-Path -LiteralPath $expectedExe)) {
+    if (-not (Test-Path -LiteralPath $expectedExe -PathType Leaf)) {
         throw "Expected installer executable was not produced: $expectedExe"
     }
 
-    $sizeMb = [math]::Round((Get-Item -LiteralPath $expectedExe).Length / 1MB, 2)
-    Write-Host "Installer built successfully: $expectedExe ($sizeMb MB)"
+    $releaseAssets = [System.Collections.Generic.List[string]]::new()
+    $releaseAssets.Add($expectedExe)
+
+    # 5. Build clean framework-dependent portable ZIP
+    if (-not $SkipPortableZip) {
+        New-Item -ItemType Directory -Path $portablePublishDir -Force | Out-Null
+        Write-Host "Publishing CarbonVPN portable payload ($Version, win-x64, self-contained=false)..."
+        dotnet publish $csproj `
+            --artifacts-path (Join-Path $stageRoot "artifacts-portable") `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -p:Platform=x64 `
+            -p:Version=$Version `
+            "-p:PathMap=$stageRoot=/_build" `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o $portablePublishDir
+        if ($LASTEXITCODE -ne 0) { throw "dotnet publish (portable) failed with exit code $LASTEXITCODE" }
+
+        Remove-NonRuntimeFiles $portablePublishDir
+        Assert-PublishLayout $portablePublishDir $false
+
+        $portableZip = Join-Path $OutputDir "CarbonVPN-v$Version-win-x64.zip"
+        Write-Host "Packing portable archive: $portableZip"
+        New-DeterministicZip $portablePublishDir $portableZip
+        $releaseAssets.Add($portableZip)
+    }
+
+    # 6. Copy GPL-3.0 core source archive as a standalone release asset (never inside Setup.exe or portable zip)
+    $sourceAsset = Join-Path $OutputDir "mihomo-carbon-source.zip"
+    Copy-Item -LiteralPath (Join-Path $coreDir "mihomo-carbon-source.zip") -Destination $sourceAsset -Force
+    $releaseAssets.Add($sourceAsset)
+
+    # 7. Write SHA256SUMS.txt
+    $checksumLines = foreach ($assetPath in ($releaseAssets | Sort-Object { [System.IO.Path]::GetFileName($_) })) {
+        $hash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $name = [System.IO.Path]::GetFileName($assetPath)
+        "$hash  $name"
+    }
+    $checksumFile = Join-Path $OutputDir "SHA256SUMS.txt"
+    [System.IO.File]::WriteAllText($checksumFile, ($checksumLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+    Write-Host ""
+    Write-Host "Release artifacts produced in ${OutputDir}:"
+    foreach ($assetPath in ($releaseAssets | Sort-Object { [System.IO.Path]::GetFileName($_) })) {
+        $item = Get-Item -LiteralPath $assetPath
+        $mb = [math]::Round($item.Length / 1MB, 2)
+        $hash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Host ("  {0,-42} {1,11:N0} B ({2,6:N2} MB)  sha256:{3}" -f $item.Name, $item.Length, $mb, $hash)
+    }
+    Write-Host "  SHA256SUMS.txt"
 } finally {
     if (Test-Path -LiteralPath $stageRoot) {
         Remove-Item -LiteralPath $stageRoot -Recurse -Force

@@ -2,6 +2,7 @@
 @import "./carbon.css";
 @import "./profiles.css";
 @import "./insights.css";
+@import "./settings.css";
 
 @layer base {
   :root {
@@ -9,7 +10,7 @@
   }
 
   body {
-    font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-family: 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
     background-color: #09090b;
     color: #f4f4f5;
     user-select: none;

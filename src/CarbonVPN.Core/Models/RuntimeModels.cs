@@ -1,3 +1,5 @@
+using CarbonVPN.Core.Localization;
+
 namespace CarbonVPN.Core.Models;
 
 public sealed class ForeignVpnWarning
@@ -69,7 +71,7 @@ public sealed class RunningAppInfo
 
 public sealed class AppUpdateInfo
 {
-    public string CurrentVersion { get; set; } = "1.0.0";
+    public string CurrentVersion { get; set; } = "2.0.0";
     public string? LatestVersion { get; set; }
     public bool UpdateAvailable { get; set; }
     public string Status { get; set; } = "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "installing" | "error"
@@ -140,8 +142,15 @@ public sealed class GeminiCalibrationStatus
 public sealed class AppStateSnapshot
 {
     public bool CoreRunning { get; set; }
+    public string Language { get; set; } = AppLanguages.Ru;
     public DateTimeOffset? ConnectedSinceUtc { get; set; }
+    public string ConnectionMode { get; set; } = ConnectionModes.Tun;
+    public string? ActiveConnectionMode { get; set; }
+    public bool SystemProxyActive { get; set; }
+    public int? SystemProxyPort { get; set; }
+    public bool SuggestSystemProxyFallback { get; set; }
     public bool IsElevated { get; set; }
+    public bool ServiceModeAvailable { get; set; }
     public bool IsSelfTestMode { get; set; }
     public bool IsPreviewMode { get; set; }
     public bool MainVpnEnabled { get; set; }
@@ -163,6 +172,29 @@ public sealed class AppStateSnapshot
     public DateTimeOffset? LastAutoPingAt { get; set; }
     public int LastAutoPingCount { get; set; }
     public bool ChromeCompatibilityEnabled { get; set; } = true;
+    public bool ProviderRulesEnabled { get; set; }
+    public SmartRuleStatus RuDirect { get; set; } = new();
+    public SmartRuleStatus AdBlock { get; set; } = new();
+    public string DnsPreset { get; set; } = "auto";
+    public List<string> CustomDnsServers { get; set; } = [];
+    public string RegionalDnsPreset { get; set; } = "none";
+    public bool DnsFakeIpEnabled { get; set; }
+    public bool Ipv6Enabled { get; set; }
+    public bool AllowLanEnabled { get; set; }
+    public bool HideDeviceHwid { get; set; }
+    public bool TlsFragmentEnabled { get; set; }
+    public string TlsFragmentPreset { get; set; } = "balanced";
+    public string TlsFragmentLength { get; set; } = "10-30";
+    public string TlsFragmentInterval { get; set; } = "5-15";
+    public bool EchEnabled { get; set; }
+    public string EchQueryServerName { get; set; } = string.Empty;
+    public string EchConfig { get; set; } = string.Empty;
+    public bool SmuxEnabled { get; set; }
+    public string SmuxProtocol { get; set; } = "h2mux";
+    public int SmuxMaxConnections { get; set; } = 4;
+    public bool SmuxPadding { get; set; } = true;
+    public bool SmuxOnlyTcp { get; set; }
+    public int MixedPort { get; set; } = 28757;
     public bool AutoPingEnabled { get; set; } = true;
     public bool AutoUpdateSubscriptionEnabled { get; set; }
     public int AutoUpdateSubscriptionIntervalHours { get; set; } = 12;
@@ -187,6 +219,7 @@ public sealed class AppStateSnapshot
     public long DownloadSpeedBps { get; set; }
     public AppUpdateInfo AppUpdate { get; set; } = new();
     public GeminiCalibrationStatus GeminiCalibration { get; set; } = new();
+    public CloudBackupStatus CloudBackup { get; set; } = new();
     public string? LastError { get; set; }
     public string? LastToast { get; set; }
 }

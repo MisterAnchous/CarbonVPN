@@ -104,9 +104,13 @@ public static class HotspotNetworkAdvisor
         ];
     }
 
-    public static async Task<List<AdapterCandidate>> ProbeAdaptersAsync(CancellationToken ct = default)
+    public static Task<List<AdapterCandidate>> ProbeAdaptersAsync(CancellationToken ct = default) =>
+        ProbeAdaptersAsync(regionalDnsPreset: null, ct);
+
+    public static async Task<List<AdapterCandidate>> ProbeAdaptersAsync(string? regionalDnsPreset, CancellationToken ct = default)
     {
         List<AdapterCandidate> adapters = GetAdapters();
+        IReadOnlyList<string> probeIps = PresetCatalog.Dns.GetWanProbeIps(regionalDnsPreset);
         IEnumerable<Task> tasks = adapters.Select(async adapter =>
         {
             if (!adapter.IsUp || !adapter.HasDefaultGateway || string.IsNullOrWhiteSpace(adapter.IpAddress))
@@ -115,7 +119,7 @@ public static class HotspotNetworkAdvisor
                 return;
             }
 
-            adapter.HasInternetAccess = await ProbeWanReachabilityAsync(adapter.IpAddress, ct).ConfigureAwait(false);
+            adapter.HasInternetAccess = await ProbeWanReachabilityAsync(adapter.IpAddress, probeIps, ct).ConfigureAwait(false);
         });
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
@@ -130,22 +134,27 @@ public static class HotspotNetworkAdvisor
         ];
     }
 
-    private static async Task<bool> ProbeWanReachabilityAsync(string localIpv4, CancellationToken ct)
+    private static async Task<bool> ProbeWanReachabilityAsync(string localIpv4, IReadOnlyList<string> probeIps, CancellationToken ct)
     {
         if (!IPAddress.TryParse(localIpv4, out IPAddress? localIp) || localIp.AddressFamily != AddressFamily.InterNetwork)
         {
             return false;
         }
 
-        foreach (string targetIp in new[] { "77.88.8.8", "1.1.1.1" })
+        foreach (string targetIp in probeIps)
         {
+            if (!IPAddress.TryParse(targetIp, out IPAddress? remoteIp))
+            {
+                continue;
+            }
+
             try
             {
                 using Socket socket = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 socket.Bind(new IPEndPoint(localIp, 0));
                 using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 cts.CancelAfter(900);
-                await socket.ConnectAsync(IPAddress.Parse(targetIp), 443, cts.Token).ConfigureAwait(false);
+                await socket.ConnectAsync(remoteIp, 443, cts.Token).ConfigureAwait(false);
                 return true;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)

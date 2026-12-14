@@ -57,16 +57,43 @@ type Meter struct {
 	current       atomic.Pointer[counter]
 }
 
+var (
+	cachedDay    atomic.Int64
+	dayClockOnce sync.Once
+)
+
 func dayOf(now time.Time) int {
 	y, m, d := now.Date()
 	return y*10000 + int(m)*100 + d
+}
+
+func startDayClock() {
+	cachedDay.Store(int64(dayOf(time.Now())))
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			if d := int64(dayOf(now)); cachedDay.Load() != d {
+				cachedDay.Store(d)
+			}
+		}
+	}()
+}
+
+// currentDay avoids calling time.Now() and local timezone conversion on every packet.
+func currentDay() int {
+	if d := cachedDay.Load(); d != 0 {
+		return int(d)
+	}
+	dayClockOnce.Do(startDayClock)
+	return int(cachedDay.Load())
 }
 
 func (m *Meter) Add(upload, download int64) {
 	if m == nil || (upload <= 0 && download <= 0) {
 		return
 	}
-	m.addDay(dayOf(time.Now()), upload, download)
+	m.addDay(currentDay(), upload, download)
 }
 
 func (m *Meter) addDay(day int, upload, download int64) {

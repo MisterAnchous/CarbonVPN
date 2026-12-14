@@ -1,0 +1,24 @@
+{
+    "version": "@VERSION@",
+    "description": "Windows VPN client with visual split tunneling and live connection monitoring.",
+    "homepage": "https://github.com/MisterAnchous/CarbonVPN",
+    "license": {
+        "identifier": "MIT AND GPL-3.0-only",
+        "url": "https://github.com/MisterAnchous/CarbonVPN/blob/v@VERSION@/README.md"
+    },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/MisterAnchous/CarbonVPN/releases/download/v@VERSION@/CarbonVPN-v@VERSION@-win-x64.zip",
+            "hash": "@ZIP_SHA256@"
+        }
+    },
+    "shortcuts": [
+        ["CarbonVPN.exe", "CarbonVPN"]
+    ],
+    "notes": [
+        "Requires .NET 10 Desktop Runtime x64 and Microsoft Edge WebView2 Runtime.",
+        "Use System Proxy without elevation. Portable TUN requires elevation.",
+        "Use Scoop to update this copy. Client: MIT. Separate mihomo core: GPLv3."
+    ],
+    "checkver": "github"
+}

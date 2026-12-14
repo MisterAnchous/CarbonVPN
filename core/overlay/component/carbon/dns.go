@@ -15,6 +15,7 @@ import (
 )
 
 const maxQueries = 2000
+const maxUpstreamEntries = 1024
 const watchLease = 5 * time.Second
 
 type Query struct {
@@ -30,11 +31,42 @@ type Query struct {
 }
 
 type watch struct {
-	id      string
-	entries [maxQueries]Query
-	seq     uint64
-	until   time.Time
-	timer   *time.Timer
+	id           string
+	entries      [maxQueries]Query
+	seq          uint64
+	until        time.Time
+	timer        *time.Timer
+	upstreamMu   sync.RWMutex
+	curUpstream  map[*D.Msg]string
+	prevUpstream map[*D.Msg]string
+}
+
+func (w *watch) recordUpstream(msg *D.Msg, addr string) {
+	if w == nil || msg == nil || addr == "" {
+		return
+	}
+	w.upstreamMu.Lock()
+	if w.curUpstream == nil {
+		w.curUpstream = make(map[*D.Msg]string, 64)
+	} else if len(w.curUpstream) >= maxUpstreamEntries {
+		w.prevUpstream = w.curUpstream
+		w.curUpstream = make(map[*D.Msg]string, 64)
+	}
+	w.curUpstream[msg] = addr
+	w.upstreamMu.Unlock()
+}
+
+func (w *watch) lookupUpstream(msg *D.Msg) (string, bool) {
+	if w == nil || msg == nil {
+		return "", false
+	}
+	w.upstreamMu.RLock()
+	addr, ok := w.curUpstream[msg]
+	if !ok && w.prevUpstream != nil {
+		addr, ok = w.prevUpstream[msg]
+	}
+	w.upstreamMu.RUnlock()
+	return addr, ok
 }
 
 var active atomic.Pointer[watch]
@@ -124,24 +156,51 @@ func Cached(ctx context.Context) {
 		t.cached.Store(true)
 	}
 }
-func Upstream(ctx context.Context, msg *D.Msg, addr string) {
-	if t := From(ctx); t != nil && msg != nil {
-		// Never expose resolver URLs, credentials, query strings or paths.
-		if u, err := url.Parse(addr); err == nil && u.Hostname() != "" {
-			addr = u.Hostname()
-		} else if h, _, err := net.SplitHostPort(addr); err == nil {
-			addr = h
-		} else if strings.ContainsAny(addr, "/?#@") {
-			addr = "DNS"
-		}
-		t.upstream.Store(msg, addr)
+func sanitizeUpstreamAddr(addr string) string {
+	// Never expose resolver URLs, credentials, query strings or paths.
+	if u, err := url.Parse(addr); err == nil && u.Hostname() != "" {
+		return u.Hostname()
 	}
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	if strings.ContainsAny(addr, "/?#@") {
+		return "DNS"
+	}
+	return addr
+}
+
+func Upstream(ctx context.Context, msg *D.Msg, addr string) {
+	if msg == nil {
+		return
+	}
+	t := From(ctx)
+	owner := active.Load()
+	if t == nil && owner == nil {
+		return
+	}
+	clean := sanitizeUpstreamAddr(addr)
+	if t != nil {
+		t.upstream.Store(msg, clean)
+		t.owner.recordUpstream(msg, clean)
+		if owner != nil && owner != t.owner {
+			owner.recordUpstream(msg, clean)
+		}
+		return
+	}
+	owner.recordUpstream(msg, clean)
 }
 func Copied(ctx context.Context, from, to *D.Msg) {
-	if t := From(ctx); t != nil {
-		if v, ok := t.upstream.Load(from); ok {
-			t.upstream.Store(to, v)
-		}
+	t := From(ctx)
+	if t == nil || from == nil || to == nil {
+		return
+	}
+	if v, ok := t.upstream.Load(from); ok {
+		t.upstream.Store(to, v)
+		return
+	}
+	if addr, ok := t.owner.lookupUpstream(from); ok {
+		t.upstream.Store(to, addr)
 	}
 }
 
@@ -158,6 +217,8 @@ func (t *Trace) End(msg *D.Msg, err error, kind string) {
 		source = "Cache"
 	} else if v, ok := t.upstream.Load(msg); ok {
 		source = v.(string)
+	} else if addr, ok := t.owner.lookupUpstream(msg); ok {
+		source = addr
 	}
 	q := Query{Time: t.started.UnixMilli(), Domain: strings.TrimSuffix(t.q.Name, "."), Type: D.Type(t.q.Qtype).String(),
 		Cached: t.cached.Load(), Source: source, Elapsed: time.Since(t.started).Milliseconds(), Answers: []string{}, Code: "ERROR"}

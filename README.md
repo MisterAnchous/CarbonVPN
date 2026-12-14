@@ -1,101 +1,77 @@
-# CarbonVPN
+<p align="center">
+  <strong>English</strong> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-Десктопный VPN-клиент для Windows на базе ядра [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) с системным TUN-адаптером, гибким раздельным туннелированием и современным интерфейсом (WPF + WebView2 + React 19).
+<h1 align="center"><img src="docs/carbonvpn.svg" width="36" height="36" alt=""> CarbonVPN</h1>
 
-## Возможности
+<p align="center">
+  <strong>Visual split tunneling for Windows</strong><br>
+  Route your editor through Helsinki and reach office devices directly. See both routes in Flow Monitor.
+</p>
 
-- **Единый TUN-адаптер (`CarbonVPN-TUN`)** — маршрутизация всего системного трафика через `mihomo` без настройки системного прокси.
-- **Умная автокалибровка Google AI и Gemini (в 1 клик)** — параллельный 4-портовый loopback-пробинг узлов по реальному GeoIP Google с пинг-пре-фильтром, быстрый подбор чистого сервера с приоритетом Европы, захват браузеров, Antigravity и десктопного приложения Google Gemini для Windows (`Gemini.exe`, `GeminiAppLauncher.exe`, `GeminiConnector.exe`), выделенная группа `SMART_GOOGLE_AI` с Kill-Switch, фоновое пополнение горячего резерва и автоматический failover при геоблокировке или лаге без разрыва остальных соединений.
-- **Игровой роутинг · FACEIT** в «Настройках» направляет сайт и API (`faceit.com` и поддомены) через «Авто-Москву» без отдельного туннеля. Можно выбрать конкретный сервер или прямое подключение. Если в авторежиме нет московских узлов, доступ к сайту блокируется. Правила пинг-проб имеют приоритет. Московские UDP-пробы службы FACEIT идут напрямую, пробы остальных регионов — через дальний сервер. При отключении функции снова действуют обычные туннели и основной маршрут.
-- **Раздельные туннели** — маршрутизация по процессам (`.exe`), доменам, суффиксам, IP и CIDR: отправка в выбранную страну/сервер, напрямую (`DIRECT`) или блокировка (`Kill-Switch`). Поддерживаются режим «Всегда включён», избранное и архив скрытых туннелей.
-- **Диспетчер соединений** — просмотр активных потоков в реальном времени, быстрое переназначение трафика в нужный туннель и заморозка списка при удержании `Ctrl` (с поддержкой прокрутки `Ctrl + Wheel`).
-- **Массовый и фоновый пинг серверов** — пакетный замер задержки всех узлов, фоновый авто-пинг, таймер аптайма сессии и подключение по клику на строку сервера.
-- **Встроенный самообновлятор** — проверка через API GitHub с резервной проверкой на странице релиза, докачка при обрыве, обязательная проверка контрольной суммы `SHA-256` (релиз без хеша отклоняется) и безопасная установка обновлений прямо из «Настроек».
-- **Защита маршрута** — если закреплённый основной сервер исчезает из своего источника, CarbonVPN блокирует этот маршрут до возвращения сервера или нового выбора. Для отдельных туннелей можно включить блокировку при потере выбранного сервера.
-- **Несколько подписок и импорт QR** — в «Настройки → Подписки» можно подключить несколько источников (по ссылке или QR-коду из файла, буфера обмена, области экрана или камеры), переименовать каждый, менять ссылку и интервал обновления, временно отключать или удалять. На главной доступны общий список и фильтр подписок; одноимённые серверы разных провайдеров различаются, а при сбое обновления сохраняется последний рабочий список.
-- **Статистика трафика** — в «Диспетчер → Статистика» видны скачивание и отдача за сегодня, 7 и 30 дней и 12 месяцев. Учитываются данные TCP и UDP через серверы CarbonVPN (прямые подключения и служебные проверки исключаются). Часть сервисов определяется по домену, остальной трафик группируется по приложению.
-- **DNS-запросы** — в «Диспетчер → DNS-запросы» видны запросы, обработанные ядром, их статус, ответы, источник и задержка. Собственный зашифрованный DNS сторонних программ может быть недоступен для просмотра. Журнал ограничен 2 000 записями в памяти, пауза останавливает сбор, а закрытие вкладки или сворачивание окна очищает записи.
-- **Совместимость с Chrome** — опция в «Настройки → Общие» (включена по умолчанию) ограничивает UDP/443 для `chrome.exe` на основном маршруте VPN, предотвращая ошибки `ERR_QUIC_PROTOCOL_ERROR`.
-- **Режим раздачи с телефона (LTE)** — переключение на совместимые узлы и параметры маршрутизации при работе через мобильный хотспот.
-- **Локальные данные** — адреса подписок и исходные ответы хранятся в зашифрованных файлах в `%LOCALAPPDATA%\CarbonVPN\profiles` (Windows DPAPI привязывает их к текущей учётной записи). При первом запуске прежняя подписка переносится автоматически с сохранением привязок. В `traffic.sqlite` сохраняются даты, идентификаторы источников, названия приложений и сервисов и счётчики байтов; очистить историю можно в разделе статистики.
-- **Системный трей, автозапуск и оформление** — сворачивание в трей с нативным тёмным контекстным меню, тихий автозапуск через Планировщик заданий Windows, выбор акцентных цветов и системная рамка окна DWM в Windows 11.
+<p align="center">
+  <a href="https://github.com/MisterAnchous/CarbonVPN/releases/latest"><img alt="GitHub release" src="https://img.shields.io/github/v/release/MisterAnchous/CarbonVPN?label=release&amp;color=46dfab"></a>
+  <a href="https://github.com/MisterAnchous/CarbonVPN/actions/workflows/ci.yml"><img alt="Windows CI" src="https://github.com/MisterAnchous/CarbonVPN/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-73c7ff">
+  <a href="LICENSE"><img alt="Client · MIT" src="https://img.shields.io/badge/client-MIT-46dfab"></a>
+  <a href="core/BUILD.md"><img alt="mihomo · GPLv3" src="https://img.shields.io/badge/core-GPLv3-b49aff"></a>
+</p>
 
-## Перенос настроек
+<p align="center">
+  <strong><a href="https://github.com/MisterAnchous/CarbonVPN/releases/latest">Download for Windows</a></strong> &nbsp;·&nbsp;
+  <a href="docs/build.md">Build from source</a> &nbsp;·&nbsp;
+  <a href="https://github.com/MisterAnchous/CarbonVPN/issues">Report an issue</a>
+</p>
 
-В «Настройки → Общие → Резервное копирование» сохраните файл `.carbonbackup`. Он содержит оформление, туннели, избранное, параметры маршрутов и список источников без ссылок и ключей. Файл читаемый, в нём могут быть указаны имена программ, домены, IP-адреса правил и заданные вами названия. Храните его в безопасном месте.
+| Feature | How it works |
+| :--- | :--- |
+| **Flow Monitor** | See which rule matched a connection and move the app or site to another tunnel. |
+| **Smart Rules** | Block known ad domains or route listed Russian sites directly with one click. |
+| **Windows service** | Approve Setup once. Connect to system-wide TUN without repeated UAC prompts. |
+| **System Proxy** | No admin rights needed for apps that follow Windows proxy settings. |
+| **Custom core** | Our mihomo build adds TLS fragmentation to help bypass DPI. |
+| **WebDAV** | Encrypt settings on your PC before uploading a backup. |
+| **Open builds** | [Reproduce the build](.github/workflows/release.yml) from source and verify downloads with SHA-256. |
 
-При восстановлении сначала показан состав копии. Для нового компьютера повторно добавьте ссылки в «Подписках» или сопоставьте источники с уже добавленными. Предыдущие настройки доступны по кнопке «Откатить». Автозапуск, усиленная защита, журналы и счётчики трафика в копию не входят.
+![Flow Monitor showing the matching rule, exit server and route menu for a live connection](docs/screenshots/en/monitor.png)
 
-## Усиленная защита VPN
+*Screenshots show CarbonVPN 2.0.0 with sample data. Bring your own subscription or server configuration.*
 
-Опция находится в «Настройки → Общие» и по умолчанию выключена. Доступна в установленном в `Program Files\CarbonVPN` приложении. После явного подтверждения устанавливается служба Windows CarbonVPN Guard. Режим рассчитан на пользователей, которым конфиденциальность важнее непрерывности соединения.
+## From a connection to a rule
 
-- При подключённом основном VPN правила `DIRECT` продолжают использовать обычный IP. Клиент проверяет выход через выбранный сервер. Обнаружение сбоя может занять несколько секунд. Блокировка может прервать игровые сессии, звонки и загрузки.
-- Без подтверждённого основного VPN блокируется доступ в интернет на компьютере, включая прямые подключения, локальную сеть и режим «Только туннели». Выход из клиента и перезагрузка не отключают защиту. Для работы системы остаются локальные соединения, получение сетевых адресов и служебный обмен для восстановления VPN.
-- Чтобы вернуть обычный доступ, подключите VPN или выключите защиту в настройках. Если приложение не открывается, запустите `Unlock-CarbonVPN.bat` из папки установки и подтвердите действие администратора. Утилита снимает только правила CarbonVPN Guard и удаляет его службу.
-- Системные проверки на отдельной Windows-машине описаны в [матрице проверки защиты](docs/guard-validation.md). Модульные тесты не проверяют применение правил в сетевом стеке Windows.
+1. **Import.** In **Settings → Subscriptions**, add a link or scan a QR code. Check the source before confirming. You can keep several subscriptions side by side.
+2. **Connect.** On **Home**, measure latency and pick your default server. In the example, traffic goes through Amsterdam unless a rule matches.
+3. **Make an exception.** Open **Monitor → Connections** and hold <kbd>Ctrl</kbd> to freeze the list. Use the two arrows on a row to create a rule or add it to a tunnel. Matching connections may reconnect.
 
-## Установка в Windows 10 и 11 x64
+![Home with Amsterdam selected, live traffic graphs and latency for five servers](docs/screenshots/en/home.png)
 
-На [странице выпусков](https://github.com/MisterAnchous/CarbonVPN/releases/latest) выберите установщик Setup или портативный ZIP. Для портативной версии нужен [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/download/dotnet/10.0). Установщик включает среду выполнения. Для интерфейса нужен Microsoft Edge WebView2 Runtime.
+## Give each app its own route
 
-## Требования для сборки
+In **My Tunnels → Add tunnel**, match an executable, domain, IP or CIDR range. Here, `Atelier.exe` uses a specific server in Helsinki, team chat can use any server in Germany, and the office network stays direct. A tunnel’s kill switch can block traffic if its chosen server disappears.
 
-Windows x64, [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), [Node.js](https://nodejs.org/) 24 с npm, PowerShell 7, Git и Go 1.26.11. В папку `runtime/` положите локальные файлы `geoip.dat`, `geosite.dat`, `Country.mmdb` и `ASN.mmdb`. Сборка ядра описана в [core/BUILD.md](core/BUILD.md).
+![My Tunnels with a pinned server, automatic country selection and a direct route](docs/screenshots/en/tunnels.png)
 
-## Сборка
+**Smart Rules** live in **Settings → Routes**. Toggle the ad blocker or let listed Russian sites connect directly. Direct connections expose your regular IP. Your own tunnels take priority over smart rules and imported subscription rules.
 
-Соберите изменённое ядро, веб-интерфейс, службу и клиент из корня проекта.
+## Choose how Windows connects
 
-```powershell
-.\scripts\Build-CarbonCore.ps1 -SourcePackage
-npm --prefix ui ci
-npm --prefix ui run build
-dotnet build CarbonVPN.sln -c Release -p:Platform=x64
-```
+[Download Setup or the portable ZIP](https://github.com/MisterAnchous/CarbonVPN/releases/latest) for Windows 10 or 11 x64. Both need the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
-Готовая сборка находится в `src/CarbonVPN.App/bin/x64/Release/net10.0-windows/`. При отсутствии изменённого ядра для разработки можно использовать обычный `runtime/mihomo.exe`. Для полной функциональности и упаковки нужен вариант с изменениями CarbonVPN.
+| Package | Best for | Requirements |
+| :--- | :--- | :--- |
+| **Setup** | System VPN (TUN) | Approve installation in the default Program Files folder. Setup includes .NET and installs the background service. The UI runs as a standard user. |
+| **Portable ZIP** | A PC without admin rights | Extract the archive, open `CarbonVPN.exe` and select **System Proxy** in **Settings → General**. Requires [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). Portable TUN requires elevation. |
 
-Для автономного установщика дополнительно понадобится [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+![General settings with the connection mode selector, Enhanced VPN Guard and Backup & Restore](docs/screenshots/en/settings.png)
 
-```powershell
-.\scripts\Build-Installer.ps1 -Version 1.2.0
-```
+- **Enhanced VPN Guard** is optional in installed TUN mode. If it cannot confirm the main VPN connection, it blocks internet access across the PC, even after you quit or reboot. Reconnect or turn Guard off to restore access. See the [recovery guide](docs/guide.md#guard).
+- **Backup & Restore** encrypts WebDAV uploads on your PC with AES-256-GCM and a separate password. Subscription links and credentials stay out of the backup. Reconnect your sources after moving to another PC.
+- **Advanced** groups DNS, Fake-IP, IPv6 and Anti-DPI controls. Start with the defaults. Support for TLS fragmentation, ECH and smux depends on the protocol and server.
 
-## Запуск
+## Build and verify
 
-Запустите `CarbonVPN.exe`. При первом запуске добавьте подписку по ссылке или через QR-код. Поддерживаются изображение из файла и буфера обмена, выделенная область экрана и камера. Распознавание выполняется на компьютере. Подтвердите источник перед загрузкой. Для создания TUN Windows запросит права администратора.
+The [build guide](docs/build.md) follows the same steps as [Windows CI](.github/workflows/ci.yml). The [release workflow](.github/workflows/release.yml) generates Setup, the portable ZIP, the matching core source archive and `SHA256SUMS.txt`. Compare the SHA-256 of your download with the entry for that exact file and version. You can repeat the build from source, though installer bytes can vary.
 
-- `--start-on-launch` запускает ядро при старте.
-- `--minimized` открывает приложение в трее.
-- `--preview` показывает интерфейс без запуска TUN.
-- `--self-test` проверяет WebView2 и обмен с приложением без запуска ядра.
+The Windows client uses the [MIT license](LICENSE). The separate [mihomo process and CarbonVPN modifications](core/BUILD.md) use [GNU GPL v3](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE). Each new package includes `runtime/mihomo-LICENSE.txt`. The corresponding source ships separately as `mihomo-carbon-source.zip` in the same release.
 
-## Изолированные тесты
-
-Выполняйте из корня проекта после сборки. Для тестов интерфейса нужны Python, Playwright и Chromium.
-
-```powershell
-$env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path .\src\CarbonVPN.App\bin\x64\Release\net10.0-windows\runtime).Path
-dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated"
-python scripts/Test-CarbonCore.py
-python scripts/Test-UiMotion.py
-python scripts/Test-UiFeatures.py
-.\scripts\Test-UpdateIsolation.ps1
-```
-
-## Структура проекта
-
-- `core/` — патч и overlay модифицированного ядра `mihomo` (`v1.19.34-carbon.1`) и инструкция сборки (`core/BUILD.md`).
-- `src/CarbonVPN.Guard/` — опциональная служба Windows и фильтры WFP.
-- `src/CarbonVPN.Core/` — генерация конфигурации `mihomo`, управление ядром, парсинг подписок, DPAPI-хранилище, резервные копии, статистика, детектор конфликтов.
-- `src/CarbonVPN.App/` — WPF-оболочка, мост WebView2 IPC, иконка и меню системного трея, импорт QR.
-- `ui/` — интерфейс на React 19, TypeScript, Tailwind CSS v4 и Vite.
-- `tests/CarbonVPN.Tests/` — модульные и интеграционные тесты.
-- `docs/` — документация и матрица проверки усиленной защиты (`docs/guard-validation.md`).
-- `installer/` — скрипт Inno Setup 6 для сборки установщика Windows 10/11.
-- `scripts/` — скрипты сборки ядра и установщика, деплоя, тестирования и аварийного снятия фильтров.
-
-## Лицензия
-
-Клиент распространяется под лицензией [MIT](LICENSE). Отдельно запускаемое ядро mihomo и его модификации распространяются по GNU GPL v3. Файлы `mihomo-LICENSE.txt` и `mihomo-carbon-source.zip` включены в папку `runtime` полной сборки.
+[Routing, privacy and recovery](docs/guide.md) · [WinGet and Scoop templates](packaging/README.md) · [Recreate the screenshots](scripts/Capture-Readme.py)

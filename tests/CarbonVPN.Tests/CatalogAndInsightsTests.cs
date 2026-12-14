@@ -8,6 +8,7 @@ using Xunit;
 
 namespace CarbonVPN.Tests;
 
+[Collection("ClashLoopback")]
 public sealed class CatalogAndInsightsTests : IDisposable
 {
     private readonly string _root = Directory.CreateTempSubdirectory("CarbonVPN-Local-").FullName;
@@ -49,7 +50,7 @@ public sealed class CatalogAndInsightsTests : IDisposable
         Assert.True(started.CoreRunning);
         Assert.Equal(main, started.ActiveMainNode);
         Assert.Equal(merged.Subscriptions[1].Title, started.Subscription.Title);
-        using var api = new MihomoApiClient(cfg.ApiPort, cfg.ApiSecret);
+        using var api = new MihomoApiClient(Assert.IsType<int>(app.ActiveApiPort), Assert.IsType<string>(app.ActiveApiSecret));
         var selectors = await api.GetProxiesAsync();
         Assert.Equal(main, selectors["MAIN-VPN"].Now);
         Assert.Equal(tunnel, selectors["TUNNEL_bound"].Now);

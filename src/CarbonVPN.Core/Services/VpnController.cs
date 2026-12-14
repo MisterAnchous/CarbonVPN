@@ -1,127 +1,152 @@
-using System.Diagnostics;
-using System.Management;
-using System.Net;
-using System.Net.Sockets;
-using System.Security.Principal;
+using System.IO.Pipes;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
+using CarbonVPN.Protection;
 
 namespace CarbonVPN.Core.Services;
 
 /// <summary>
-/// Central orchestrator for CarbonVPN core lifecycle, subscription catalog,
-/// instant selector switching, split-tunneling rules, live radar, and diagnostics.
+/// Thin composition root and lifecycle coordinator for CarbonVPN.
+/// Delegates core process supervision, routing/split-tunneling, subscriptions,
+/// ping/probe orchestration, live radar, traffic/DNS insights, Guard protection,
+/// Google Gemini calibration, backups, and self-updates to independent services.
 /// </summary>
 public sealed partial class VpnController : IDisposable
 {
-    private static readonly string[] GeoAssets =
-    [
-        "Country.mmdb",
-        "ASN.mmdb",
-        "geoip.dat",
-        "geosite.dat"
-    ];
-
-    private static readonly HashSet<string> BrowserProcesses = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe", "yandex.exe", "vivaldi.exe"
-    };
-
-    public static readonly TimeSpan DefaultAutoPingInterval = TimeSpan.FromMinutes(20);
-    public const int DefaultAutoUpdateSubscriptionIntervalHours = 12;
-    public const int MinAutoUpdateSubscriptionIntervalHours = 1;
-    public const int MaxAutoUpdateSubscriptionIntervalHours = 168;
-    private static readonly TimeSpan AutoUpdateSubscriptionCheckInterval = TimeSpan.FromMinutes(15);
-    private const int AutoPingFullThreshold = 60;
-    private const int AutoPingFallbackTopCount = 40;
+    public static readonly TimeSpan DefaultAutoPingInterval = PingOrchestrator.DefaultAutoPingInterval;
+    public const int DefaultAutoUpdateSubscriptionIntervalHours = SubscriptionCoordinator.DefaultAutoUpdateIntervalHours;
+    public const int MinAutoUpdateSubscriptionIntervalHours = SubscriptionCoordinator.MinAutoUpdateIntervalHours;
+    public const int MaxAutoUpdateSubscriptionIntervalHours = SubscriptionCoordinator.MaxAutoUpdateIntervalHours;
 
     private readonly string _baseDataDir;
-    private readonly string _runtimeDir;
-    private readonly string _workDir;
-    private readonly string _probeWorkDir;
     private readonly ConfigStore _configStore;
-    private readonly SubscriptionService _subscriptionService;
-    private readonly AppUpdateService _updateService = new();
-    private readonly GeminiCalibrationService _geminiCalibration = new();
-    private readonly MihomoProcessSupervisor _supervisor = new();
-    private readonly MihomoProcessSupervisor _probeSupervisor = new();
+    private readonly CoreSessionService _core;
+    private readonly RoutingEngine _routing = new();
+    private readonly SubscriptionCoordinator _subscriptions;
+    private readonly SettingsBackupCoordinator _backup;
+    private readonly WebDavBackupCoordinator _cloudBackup;
+    private readonly PingOrchestrator _ping;
+    private readonly TrafficInsightsService _insights;
+    private readonly RadarService _radar;
+    private readonly GuardCoordinator _guard;
+    private readonly GeminiCalibrationCoordinator _gemini;
+    private readonly AppUpdateCoordinator _updates;
     private readonly SemaphoreSlim _opLock = new(1, 1);
-    private readonly SemaphoreSlim _probeLock = new(1, 1);
-    private readonly SemaphoreSlim _autoPingRunLock = new(1, 1);
-    private readonly SemaphoreSlim _updateLock = new(1, 1);
-    private string _probeNodesSignature = string.Empty;
 
     private AppConfig _config = new();
-    private List<ServerNode> _nodes = [];
-    private List<CountrySummary> _countries = [];
     private List<AdapterCandidate> _adapters = [];
     private ForeignVpnWarning _foreignVpn = new();
-    private Dictionary<string, TunnelRuntimeStatus> _rawTunnelStatuses = new(StringComparer.Ordinal);
-    private Dictionary<string, TunnelRuntimeStatus> _tunnelStatuses = new(StringComparer.Ordinal);
-    private bool _hasMoscowServers;
-    private bool _faceitWebBlocked;
-    private List<string> _configWarnings = [];
-    private string? _activeMainNode;
-    private AppUpdateInfo _appUpdate = new() { CurrentVersion = AppUpdateService.GetCurrentVersion() };
     private string? _lastError;
     private string? _lastToast;
-
-    private long _totalUploadBytes;
-    private long _totalDownloadBytes;
-    private long _uploadSpeedBps;
-    private long _downloadSpeedBps;
-
-    private readonly object _radarLock = new();
-    private DateTimeOffset _lastRadarSampleAt = DateTimeOffset.MinValue;
-    private long _prevTotalUpload;
-    private long _prevTotalDownload;
-    private Dictionary<string, long> _prevItemDownloadBytes = new(StringComparer.Ordinal);
-
-    private CancellationTokenSource? _radarPollingCts;
-    private Task? _radarPollingTask;
-    private readonly object _autoPingLoopLock = new();
-    private CancellationTokenSource? _autoPingCts;
-    private Task? _autoPingTask;
-    private readonly object _autoSubUpdateLoopLock = new();
-    private CancellationTokenSource? _autoSubUpdateCts;
-    private Task? _autoSubUpdateTask;
-    private readonly object _geminiWatchdogLoopLock = new();
-    private CancellationTokenSource? _geminiWatchdogCts;
-    private Task? _geminiWatchdogTask;
-    private readonly object _geminiRunLock = new();
-    private CancellationTokenSource? _geminiRunCts;
-    private readonly object _geminiReserveLock = new();
-    private CancellationTokenSource? _geminiReserveCts;
-    private List<int> _activeProbePorts = [];
-    private int ActivePrimaryProbePort => _activeProbePorts.Count > 0 ? _activeProbePorts[0] : 0;
-    private int _manualPingInFlight;
-    private int _manualPingVersion;
-    private sealed record AutoPingSummary(DateTimeOffset At, int Count);
-    private volatile AutoPingSummary? _autoPingSummary;
-    private DateTimeOffset? _connectedSinceUtc;
-    private readonly object _probeTimerLock = new();
-    private CancellationTokenSource? _probeIdleCts;
-    private bool _coreStartedWithVpnDns;
-    private bool _runningPreferredHotspotInterfaceIsUp = true;
-    private bool _previewSimulatedRunning;
     private bool _disposed;
 
-    internal TimeSpan AutoPingInterval { get; set; } = DefaultAutoPingInterval;
-    internal TimeSpan? AutoUpdateSubscriptionCheckIntervalOverride { get; set; }
-    internal TimeSpan GeminiWatchdogInterval { get; set; } = GeminiCalibrationService.DefaultWatchdogInterval;
-    internal TimeSpan GeminiStartupReserveDelay { get; set; } = TimeSpan.FromSeconds(25);
+    public event Action<object>? TelemetryUpdated;
+    public event Action<AppStateSnapshot>? StateChanged;
+    public event Action<List<RadarItem>>? RadarUpdated;
+    public event Action<string, string>? ToastEmitted;
+    public event Action<PingProgress>? PingUpdated;
+
+    public bool IsSelfTestMode
+    {
+        get => _core.IsSelfTestMode;
+        set => _core.IsSelfTestMode = value;
+    }
+
+    public bool IsPreviewMode
+    {
+        get => _core.IsPreviewMode;
+        set => _core.IsPreviewMode = value;
+    }
+
+    public bool CanUndoRestore => _backup.CanUndoRestore;
+    public string Language => AppLanguages.Normalize(_config.Language, AppLocalization.CurrentLanguage);
+
+    internal TimeSpan AutoPingInterval
+    {
+        get => _ping.AutoPingInterval;
+        set => _ping.AutoPingInterval = value;
+    }
+
+    internal TimeSpan? AutoUpdateSubscriptionCheckIntervalOverride
+    {
+        get => _subscriptions.AutoUpdateCheckIntervalOverride;
+        set => _subscriptions.AutoUpdateCheckIntervalOverride = value;
+    }
+
+    internal TimeSpan GeminiWatchdogInterval
+    {
+        get => _gemini.WatchdogInterval;
+        set => _gemini.WatchdogInterval = value;
+    }
+
+    internal TimeSpan GeminiStartupReserveDelay
+    {
+        get => _gemini.StartupReserveDelay;
+        set => _gemini.StartupReserveDelay = value;
+    }
+
     internal TimeSpan GeminiWatchdogRetryDelay
     {
-        get => _geminiCalibration.WatchdogRetryDelay;
-        set => _geminiCalibration.WatchdogRetryDelay = value;
+        get => _gemini.WatchdogRetryDelay;
+        set => _gemini.WatchdogRetryDelay = value;
     }
-    internal bool EnableStartupReserveCheckInSelfTest { get; set; }
-    internal bool EnableFastCalibrationReturnInSelfTest { get; set; }
-    internal Func<MihomoApiClient, int, IGeminiNodeProber>? GeminiProberFactory { get; set; }
-    internal Func<MihomoApiClient, IReadOnlyList<int>, IGeminiNodeProber>? GeminiMultiPortProberFactory { get; set; }
-    internal Func<string, CancellationToken, Task<int?>>? GeminiDelayMeasurer { get; set; }
-    internal IReadOnlyList<int> ActiveProbePorts => _activeProbePorts;
 
-    private bool IsCoreEffectivelyRunning => IsPreviewMode ? _previewSimulatedRunning : _supervisor.IsRunning;
+    internal bool EnableStartupReserveCheckInSelfTest
+    {
+        get => _gemini.EnableStartupReserveCheckInSelfTest;
+        set => _gemini.EnableStartupReserveCheckInSelfTest = value;
+    }
+
+    internal bool EnableFastCalibrationReturnInSelfTest
+    {
+        get => _gemini.EnableFastCalibrationReturnInSelfTest;
+        set => _gemini.EnableFastCalibrationReturnInSelfTest = value;
+    }
+
+    internal Func<MihomoApiClient, int, IGeminiNodeProber>? GeminiProberFactory
+    {
+        get => _gemini.ProberFactory;
+        set => _gemini.ProberFactory = value;
+    }
+
+    internal Func<MihomoApiClient, IReadOnlyList<int>, IGeminiNodeProber>? GeminiMultiPortProberFactory
+    {
+        get => _gemini.MultiPortProberFactory;
+        set => _gemini.MultiPortProberFactory = value;
+    }
+
+    internal Func<string, CancellationToken, Task<int?>>? GeminiDelayMeasurer
+    {
+        get => _gemini.DelayMeasurer;
+        set => _gemini.DelayMeasurer = value;
+    }
+
+    internal string? CoreServicePipeOverride
+    {
+        get => _core.CoreServicePipeOverride;
+        set => _core.CoreServicePipeOverride = value;
+    }
+
+    internal Func<NamedPipeClientStream, bool>? CoreServiceVerifierOverride
+    {
+        get => _core.CoreServiceVerifierOverride;
+        set => _core.CoreServiceVerifierOverride = value;
+    }
+
+    internal ISystemProxyBackend? SystemProxyBackendOverride
+    {
+        get => _core.SystemProxyBackendOverride;
+        set => _core.SystemProxyBackendOverride = value;
+    }
+
+    internal IReadOnlyList<int> ActiveProbePorts => _core.ActiveProbePorts;
+    internal int? CoreProcessId => _core.ProcessId;
+    internal int? ActiveApiPort => _core.ActiveApiPortOverride;
+    internal string? ActiveApiSecret => _core.ActiveApiSecretOverride;
+
+    private bool IsSystemProxyMode => CoreSessionService.IsSystemProxyMode(_config);
+    private bool EffectiveEnableTun => _core.EffectiveEnableTun(_config);
+    private bool IsCoreEffectivelyRunning => _core.IsEffectivelyRunning;
 
     public VpnController(
         string? baseDataDir = null,
@@ -131,38 +156,189 @@ public sealed partial class VpnController : IDisposable
         _baseDataDir = string.IsNullOrWhiteSpace(baseDataDir)
             ? ConfigStore.ResolveDefaultDataDirectory()
             : baseDataDir;
-        _workDir = Path.Combine(_baseDataDir, "work");
-        _probeWorkDir = Path.Combine(_baseDataDir, "probe_work");
-        _runtimeDir = ResolveRuntimeDir(runtimeDir);
         _configStore = new ConfigStore(_baseDataDir);
-        _subscriptionService = new SubscriptionService(_baseDataDir, seedSubscriptionFile);
-        _catalog = new SubscriptionCatalog(_baseDataDir);
-        _history = new TrafficHistory(_baseDataDir);
-        _hasSeed = !string.IsNullOrWhiteSpace(seedSubscriptionFile);
-        _supervisor.UnexpectedExit += OnSupervisorUnexpectedExit;
+        _ruDirect = new(_baseDataDir, direct: true);
+        _adBlock = new(_baseDataDir, direct: false);
+        _core = new CoreSessionService(_baseDataDir, runtimeDir);
+
+        _subscriptions = new SubscriptionCoordinator(_baseDataDir, seedSubscriptionFile, new SubscriptionCoordinatorHost
+        {
+            IsPreviewMode = () => IsPreviewMode,
+            IsSelfTestMode = () => IsSelfTestMode,
+            IsDisposed = () => _disposed,
+            IsCoreRunning = () => _core.IsRunning,
+            GetRunningMixedPort = GetRunningMixedPortOrNull,
+            GetMihomoExePath = () => _core.MihomoExePath,
+            GetConfig = () => _config,
+            SetConfig = cfg => _config = cfg,
+            SaveConfig = cfg => _configStore.Save(cfg),
+            AcquireOpLockAsync = ct => _opLock.WaitAsync(ct),
+            ReleaseOpLock = () => _opLock.Release(),
+            OnBeforeReloadAsync = OnBeforeCatalogReloadAsync,
+            OnReloadCommittedAsync = OnCatalogReloadCommittedAsync,
+            OnRollbackReloadAsync = OnCatalogRollbackReloadAsync,
+            GetLastError = () => _lastError,
+            SetLastError = err => _lastError = err,
+            GetSnapshot = GetSnapshot,
+            EmitState = EmitState
+        });
+
+        _backup = new SettingsBackupCoordinator(_baseDataDir, _subscriptions, new SettingsBackupCoordinatorHost
+        {
+            GetConfig = () => _config,
+            IsCoreEffectivelyRunning = () => IsCoreEffectivelyRunning,
+            AcquireOpLockAsync = ct => _opLock.WaitAsync(ct),
+            ReleaseOpLock = () => _opLock.Release(),
+            CloneRawTunnelStatuses = () => _routing.CloneRawTunnelStatuses(),
+            CloneRawTunnelStatus = id => _routing.CloneRawTunnelStatus(id),
+            CloseTunnelConnectionsAsync = (oldRule, oldStatus, nextRule, nextStatus, ct) =>
+                _routing.CloseTunnelConnectionsBestEffortAsync(
+                    _core.ApiClient, _core.IsRunning, _config, oldRule, oldStatus, nextRule, nextStatus, ct),
+            OnPostRestoreSync = OnPostBackupRestoreSync,
+            EmitState = EmitState
+        });
+
+        _cloudBackup = new WebDavBackupCoordinator(_baseDataDir, _backup, new WebDavBackupCoordinatorHost
+        {
+            IsPreviewMode = () => IsPreviewMode,
+            GetRunningMixedPort = GetRunningMixedPortOrNull,
+            EmitState = EmitState
+        });
+
+        _ping = new PingOrchestrator(new PingOrchestratorHost
+        {
+            IsDisposed = () => _disposed,
+            ThrowIfDisposed = () => ObjectDisposedException.ThrowIf(_disposed, this),
+            IsPreviewMode = () => IsPreviewMode,
+            IsSelfTestMode = () => IsSelfTestMode,
+            IsCoreRunning = () => _core.IsRunning,
+            GetLiveApiClient = () => _core.ApiClient,
+            GetMihomoExePath = () => _core.MihomoExePath,
+            GetProbeWorkDir = () => _core.ProbeWorkDir,
+            GetConfig = () => _config,
+            GetNodes = () => _subscriptions.Nodes,
+            GetCountries = () => _subscriptions.Countries,
+            GetActiveMainNode = () => _routing.ActiveMainNode,
+            IsPreferredHotspotInterfaceUp = IsPreferredHotspotInterfaceUp,
+            UpdateAdapters = adapters => _adapters = adapters,
+            TryAcquireOpLockZeroAsync = ct => _opLock.WaitAsync(0, ct),
+            ReleaseOpLock = () => _opLock.Release(),
+            OnPingsCommitted = OnPingsCommitted,
+            GetSnapshot = GetSnapshot
+        });
+
+        _insights = new TrafficInsightsService(
+            _baseDataDir,
+            isPreviewMode: () => IsPreviewMode,
+            isCoreRunning: () => _core.IsRunning,
+            getApiClient: () => _core.ApiClient);
+
+        _radar = new RadarService(new RadarServiceHost
+        {
+            IsPreviewMode = () => IsPreviewMode,
+            IsPreviewSimulatedRunning = () => _core.PreviewSimulatedRunning,
+            IsCoreRunning = () => _core.IsRunning,
+            GetLiveApiClient = () => _core.ApiClient,
+            GetConfig = () => _config,
+            GetNodes = () => _subscriptions.Nodes,
+            HumanizeTargetName = target => _routing.HumanizeTargetName(target, _config, _subscriptions.Countries),
+            UpdateTunnelConnectionCounts = counts => _routing.UpdateTunnelConnectionCounts(counts),
+            CollectTrafficTickAsync = ct => _insights.CollectTrafficAsync(ct),
+            IsMainConfirmed = () => _routing.MainConfirmed,
+            TryAcquireOpLockZeroAsync = ct => _opLock.WaitAsync(0, ct),
+            ReleaseOpLock = () => _opLock.Release(),
+            RefreshActiveNodeTickAsync = ct =>
+                _routing.RefreshActiveNodeFromApiAsync(_core, _config, _subscriptions.Nodes, _subscriptions.Countries, ct),
+            EmitState = () => EmitState(),
+            BuildTelemetryPayload = BuildTelemetryPayload
+        });
+
+        _guard = new GuardCoordinator(new GuardCoordinatorHost
+        {
+            IsPreviewMode = () => IsPreviewMode,
+            IsSelfTestMode = () => IsSelfTestMode,
+            GetConfig = () => _config,
+            IsSystemProxyMode = () => IsSystemProxyMode,
+            HasAvailableNodes = () => _subscriptions.Nodes.Count > 0 && _subscriptions.HasEnabledProfilesWithNodes,
+            GetNodes = () => _subscriptions.Nodes,
+            IsCoreRunning = () => _core.IsRunning,
+            IsCoreServiceManaged = () => _core.IsServiceManaged,
+            GetCoreProcessId = () => _core.ProcessId,
+            GetLiveApiClient = () => _core.ApiClient,
+            IsProcessElevated = CoreSessionService.IsProcessElevated,
+            AcquireOpLockAsync = ct => _opLock.WaitAsync(ct),
+            ReleaseOpLock = () => _opLock.Release(),
+            StopCoreSupervisorOnlyAsync = () => _core.StopSupervisorOnlyAsync(),
+            RestartCoreAfterGuardChangeAsync = RestartCoreAfterGuardChangeAsync,
+            HotReloadCoreAsync = ct => RegenerateAndHotReloadIfRunningAsync(ct),
+            GetSnapshot = GetSnapshot,
+            EmitState = EmitState
+        });
+
+        _gemini = new GeminiCalibrationCoordinator(new GeminiCalibrationCoordinatorHost
+        {
+            IsDisposed = () => _disposed,
+            IsPreviewMode = () => IsPreviewMode,
+            IsSelfTestMode = () => IsSelfTestMode,
+            GetConfig = () => _config,
+            SaveConfig = () => _configStore.Save(_config),
+            GetNodes = () => _subscriptions.Nodes,
+            NodeLabel = NodeLabel,
+            IsCoreRunning = () => _core.IsRunning,
+            GetLiveApiClient = () => _core.ApiClient,
+            GetActiveProbePorts = () => _core.ActiveProbePorts,
+            GetActivePrimaryProbePort = () => _core.ActivePrimaryProbePort,
+            AcquireOpLockAsync = ct => _opLock.WaitAsync(ct),
+            ReleaseOpLock = () => _opLock.Release(),
+            GenerateConfigForCurrentRuntime = GenerateConfigForCurrentRuntime,
+            UpdatePreviewStatus = UpdatePreviewGeneratedStatus,
+            RegenerateAndHotReloadAsync = (ct, generated) => RegenerateAndHotReloadIfRunningAsync(ct, generated),
+            SwitchSmartGoogleAiSelectorAsync = (node, ct) =>
+                _core.SwitchSelectorAsync(MihomoConfigGenerator.SmartGoogleAiGroupName, node, ct),
+            UpdateGeneratedAndRefreshActiveAsync = UpdateGeneratedAndRefreshActiveAsync,
+            CloseSmartGoogleAiConnectionsAsync = (includeMatchingSelectors, ct) =>
+                _routing.CloseSmartGoogleAiConnectionsBestEffortAsync(
+                    _core.ApiClient, _core.IsRunning, includeMatchingSelectors, ct),
+            EmitState = EmitState,
+            EmitToast = EmitToast
+        });
+
+        _updates = new AppUpdateCoordinator(
+            isPreviewMode: () => IsPreviewMode,
+            isSelfTestMode: () => IsSelfTestMode,
+            isCoreRunning: () => _core.IsRunning,
+            getRunningMixedPort: GetRunningMixedPortOrNull,
+            emitState: EmitState);
+
+        _ping.PingUpdated += progress => PingUpdated?.Invoke(progress);
+        _radar.RadarUpdated += items => RadarUpdated?.Invoke(items);
+        _radar.TelemetryUpdated += payload => TelemetryUpdated?.Invoke(payload);
+        _core.UnexpectedExit += OnSupervisorUnexpectedExit;
     }
-
-    private Dictionary<string, MihomoProxyInfo>? _lastSelectors;
-    private Dictionary<string, string> _specialRoutes = [];
-    private bool _mainBlocked;
-    private bool _mainDirect;
-    private bool _mainConfirmed;
-    private bool _hasTrafficSample;
-    public event Action<object>? TelemetryUpdated;
-    public event Action<AppStateSnapshot>? StateChanged;
-    public event Action<List<RadarItem>>? RadarUpdated;
-    public event Action<string, string>? ToastEmitted;
-
-    public bool IsSelfTestMode { get; set; }
-    public bool IsPreviewMode { get; set; }
 
     public async Task InitializeAsync(CancellationToken ct = default)
     {
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            _core.ConfigureStartupBackends();
+
             _config = _configStore.Load();
-            ReadGuardState();
+            if (AppLanguages.IsSupported(_config.Language))
+            {
+                AppLocalization.SetDefaultLanguage(_config.Language);
+            }
+            _cloudBackup.LoadStatus();
+            _ruDirect.Set(_config, _ruDirect.Load());
+            _adBlock.Set(_config, _adBlock.Load());
+            _guard.ReadState();
+            if (_config.GuardEnabled && IsSystemProxyMode)
+            {
+                // WFP Guard requires TUN; never leave conflicting persisted mode.
+                _config.ConnectionMode = ConnectionModes.Tun;
+                _configStore.Save(_config);
+            }
+
             (bool autoEnabled, bool startMin) = AutostartService.GetStatus();
             _config.AutostartEnabled = autoEnabled;
             if (autoEnabled)
@@ -170,35 +346,18 @@ public sealed partial class VpnController : IDisposable
                 _config.StartMinimizedToTray = startMin;
             }
 
-            LoadCatalog();
+            _subscriptions.LoadCatalog(_configStore);
+            _gemini.RestorePersistedActiveNodeOnStartup(_config, _subscriptions.Nodes, _configStore);
 
-            if (!string.IsNullOrWhiteSpace(_config.GeminiCalibrationActiveNode) && _nodes.Count > 0)
-            {
-                ServerNode? persistedSmartNode = _nodes.FirstOrDefault(n =>
-                    string.Equals(n.Name, _config.GeminiCalibrationActiveNode, StringComparison.Ordinal));
-                if (persistedSmartNode is not null)
-                {
-                    _geminiCalibration.RestorePersistedActiveNode(persistedSmartNode.Name, persistedSmartNode.PingMs);
-                }
-                else
-                {
-                    _config.GeminiCalibrationActiveNode = null;
-                    _configStore.Save(_config);
-                }
-            }
+            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
+            _foreignVpn = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
 
-            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
-            _foreignVpn = ForeignVpnDetector.Detect(_supervisor.ProcessId, _runtimeDir);
-
-            GeneratedMihomoConfig preview = MihomoConfigGenerator.Generate(
-                _config,
-                _nodes,
-                enableTun: !IsSelfTestMode,
-                preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
-            UpdateGeneratedStatus(preview);
+            UpdatePreviewGeneratedStatus();
+            if (!IsPreviewMode && !IsSelfTestMode)
+                _smartTimer = new Timer(_ => QueueSmartUpdates(), null, TimeSpan.Zero, TimeSpan.FromMinutes(15));
             if (!IsPreviewMode && _config.AutoUpdateSubscriptionEnabled)
             {
-                StartAutoUpdateSubscriptionLoop();
+                _subscriptions.StartAutoUpdateLoop();
             }
         }
         finally
@@ -214,21 +373,16 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
-            _foreignVpn = ForeignVpnDetector.Detect(_supervisor.ProcessId, _runtimeDir);
-            if (!_foreignVpn.HasConflict && !_supervisor.IsRunning)
+            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
+            _foreignVpn = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
+            if (!_foreignVpn.HasConflict && !_core.IsRunning)
             {
                 _lastError = null;
             }
 
-            if (!_supervisor.IsRunning)
+            if (!_core.IsRunning)
             {
-                GeneratedMihomoConfig preview = MihomoConfigGenerator.Generate(
-                    _config,
-                    _nodes,
-                    enableTun: !IsSelfTestMode,
-                    preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
-                UpdateGeneratedStatus(preview);
+                UpdatePreviewGeneratedStatus();
             }
 
             return EmitState();
@@ -242,58 +396,92 @@ public sealed partial class VpnController : IDisposable
     public AppStateSnapshot GetSnapshot()
     {
         bool coreRunning = IsCoreEffectivelyRunning;
-        var autoPing = _autoPingSummary;
-        var titles = ProviderTitles();
+        var titles = _subscriptions.ProviderTitles();
         return new AppStateSnapshot
         {
             CoreRunning = coreRunning,
-            ConnectedSinceUtc = coreRunning && _config.MainVpnEnabled ? _connectedSinceUtc : null,
-            IsElevated = IsProcessElevated(),
+            ConnectedSinceUtc = coreRunning && _config.MainVpnEnabled ? _core.ConnectedSinceUtc : null,
+            ConnectionMode = ConnectionModes.Normalize(_config.ConnectionMode),
+            ActiveConnectionMode = coreRunning
+                ? (_core.ActiveConnectionMode ?? ConnectionModes.Normalize(_config.ConnectionMode))
+                : null,
+            SystemProxyActive = coreRunning && (IsPreviewMode ? IsSystemProxyMode : _core.IsSystemProxyApplied),
+            SystemProxyPort = coreRunning && IsSystemProxyMode
+                ? (IsPreviewMode ? _config.MixedPort : _core.AppliedSystemProxyPort)
+                : null,
+            SuggestSystemProxyFallback = !coreRunning && !IsSystemProxyMode && !_config.GuardEnabled && _core.SuggestSystemProxyFallback,
+            IsElevated = CoreSessionService.IsProcessElevated(),
+            ServiceModeAvailable = _core.IsServiceModeAvailable(),
             IsSelfTestMode = IsSelfTestMode,
             IsPreviewMode = IsPreviewMode,
+            Language = Language,
             MainVpnEnabled = _config.MainVpnEnabled,
             MainSelectionMode = _config.MainSelectionMode,
             MainCountryCode = _config.MainCountryCode,
             MainPinnedServer = _config.MainPinnedServer,
-            ActiveMainNode = _activeMainNode,
-            MainBlocked = _mainBlocked,
-            MainConfirmed = IsPreviewMode || _mainConfirmed,
-            MainDirect = _mainDirect,
-            SpecialRoutes = SpecialRoutes(),
+            ActiveMainNode = _routing.ActiveMainNode,
+            MainBlocked = _routing.MainBlocked,
+            MainConfirmed = IsPreviewMode || _routing.MainConfirmed,
+            MainDirect = _routing.MainDirect,
+            SpecialRoutes = _routing.BuildSpecialRoutes(_config, _subscriptions.Countries),
             HotspotLteMode = _config.HotspotLteMode,
             PreferredHotspotInterface = _config.PreferredHotspotInterface,
             NetworkAdapters = [.. _adapters],
             AutostartEnabled = _config.AutostartEnabled,
             GuardEnabled = _config.GuardEnabled,
-            GuardState = _guardState,
+            GuardState = _guard.State,
             StartMinimizedToTray = _config.StartMinimizedToTray,
             ChromeCompatibilityEnabled = _config.ChromeCompatibilityEnabled,
+            ProviderRulesEnabled = _config.ProviderRulesEnabled,
+            RuDirect = _ruDirect.Status(_config, coreRunning && _routing.RuDirectApplied),
+            AdBlock = _adBlock.Status(_config, coreRunning && _routing.AdBlockApplied),
+            DnsPreset = DnsSettings.NormalizePresetId(_config.DnsPreset),
+            CustomDnsServers = [.. DnsSettings.SanitizeStoredCustomServers(_config.CustomDnsServers)],
+            RegionalDnsPreset = PresetCatalog.Dns.NormalizeRegionalPresetId(_config.RegionalDnsPreset),
+            DnsFakeIpEnabled = _config.DnsFakeIpEnabled,
+            Ipv6Enabled = _config.Ipv6Enabled,
+            AllowLanEnabled = _config.AllowLanEnabled,
+            HideDeviceHwid = _config.HideDeviceHwid,
+            TlsFragmentEnabled = _config.TlsFragmentEnabled,
+            TlsFragmentPreset = AntiDpiSettings.NormalizeTlsFragmentPreset(_config.TlsFragmentPreset),
+            TlsFragmentLength = _config.TlsFragmentLength,
+            TlsFragmentInterval = _config.TlsFragmentInterval,
+            EchEnabled = _config.EchEnabled,
+            EchQueryServerName = _config.EchQueryServerName,
+            EchConfig = _config.EchConfig,
+            SmuxEnabled = _config.SmuxEnabled,
+            SmuxProtocol = AntiDpiSettings.NormalizeSmuxProtocol(_config.SmuxProtocol),
+            SmuxMaxConnections = AntiDpiSettings.NormalizeSmuxMaxConnections(_config.SmuxMaxConnections),
+            SmuxPadding = _config.SmuxPadding,
+            SmuxOnlyTcp = _config.SmuxOnlyTcp,
+            MixedPort = _core.IsRunning ? _core.EffectiveRunningMixedPort(_config) : _config.MixedPort,
             AutoPingEnabled = _config.AutoPingEnabled,
-            LastAutoPingAt = autoPing?.At,
-            LastAutoPingCount = autoPing?.Count ?? 0,
+            LastAutoPingAt = _ping.LastAutoPingAt,
+            LastAutoPingCount = _ping.LastAutoPingCount,
             AutoUpdateSubscriptionEnabled = _config.AutoUpdateSubscriptionEnabled,
             AutoUpdateSubscriptionIntervalHours = NormalizeAutoUpdateSubscriptionIntervalHours(_config.AutoUpdateSubscriptionIntervalHours),
             FaceitMoscowWhitelistEnabled = _config.FaceitMoscowWhitelistEnabled,
             FaceitMoscowServer = _config.FaceitMoscowServer,
             FaceitFarServer = _config.FaceitFarServer,
-            HasMoscowServers = _hasMoscowServers,
-            FaceitWebBlocked = _faceitWebBlocked,
-            FaceitHasAutoFarUdpNodes = MihomoConfigGenerator.SelectFaceitFarUdpNodeNames(_nodes).Count > 0,
-            Subscription = CurrentSubscription(titles),
-            Subscriptions = [.. _profiles.Select(e => e.View with { Title = titles[e.Profile.Id] })],
-            Countries = [.. _countries],
-            Servers = CatalogServers(titles),
+            HasMoscowServers = _routing.HasMoscowServers,
+            FaceitWebBlocked = _routing.FaceitWebBlocked,
+            FaceitHasAutoFarUdpNodes = MihomoConfigGenerator.SelectFaceitFarUdpNodeNames(_subscriptions.Nodes).Count > 0,
+            Subscription = _subscriptions.CurrentSubscription(_routing.ActiveMainNode, titles),
+            Subscriptions = _subscriptions.BuildSubscriptionViews(titles),
+            Countries = [.. _subscriptions.Countries],
+            Servers = _subscriptions.CatalogServers(titles),
             FavoriteServers = [.. _config.FavoriteServers],
             Tunnels = [.. _config.Tunnels.Select(t => t.Clone())],
-            TunnelStatuses = CloneTunnelStatuses(_tunnelStatuses),
+            TunnelStatuses = _routing.CloneTunnelStatuses(),
             ForeignVpn = IsPreviewMode ? new ForeignVpnWarning() : _foreignVpn,
-            ConfigWarnings = [.. _configWarnings],
-            TotalUploadBytes = _totalUploadBytes,
-            TotalDownloadBytes = _totalDownloadBytes,
-            UploadSpeedBps = _uploadSpeedBps,
-            DownloadSpeedBps = _downloadSpeedBps,
-            AppUpdate = _appUpdate.Clone(),
-            GeminiCalibration = _geminiCalibration.BuildStatusSnapshot(_config.GeminiCalibrationEnabled),
+            ConfigWarnings = [.. _routing.ConfigWarnings],
+            TotalUploadBytes = _radar.TotalUploadBytes,
+            TotalDownloadBytes = _radar.TotalDownloadBytes,
+            UploadSpeedBps = _radar.UploadSpeedBps,
+            DownloadSpeedBps = _radar.DownloadSpeedBps,
+            AppUpdate = _updates.GetSnapshot(),
+            GeminiCalibration = _gemini.BuildStatusSnapshot(_config.GeminiCalibrationEnabled),
+            CloudBackup = _cloudBackup.GetStatus(),
             LastError = _lastError,
             LastToast = _lastToast
         };
@@ -309,122 +497,73 @@ public sealed partial class VpnController : IDisposable
         {
             if (IsPreviewMode)
             {
-                if (!_previewSimulatedRunning)
-                {
-                    _previewSimulatedRunning = true;
-                    _connectedSinceUtc = _config.MainVpnEnabled ? DateTimeOffset.UtcNow : null;
-                }
+                _core.StartPreview(_config);
                 _lastError = null;
-                EmitToast("info", "Режим превью UI: визуальный запуск (ваш активный VPN не затронут)");
+                EmitToast("info", AppLocalization.T("controller.previewStarted"));
                 return EmitState();
             }
 
-            if (_supervisor.IsRunning)
+            if (_core.IsRunning)
             {
                 return EmitState();
             }
 
+            _core.EnsureSelfTestBackendIfNeeded();
             _lastError = null;
-            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
-            _foreignVpn = ForeignVpnDetector.Detect(_supervisor.ProcessId, _runtimeDir);
+            _core.ClearFallbackSuggestion();
+            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
+            _foreignVpn = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
 
-            if (_foreignVpn.BlocksStart(bypassForeignCheck, enableTun: !IsSelfTestMode))
+            if (_foreignVpn.BlocksStart(bypassForeignCheck, enableTun: EffectiveEnableTun))
             {
                 _lastError = _foreignVpn.Summary;
                 EmitToast("warning", _foreignVpn.Summary);
                 return EmitState();
             }
 
-            await EndPingAsync("Запуск основного ядра").ConfigureAwait(false);
-            await StopProbeSupervisorAsync().ConfigureAwait(false);
-            if (!IsSelfTestMode) CleanupOrphanedOwnMihomoProcesses();
+            await _ping.EndPingAsync(AppLocalization.T("ping.reason.coreStarting")).ConfigureAwait(false);
+            await _ping.StopProbeSupervisorAsync().ConfigureAwait(false);
+            if (!IsSelfTestMode) _core.CleanupOrphanedOwnMihomoProcesses(_ping.ProbeProcessId);
 
-            if (_nodes.Count == 0)
-            {
-                if (_profiles.Any(e => e.Profile.Enabled && e.Source?.Url.Length > 0))
-                {
-                    var (fresh, reload) = await RefreshEntriesAsync(_profiles, null, false, ct).ConfigureAwait(false);
-                    await CommitCatalogAsync(fresh, reload, ct).ConfigureAwait(false);
-                    if (_nodes.Count == 0) throw new InvalidOperationException("Не удалось загрузить серверы. Проверьте подписки.");
-                }
+            await _subscriptions.EnsureNodesLoadedForStartAsync(ct).ConfigureAwait(false);
 
-                if (_nodes.Count == 0)
-                {
-                    throw new InvalidOperationException(
-                        "Список серверов пуст. Укажите ссылку подписки и нажмите «Обновить подписку».");
-                }
-            }
-
-            string mihomoExe = Path.Combine(_runtimeDir, "mihomo.exe");
-            SyncGeoAssets(_runtimeDir, _workDir);
-
-            List<int> effectiveProbePorts = ResolveAvailableProbePorts();
-            bool preferredInterfaceIsUp = IsPreferredHotspotInterfaceUp();
-            GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(
+            (_, bool useSystemProxy) = await _core.StartCoreProcessAsync(
                 _config,
-                _nodes,
-                enableTun: !IsSelfTestMode,
-                preferredInterfaceIsUp: preferredInterfaceIsUp,
-                overrideProbePorts: effectiveProbePorts);
-            UpdateGeneratedStatus(generated);
-
-            await MihomoConfigGenerator.ValidateWithMihomoAsync(mihomoExe, generated.Yaml, _workDir, ct)
-                .ConfigureAwait(false);
-
-            await _supervisor.StartAsync(
-                generated.Yaml,
-                _workDir,
-                mihomoExe,
-                _config.ApiPort,
-                _config.ApiSecret,
+                _subscriptions.Nodes,
+                IsPreferredHotspotInterfaceUp(),
+                generated => _routing.UpdateGeneratedStatus(generated, _config, _subscriptions.Nodes, _subscriptions.Countries),
                 ct).ConfigureAwait(false);
 
-            _activeProbePorts = generated.EffectiveProbePorts is { Count: > 0 } resolvedPorts
-                ? [.. resolvedPorts]
-                : (generated.EffectiveProbePort > 0 ? [generated.EffectiveProbePort] : []);
-            _coreStartedWithVpnDns = _config.MainVpnEnabled;
-            _runningPreferredHotspotInterfaceIsUp = preferredInterfaceIsUp;
-            _connectedSinceUtc = _config.MainVpnEnabled ? DateTimeOffset.UtcNow : null;
-            await RefreshActiveNodeFromApiAsync(ct).ConfigureAwait(false);
-            StartGuard();
-            StartRadarPolling();
+            await _routing.RefreshActiveNodeFromApiAsync(_core, _config, _subscriptions.Nodes, _subscriptions.Countries, ct)
+                .ConfigureAwait(false);
+            _guard.Start();
+            _radar.StartPolling();
             if (_config.AutoPingEnabled)
             {
-                StartAutoPingLoop();
+                _ping.StartAutoPingLoop();
             }
-            if (_config.GeminiCalibrationEnabled)
-            {
-                StartGeminiWatchdogLoop();
-                if (!IsSelfTestMode && NeedsInitialGeminiCalibration())
-                {
-                    shouldTriggerInitialGeminiCalibration = true;
-                }
-                else if ((!IsSelfTestMode || EnableStartupReserveCheckInSelfTest) &&
-                         _geminiCalibration.BuildStatusSnapshot(true).ReserveCount < 2)
-                {
-                    shouldScheduleStartupReserveCheck = true;
-                }
-            }
-            EmitToast("success", IsSelfTestMode ? "Ядро запущено в тестовом режиме (без TUN)" : "CarbonVPN запущен");
+
+            (shouldTriggerInitialGeminiCalibration, shouldScheduleStartupReserveCheck) = _gemini.OnCoreStarted(_config);
+
+            EmitToast("success", IsSelfTestMode
+                ? AppLocalization.T("controller.startedSelfTest")
+                : useSystemProxy
+                    ? AppLocalization.T("controller.startedSystemProxy")
+                    : AppLocalization.T("controller.startedTun"));
             return EmitState();
         }
         catch (Exception ex)
         {
             _lastError = ex.Message;
-            EmitToast("error", $"Ошибка запуска ядра: {ex.Message}");
+            _core.RecordStartFailure(_config, ex);
+            EmitToast("error", AppLocalization.F("controller.startFailed", ex.Message));
+            EmitState();
             throw;
         }
         finally
         {
             _opLock.Release();
-            if (shouldTriggerInitialGeminiCalibration)
-            {
-                TriggerBackgroundGeminiCalibration();
-            }
-            else if (shouldScheduleStartupReserveCheck)
-            {
-                ScheduleGeminiStartupReserveCheck();
-            }
+            _gemini.ExecutePostStartActions(shouldTriggerInitialGeminiCalibration, shouldScheduleStartupReserveCheck);
         }
     }
 
@@ -435,32 +574,25 @@ public sealed partial class VpnController : IDisposable
         {
             if (IsPreviewMode)
             {
-                _previewSimulatedRunning = false;
-                _connectedSinceUtc = null;
-                _uploadSpeedBps = 0;
-                _downloadSpeedBps = 0;
+                _core.StopPreview();
+                _radar.ResetSpeeds();
                 _lastError = null;
-                EmitToast("info", "Режим превью UI: остановлено");
+                EmitToast("info", AppLocalization.T("controller.previewStopped"));
                 return EmitState();
             }
 
-            await StopGuardAsync().ConfigureAwait(false);
-            await EndPingAsync("Ядро остановлено").ConfigureAwait(false);
-            StopGeminiWatchdogLoop();
-            CancelGeminiReserveRefill();
-            CancelActiveGeminiCalibration();
-            StopAutoPingLoop();
-            StopRadarPolling();
-            await CollectTrafficAsync(CancellationToken.None, final: true).ConfigureAwait(false);
-            await _supervisor.StopAsync().ConfigureAwait(false);
-            _activeProbePorts = [];
-            _connectedSinceUtc = null;
-            _coreStartedWithVpnDns = false;
-            _runningPreferredHotspotInterfaceIsUp = true;
-            _uploadSpeedBps = 0;
-            _downloadSpeedBps = 0;
+            // Restore Windows System Proxy BEFORE stopping mihomo so apps never hit a dead loopback port.
+            _core.RestoreSystemProxyBestEffort();
+            await _guard.StopAsync().ConfigureAwait(false);
+            await _ping.EndPingAsync(AppLocalization.T("ping.reason.coreStopped")).ConfigureAwait(false);
+            _gemini.OnCoreStoppedOrCrashed();
+            _ping.StopAutoPingLoop();
+            _radar.StopPolling();
+            await _insights.CollectTrafficAsync(CancellationToken.None, final: true).ConfigureAwait(false);
+            await _core.StopCoreProcessAsync().ConfigureAwait(false);
+            _radar.ResetSpeeds();
             _lastError = null;
-            EmitToast("info", "CarbonVPN остановлен");
+            EmitToast("info", AppLocalization.T("controller.stopped"));
             return EmitState();
         }
         finally
@@ -474,14 +606,14 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await StopGuardAsync(required: true).ConfigureAwait(false);
+            await _guard.StopAsync(required: true).ConfigureAwait(false);
             _config.MainVpnEnabled = enabled;
             await ApplyMainSelectionAsync(ct).ConfigureAwait(false);
-            UpdateConnectedSinceForMainVpnState();
+            _core.UpdateConnectedSince(_config);
 
-            EmitToast("info", enabled ? "Основной VPN включён" : _config.GuardEnabled
-                ? "Основной VPN отключён. Усиленная защита блокирует интернет."
-                : "Основной VPN переключён в DIRECT (закреплённые туннели активны)");
+            EmitToast("info", enabled ? AppLocalization.T("controller.mainVpnOn") : _config.GuardEnabled
+                ? AppLocalization.T("controller.mainVpnOffGuard")
+                : AppLocalization.T("controller.mainVpnOffDirect"));
             return EmitState();
         }
         finally
@@ -498,8 +630,10 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var selection = string.IsNullOrWhiteSpace(pinnedServer) ? null : ResolveServerKey(pinnedServer.Trim());
-            await StopGuardAsync(required: true).ConfigureAwait(false);
+            string? selection = string.IsNullOrWhiteSpace(pinnedServer)
+                ? null
+                : _subscriptions.ResolveServerKey(pinnedServer.Trim());
+            await _guard.StopAsync(required: true).ConfigureAwait(false);
             _config.MainVpnEnabled = true;
             _config.MainCountryCode = string.IsNullOrWhiteSpace(countryCode)
                 ? "DE"
@@ -517,18 +651,19 @@ public sealed partial class VpnController : IDisposable
             }
 
             await ApplyMainSelectionAsync(ct).ConfigureAwait(false);
-            UpdateConnectedSinceForMainVpnState();
+            _core.UpdateConnectedSince(_config);
 
             if (!string.IsNullOrWhiteSpace(pinnedServer))
             {
-                EmitToast("info", $"Основной выход · {NodeLabel(_activeMainNode)}");
+                EmitToast("info", AppLocalization.F("controller.mainExit", NodeLabel(_routing.ActiveMainNode)));
             }
             else
             {
-                string countryRu = _countries
+                string countryRu = _subscriptions.Countries
                     .FirstOrDefault(c => string.Equals(c.CountryCode, _config.MainCountryCode, StringComparison.OrdinalIgnoreCase))
                     ?.CountryNameRu ?? _config.MainCountryCode;
-                EmitToast("info", $"Основная страна: {countryRu}");
+                string countryName = AppLocalization.CountryName(_config.MainCountryCode, countryRu);
+                EmitToast("info", AppLocalization.F("controller.mainCountry", countryName));
             }
 
             return EmitState();
@@ -547,38 +682,12 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await EndPingAsync("Изменился сетевой адаптер").ConfigureAwait(false);
-            bool wasEnabled = _config.HotspotLteMode;
-            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
-            _config.HotspotLteMode = enabled;
-            if (interfaceName is not null)
-            {
-                _config.PreferredHotspotInterface = string.IsNullOrWhiteSpace(interfaceName)
-                    ? null
-                    : interfaceName.Trim();
-            }
-
-            if (enabled)
-            {
-                AdapterCandidate? chosen = string.IsNullOrWhiteSpace(_config.PreferredHotspotInterface)
-                    ? null
-                    : _adapters.FirstOrDefault(a =>
-                        string.Equals(a.Name, _config.PreferredHotspotInterface, StringComparison.OrdinalIgnoreCase));
-
-                if (chosen is null || !chosen.IsUp || !chosen.HasInternetAccess)
-                {
-                    AdapterCandidate? wifi = _adapters.FirstOrDefault(a => a.Type == "Wi-Fi" && a.IsUp && a.HasInternetAccess)
-                        ?? _adapters.FirstOrDefault(a => a.Type == "Wi-Fi" && a.IsUp);
-                    if (wifi is not null)
-                    {
-                        _config.PreferredHotspotInterface = wifi.Name;
-                    }
-                }
-            }
-
+            await _ping.EndPingAsync(AppLocalization.T("ping.reason.adapterChanged")).ConfigureAwait(false);
+            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
+            bool needsReload = RoutingEngine.ApplyHotspotLte(_config, _adapters, enabled, interfaceName);
             _configStore.Save(_config);
 
-            if (!wasEnabled && !enabled)
+            if (!needsReload)
             {
                 return EmitState();
             }
@@ -586,8 +695,13 @@ public sealed partial class VpnController : IDisposable
             GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(
                 ct,
                 reprobeTunInterface: true).ConfigureAwait(false);
-            await CloseMainConnectionsBestEffortAsync(generated.AllSelectorTargets(_config.Tunnels), ct).ConfigureAwait(false);
-            EmitToast("info", enabled ? "Режим раздачи / LTE включён" : "Режим раздачи / LTE выключен");
+            await _routing.CloseMainConnectionsBestEffortAsync(
+                _core.ApiClient,
+                _core.IsRunning,
+                _config,
+                generated.AllSelectorTargets(_config.Tunnels),
+                ct).ConfigureAwait(false);
+            EmitToast("info", enabled ? AppLocalization.T("controller.lteOn") : AppLocalization.T("controller.lteOff"));
             return EmitState();
         }
         finally
@@ -603,41 +717,25 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            TunnelRule copy = rule.Clone();
-            if (copy.RouteMode == TunnelRouteMode.PinnedServer)
-                copy.TargetKey = ResolveServerKey(copy.TargetKey) ?? "";
-            if (string.IsNullOrWhiteSpace(copy.Id))
-            {
-                copy.Id = $"custom_{Guid.NewGuid():N}"[..15];
-            }
-
-            int idx = _config.Tunnels.FindIndex(t => string.Equals(t.Id, copy.Id, StringComparison.OrdinalIgnoreCase));
-            TunnelRule? previousRule = idx >= 0 ? _config.Tunnels[idx].Clone() : null;
-            TunnelRuntimeStatus? previousStatus = _rawTunnelStatuses.TryGetValue(copy.Id, out TunnelRuntimeStatus? prevSt)
-                ? prevSt.Clone()
-                : null;
-
-            if (idx >= 0)
-            {
-                copy.IsBuiltInPreset = _config.Tunnels[idx].IsBuiltInPreset;
-                _config.Tunnels[idx] = copy;
-                if (previousRule is not null && HasOnlyVisualFavoriteChanged(previousRule, copy))
-                {
-                    _configStore.Save(_config);
-                    return EmitState();
-                }
-            }
-            else
-            {
-                copy.IsBuiltInPreset = false;
-                _config.Tunnels.Add(copy);
-            }
-
+            SaveTunnelMutation mutation = _routing.ApplySaveTunnel(_config, rule, _subscriptions.ResolveServerKey);
             _configStore.Save(_config);
+            if (mutation.VisualFavoriteOnly)
+            {
+                return EmitState();
+            }
+
             GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-            generated.InitialTunnelStatuses.TryGetValue(copy.Id, out TunnelRuntimeStatus? updatedStatus);
-            await CloseTunnelConnectionsBestEffortAsync(previousRule, previousStatus, copy, updatedStatus, ct).ConfigureAwait(false);
-            EmitToast("success", $"Туннель '{copy.Name}' сохранён");
+            generated.InitialTunnelStatuses.TryGetValue(mutation.SavedRule.Id, out TunnelRuntimeStatus? updatedStatus);
+            await _routing.CloseTunnelConnectionsBestEffortAsync(
+                _core.ApiClient,
+                _core.IsRunning,
+                _config,
+                mutation.PreviousRule,
+                mutation.PreviousStatus,
+                mutation.SavedRule,
+                updatedStatus,
+                ct).ConfigureAwait(false);
+            EmitToast("success", AppLocalization.F("controller.tunnelSaved", mutation.SavedRule.Name));
             return EmitState();
         }
         finally
@@ -650,22 +748,17 @@ public sealed partial class VpnController : IDisposable
     {
         if (string.IsNullOrWhiteSpace(id))
         {
-            throw new ArgumentException("Идентификатор туннеля не задан.", nameof(id));
+            throw new ArgumentException(AppLocalization.T("controller.tunnelIdMissing"), nameof(id));
         }
 
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            TunnelRule? existing = _config.Tunnels.FirstOrDefault(
-                t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
-            if (existing is null || existing.IsFavorite == isFavorite)
+            if (RoutingEngine.ApplySetTunnelFavorite(_config, id, isFavorite))
             {
-                return EmitState();
+                _configStore.Save(_config);
             }
 
-            // Visual card pin only: preserve _config.Tunnels rule priority and never hot-reload or drop connections.
-            existing.IsFavorite = isFavorite;
-            _configStore.Save(_config);
             return EmitState();
         }
         finally
@@ -681,23 +774,7 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            List<string> cleaned = [];
-            HashSet<string> seen = new(StringComparer.Ordinal);
-            foreach (string raw in serverNames)
-            {
-                if (string.IsNullOrWhiteSpace(raw))
-                {
-                    continue;
-                }
-
-                string trimmed = ResolveServerKey(raw.Trim())!;
-                if (seen.Add(trimmed))
-                {
-                    cleaned.Add(trimmed);
-                }
-            }
-
-            _config.FavoriteServers = cleaned;
+            RoutingEngine.ApplySetFavoriteServers(_config, serverNames, _subscriptions.ResolveServerKey);
             _configStore.Save(_config);
             return EmitState();
         }
@@ -714,44 +791,11 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_config.Tunnels.Count <= 1)
+            if (RoutingEngine.ApplyReorderTunnels(_config, orderedTunnelIds))
             {
-                return EmitState();
+                _configStore.Save(_config);
             }
 
-            Dictionary<string, TunnelRule> byId = new(StringComparer.OrdinalIgnoreCase);
-            foreach (TunnelRule tunnel in _config.Tunnels)
-            {
-                byId.TryAdd(tunnel.Id, tunnel);
-            }
-
-            List<TunnelRule> reordered = new(_config.Tunnels.Count);
-            HashSet<string> placed = new(StringComparer.OrdinalIgnoreCase);
-
-            foreach (string rawId in orderedTunnelIds)
-            {
-                if (string.IsNullOrWhiteSpace(rawId))
-                {
-                    continue;
-                }
-
-                string id = rawId.Trim();
-                if (byId.TryGetValue(id, out TunnelRule? tunnel) && placed.Add(tunnel.Id))
-                {
-                    reordered.Add(tunnel);
-                }
-            }
-
-            foreach (TunnelRule tunnel in _config.Tunnels)
-            {
-                if (placed.Add(tunnel.Id))
-                {
-                    reordered.Add(tunnel);
-                }
-            }
-
-            _config.Tunnels = reordered;
-            _configStore.Save(_config);
             return EmitState();
         }
         finally
@@ -764,48 +808,41 @@ public sealed partial class VpnController : IDisposable
     {
         if (string.IsNullOrWhiteSpace(id))
         {
-            throw new ArgumentException("Идентификатор туннеля не задан.", nameof(id));
+            throw new ArgumentException(AppLocalization.T("controller.tunnelIdMissing"), nameof(id));
         }
 
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            TunnelRule? existing = _config.Tunnels.FirstOrDefault(
-                t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
-            if (existing is null || existing.IsHidden == isHidden)
+            HideTunnelMutation mutation = _routing.ApplySetTunnelHidden(_config, id, isHidden);
+            if (!mutation.Changed || mutation.Target is null)
             {
                 return EmitState();
             }
 
+            _configStore.Save(_config);
             if (isHidden)
             {
-                TunnelRule previousRule = existing.Clone();
-                TunnelRuntimeStatus? previousStatus = _rawTunnelStatuses.TryGetValue(existing.Id, out TunnelRuntimeStatus? prevSt)
-                    ? prevSt.Clone()
-                    : null;
-
-                existing.IsHidden = true;
-                bool wasEnabled = existing.Enabled;
-                if (wasEnabled)
-                {
-                    existing.Enabled = false;
-                }
-
-                _configStore.Save(_config);
-                if (wasEnabled)
+                if (mutation.NeedsReload)
                 {
                     GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-                    generated.InitialTunnelStatuses.TryGetValue(existing.Id, out TunnelRuntimeStatus? updatedStatus);
-                    await CloseTunnelConnectionsBestEffortAsync(previousRule, previousStatus, existing, updatedStatus, ct).ConfigureAwait(false);
+                    generated.InitialTunnelStatuses.TryGetValue(mutation.Target.Id, out TunnelRuntimeStatus? updatedStatus);
+                    await _routing.CloseTunnelConnectionsBestEffortAsync(
+                        _core.ApiClient,
+                        _core.IsRunning,
+                        _config,
+                        mutation.PreviousRule,
+                        mutation.PreviousStatus,
+                        mutation.Target,
+                        updatedStatus,
+                        ct).ConfigureAwait(false);
                 }
 
-                EmitToast("info", $"Туннель «{existing.Name}» скрыт в архив");
+                EmitToast("info", AppLocalization.F("controller.tunnelHidden", mutation.Target.Name));
             }
             else
             {
-                existing.IsHidden = false;
-                _configStore.Save(_config);
-                EmitToast("success", $"Туннель «{existing.Name}» возвращён из архива");
+                EmitToast("success", AppLocalization.F("controller.tunnelRestored", mutation.Target.Name));
             }
 
             return EmitState();
@@ -821,311 +858,30 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            TunnelRule? existing = _config.Tunnels.FirstOrDefault(
-                t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
-            if (existing is null)
+            DeleteTunnelMutation mutation = _routing.ApplyDeleteTunnel(_config, id);
+            if (mutation.RemovedRule is null)
             {
                 return EmitState();
             }
 
-            TunnelRule previousRule = existing.Clone();
-            TunnelRuntimeStatus? previousStatus = _rawTunnelStatuses.TryGetValue(previousRule.Id, out TunnelRuntimeStatus? prevSt)
-                ? prevSt.Clone()
-                : null;
-
-            _config.Tunnels.Remove(existing);
-
             _configStore.Save(_config);
             await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-            await CloseTunnelConnectionsBestEffortAsync(previousRule, previousStatus, updatedRule: null, updatedStatus: null, ct).ConfigureAwait(false);
-            EmitToast("info", $"Туннель '{existing.Name}' удалён");
+            await _routing.CloseTunnelConnectionsBestEffortAsync(
+                _core.ApiClient,
+                _core.IsRunning,
+                _config,
+                mutation.RemovedRule,
+                mutation.PreviousStatus,
+                updatedRule: null,
+                updatedStatus: null,
+                ct).ConfigureAwait(false);
+            EmitToast("info", AppLocalization.F("controller.tunnelDeleted", mutation.RemovedRule.Name));
             return EmitState();
         }
         finally
         {
             _opLock.Release();
         }
-    }
-
-    public async Task<int?> PingServerAsync(string name, CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return null;
-        }
-
-        if (_pingRun?.Join(name) is { } pending) return await pending.WaitAsync(ct).ConfigureAwait(false);
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(8));
-        try { return await MeasureSingleAsync(name, deadline.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
-    }
-
-    private async Task<int?> MeasureSingleAsync(string name, CancellationToken ct)
-    {
-        await _manualSlots.WaitAsync(ct).ConfigureAwait(false);
-        Interlocked.Increment(ref _manualPingInFlight);
-        Interlocked.Increment(ref _manualPingVersion);
-        try
-        {
-            int? delay;
-            string? resolvedNodeName = ResolvePingTargetNodeName(name);
-            MihomoApiClient? api = _supervisor.IsRunning && _supervisor.ApiClient is { } liveApi
-                ? liveApi
-                : await EnsureProbeApiAsync(ct).ConfigureAwait(false);
-
-            if (api is not null)
-            {
-                delay = await api.MeasureServerDelayAsync(name, ct).ConfigureAwait(false);
-                if (!delay.HasValue && !string.IsNullOrWhiteSpace(resolvedNodeName) && resolvedNodeName != name)
-                {
-                    delay = await api.MeasureServerDelayAsync(resolvedNodeName, ct).ConfigureAwait(false);
-                }
-
-                if (!_supervisor.IsRunning && _probeSupervisor.IsRunning)
-                {
-                    ResetProbeIdleTimer();
-                }
-            }
-            else
-            {
-                string lookupName = resolvedNodeName ?? name;
-                ServerNode? node = _nodes.FirstOrDefault(n => string.Equals(n.Name, lookupName, StringComparison.Ordinal));
-                if (node is null)
-                {
-                    return null;
-                }
-
-                string? localBindIp = await GetBestPhysicalIpv4Async(ct).ConfigureAwait(false);
-                delay = await MeasureTcpPingAsync(node.Server, node.Port, localBindIp, 2500, ct).ConfigureAwait(false);
-            }
-
-            string targetName = resolvedNodeName ?? name;
-            ServerNode? target = _nodes.FirstOrDefault(n => string.Equals(n.Name, targetName, StringComparison.Ordinal));
-            if (target is not null)
-            {
-                target.PingMs = delay;
-                _countries = NodeCatalog.BuildCountries(_nodes);
-                SyncTunnelStatusMetadata(_lastSelectors);
-                EmitState();
-            }
-
-            return delay;
-        }
-        finally
-        {
-            _manualSlots.Release();
-            Interlocked.Decrement(ref _manualPingInFlight);
-        }
-    }
-
-    public async Task<AppStateSnapshot> PingCountryServersAsync(string? countryCode = null, CancellationToken ct = default)
-    {
-        List<ServerNode> targets;
-        if (!string.IsNullOrWhiteSpace(countryCode))
-        {
-            targets =
-            [
-                .. _nodes
-                    .Where(n => string.Equals(n.CountryCode, countryCode.Trim(), StringComparison.OrdinalIgnoreCase))
-                    .Take(16)
-            ];
-        }
-        else
-        {
-            HashSet<string> targetNames = new(StringComparer.Ordinal);
-            foreach (CountrySummary c in _countries)
-            {
-                if (!string.IsNullOrWhiteSpace(c.RecommendedServer))
-                {
-                    targetNames.Add(c.RecommendedServer);
-                }
-
-                if (!string.IsNullOrWhiteSpace(c.RecommendedLteServer))
-                {
-                    targetNames.Add(c.RecommendedLteServer);
-                }
-            }
-
-            foreach (TunnelRule t in _config.Tunnels.Where(t => t.RouteMode == TunnelRouteMode.PinnedServer && !string.IsNullOrWhiteSpace(t.TargetKey)))
-            {
-                targetNames.Add(t.TargetKey);
-            }
-
-            targets = [.. _nodes.Where(n => targetNames.Contains(n.Name))];
-        }
-
-        return await PingTargetNodesAsync(targets, ct).ConfigureAwait(false);
-    }
-
-    public async Task<AppStateSnapshot> PingServersBatchAsync(IReadOnlyList<string> names, CancellationToken ct = default)
-    {
-        if (names is null || names.Count == 0)
-        {
-            return GetSnapshot();
-        }
-
-        HashSet<string> set = new(names.Where(n => !string.IsNullOrWhiteSpace(n)), StringComparer.Ordinal);
-        List<ServerNode> targets = [.. _nodes.Where(n => set.Contains(n.Name))];
-        return await PingTargetNodesAsync(targets, ct).ConfigureAwait(false);
-    }
-
-    private async Task<AppStateSnapshot> PingTargetNodesAsync(List<ServerNode> targets, CancellationToken ct)
-    {
-        if (targets.Count == 0)
-        {
-            return GetSnapshot();
-        }
-
-        var run = await BeginPingAsync(Guid.NewGuid().ToString("N"), targets.Select(n => n.Name).ToArray(), ct).ConfigureAwait(false);
-        using var reg = ct.Register(() => run.Cancel("Проверка отменена"));
-        await run.Completion.ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        return GetSnapshot();
-    }
-
-    public Task<List<RunningAppInfo>> GetRunningAppsAsync(CancellationToken ct = default)
-    {
-        return Task.Run(RunningAppsScanner.Scan, ct);
-    }
-
-    public async Task<List<RadarItem>> GetRadarAsync(CancellationToken ct = default)
-    {
-        if (IsPreviewMode)
-        {
-            if (!_previewSimulatedRunning)
-            {
-                return [];
-            }
-
-            return BuildPreviewRadarItems();
-        }
-
-        MihomoApiClient? api = _supervisor.ApiClient;
-        if (api is null || !_supervisor.IsRunning)
-        {
-            return [];
-        }
-
-        MihomoConnectionsSnapshot snap = await api.GetConnectionsAsync(ct).ConfigureAwait(false);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-
-        var displayNames = _nodes.ToDictionary(n => n.Name, n => n.DisplayName, StringComparer.Ordinal);
-        Dictionary<string, RadarAggregate> grouped = new(StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, int> tunnelConnectionCounts = new(StringComparer.Ordinal);
-
-        foreach (MihomoConnectionItem conn in snap.Connections)
-        {
-            if (conn.Chains.Any(MihomoConfigGenerator.IsProbeSelectGroup))
-            {
-                continue;
-            }
-
-            string procName = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.Process);
-            string procPath = conn.Metadata.ProcessPath ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(procName) && !string.IsNullOrWhiteSpace(procPath))
-            {
-                procName = Path.GetFileName(procPath);
-            }
-
-            string host = !string.IsNullOrWhiteSpace(conn.Metadata.Host)
-                ? conn.Metadata.Host.Trim()
-                : conn.Metadata.DestinationIP.Trim();
-
-            string key = $"{procName}|{host}";
-            string chain = conn.Chains.Count > 0 ? string.Join(" -> ", conn.Chains.AsEnumerable().Reverse()
-                .Select(hop => displayNames.GetValueOrDefault(hop, hop))) : "DIRECT";
-            string matchedTunnelId = ResolveMatchedTunnelId(conn.Chains);
-
-            if (!string.IsNullOrEmpty(matchedTunnelId))
-            {
-                tunnelConnectionCounts[matchedTunnelId] = tunnelConnectionCounts.GetValueOrDefault(matchedTunnelId) + 1;
-            }
-
-            if (!grouped.TryGetValue(key, out RadarAggregate? agg))
-            {
-                agg = new RadarAggregate
-                {
-                    Key = key,
-                    ProcessName = procName,
-                    ProcessPath = procPath,
-                    Host = host,
-                    DestinationIp = conn.Metadata.DestinationIP,
-                    CurrentChain = chain,
-                    MatchedRule = string.IsNullOrWhiteSpace(conn.RulePayload) ? conn.Rule : $"{conn.Rule}:{conn.RulePayload}",
-                    MatchedTunnelId = matchedTunnelId
-                };
-                grouped[key] = agg;
-            }
-
-            agg.UploadBytes += conn.Upload;
-            agg.DownloadBytes += conn.Download;
-            agg.ConnectionCount++;
-        }
-
-        List<RadarItem> items = new(grouped.Count);
-        lock (_radarLock)
-        {
-            double elapsedSec = _lastRadarSampleAt == DateTimeOffset.MinValue
-                ? 0
-                : Math.Max(0.2, (now - _lastRadarSampleAt).TotalSeconds);
-
-            _hasTrafficSample = elapsedSec > 0 && elapsedSec < 6 && snap.UploadTotal >= _prevTotalUpload && snap.DownloadTotal >= _prevTotalDownload;
-            if (_hasTrafficSample)
-            {
-                _uploadSpeedBps = Math.Max(0, (long)((snap.UploadTotal - _prevTotalUpload) / elapsedSec));
-                _downloadSpeedBps = Math.Max(0, (long)((snap.DownloadTotal - _prevTotalDownload) / elapsedSec));
-            }
-
-            _totalUploadBytes = snap.UploadTotal;
-            _totalDownloadBytes = snap.DownloadTotal;
-            _prevTotalUpload = snap.UploadTotal;
-            _prevTotalDownload = snap.DownloadTotal;
-            _lastRadarSampleAt = now;
-
-            Dictionary<string, long> nextDownloadMap = new(StringComparer.Ordinal);
-            foreach (RadarAggregate agg in grouped.Values)
-            {
-                nextDownloadMap[agg.Key] = agg.DownloadBytes;
-                long speed = 0;
-                if (elapsedSec > 0 && _prevItemDownloadBytes.TryGetValue(agg.Key, out long prevDl) && agg.DownloadBytes >= prevDl)
-                {
-                    speed = (long)((agg.DownloadBytes - prevDl) / elapsedSec);
-                }
-
-                items.Add(new RadarItem
-                {
-                    Key = agg.Key,
-                    ProcessName = agg.ProcessName,
-                    ProcessPath = agg.ProcessPath,
-                    IconBase64 = RunningAppsScanner.TryGetIconBase64(agg.ProcessPath),
-                    Host = agg.Host,
-                    DestinationIp = agg.DestinationIp,
-                    CurrentChain = agg.CurrentChain,
-                    MatchedRule = agg.MatchedRule,
-                    MatchedTunnelId = agg.MatchedTunnelId,
-                    UploadBytes = agg.UploadBytes,
-                    DownloadBytes = agg.DownloadBytes,
-                    DownloadSpeedBps = speed,
-                    ConnectionCount = agg.ConnectionCount
-                });
-            }
-
-            _prevItemDownloadBytes = nextDownloadMap;
-        }
-
-        foreach (TunnelRuntimeStatus status in _tunnelStatuses.Values)
-        {
-            status.ActiveConnectionsCount = tunnelConnectionCounts.GetValueOrDefault(status.TunnelId);
-        }
-
-        return
-        [
-            .. items
-                .OrderByDescending(i => i.DownloadSpeedBps)
-                .ThenByDescending(i => i.DownloadBytes + i.UploadBytes)
-                .Take(50)
-        ];
     }
 
     public async Task<AppStateSnapshot> ReassignRadarItemAsync(
@@ -1140,154 +896,37 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            string normProc = MihomoConfigGenerator.NormalizeProcessName(processName);
-            string normHost = MihomoConfigGenerator.NormalizeDomain(host);
-            bool hostIsIp = IPAddress.TryParse(host?.Trim(), out _);
-            string? normalizedCidr = hostIsIp ? MihomoConfigGenerator.NormalizeIpCidr(host!) : null;
-            bool shouldAddProc = !string.IsNullOrWhiteSpace(normProc) &&
-                                 (string.IsNullOrWhiteSpace(normHost) || !BrowserProcesses.Contains(normProc));
-
-            TunnelRule? target = _config.Tunnels.FirstOrDefault(
-                t => string.Equals(t.Id, targetTunnelId, StringComparison.OrdinalIgnoreCase));
-            TunnelRule? previousRule = target?.Clone();
-            TunnelRuntimeStatus? previousStatus = target is not null &&
-                _rawTunnelStatuses.TryGetValue(target.Id, out TunnelRuntimeStatus? prevSt)
-                ? prevSt.Clone()
-                : null;
-
-            if (target is null)
-            {
-                string id = string.IsNullOrWhiteSpace(targetTunnelId) || targetTunnelId == "__new__"
-                    ? $"custom_{Guid.NewGuid():N}"[..15]
-                    : targetTunnelId.Trim();
-                string fallbackName = !string.IsNullOrWhiteSpace(newTunnelName)
-                    ? newTunnelName.Trim()
-                    : (!string.IsNullOrWhiteSpace(normProc) ? normProc : normHost);
-
-                target = new TunnelRule
-                {
-                    Id = id,
-                    Name = fallbackName,
-                    Icon = "shield",
-                    Enabled = true,
-                    AlwaysOn = true,
-                    RouteMode = routeMode ?? TunnelRouteMode.MainVpn,
-                    TargetKey = targetKey ?? string.Empty
-                };
-                _config.Tunnels.Add(target);
-            }
-            else
-            {
-                if (routeMode.HasValue)
-                {
-                    target.RouteMode = routeMode.Value;
-                }
-
-                if (targetKey is not null)
-                {
-                    target.TargetKey = targetKey;
-                }
-
-                target.Enabled = true;
-            }
-
-            foreach (TunnelRule other in _config.Tunnels)
-            {
-                if (string.Equals(other.Id, target.Id, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (hostIsIp && !string.IsNullOrWhiteSpace(normalizedCidr))
-                {
-                    other.IpCidrs.RemoveAll(c =>
-                        string.Equals(MihomoConfigGenerator.NormalizeIpCidr(c), normalizedCidr, StringComparison.OrdinalIgnoreCase));
-                }
-                else if (!string.IsNullOrWhiteSpace(normHost))
-                {
-                    other.Domains.RemoveAll(d =>
-                        string.Equals(MihomoConfigGenerator.NormalizeDomain(d), normHost, StringComparison.OrdinalIgnoreCase));
-                }
-
-                if (shouldAddProc)
-                {
-                    other.Processes.RemoveAll(p =>
-                        string.Equals(MihomoConfigGenerator.NormalizeProcessName(p), normProc, StringComparison.OrdinalIgnoreCase));
-                }
-            }
-
-            if (hostIsIp && !string.IsNullOrWhiteSpace(normalizedCidr))
-            {
-                if (!target.IpCidrs.Contains(normalizedCidr, StringComparer.OrdinalIgnoreCase))
-                {
-                    target.IpCidrs.Add(normalizedCidr);
-                }
-            }
-            else if (!string.IsNullOrWhiteSpace(normHost))
-            {
-                if (!target.Domains.Contains(normHost, StringComparer.OrdinalIgnoreCase))
-                {
-                    target.Domains.Add(normHost);
-                }
-            }
-
-            if (shouldAddProc)
-            {
-                if (!target.Processes.Contains(normProc, StringComparer.OrdinalIgnoreCase))
-                {
-                    target.Processes.Add(normProc);
-                }
-            }
+            RadarReassignMutation mutation = _routing.ApplyReassignRadarItem(
+                _config,
+                processName,
+                host,
+                targetTunnelId,
+                routeMode,
+                targetKey,
+                newTunnelName);
 
             _configStore.Save(_config);
             GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-            generated.InitialTunnelStatuses.TryGetValue(target.Id, out TunnelRuntimeStatus? updatedStatus);
-            await CloseTunnelConnectionsBestEffortAsync(previousRule, previousStatus, target, updatedStatus, ct).ConfigureAwait(false);
+            generated.InitialTunnelStatuses.TryGetValue(mutation.Target.Id, out TunnelRuntimeStatus? updatedStatus);
+            await _routing.CloseTunnelConnectionsBestEffortAsync(
+                _core.ApiClient,
+                _core.IsRunning,
+                _config,
+                mutation.PreviousRule,
+                mutation.PreviousStatus,
+                mutation.Target,
+                updatedStatus,
+                ct).ConfigureAwait(false);
 
             // Close existing connections for this process/host so new routing applies immediately.
-            if (_supervisor.IsRunning && _supervisor.ApiClient is { } api)
-            {
-                try
-                {
-                    MihomoConnectionsSnapshot snap = await api.GetConnectionsAsync(ct).ConfigureAwait(false);
-                    foreach (MihomoConnectionItem conn in snap.Connections)
-                    {
-                        string connProc = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.Process);
-                        string connHost = conn.Metadata.Host;
-                        string connDestIp = conn.Metadata.DestinationIP;
-                        bool matchProc = !string.IsNullOrWhiteSpace(normProc) &&
-                                         string.Equals(connProc, normProc, StringComparison.OrdinalIgnoreCase);
-                        bool matchHost = !string.IsNullOrWhiteSpace(normHost) &&
-                                         (connHost.Contains(normHost, StringComparison.OrdinalIgnoreCase) ||
-                                          string.Equals(connDestIp, normHost, StringComparison.OrdinalIgnoreCase));
-                        if (matchProc || matchHost)
-                        {
-                            try
-                            {
-                                await api.CloseConnectionAsync(conn.Id, ct).ConfigureAwait(false);
-                            }
-                            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                            {
-                                throw;
-                            }
-                            catch
-                            {
-                                // Non-fatal if a single connection already closed.
-                            }
-                        }
-                    }
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch
-                {
-                    // Non-fatal if connection close fails.
-                }
-            }
+            await _routing.CloseRadarItemConnectionsBestEffortAsync(
+                _core.ApiClient,
+                _core.IsRunning,
+                mutation.NormalizedProcess,
+                mutation.NormalizedHost,
+                ct).ConfigureAwait(false);
 
-            EmitToast("success", $"Трафик переназначен в '{target.Name}'");
+            EmitToast("success", AppLocalization.F("controller.trafficReassigned", mutation.Target.Name));
             return EmitState();
         }
         finally
@@ -1295,6 +934,116 @@ public sealed partial class VpnController : IDisposable
             _opLock.Release();
         }
     }
+
+    public async Task<AppStateSnapshot> SetConnectionModeAsync(
+        string mode,
+        bool startCore = false,
+        bool bypassForeignCheck = false,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(mode) ||
+            (!string.Equals(mode.Trim(), ConnectionModes.Tun, StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(mode.Trim(), ConnectionModes.SystemProxy, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException(AppLocalization.T("controller.unknownConnectionMode"), nameof(mode));
+        }
+
+        string normalized = ConnectionModes.Normalize(mode);
+        bool restartCore = false;
+        bool shouldStartCore = false;
+
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (normalized == ConnectionModes.SystemProxy && _config.GuardEnabled)
+            {
+                throw new InvalidOperationException(AppLocalization.T("controller.disableGuardForProxy"));
+            }
+
+            if (IsPreviewMode)
+            {
+                _core.ApplyPreviewConnectionMode(_config, normalized, startCore);
+                _lastError = null;
+                EmitToast("info", normalized == ConnectionModes.SystemProxy
+                    ? AppLocalization.T("controller.modeSystemProxy")
+                    : AppLocalization.T("controller.modeTun"));
+                return EmitState();
+            }
+
+            string currentMode = ConnectionModes.Normalize(_config.ConnectionMode);
+            bool modeChanged = !string.Equals(currentMode, normalized, StringComparison.Ordinal);
+
+            if (!modeChanged && !startCore)
+            {
+                if (normalized == ConnectionModes.SystemProxy)
+                {
+                    _core.ClearFallbackSuggestion();
+                }
+
+                return EmitState();
+            }
+
+            if (_core.IsRunning)
+            {
+                if (!modeChanged)
+                {
+                    return EmitState();
+                }
+
+                restartCore = true;
+            }
+            else
+            {
+                _config.ConnectionMode = normalized;
+                _configStore.Save(_config);
+                _core.ClearFallbackSuggestion();
+                _lastError = null;
+                UpdatePreviewGeneratedStatus();
+                if (!startCore)
+                {
+                    EmitToast("info", normalized == ConnectionModes.SystemProxy
+                        ? AppLocalization.T("controller.modeSystemProxy")
+                        : AppLocalization.T("controller.modeTun"));
+                    return EmitState();
+                }
+
+                shouldStartCore = true;
+            }
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+
+        if (restartCore)
+        {
+            await StopCoreAsync(ct).ConfigureAwait(false);
+            await _opLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                _config.ConnectionMode = normalized;
+                _configStore.Save(_config);
+                _core.ClearFallbackSuggestion();
+                _lastError = null;
+                EmitState();
+            }
+            finally
+            {
+                _opLock.Release();
+            }
+
+            return await StartCoreAsync(bypassForeignCheck, ct).ConfigureAwait(false);
+        }
+
+        if (shouldStartCore)
+        {
+            return await StartCoreAsync(bypassForeignCheck, ct).ConfigureAwait(false);
+        }
+
+        return GetSnapshot();
+    }
+
+    public void RestoreSystemProxySyncBestEffort() => _core.RestoreSystemProxyBestEffort();
 
     public async Task<AppStateSnapshot> SetAutostartAsync(
         bool enabled,
@@ -1306,14 +1055,207 @@ public sealed partial class VpnController : IDisposable
         {
             if (IsPreviewMode)
             {
-                EmitToast("info", "В режиме превью автозапуск Windows не изменяется");
+                EmitToast("info", AppLocalization.T("controller.previewAutostartIgnored"));
                 return EmitState();
             }
 
-            AutostartService.SetAutostart(enabled, startMinimized);
+            bool unprivilegedUserMode = IsSystemProxyMode;
+            bool useServiceMode = !unprivilegedUserMode &&
+                                  CoreServiceClient.IsInstalledInProgramFiles() &&
+                                  CoreServiceClient.IsServiceRegistered();
+            AutostartService.SetAutostart(
+                enabled,
+                startMinimized,
+                useServiceMode: useServiceMode,
+                unprivilegedUserMode: unprivilegedUserMode);
             _config.AutostartEnabled = enabled;
             _config.StartMinimizedToTray = startMinimized;
             _configStore.Save(_config);
+            return EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    public async Task<AppStateSnapshot> SetLanguageAsync(string language, CancellationToken ct = default)
+    {
+        if (!AppLanguages.TryNormalize(language, out string normalized))
+        {
+            throw new ArgumentException(AppLocalization.T("controller.unknownLanguage"), nameof(language));
+        }
+
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            bool changed = !string.Equals(_config.Language, normalized, StringComparison.Ordinal);
+            _config.Language = normalized;
+            AppLocalization.SetDefaultLanguage(normalized);
+            if (changed)
+            {
+                _configStore.Save(_config);
+            }
+
+            _foreignVpn = ForeignVpnDetector.RebuildSummary(_foreignVpn);
+            // Re-localize warnings, tunnel targets, special routes, and active main node
+            // purely in memory without touching the running core or dropping any connection.
+            GeneratedMihomoConfig preview = GenerateConfigForCurrentRuntime();
+            _routing.RefreshLocalizedMetadata(preview, _config, _subscriptions.Nodes, _subscriptions.Countries);
+            return EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    public Task<AppStateSnapshot> SetProviderRulesAsync(bool enabled, CancellationToken ct = default) =>
+        ApplyReloadableConfigChangeAsync(
+            isChanged: () => _config.ProviderRulesEnabled != enabled,
+            apply: () => _config.ProviderRulesEnabled = enabled,
+            revert: () => _config.ProviderRulesEnabled = !enabled,
+            rollbackError: AppLocalization.T("controller.rollbackRoutesFailed"),
+            applyError: AppLocalization.T("controller.applyProviderRulesFailed"),
+            ct: ct);
+
+    public async Task<AppStateSnapshot> SetDnsSettingsAsync(
+        string? dnsPreset,
+        IReadOnlyList<string>? customServers = null,
+        string? regionalDnsPreset = null,
+        CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            DnsSettingsMutation mutation = RoutingEngine.PrepareDnsSettingsChange(
+                _config,
+                dnsPreset,
+                customServers,
+                regionalDnsPreset);
+            if (!mutation.Changed)
+            {
+                return EmitState();
+            }
+
+            mutation.Apply(_config);
+            try
+            {
+                await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
+                _configStore.Save(_config);
+            }
+            catch
+            {
+                mutation.Revert(_config);
+                try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false); }
+                catch { _lastError = AppLocalization.T("controller.rollbackDnsFailed"); }
+                throw new InvalidOperationException(_lastError ?? AppLocalization.T("controller.applyDnsFailed"));
+            }
+
+            return EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    public Task<AppStateSnapshot> SetDnsFakeIpAsync(bool enabled, CancellationToken ct = default) =>
+        ApplyReloadableConfigChangeAsync(
+            isChanged: () => _config.DnsFakeIpEnabled != enabled,
+            apply: () => _config.DnsFakeIpEnabled = enabled,
+            revert: () => _config.DnsFakeIpEnabled = !enabled,
+            rollbackError: AppLocalization.T("controller.rollbackDnsModeFailed"),
+            applyError: AppLocalization.T("controller.toggleFakeIpFailed"),
+            ct: ct);
+
+    public Task<AppStateSnapshot> SetIpv6EnabledAsync(bool enabled, CancellationToken ct = default) =>
+        ApplyReloadableConfigChangeAsync(
+            isChanged: () => _config.Ipv6Enabled != enabled,
+            apply: () => _config.Ipv6Enabled = enabled,
+            revert: () => _config.Ipv6Enabled = !enabled,
+            rollbackError: AppLocalization.T("controller.rollbackIpv6Failed"),
+            applyError: AppLocalization.T("controller.toggleIpv6Failed"),
+            ct: ct);
+
+    public Task<AppStateSnapshot> SetAllowLanAsync(bool enabled, CancellationToken ct = default) =>
+        ApplyReloadableConfigChangeAsync(
+            isChanged: () => _config.AllowLanEnabled != enabled,
+            apply: () => _config.AllowLanEnabled = enabled,
+            revert: () => _config.AllowLanEnabled = !enabled,
+            rollbackError: AppLocalization.T("controller.rollbackLanFailed"),
+            applyError: AppLocalization.T("controller.toggleLanFailed"),
+            // Mihomo only rebinds mixed-port / allow-lan listeners when PUT /configs uses force=true.
+            force: true,
+            ct: ct);
+
+    public async Task<AppStateSnapshot> SetHideDeviceHwidAsync(bool enabled, CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_config.HideDeviceHwid == enabled) return EmitState();
+            _config.HideDeviceHwid = enabled;
+            _configStore.Save(_config);
+            return EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    public async Task<AppStateSnapshot> SetAntiDpiSettingsAsync(
+        bool? tlsFragmentEnabled = null,
+        string? tlsFragmentPreset = null,
+        string? tlsFragmentLength = null,
+        string? tlsFragmentInterval = null,
+        bool? echEnabled = null,
+        string? echQueryServerName = null,
+        string? echConfig = null,
+        bool? smuxEnabled = null,
+        string? smuxProtocol = null,
+        int? smuxMaxConnections = null,
+        bool? smuxPadding = null,
+        bool? smuxOnlyTcp = null,
+        CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            AntiDpiSettingsMutation mutation = RoutingEngine.PrepareAntiDpiSettingsChange(
+                _config,
+                tlsFragmentEnabled,
+                tlsFragmentPreset,
+                tlsFragmentLength,
+                tlsFragmentInterval,
+                echEnabled,
+                echQueryServerName,
+                echConfig,
+                smuxEnabled,
+                smuxProtocol,
+                smuxMaxConnections,
+                smuxPadding,
+                smuxOnlyTcp);
+            if (!mutation.Changed)
+            {
+                return EmitState();
+            }
+
+            mutation.Apply(_config);
+            try
+            {
+                await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
+                _configStore.Save(_config);
+            }
+            catch
+            {
+                mutation.Revert(_config);
+                try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false); }
+                catch { _lastError = AppLocalization.T("controller.rollbackAntiDpiFailed"); }
+                throw new InvalidOperationException(_lastError ?? AppLocalization.T("controller.applyAntiDpiFailed"));
+            }
+
             return EmitState();
         }
         finally
@@ -1334,9 +1276,9 @@ public sealed partial class VpnController : IDisposable
             try
             {
                 _configStore.Save(_config);
-                if (_supervisor.IsRunning && _config.MainVpnEnabled && !IsPreviewMode && !IsSelfTestMode)
+                if (_core.IsRunning && _config.MainVpnEnabled && !IsPreviewMode && !IsSelfTestMode)
                 {
-                    await _supervisor.SwitchSelectorAsync(MihomoConfigGenerator.ChromeUdpGroup,
+                    await _core.SwitchSelectorAsync(MihomoConfigGenerator.ChromeUdpGroup,
                         MihomoConfigGenerator.ChromeTarget(_config.MainVpnEnabled, enabled), ct).ConfigureAwait(false);
                 }
             }
@@ -1361,13 +1303,13 @@ public sealed partial class VpnController : IDisposable
 
             if (!IsPreviewMode)
             {
-                if (enabled && _supervisor.IsRunning)
+                if (enabled && _core.IsRunning)
                 {
-                    StartAutoPingLoop();
+                    _ping.StartAutoPingLoop();
                 }
                 else if (!enabled)
                 {
-                    StopAutoPingLoop();
+                    _ping.StopAutoPingLoop();
                 }
             }
 
@@ -1379,16 +1321,6 @@ public sealed partial class VpnController : IDisposable
         }
     }
 
-    public static int NormalizeAutoUpdateSubscriptionIntervalHours(int hours)
-    {
-        if (hours < MinAutoUpdateSubscriptionIntervalHours)
-        {
-            return DefaultAutoUpdateSubscriptionIntervalHours;
-        }
-
-        return Math.Min(hours, MaxAutoUpdateSubscriptionIntervalHours);
-    }
-
     public async Task<AppStateSnapshot> SetFaceitRoutingSettingsAsync(
         bool enabled,
         string? moscowServer = null,
@@ -1398,8 +1330,8 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            string? normalizedMoscow = ResolveServerKey(MihomoConfigGenerator.NormalizeFaceitMoscowServer(moscowServer));
-            string? normalizedFar = ResolveServerKey(MihomoConfigGenerator.NormalizeFaceitFarServer(farServer));
+            string? normalizedMoscow = _subscriptions.ResolveServerKey(MihomoConfigGenerator.NormalizeFaceitMoscowServer(moscowServer));
+            string? normalizedFar = _subscriptions.ResolveServerKey(MihomoConfigGenerator.NormalizeFaceitFarServer(farServer));
 
             bool prevEnabled = _config.FaceitMoscowWhitelistEnabled;
             string? prevMoscow = _config.FaceitMoscowServer;
@@ -1419,19 +1351,14 @@ public sealed partial class VpnController : IDisposable
             bool hotReloaded = false;
             try
             {
-                if (!IsPreviewMode && _supervisor.IsRunning)
+                if (!IsPreviewMode && _core.IsRunning)
                 {
                     await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
                     hotReloaded = true;
                 }
                 else
                 {
-                    GeneratedMihomoConfig preview = MihomoConfigGenerator.Generate(
-                        _config,
-                        _nodes,
-                        enableTun: !IsSelfTestMode,
-                        preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
-                    UpdateGeneratedStatus(preview);
+                    UpdatePreviewGeneratedStatus();
                 }
 
                 _configStore.Save(_config);
@@ -1448,21 +1375,16 @@ public sealed partial class VpnController : IDisposable
             {
                 bool siteRouteChanged = prevEnabled != enabled ||
                     (enabled && !string.Equals(prevMoscow, normalizedMoscow, StringComparison.Ordinal));
-                await CloseFaceitMoscowWhitelistConnectionsBestEffortAsync(siteRouteChanged, ct).ConfigureAwait(false);
+                await _routing.CloseFaceitMoscowWhitelistConnectionsBestEffortAsync(
+                    _core.ApiClient,
+                    _core.IsRunning,
+                    siteRouteChanged,
+                    ct).ConfigureAwait(false);
             }
 
-            if (prevEnabled != enabled)
-            {
-                EmitToast(
-                    "info",
-                    enabled
-                        ? "Игровой роутинг FACEIT включён"
-                        : "Игровой роутинг FACEIT выключен");
-            }
-            else
-            {
-                EmitToast("info", "Настройки игрового роутинга FACEIT обновлены");
-            }
+            EmitToast("info", prevEnabled != enabled
+                ? (enabled ? AppLocalization.T("controller.faceitEnabled") : AppLocalization.T("controller.faceitDisabled"))
+                : AppLocalization.T("controller.faceitUpdated"));
 
             return EmitState();
         }
@@ -1472,1325 +1394,195 @@ public sealed partial class VpnController : IDisposable
         }
     }
 
-    public async Task<AppStateSnapshot> SetGeminiCalibrationSettingsAsync(
-        bool enabled,
+    // Delegated domain APIs
+    public Task ExportBackupAsync(string path) => _backup.ExportBackupAsync(path);
+    public (SettingsBackup Backup, BackupSummary Summary) InspectBackup(string? path) => _backup.InspectBackup(path);
+    public Task<AppStateSnapshot> RestoreBackupAsync(SettingsBackup backup, CancellationToken ct = default) =>
+        _backup.RestoreBackupAsync(backup, ct);
+    public Task<AppStateSnapshot> SaveCloudBackupConfigAsync(CloudBackupSaveRequest request, CancellationToken ct = default) =>
+        _cloudBackup.SaveConfigAsync(request, ct);
+    public Task<AppStateSnapshot> ClearCloudBackupConfigAsync(CancellationToken ct = default) =>
+        _cloudBackup.ClearConfigAsync(ct);
+    public Task<CloudBackupTestResult> TestCloudBackupAsync(CloudBackupSaveRequest? draft = null, CancellationToken ct = default) =>
+        _cloudBackup.TestConnectionAsync(draft, ct);
+    public Task<AppStateSnapshot> UploadCloudBackupAsync(CancellationToken ct = default) =>
+        _cloudBackup.UploadBackupAsync(ct);
+    public Task<(SettingsBackup Backup, BackupSummary Summary)> InspectCloudBackupAsync(CancellationToken ct = default) =>
+        _cloudBackup.InspectCloudBackupAsync(ct);
+    public async Task<AppStateSnapshot> RestoreCloudBackupAsync(SettingsBackup backup, CancellationToken ct = default)
+    {
+        await _backup.RestoreBackupAsync(backup, ct).ConfigureAwait(false);
+        _cloudBackup.RecordRestoreCompleted(backup.CreatedAt);
+        return EmitState();
+    }
+
+    public Task<AppStateSnapshot> ManageSubscriptionAsync(SubscriptionChange change, CancellationToken ct = default) =>
+        _subscriptions.ManageSubscriptionAsync(change, ct);
+    public Task<AppStateSnapshot> RefreshSubscriptionAsync(string? overrideUrl = null, CancellationToken ct = default) =>
+        _subscriptions.RefreshSubscriptionAsync(overrideUrl, ct);
+    public Task<AppStateSnapshot> SetSubscriptionUrlAsync(string url, CancellationToken ct = default) =>
+        _subscriptions.SetSubscriptionUrlAsync(url, ct);
+    public Task<AppStateSnapshot> SetAutoUpdateSubscriptionAsync(bool enabled, int? intervalHours = null,
+        CancellationToken ct = default) =>
+        _subscriptions.SetAutoUpdateSubscriptionAsync(enabled, intervalHours, ct);
+
+    public PingProgress? GetPingRunStatus() => _ping.GetPingRunStatus();
+    public Task<string> StartPingRunAsync(string runId, string[] names) => _ping.StartPingRunAsync(runId, names);
+    public void CancelPingRun(string runId) => _ping.CancelPingRun(runId);
+    public Task<int?> PingServerAsync(string name, CancellationToken ct = default) => _ping.PingServerAsync(name, ct);
+    public Task<AppStateSnapshot> PingCountryServersAsync(string? countryCode = null, CancellationToken ct = default) =>
+        _ping.PingCountryServersAsync(countryCode, ct);
+    public Task<AppStateSnapshot> PingServersBatchAsync(IReadOnlyList<string> names, CancellationToken ct = default) =>
+        _ping.PingServersBatchAsync(names, ct);
+
+    public Task<List<RunningAppInfo>> GetRunningAppsAsync(CancellationToken ct = default) =>
+        Task.Run(RunningAppsScanner.Scan, ct);
+
+    public Task<List<RadarItem>> GetRadarAsync(CancellationToken ct = default) => _radar.GetRadarAsync(ct);
+
+    public bool IsUiStreamingActive => _radar.IsUiStreamingActive;
+    public void SetUiStreamingActive(bool active) => _radar.SetUiStreamingActive(active);
+
+    public Task<TrafficReport> GetTrafficAsync(bool year, CancellationToken ct = default) =>
+        _insights.GetTrafficAsync(year, ct);
+    public Task ClearTrafficAsync(CancellationToken ct = default) => _insights.ClearTrafficAsync(ct);
+    public Task<string> StartDnsAsync(CancellationToken ct = default) => _insights.StartDnsAsync(ct);
+    public Task<DnsQuery[]?> GetDnsAsync(Guid watch, long after, CancellationToken ct = default) =>
+        _insights.GetDnsAsync(watch, after, ct);
+    public Task StopDnsAsync(Guid watch) => _insights.StopDnsAsync(watch);
+
+    public Task<AppStateSnapshot> SetGuardAsync(bool enabled, CancellationToken ct = default) =>
+        _guard.SetGuardAsync(enabled, ct);
+
+    public Task<AppStateSnapshot> SetGeminiCalibrationSettingsAsync(bool enabled, CancellationToken ct = default) =>
+        _gemini.SetSettingsAsync(enabled, ct);
+    public Task<AppStateSnapshot> RunGeminiCalibrationNowAsync(CancellationToken ct = default) =>
+        _gemini.RunCalibrationNowAsync(ct);
+    internal Task<GeminiWatchdogOutcome> RunGeminiWatchdogTickAsync(CancellationToken ct = default) =>
+        _gemini.RunWatchdogTickAsync(ct);
+    internal Task<int> RunGeminiReserveRefillAsync(CancellationToken ct = default) =>
+        _gemini.RunReserveRefillAsync(ct);
+
+    public Task<AppStateSnapshot> CheckForUpdatesAsync(CancellationToken ct = default) =>
+        _updates.CheckForUpdatesAsync(ct);
+    public Task<PreparedAppUpdate?> PrepareAppUpdateAsync(CancellationToken ct = default) =>
+        _updates.PrepareAppUpdateAsync(ct);
+    public AppStateSnapshot MarkUpdateFailed(string errorMessage) => _updates.MarkUpdateFailed(errorMessage);
+
+    // Static helpers preserved for backward-compatible test/caller contracts
+    public static int NormalizeAutoUpdateSubscriptionIntervalHours(int hours) =>
+        SubscriptionCoordinator.NormalizeAutoUpdateIntervalHours(hours);
+
+    internal static bool IsFaceitMoscowWhitelistConnection(MihomoConnectionItem conn, bool siteRouteChanged) =>
+        RoutingEngine.IsFaceitMoscowWhitelistConnection(conn, siteRouteChanged);
+
+    internal static List<ServerNode> SelectAutoPingTargets(
+        IReadOnlyList<ServerNode> nodes,
+        IReadOnlyList<string> favoriteServers,
+        string? activeMainNode,
+        string? mainPinnedServer,
+        int fullPingThreshold = 60,
+        int fallbackTopCount = 40) =>
+        PingOrchestrator.SelectAutoPingTargets(
+            nodes, favoriteServers, activeMainNode, mainPinnedServer, fullPingThreshold, fallbackTopCount);
+
+    internal static bool UsesPreviousSelection(List<string> chains, IReadOnlyDictionary<string, string> targets) =>
+        RoutingEngine.UsesPreviousSelection(chains, targets);
+
+    internal static bool ShouldCloseConnectionForTunnelChange(
+        MihomoConnectionItem conn,
+        TunnelRule? previousRule,
+        TunnelRuntimeStatus? previousStatus,
+        TunnelRule? updatedRule,
+        TunnelRuntimeStatus? updatedStatus,
+        string? subscriptionHost) =>
+        RoutingEngine.ShouldCloseConnectionForTunnelChange(
+            conn, previousRule, previousStatus, updatedRule, updatedStatus, subscriptionHost);
+
+    internal static bool HasCoreWorkArguments(string commandLine, string workDir) =>
+        CoreSessionService.HasCoreWorkArguments(commandLine, workDir);
+
+    internal static bool IsElevationFallbackTrigger(Exception ex) =>
+        CoreSessionService.IsElevationFallbackTrigger(ex);
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _smartTimer?.Dispose();
+        _smartStop.Cancel();
+        _core.RestoreSystemProxyBestEffort();
+        _guard.StopAsync().GetAwaiter().GetResult();
+        _core.UnexpectedExit -= OnSupervisorUnexpectedExit;
+        _gemini.Dispose();
+        _subscriptions.StopAutoUpdateLoop();
+        _ping.Dispose();
+        _radar.Dispose();
+        _updates.Dispose();
+        _cloudBackup.Dispose();
+        _subscriptions.Dispose();
+        _core.Dispose();
+        _opLock.Dispose();
+    }
+
+    private async Task<AppStateSnapshot> ApplyReloadableConfigChangeAsync(
+        Func<bool> isChanged,
+        Action apply,
+        Action revert,
+        string rollbackError,
+        string applyError,
+        bool force = false,
         CancellationToken ct = default)
     {
-        bool shouldTriggerInitialCalibration = false;
-        bool shouldScheduleStartupReserveCheck = false;
-        bool shouldTriggerPreviewCalibration = false;
-
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            bool wasEnabled = _config.GeminiCalibrationEnabled;
-
-            if (enabled)
-            {
-                if (string.IsNullOrWhiteSpace(_config.SubscriptionUrl) && _nodes.Count == 0)
-                {
-                    throw new InvalidOperationException("Сначала добавьте ссылку подписки.");
-                }
-
-                // Restore previously verified node from in-memory hot reserve if still present in subscription.
-                GeminiCalibrationStatus cachedStatus = _geminiCalibration.BuildStatusSnapshot(true);
-                if (!string.IsNullOrWhiteSpace(cachedStatus.ActiveNode) &&
-                    _nodes.Any(n => string.Equals(n.Name, cachedStatus.ActiveNode, StringComparison.Ordinal)))
-                {
-                    _config.GeminiCalibrationActiveNode = cachedStatus.ActiveNode;
-                }
-                else if (!string.IsNullOrWhiteSpace(_config.GeminiCalibrationActiveNode) &&
-                         _nodes.FirstOrDefault(n => string.Equals(n.Name, _config.GeminiCalibrationActiveNode, StringComparison.Ordinal)) is { } persistedNode)
-                {
-                    _geminiCalibration.RestorePersistedActiveNode(persistedNode.Name, persistedNode.PingMs);
-                }
-                else
-                {
-                    _config.GeminiCalibrationActiveNode = null;
-                }
-
-                _config.GeminiCalibrationEnabled = true;
-            }
-            else
-            {
-                _config.GeminiCalibrationEnabled = false;
-                StopGeminiWatchdogLoop();
-                CancelGeminiReserveRefill();
-                CancelActiveGeminiCalibration();
-                // Preserve in-memory hot reserve so re-enabling is instant.
-            }
-
-            _configStore.Save(_config);
-
-            bool enabledChanged = wasEnabled != _config.GeminiCalibrationEnabled;
-            if (!IsPreviewMode && _supervisor.IsRunning && enabledChanged)
-            {
-                await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-                await CloseSmartGoogleAiConnectionsBestEffortAsync(includeMatchingSelectors: true, ct)
-                    .ConfigureAwait(false);
-            }
-            else if (!_supervisor.IsRunning || IsPreviewMode)
-            {
-                GeneratedMihomoConfig preview = MihomoConfigGenerator.Generate(
-                    _config,
-                    _nodes,
-                    enableTun: !IsSelfTestMode,
-                    preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
-                UpdateGeneratedStatus(preview);
-            }
-
-            if (IsPreviewMode)
-            {
-                if (_config.GeminiCalibrationEnabled && NeedsInitialGeminiCalibration())
-                {
-                    shouldTriggerPreviewCalibration = true;
-                }
-            }
-            else
-            {
-                SyncGeminiWatchdogForCurrentConfig();
-                if (!IsSelfTestMode &&
-                    _config.GeminiCalibrationEnabled &&
-                    _supervisor.IsRunning &&
-                    NeedsInitialGeminiCalibration())
-                {
-                    shouldTriggerInitialCalibration = true;
-                }
-                else if ((!IsSelfTestMode || EnableStartupReserveCheckInSelfTest) &&
-                         _config.GeminiCalibrationEnabled &&
-                         _supervisor.IsRunning &&
-                         _geminiCalibration.BuildStatusSnapshot(true).ReserveCount < 2)
-                {
-                    shouldScheduleStartupReserveCheck = true;
-                }
-            }
-
-            return EmitState();
-        }
-        finally
-        {
-            _opLock.Release();
-            if (shouldTriggerInitialCalibration)
-            {
-                TriggerBackgroundGeminiCalibration();
-            }
-            else if (shouldScheduleStartupReserveCheck)
-            {
-                ScheduleGeminiStartupReserveCheck();
-            }
-            else if (shouldTriggerPreviewCalibration)
-            {
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await RunPreviewGeminiCalibrationAsync(CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Preview calibration errors are recorded in GeminiCalibration.LastError.
-                    }
-                });
-            }
-        }
-    }
-
-    public async Task<AppStateSnapshot> RunGeminiCalibrationNowAsync(CancellationToken ct = default)
-    {
-        if (IsPreviewMode)
-        {
-            return await RunPreviewGeminiCalibrationAsync(ct).ConfigureAwait(false);
-        }
-
-        List<ServerNode> nodesSnapshot;
-        bool hotspotLteMode;
-        MihomoApiClient? api;
-        List<int> probePorts;
-
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (!_config.GeminiCalibrationEnabled)
-            {
-                throw new InvalidOperationException("Сначала включите Умную калибровку Google AI.");
-            }
-
-            if (!_supervisor.IsRunning || _supervisor.ApiClient is null || ActivePrimaryProbePort <= 0)
-            {
-                throw new InvalidOperationException("Запустите ядро CarbonVPN, чтобы выполнить подбор сервера.");
-            }
-
-            if (_nodes.Count == 0)
-            {
-                throw new InvalidOperationException("Список серверов пуст. Сначала загрузите подписку.");
-            }
-
-            nodesSnapshot = [.. _nodes];
-            hotspotLteMode = _config.HotspotLteMode;
-            api = _supervisor.ApiClient;
-            probePorts = [.. _activeProbePorts];
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-
-        CancelGeminiReserveRefill();
-        using CancellationTokenSource runCts = CreateGeminiRunCts(ct);
-        (IGeminiNodeProber prober, bool ownsProber) = CreateGeminiProber(api, probePorts);
-        bool fastReturn = !IsSelfTestMode || EnableFastCalibrationReturnInSelfTest;
-        bool shouldRefillReserveInBackground = false;
-        try
-        {
-            List<ServerNode> candidateNodes = await PreFilterGeminiCandidatesByPingAsync(
-                nodesSnapshot,
-                hotspotLteMode,
-                api,
-                runCts.Token).ConfigureAwait(false);
-
-            bool foundClean = await _geminiCalibration.CalibrateAsync(
-                candidateNodes,
-                prober,
-                ApplyCalibratedNodeToSmartGoogleAiAsync,
-                hotspotLteMode,
-                onProgress: () => EmitState(),
-                fastReturnOnFirstClean: fastReturn,
-                ct: runCts.Token).ConfigureAwait(false);
-
-            GeminiCalibrationStatus status = _geminiCalibration.BuildStatusSnapshot(_config.GeminiCalibrationEnabled);
-
-            if (foundClean && !string.IsNullOrWhiteSpace(status.ActiveNode))
-            {
-                if (fastReturn && status.ReserveCount < GeminiCalibrationService.TargetCleanPoolSize - 1)
-                {
-                    shouldRefillReserveInBackground = true;
-                }
-
-                EmitToast("success", $"Google AI · {NodeLabel(status.ActiveNode)} · в резерве {status.ReserveCount}");
-            }
-            else if (!string.IsNullOrWhiteSpace(status.LastError))
-            {
-                EmitToast("warning", status.LastError);
-            }
-
-            return EmitState();
-        }
-        finally
-        {
-            if (ownsProber && prober is IDisposable disposableProber)
-            {
-                disposableProber.Dispose();
-            }
-
-            ClearGeminiRunCts(runCts);
-            if (shouldRefillReserveInBackground && !_disposed && _config.GeminiCalibrationEnabled && _supervisor.IsRunning)
-            {
-                TriggerBackgroundGeminiReserveRefill();
-            }
-        }
-    }
-
-    internal async Task<GeminiWatchdogOutcome> RunGeminiWatchdogTickAsync(CancellationToken ct = default)
-    {
-        if (_disposed || IsPreviewMode || !_config.GeminiCalibrationEnabled)
-        {
-            return GeminiWatchdogOutcome.Skipped;
-        }
-
-        List<ServerNode> nodesSnapshot;
-        bool hotspotLteMode;
-        MihomoApiClient? api;
-        List<int> probePorts;
-
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (!_config.GeminiCalibrationEnabled ||
-                !_supervisor.IsRunning ||
-                _supervisor.ApiClient is null ||
-                ActivePrimaryProbePort <= 0 ||
-                _nodes.Count == 0)
-            {
-                return GeminiWatchdogOutcome.Skipped;
-            }
-
-            nodesSnapshot = [.. _nodes];
-            hotspotLteMode = _config.HotspotLteMode;
-            api = _supervisor.ApiClient;
-            probePorts = [.. _activeProbePorts];
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-
-        string? currentLeafNode = await ResolveCurrentGroupLeafNodeAsync(
-            api,
-            MihomoConfigGenerator.SmartGoogleAiGroupName,
-            ct).ConfigureAwait(false);
-
-        (IGeminiNodeProber prober, bool ownsProber) = CreateGeminiProber(api, probePorts);
-        Func<string, CancellationToken, Task<int?>>? delayMeasurer = GetGeminiDelayMeasurer(api);
-        bool fastReturn = !IsSelfTestMode || EnableFastCalibrationReturnInSelfTest;
-        bool shouldRefillReserve = false;
-        try
-        {
-            GeminiWatchdogOutcome outcome = await _geminiCalibration.CheckCurrentAndFailoverAsync(
-                currentLeafNode,
-                nodesSnapshot,
-                prober,
-                ApplyCalibratedNodeToSmartGoogleAiAsync,
-                hotspotLteMode,
-                onProgress: () => EmitState(),
-                measureDelayAsync: delayMeasurer,
-                fastReturnOnFirstClean: fastReturn,
-                ct: ct).ConfigureAwait(false);
-
-            GeminiCalibrationStatus st = _geminiCalibration.BuildStatusSnapshot(_config.GeminiCalibrationEnabled);
-            if (outcome is GeminiWatchdogOutcome.FailedOverFromReserve or GeminiWatchdogOutcome.RefilledPool)
-            {
-                if (!string.IsNullOrWhiteSpace(st.ActiveNode))
-                {
-                    EmitToast("info", $"Google AI · выбран сервер {NodeLabel(st.ActiveNode)}");
-                }
-            }
-
-            if ((outcome == GeminiWatchdogOutcome.Healthy && st.ReserveCount < 2) ||
-                (outcome == GeminiWatchdogOutcome.RefilledPool && fastReturn && st.ReserveCount < GeminiCalibrationService.TargetCleanPoolSize - 1))
-            {
-                shouldRefillReserve = true;
-            }
-
-            EmitState();
-            return outcome;
-        }
-        finally
-        {
-            if (ownsProber && prober is IDisposable disposableProber)
-            {
-                disposableProber.Dispose();
-            }
-
-            if (shouldRefillReserve && !_disposed && _config.GeminiCalibrationEnabled && _supervisor.IsRunning)
-            {
-                TriggerBackgroundGeminiReserveRefill();
-            }
-        }
-    }
-
-    internal async Task<int> RunGeminiReserveRefillAsync(CancellationToken ct = default)
-    {
-        if (_disposed || IsPreviewMode || !_config.GeminiCalibrationEnabled)
-        {
-            return 0;
-        }
-
-        List<ServerNode> nodesSnapshot;
-        bool hotspotLteMode;
-        MihomoApiClient? api;
-        List<int> probePorts;
-
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (!_config.GeminiCalibrationEnabled ||
-                !_supervisor.IsRunning ||
-                _supervisor.ApiClient is null ||
-                ActivePrimaryProbePort <= 0 ||
-                _nodes.Count == 0)
-            {
-                return 0;
-            }
-
-            if (_geminiCalibration.BuildStatusSnapshot(true).ReserveCount >= GeminiCalibrationService.TargetCleanPoolSize - 1)
-            {
-                return 0;
-            }
-
-            nodesSnapshot = [.. _nodes];
-            hotspotLteMode = _config.HotspotLteMode;
-            api = _supervisor.ApiClient;
-            probePorts = [.. _activeProbePorts];
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-
-        string? currentLeafNode = await ResolveCurrentGroupLeafNodeAsync(
-            api,
-            MihomoConfigGenerator.SmartGoogleAiGroupName,
-            ct).ConfigureAwait(false);
-
-        (IGeminiNodeProber prober, bool ownsProber) = CreateGeminiProber(api, probePorts);
-        try
-        {
-            List<ServerNode> candidateNodes = await PreFilterGeminiCandidatesByPingAsync(
-                nodesSnapshot,
-                hotspotLteMode,
-                api,
-                ct).ConfigureAwait(false);
-
-            // Preserve existing in-memory reserve nodes in the available set so a single 1200ms pre-filter miss doesn't drop them.
-            GeminiCalibrationStatus currentStatus = _geminiCalibration.BuildStatusSnapshot(true);
-            if (currentStatus.ReserveNodes.Count > 0 && candidateNodes.Count < nodesSnapshot.Count)
-            {
-                HashSet<string> candidateNames = new(candidateNodes.Select(n => n.Name), StringComparer.Ordinal);
-                foreach (string reserveName in currentStatus.ReserveNodes)
-                {
-                    if (!candidateNames.Contains(reserveName) &&
-                        nodesSnapshot.FirstOrDefault(n => string.Equals(n.Name, reserveName, StringComparison.Ordinal)) is { } reserveNode)
-                    {
-                        candidateNodes.Add(reserveNode);
-                        candidateNames.Add(reserveName);
-                    }
-                }
-            }
-
-            int added = await _geminiCalibration.RefillReserveAsync(
-                currentLeafNode,
-                candidateNodes,
-                prober,
-                hotspotLteMode,
-                onProgress: () => EmitState(),
-                ct: ct).ConfigureAwait(false);
-
-            if (added > 0)
-            {
-                EmitState();
-            }
-
-            return added;
-        }
-        finally
-        {
-            if (ownsProber && prober is IDisposable disposableProber)
-            {
-                disposableProber.Dispose();
-            }
-        }
-    }
-
-    private async Task<AppStateSnapshot> RunPreviewGeminiCalibrationAsync(CancellationToken ct)
-    {
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (!_config.GeminiCalibrationEnabled)
-            {
-                throw new InvalidOperationException("Сначала включите Умную калибровку Google AI.");
-            }
-
-            List<ServerNode> candidates = GeminiCalibrationService.SelectCandidates(_nodes, _config.HotspotLteMode);
-            if (candidates.Count == 0)
-            {
-                throw new InvalidOperationException("В подписке нет подходящих статичных серверов.");
-            }
-
-            PreviewStaticProber previewProber = new();
-            await _geminiCalibration.CalibrateAsync(
-                _nodes,
-                previewProber,
-                (nodeName, _) =>
-                {
-                    _config.GeminiCalibrationActiveNode = nodeName;
-                    return Task.CompletedTask;
-                },
-                _config.HotspotLteMode,
-                onProgress: () => EmitState(),
-                confirmFirstCandidateOnWeb: false,
-                ct: ct).ConfigureAwait(false);
-
-            return EmitState();
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-    }
-
-    private async Task ApplyCalibratedNodeToSmartGoogleAiAsync(string cleanNodeName, CancellationToken ct)
-    {
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (!_config.GeminiCalibrationEnabled)
-            {
-                return;
-            }
-
-            bool hadValidNode = !string.IsNullOrWhiteSpace(_config.GeminiCalibrationActiveNode) &&
-                _nodes.Any(n => string.Equals(n.Name, _config.GeminiCalibrationActiveNode, StringComparison.Ordinal));
-
-            _config.GeminiCalibrationActiveNode = cleanNodeName;
-            _configStore.Save(_config);
-
-            GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(
-                _config,
-                _nodes,
-                enableTun: !IsSelfTestMode,
-                preferredInterfaceIsUp: GetEffectivePreferredHotspotInterfaceIsUp(reprobeTunInterface: false),
-                overrideProbePorts: _activeProbePorts.Count > 0 ? _activeProbePorts : null);
-
-            if (!_supervisor.IsRunning)
-            {
-                UpdateGeneratedStatus(generated);
-                EmitState();
-                return;
-            }
-
-            bool needsReload = !hadValidNode;
-            if (!needsReload)
-            {
-                try
-                {
-                    await _supervisor.SwitchSelectorAsync(
-                        MihomoConfigGenerator.SmartGoogleAiGroupName,
-                        cleanNodeName,
-                        ct).ConfigureAwait(false);
-                }
-                catch (InvalidOperationException) when (!ct.IsCancellationRequested)
-                {
-                    // Fallback if SMART_GOOGLE_AI in running Mihomo did not yet contain cleanNodeName.
-                    needsReload = true;
-                }
-            }
-
-            if (needsReload)
-            {
-                await RegenerateAndHotReloadIfRunningAsync(ct, generated).ConfigureAwait(false);
-            }
-            else
-            {
-                UpdateGeneratedStatus(generated);
-                await RefreshActiveNodeFromApiAsync(ct).ConfigureAwait(false);
-            }
-
-            await CloseSmartGoogleAiConnectionsBestEffortAsync(includeMatchingSelectors: !hadValidNode, ct)
-                .ConfigureAwait(false);
-            EmitState();
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-    }
-
-    private static async Task<string?> ResolveCurrentGroupLeafNodeAsync(
-        MihomoApiClient api,
-        string groupName,
-        CancellationToken ct)
-    {
-        try
-        {
-            Dictionary<string, MihomoProxyInfo> proxies = await api.GetProxiesAsync(ct).ConfigureAwait(false);
-            string current = groupName;
-            HashSet<string> visited = new(StringComparer.Ordinal);
-
-            for (int depth = 0; depth < 6; depth++)
-            {
-                if (!visited.Add(current))
-                {
-                    break;
-                }
-
-                if (!proxies.TryGetValue(current, out MihomoProxyInfo? info))
-                {
-                    return null;
-                }
-
-                if (string.IsNullOrWhiteSpace(info.Now))
-                {
-                    return current is "DIRECT" or "REJECT" ||
-                           string.Equals(current, groupName, StringComparison.Ordinal) ||
-                           current.StartsWith("TUNNEL_", StringComparison.Ordinal)
-                        ? null
-                        : current;
-                }
-
-                current = info.Now;
-                if (current is "DIRECT" or "REJECT")
-                {
-                    return null;
-                }
-            }
-
-            return current is "DIRECT" or "REJECT" ||
-                   string.Equals(current, groupName, StringComparison.Ordinal) ||
-                   current.StartsWith("TUNNEL_", StringComparison.Ordinal)
-                ? null
-                : current;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private bool NeedsInitialGeminiCalibration()
-    {
-        GeminiCalibrationStatus snapshot = _geminiCalibration.BuildStatusSnapshot(_config.GeminiCalibrationEnabled);
-        if (string.IsNullOrWhiteSpace(snapshot.ActiveNode))
-        {
-            return true;
-        }
-
-        return !_nodes.Any(n => string.Equals(n.Name, snapshot.ActiveNode, StringComparison.Ordinal));
-    }
-
-    private void TriggerBackgroundGeminiCalibration()
-    {
-        _ = Task.Run(async () =>
-        {
+            if (!isChanged()) return EmitState();
+            apply();
             try
             {
-                await RunGeminiCalibrationNowAsync(CancellationToken.None).ConfigureAwait(false);
+                await RegenerateAndHotReloadIfRunningAsync(ct, force: force).ConfigureAwait(false);
+                _configStore.Save(_config);
             }
             catch
             {
-                // Background initial calibration errors are recorded in GeminiCalibration.LastError.
-            }
-        });
-    }
-
-    private void SyncGeminiWatchdogForCurrentConfig()
-    {
-        if (_disposed || IsPreviewMode)
-        {
-            return;
-        }
-
-        if (_config.GeminiCalibrationEnabled && _supervisor.IsRunning)
-        {
-            StartGeminiWatchdogLoop();
-        }
-        else
-        {
-            StopGeminiWatchdogLoop();
-        }
-    }
-
-    private void StartGeminiWatchdogLoop()
-    {
-        StopGeminiWatchdogLoop();
-        if (_disposed || IsPreviewMode || !_config.GeminiCalibrationEnabled || !_supervisor.IsRunning)
-        {
-            return;
-        }
-
-        CancellationTokenSource cts = new();
-        CancellationToken token = cts.Token;
-        TimeSpan interval = GeminiWatchdogInterval > TimeSpan.Zero
-            ? GeminiWatchdogInterval
-            : GeminiCalibrationService.DefaultWatchdogInterval;
-
-        lock (_geminiWatchdogLoopLock)
-        {
-            if (_disposed)
-            {
-                cts.Dispose();
-                return;
+                revert();
+                try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None, force: force).ConfigureAwait(false); }
+                catch { _lastError = rollbackError; }
+                throw new InvalidOperationException(_lastError ?? applyError);
             }
 
-            _geminiWatchdogCts = cts;
-            _geminiWatchdogTask = Task.Run(async () =>
-            {
-                using PeriodicTimer timer = new(interval);
-                try
-                {
-                    while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
-                    {
-                        if (_disposed || !_supervisor.IsRunning || !_config.GeminiCalibrationEnabled)
-                        {
-                            break;
-                        }
-
-                        try
-                        {
-                            await RunGeminiWatchdogTickAsync(token).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException) when (token.IsCancellationRequested)
-                        {
-                            break;
-                        }
-                        catch
-                        {
-                            // Watchdog is best-effort and must not crash the core loop.
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    // Expected on stop or disable.
-                }
-            }, token);
-        }
-    }
-
-    private void StopGeminiWatchdogLoop()
-    {
-        CancellationTokenSource? cts;
-        Task? task;
-        lock (_geminiWatchdogLoopLock)
-        {
-            cts = _geminiWatchdogCts;
-            task = _geminiWatchdogTask;
-            _geminiWatchdogCts = null;
-            _geminiWatchdogTask = null;
-        }
-
-        if (cts is null)
-        {
-            return;
-        }
-
-        try
-        {
-            cts.Cancel();
-            task?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore cancellation wait errors.
-        }
-        finally
-        {
-            cts.Dispose();
-        }
-    }
-
-    private CancellationTokenSource CreateGeminiRunCts(CancellationToken callerCt)
-    {
-        CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(callerCt);
-        CancellationTokenSource? previous;
-        lock (_geminiRunLock)
-        {
-            previous = _geminiRunCts;
-            _geminiRunCts = linked;
-        }
-
-        try { previous?.Cancel(); } catch { }
-        return linked;
-    }
-
-    private void ClearGeminiRunCts(CancellationTokenSource current)
-    {
-        lock (_geminiRunLock)
-        {
-            if (ReferenceEquals(_geminiRunCts, current))
-            {
-                _geminiRunCts = null;
-            }
-        }
-    }
-
-    private void CancelActiveGeminiCalibration()
-    {
-        CancellationTokenSource? active;
-        lock (_geminiRunLock)
-        {
-            active = _geminiRunCts;
-            _geminiRunCts = null;
-        }
-
-        try { active?.Cancel(); } catch { }
-    }
-
-    private (IGeminiNodeProber Prober, bool OwnsProber) CreateGeminiProber(
-        MihomoApiClient api,
-        IReadOnlyList<int> probePorts)
-    {
-        if (GeminiMultiPortProberFactory is not null)
-        {
-            return (GeminiMultiPortProberFactory(api, probePorts), false);
-        }
-
-        if (GeminiProberFactory is not null)
-        {
-            return (GeminiProberFactory(api, probePorts[0]), false);
-        }
-
-        return (new MihomoGeminiNodeProber(api, probePorts), true);
-    }
-
-    private Func<string, CancellationToken, Task<int?>>? GetGeminiDelayMeasurer(MihomoApiClient api)
-    {
-        if (GeminiDelayMeasurer is not null)
-        {
-            return GeminiDelayMeasurer;
-        }
-
-        if (IsSelfTestMode && (GeminiProberFactory is not null || GeminiMultiPortProberFactory is not null))
-        {
-            return null;
-        }
-
-        return (nodeName, token) => api.MeasureDelayAsync(nodeName, timeoutMs: 3000, ct: token);
-    }
-
-    private async Task<List<ServerNode>> PreFilterGeminiCandidatesByPingAsync(
-        List<ServerNode> nodesSnapshot,
-        bool hotspotLteMode,
-        MihomoApiClient api,
-        CancellationToken ct)
-    {
-        Func<string, CancellationToken, Task<int?>>? delayMeasurer = GeminiDelayMeasurer;
-        if (delayMeasurer is null)
-        {
-            if (IsSelfTestMode && (GeminiProberFactory is not null || GeminiMultiPortProberFactory is not null))
-            {
-                return nodesSnapshot;
-            }
-
-            delayMeasurer = (name, token) =>
-                api.MeasureDelayAsync(name, "https://www.gstatic.com/generate_204", timeoutMs: 1200, ct: token);
-        }
-
-        List<ServerNode> candidates =
-        [
-            .. GeminiCalibrationService
-                .SelectCandidates(nodesSnapshot, hotspotLteMode)
-                .Take(GeminiCalibrationService.MaxCandidatesPerRun)
-        ];
-        if (candidates.Count == 0)
-        {
-            return nodesSnapshot;
-        }
-
-        List<ServerNode> alive = [];
-        object aliveLock = new();
-        using SemaphoreSlim gate = new(14, 14);
-
-        Task[] tasks = [.. candidates.Select(async node =>
-        {
-            await gate.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                int? delay = await delayMeasurer(node.Name, ct).ConfigureAwait(false);
-                if (delay is > 0)
-                {
-                    node.PingMs = delay;
-                    lock (aliveLock)
-                    {
-                        alive.Add(node);
-                    }
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                // Non-fatal per-node pre-filter failure.
-            }
-            finally
-            {
-                gate.Release();
-            }
-        })];
-
-        await Task.WhenAll(tasks).ConfigureAwait(false);
-
-        // Safe fallback: if every candidate failed ping pre-filter (e.g. offline/blocked gstatic), keep full list.
-        return alive.Count > 0 ? alive : nodesSnapshot;
-    }
-
-    private CancellationTokenSource ReplaceGeminiReserveCts()
-    {
-        CancellationTokenSource next = new();
-        CancellationTokenSource? previous;
-        lock (_geminiReserveLock)
-        {
-            previous = _geminiReserveCts;
-            _geminiReserveCts = next;
-        }
-
-        try { previous?.Cancel(); } catch { }
-        return next;
-    }
-
-    private void ClearGeminiReserveCts(CancellationTokenSource current)
-    {
-        lock (_geminiReserveLock)
-        {
-            if (ReferenceEquals(_geminiReserveCts, current))
-            {
-                _geminiReserveCts = null;
-            }
-        }
-    }
-
-    private void CancelGeminiReserveRefill()
-    {
-        CancellationTokenSource? active;
-        lock (_geminiReserveLock)
-        {
-            active = _geminiReserveCts;
-            _geminiReserveCts = null;
-        }
-
-        try { active?.Cancel(); } catch { }
-    }
-
-    private void ScheduleGeminiStartupReserveCheck()
-    {
-        if (_disposed || IsPreviewMode || !_config.GeminiCalibrationEnabled || !_supervisor.IsRunning)
-        {
-            return;
-        }
-
-        CancellationTokenSource cts = ReplaceGeminiReserveCts();
-        CancellationToken token = cts.Token;
-        TimeSpan delay = GeminiStartupReserveDelay > TimeSpan.Zero
-            ? GeminiStartupReserveDelay
-            : TimeSpan.FromSeconds(25);
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(delay, token).ConfigureAwait(false);
-                if (token.IsCancellationRequested ||
-                    _disposed ||
-                    !_supervisor.IsRunning ||
-                    !_config.GeminiCalibrationEnabled)
-                {
-                    return;
-                }
-
-                // First verify current active node via watchdog: if dead/geo-blocked, failover immediately;
-                // if healthy and ReserveCount < 2, watchdog triggers silent reserve refill without touching SMART_GOOGLE_AI.
-                await RunGeminiWatchdogTickAsync(token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected when cancelled by StopCore, disable, or manual calibration.
-            }
-            catch
-            {
-                // Best-effort startup check must not crash background thread.
-            }
-            finally
-            {
-                ClearGeminiReserveCts(cts);
-                cts.Dispose();
-            }
-        }, token);
-    }
-
-    private void TriggerBackgroundGeminiReserveRefill()
-    {
-        if (_disposed || IsPreviewMode || !_config.GeminiCalibrationEnabled || !_supervisor.IsRunning)
-        {
-            return;
-        }
-
-        CancellationTokenSource cts = ReplaceGeminiReserveCts();
-        CancellationToken token = cts.Token;
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await RunGeminiReserveRefillAsync(token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected when cancelled by StopCore, disable, or manual calibration.
-            }
-            catch
-            {
-                // Background reserve refill is best-effort.
-            }
-            finally
-            {
-                ClearGeminiReserveCts(cts);
-                cts.Dispose();
-            }
-        }, token);
-    }
-
-    private List<int> ResolveAvailableProbePorts()
-    {
-        int basePort = _config.ProbePort is > 0 and <= 65535
-            ? _config.ProbePort
-            : MihomoConfigGenerator.DefaultProbePort;
-
-        List<int> ports = new(MihomoConfigGenerator.DefaultProbeSlotCount);
-        HashSet<int> used = [_config.MixedPort, _config.ApiPort];
-
-        for (int slot = 0; slot < MihomoConfigGenerator.DefaultProbeSlotCount; slot++)
-        {
-            int preferred = basePort + slot;
-            if (preferred is > 0 and <= 65535 &&
-                !used.Contains(preferred) &&
-                IsLoopbackPortAvailable(preferred))
-            {
-                used.Add(preferred);
-                ports.Add(preferred);
-                continue;
-            }
-
-            for (int attempt = 0; attempt < 8; attempt++)
-            {
-                int freePort = GetFreeLoopbackPort();
-                if (used.Add(freePort))
-                {
-                    ports.Add(freePort);
-                    break;
-                }
-            }
-        }
-
-        return ports;
-    }
-
-    private static bool IsLoopbackPortAvailable(int port)
-    {
-        try
-        {
-            using TcpListener listener = new(IPAddress.Loopback, port);
-            listener.Start();
-            return true;
-        }
-        catch (SocketException)
-        {
-            return false;
-        }
-    }
-
-    internal static bool IsFaceitMoscowWhitelistConnection(MihomoConnectionItem conn, bool siteRouteChanged)
-    {
-        if (conn?.Metadata is null)
-        {
-            return false;
-        }
-
-        if (conn.Metadata.DestinationIP.StartsWith("127.", StringComparison.Ordinal) ||
-            conn.Chains.Any(MihomoConfigGenerator.IsProbeSelectGroup))
-        {
-            return false;
-        }
-
-        if (MatchesAnyDomainSuffix(conn.Metadata.Host, MihomoConfigGenerator.FaceitMoscowWhitelistResetDomains) ||
-            MatchesAnyDomainSuffix(conn.Metadata.SniffHost, MihomoConfigGenerator.FaceitMoscowWhitelistResetDomains))
-        {
-            return true;
-        }
-
-        string connProc = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.Process);
-        if (string.IsNullOrWhiteSpace(connProc) && !string.IsNullOrWhiteSpace(conn.Metadata.ProcessPath))
-        {
-            connProc = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.ProcessPath);
-        }
-
-        if (string.Equals(connProc, MihomoConfigGenerator.FaceitServiceProcessName, StringComparison.OrdinalIgnoreCase))
-        {
-            return string.Equals(conn.Metadata.Network?.Trim(), "udp", StringComparison.OrdinalIgnoreCase);
-        }
-
-        // Refresh pooled HTTP/2 and QUIC connections only when the site's route changes.
-        return siteRouteChanged && !string.Equals(connProc, "cs2.exe", StringComparison.OrdinalIgnoreCase) &&
-            (MihomoConfigGenerator.IsFaceitDomain(MihomoConfigGenerator.NormalizeDomain(conn.Metadata.Host)) ||
-             MihomoConfigGenerator.IsFaceitDomain(MihomoConfigGenerator.NormalizeDomain(conn.Metadata.SniffHost)));
-    }
-
-    private static bool MatchesAnyDomainSuffix(string? rawHost, IReadOnlyList<string> domains)
-    {
-        string normalizedHost = MihomoConfigGenerator.NormalizeDomain(rawHost ?? string.Empty);
-        if (string.IsNullOrWhiteSpace(normalizedHost))
-        {
-            return false;
-        }
-
-        foreach (string domain in domains)
-        {
-            if (string.Equals(normalizedHost, domain, StringComparison.OrdinalIgnoreCase) ||
-                normalizedHost.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private async Task CloseFaceitMoscowWhitelistConnectionsBestEffortAsync(bool siteRouteChanged, CancellationToken ct)
-    {
-        MihomoApiClient? api = _supervisor.ApiClient;
-        if (api is null || !_supervisor.IsRunning)
-        {
-            return;
-        }
-
-        try
-        {
-            MihomoConnectionsSnapshot snap = await api.GetConnectionsAsync(ct).ConfigureAwait(false);
-            foreach (MihomoConnectionItem conn in snap.Connections)
-            {
-                if (!IsFaceitMoscowWhitelistConnection(conn, siteRouteChanged))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    await api.CloseConnectionAsync(conn.Id, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch
-                {
-                    // Non-fatal if a single connection already closed.
-                }
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Non-fatal cleanup of stale FACEIT routing connections.
-        }
-    }
-
-    private async Task CloseSmartGoogleAiConnectionsBestEffortAsync(
-        bool includeMatchingSelectors,
-        CancellationToken ct)
-    {
-        MihomoApiClient? api = _supervisor.ApiClient;
-        if (api is null || !_supervisor.IsRunning)
-        {
-            return;
-        }
-
-        try
-        {
-            MihomoConnectionsSnapshot snap = await api.GetConnectionsAsync(ct).ConfigureAwait(false);
-            foreach (MihomoConnectionItem conn in snap.Connections)
-            {
-                if (conn.Metadata.DestinationIP.StartsWith("127.", StringComparison.Ordinal) ||
-                    conn.Chains.Any(MihomoConfigGenerator.IsProbeSelectGroup))
-                {
-                    continue;
-                }
-
-                bool belongsToSmartGroup = conn.Chains.Contains(
-                    MihomoConfigGenerator.SmartGoogleAiGroupName,
-                    StringComparer.Ordinal);
-                bool matchesGoogleAiSelectors = includeMatchingSelectors &&
-                    ConnectionMatchesSelectors(
-                        conn,
-                        MihomoConfigGenerator.SmartGoogleAiProcesses,
-                        MihomoConfigGenerator.SmartGoogleAiDomains,
-                        []);
-
-                if (belongsToSmartGroup || matchesGoogleAiSelectors)
-                {
-                    try
-                    {
-                        await api.CloseConnectionAsync(conn.Id, ct).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch
-                    {
-                        // Non-fatal if a single connection already closed.
-                    }
-                }
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Non-fatal cleanup of stale SMART_GOOGLE_AI connections.
-        }
-    }
-
-    private sealed class PreviewStaticProber : IGeminiNodeProber
-    {
-        public Task<GeminiProbeResult> ProbeApiAsync(string nodeName, CancellationToken ct) =>
-            Task.FromResult(new GeminiProbeResult(GeminiProbeVerdict.Clean, 403, "Preview clean"));
-
-        public Task<GeminiProbeVerdict> ProbeWebAsync(string nodeName, CancellationToken ct) =>
-            Task.FromResult(GeminiProbeVerdict.Clean);
-    }
-
-    private void UpdateConnectedSinceForMainVpnState()
-    {
-        if (IsCoreEffectivelyRunning && _config.MainVpnEnabled)
-        {
-            _connectedSinceUtc ??= DateTimeOffset.UtcNow;
-        }
-        else
-        {
-            _connectedSinceUtc = null;
-        }
-    }
-
-    public async Task<AppStateSnapshot> CheckForUpdatesAsync(CancellationToken ct = default)
-    {
-        await _updateLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (_appUpdate.Status is "downloading" or "installing")
-            {
-                return EmitState();
-            }
-
-            string currentVersion = AppUpdateService.GetCurrentVersion();
-            _appUpdate = new AppUpdateInfo
-            {
-                CurrentVersion = currentVersion,
-                Status = "checking"
-            };
-            EmitState();
-
-            int? localPort = _supervisor.IsRunning ? _config.MixedPort : null;
-            _appUpdate = await _updateService
-                .CheckForUpdatesAsync(currentVersion, AppContext.BaseDirectory, localPort, ct)
-                .ConfigureAwait(false);
-            return EmitState();
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _appUpdate = new AppUpdateInfo
-            {
-                CurrentVersion = AppUpdateService.GetCurrentVersion(),
-                Status = "error",
-                CheckedAt = DateTimeOffset.UtcNow,
-                Error = ex.Message
-            };
             return EmitState();
         }
         finally
         {
-            _updateLock.Release();
+            _opLock.Release();
         }
-    }
-
-    public async Task<PreparedAppUpdate?> PrepareAppUpdateAsync(CancellationToken ct = default)
-    {
-        if (IsPreviewMode || IsSelfTestMode)
-        {
-            _appUpdate.Status = "error";
-            _appUpdate.Error = "Установка обновлений отключена в режиме превью и самопроверки.";
-            EmitState();
-            return null;
-        }
-
-        await _updateLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (!_appUpdate.UpdateAvailable || string.IsNullOrWhiteSpace(_appUpdate.DownloadUrl))
-            {
-                throw new InvalidOperationException("Нет доступного обновления. Сначала нажмите «Проверить обновления».");
-            }
-
-            AppUpdateInfo targetUpdate = _appUpdate.Clone();
-            _appUpdate.Status = "downloading";
-            _appUpdate.DownloadProgress = 0;
-            _appUpdate.DownloadedBytes = 0;
-            _appUpdate.Error = null;
-            EmitState();
-
-            int? localPort = _supervisor.IsRunning ? _config.MixedPort : null;
-            bool coreWasRunning = _supervisor.IsRunning;
-
-            PreparedAppUpdate prepared = await _updateService.DownloadAndPrepareUpdateAsync(
-                targetUpdate,
-                AppContext.BaseDirectory,
-                coreWasRunning,
-                Environment.ProcessId,
-                localPort,
-                (pct, downloaded, total) =>
-                {
-                    _appUpdate.DownloadProgress = pct;
-                    _appUpdate.DownloadedBytes = downloaded;
-                    if (total > 0)
-                    {
-                        _appUpdate.TotalBytes = total;
-                    }
-
-                    EmitState();
-                },
-                ct).ConfigureAwait(false);
-
-            _appUpdate.Status = "installing";
-            _appUpdate.DownloadProgress = 100;
-            EmitState();
-            return prepared;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            _appUpdate.Status = _appUpdate.UpdateAvailable ? "available" : "idle";
-            _appUpdate.DownloadProgress = null;
-            EmitState();
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _appUpdate.Status = "error";
-            _appUpdate.DownloadProgress = null;
-            _appUpdate.Error = ex.Message;
-            EmitState();
-            throw;
-        }
-        finally
-        {
-            _updateLock.Release();
-        }
-    }
-
-    public AppStateSnapshot MarkUpdateFailed(string errorMessage)
-    {
-        _appUpdate.Status = "error";
-        _appUpdate.DownloadProgress = null;
-        _appUpdate.Error = errorMessage;
-        return EmitState();
     }
 
     private async Task ApplyMainSelectionAsync(CancellationToken ct)
     {
         _configStore.Save(_config);
-        GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(
-            _config,
-            _nodes,
-            enableTun: !IsSelfTestMode,
-            preferredInterfaceIsUp: GetEffectivePreferredHotspotInterfaceIsUp(reprobeTunInterface: false),
-            overrideProbePorts: _activeProbePorts.Count > 0 ? _activeProbePorts : null);
-        if (!_supervisor.IsRunning)
+        GeneratedMihomoConfig generated = GenerateConfigForCurrentRuntime();
+        if (!_core.IsRunning)
         {
-            UpdateGeneratedStatus(generated);
+            _routing.UpdateGeneratedStatus(generated, _config, _subscriptions.Nodes, _subscriptions.Countries);
             return;
         }
 
-        var targets = generated.MainSelectorTargets(_config.Tunnels);
-        bool needsReload = _config.MainVpnEnabled && !_coreStartedWithVpnDns;
+        Dictionary<string, string> targets = generated.MainSelectorTargets(_config.Tunnels);
+        bool needsReload = _routing.NeedsFullReloadForMainSelection(_config, generated, _core.CoreStartedWithVpnDns);
         if (!needsReload)
         {
             try
             {
                 foreach ((string group, string target) in targets)
                 {
-                    await _supervisor.SwitchSelectorAsync(group, target, ct).ConfigureAwait(false);
+                    await _core.SwitchSelectorAsync(group, target, ct).ConfigureAwait(false);
                 }
             }
             catch (InvalidOperationException) when (!ct.IsCancellationRequested)
@@ -2799,728 +1591,177 @@ public sealed partial class VpnController : IDisposable
                 needsReload = true;
             }
         }
+
         if (needsReload)
         {
             await RegenerateAndHotReloadIfRunningAsync(ct, generated).ConfigureAwait(false);
         }
         else
         {
-            UpdateGeneratedStatus(generated);
-            await RefreshActiveNodeFromApiAsync(ct).ConfigureAwait(false);
-        }
-        StartGuard();
-        await CloseMainConnectionsBestEffortAsync(targets, ct).ConfigureAwait(false);
-    }
-
-    private void UpdateGeneratedStatus(GeneratedMihomoConfig generated)
-    {
-        _configWarnings = generated.Warnings;
-        _hasMoscowServers = generated.HasMoscowServers;
-        _faceitWebBlocked = generated.FaceitWeb == "REJECT";
-        _lastSelectors = null;
-        _mainDirect = false;
-        _mainConfirmed = false;
-        _mainBlocked = generated.ActiveMainNode == "REJECT";
-        var special = new Dictionary<string, string>();
-        if (generated.FaceitWeb != null) special["FACEIT · сайт и Москва"] = generated.FaceitWeb;
-        if (generated.FaceitFar != null) special["FACEIT · остальные пробы"] = generated.FaceitFar;
-        if (generated.ActiveSmartGoogleAiNode != null) special["Google AI"] = generated.ActiveSmartGoogleAiNode;
-        _specialRoutes = special;
-        _activeMainNode = HumanizeTargetName(generated.ActiveMainNode);
-        _rawTunnelStatuses = CloneTunnelStatuses(generated.InitialTunnelStatuses);
-        _tunnelStatuses = CloneTunnelStatuses(generated.InitialTunnelStatuses);
-        SyncTunnelStatusMetadata();
-    }
-
-    private static Dictionary<string, TunnelRuntimeStatus> CloneTunnelStatuses(
-        IReadOnlyDictionary<string, TunnelRuntimeStatus> source)
-    {
-        Dictionary<string, TunnelRuntimeStatus> copy = new(source.Count, StringComparer.Ordinal);
-        foreach ((string key, TunnelRuntimeStatus value) in source)
-        {
-            copy[key] = value.Clone();
+            await UpdateGeneratedAndRefreshActiveAsync(generated, ct).ConfigureAwait(false);
         }
 
-        return copy;
+        _guard.Start();
+        await _routing.CloseMainConnectionsBestEffortAsync(_core.ApiClient, _core.IsRunning, _config, targets, ct)
+            .ConfigureAwait(false);
     }
-
-    private bool GetEffectivePreferredHotspotInterfaceIsUp(bool reprobeTunInterface) =>
-        _supervisor.IsRunning && !reprobeTunInterface
-            ? _runningPreferredHotspotInterfaceIsUp
-            : IsPreferredHotspotInterfaceUp();
 
     private async Task<GeneratedMihomoConfig> RegenerateAndHotReloadIfRunningAsync(
         CancellationToken ct,
         GeneratedMihomoConfig? generated = null,
-        bool reprobeTunInterface = false)
+        bool reprobeTunInterface = false,
+        bool force = false)
     {
         bool preferredInterfaceIsUp = GetEffectivePreferredHotspotInterfaceIsUp(reprobeTunInterface);
         generated ??= MihomoConfigGenerator.Generate(
             _config,
-            _nodes,
-            enableTun: !IsSelfTestMode,
+            _subscriptions.Nodes,
+            enableTun: EffectiveEnableTun,
             preferredInterfaceIsUp: preferredInterfaceIsUp,
-            overrideProbePorts: _activeProbePorts.Count > 0 ? _activeProbePorts : null);
-        if (!_supervisor.IsRunning)
+            overrideMixedPort: _core.ActiveMixedPortOverride,
+            overrideApiPort: _core.ActiveApiPortOverride,
+            overrideProbePorts: _core.ActiveProbePorts.Count > 0 ? _core.ActiveProbePorts : null,
+            overrideApiSecret: _core.ActiveApiSecretOverride);
+        if (!_core.IsRunning)
         {
-            UpdateGeneratedStatus(generated);
+            _routing.UpdateGeneratedStatus(generated, _config, _subscriptions.Nodes, _subscriptions.Countries);
             return generated;
         }
 
-        string mihomoExe = Path.Combine(_runtimeDir, "mihomo.exe");
-        SyncGeoAssets(_runtimeDir, _workDir);
-        await MihomoConfigGenerator.ValidateWithMihomoAsync(mihomoExe, generated.Yaml, _workDir, ct)
-            .ConfigureAwait(false);
-        if (_guardCts != null) await StopGuardAsync(required: true).ConfigureAwait(false);
-        await _supervisor.HotReloadAsync(generated.Yaml, force: false, ct).ConfigureAwait(false);
-        _coreStartedWithVpnDns = _config.MainVpnEnabled;
-        if (reprobeTunInterface)
-        {
-            _runningPreferredHotspotInterfaceIsUp = preferredInterfaceIsUp;
-        }
-        await SyncSelectorsAfterReloadAsync(generated, ct).ConfigureAwait(false);
-        UpdateGeneratedStatus(generated);
-        await RefreshActiveNodeFromApiAsync(ct).ConfigureAwait(false);
-        StartGuard();
+        await _core.ValidateAndHotReloadAsync(
+            generated,
+            _config,
+            preferredInterfaceIsUp,
+            reprobeTunInterface,
+            force,
+            beforeHotReloadAsync: _guard.IsMonitoring ? () => _guard.StopAsync(required: true) : null,
+            ct).ConfigureAwait(false);
+        await _routing.SyncSelectorsAfterReloadAsync(_core, generated, _config, ct).ConfigureAwait(false);
+        await UpdateGeneratedAndRefreshActiveAsync(generated, ct).ConfigureAwait(false);
+        _guard.Start();
         return generated;
     }
 
-    private async Task SyncSelectorsAfterReloadAsync(GeneratedMihomoConfig generated, CancellationToken ct)
-    {
-        MihomoApiClient? api = _supervisor.ApiClient;
-        if (api is null || !_supervisor.IsRunning)
-        {
-            return;
-        }
+    private GeneratedMihomoConfig GenerateConfigForCurrentRuntime() =>
+        MihomoConfigGenerator.Generate(
+            _config,
+            _subscriptions.Nodes,
+            enableTun: EffectiveEnableTun,
+            preferredInterfaceIsUp: GetEffectivePreferredHotspotInterfaceIsUp(reprobeTunInterface: false),
+            overrideMixedPort: _core.ActiveMixedPortOverride,
+            overrideApiPort: _core.ActiveApiPortOverride,
+            overrideProbePorts: _core.ActiveProbePorts.Count > 0 ? _core.ActiveProbePorts : null,
+            overrideApiSecret: _core.ActiveApiSecretOverride);
 
-        try
-        {
-            Dictionary<string, MihomoProxyInfo> proxies = await api.GetProxiesAsync(ct).ConfigureAwait(false);
-            foreach ((string group, string expectedTarget) in generated.AllSelectorTargets(_config.Tunnels))
-            {
-                if (proxies.TryGetValue(group, out MihomoProxyInfo? info) &&
-                    !string.Equals(info.Now, expectedTarget, StringComparison.Ordinal) &&
-                    info.All.Contains(expectedTarget, StringComparer.Ordinal))
-                {
-                    await _supervisor.SwitchSelectorAsync(group, expectedTarget, ct).ConfigureAwait(false);
-                }
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Non-fatal selector sync fallback.
-        }
+    private void UpdatePreviewGeneratedStatus()
+    {
+        GeneratedMihomoConfig preview = MihomoConfigGenerator.Generate(
+            _config,
+            _subscriptions.Nodes,
+            enableTun: EffectiveEnableTun,
+            preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp());
+        _routing.UpdateGeneratedStatus(preview, _config, _subscriptions.Nodes, _subscriptions.Countries);
     }
 
-    // A selector may reference another selector, e.g. tunnel -> MAIN-VPN -> country.
-    private static string ResolveLiveSelector(string name, Dictionary<string, MihomoProxyInfo>? selectors)
+    private async Task UpdateGeneratedAndRefreshActiveAsync(GeneratedMihomoConfig generated, CancellationToken ct)
     {
-        if (selectors == null) return name;
-        for (int i = 0; i < 8 && selectors.TryGetValue(name, out var group); i++)
-        {
-            if (string.IsNullOrWhiteSpace(group.Now) || group.Now == name) break;
-            name = group.Now;
-        }
-        return name;
+        _routing.UpdateGeneratedStatus(generated, _config, _subscriptions.Nodes, _subscriptions.Countries);
+        await _routing.RefreshActiveNodeFromApiAsync(_core, _config, _subscriptions.Nodes, _subscriptions.Countries, ct)
+            .ConfigureAwait(false);
     }
 
-    private Dictionary<string, string> SpecialRoutes()
+    private async Task RestartCoreAfterGuardChangeAsync()
     {
-        var selectors = _lastSelectors;
-        return _specialRoutes.ToDictionary(pair => pair.Key, pair =>
-        {
-            var name = ResolveLiveSelector(pair.Value, selectors);
-            return name switch
-            {
-                "FACEIT-FAR-UDP" => "Автовыбор",
-                "FACEIT-MOSCOW" => _config.FaceitMoscowServer ?? "Москва",
-                _ => HumanizeTargetName(name)
-            };
-        });
+        bool preferredInterfaceIsUp = IsPreferredHotspotInterfaceUp();
+        await _core.RestartCoreForGuardChangeAsync(
+            _config,
+            _subscriptions.Nodes,
+            preferredInterfaceIsUp,
+            generated => _routing.UpdateGeneratedStatus(generated, _config, _subscriptions.Nodes, _subscriptions.Countries))
+            .ConfigureAwait(false);
+        await _routing.RefreshActiveNodeFromApiAsync(
+            _core, _config, _subscriptions.Nodes, _subscriptions.Countries, CancellationToken.None)
+            .ConfigureAwait(false);
     }
 
-    private async Task RefreshActiveNodeFromApiAsync(CancellationToken ct)
-    {
-        MihomoApiClient? api = _supervisor.ApiClient;
-        if (api is null || !_supervisor.IsRunning)
-        {
-            return;
-        }
+    private Task OnBeforeCatalogReloadAsync(CancellationToken _) =>
+        _ping.PrepareForCatalogReloadAsync(AppLocalization.T("ping.reason.catalogReloaded"));
 
-        try
-        {
-            Dictionary<string, MihomoProxyInfo> proxies = await api.GetProxiesAsync(ct).ConfigureAwait(false);
-            if (proxies.TryGetValue("MAIN-VPN", out MihomoProxyInfo? mainInfo) && !string.IsNullOrWhiteSpace(mainInfo.Now))
-            {
-                _lastSelectors = proxies;
-                string resolved = ResolveLiveSelector(mainInfo.Now, proxies);
-                _mainBlocked = resolved == "REJECT";
-                _mainDirect = resolved == "DIRECT";
-                _mainConfirmed = _mainBlocked || _mainDirect || _nodes.Any(n => n.Name == resolved);
-                _activeMainNode = HumanizeTargetName(resolved);
-            }
-
-            SyncTunnelStatusMetadata(proxies);
-        }
-        catch
-        {
-            // Keep locally computed ActiveMainNode on transient error.
-        }
-    }
-
-    private string? ResolvePingTargetNodeName(string nameOrGroup)
-    {
-        if (string.Equals(nameOrGroup, "MOSCOW-AUTO", StringComparison.OrdinalIgnoreCase))
-        {
-            return NodeCatalog.GetCleanMoscowNodes(_nodes, _config.HotspotLteMode).FirstOrDefault()?.Name;
-        }
-
-        if (nameOrGroup.StartsWith("COUNTRY_LTE_", StringComparison.OrdinalIgnoreCase))
-        {
-            string cc = nameOrGroup["COUNTRY_LTE_".Length..];
-            CountrySummary? c = _countries.FirstOrDefault(x => string.Equals(x.CountryCode, cc, StringComparison.OrdinalIgnoreCase));
-            return c?.RecommendedLteServer ?? c?.RecommendedServer;
-        }
-
-        if (nameOrGroup.StartsWith("COUNTRY_", StringComparison.OrdinalIgnoreCase))
-        {
-            string cc = nameOrGroup["COUNTRY_".Length..];
-            CountrySummary? c = _countries.FirstOrDefault(x => string.Equals(x.CountryCode, cc, StringComparison.OrdinalIgnoreCase));
-            return _config.HotspotLteMode ? (c?.RecommendedLteServer ?? c?.RecommendedServer) : c?.RecommendedServer;
-        }
-
-        return _nodes.FirstOrDefault(n => string.Equals(n.Name, nameOrGroup, StringComparison.Ordinal))?.Name;
-    }
-
-    private string HumanizeTargetName(string? target)
-    {
-        if (string.IsNullOrWhiteSpace(target))
-        {
-            return "Автовыбор";
-        }
-
-        if (string.Equals(target, "DIRECT", StringComparison.Ordinal))
-        {
-            return "Напрямую (без VPN)";
-        }
-
-        if (string.Equals(target, "REJECT", StringComparison.Ordinal))
-        {
-            return "Заблокировано (Kill-Switch)";
-        }
-
-        if (string.Equals(target, "MOSCOW-AUTO", StringComparison.Ordinal))
-        {
-            return "Авто-Москва (лучший пинг)";
-        }
-
-        if (string.Equals(target, "MAIN-VPN", StringComparison.Ordinal))
-        {
-            return _config.MainVpnEnabled
-                ? (_activeMainNode ?? $"Как общий VPN ({_config.MainCountryCode})")
-                : "Напрямую (общий VPN выкл.)";
-        }
-
-        if (target.StartsWith("COUNTRY_LTE_", StringComparison.Ordinal))
-        {
-            string cc = target["COUNTRY_LTE_".Length..];
-            string ruName = _countries.FirstOrDefault(c => string.Equals(c.CountryCode, cc, StringComparison.OrdinalIgnoreCase))?.CountryNameRu ?? cc;
-            return $"LTE-обход ({ruName})";
-        }
-
-        if (target.StartsWith("COUNTRY_", StringComparison.Ordinal))
-        {
-            string cc = target["COUNTRY_".Length..];
-            string ruName = _countries.FirstOrDefault(c => string.Equals(c.CountryCode, cc, StringComparison.OrdinalIgnoreCase))?.CountryNameRu ?? cc;
-            return $"Автовыбор ({ruName})";
-        }
-
-        return target;
-    }
-
-    private void SyncTunnelStatusMetadata(Dictionary<string, MihomoProxyInfo>? liveProxies = null)
-    {
-        Dictionary<string, ServerNode> byName = _nodes.ToDictionary(n => n.Name, StringComparer.Ordinal);
-        List<ServerNode> cleanMoscow = NodeCatalog.GetCleanMoscowNodes(_nodes, _config.HotspotLteMode);
-        int? bestMoscowPing = cleanMoscow.Where(n => n.PingMs is > 0).Select(n => n.PingMs).Min();
-
-        foreach (TunnelRule tunnel in _config.Tunnels)
-        {
-            if (!_tunnelStatuses.TryGetValue(tunnel.Id, out TunnelRuntimeStatus? status))
-            {
-                continue;
-            }
-
-            if (status.IsBlockedKillSwitch)
-            {
-                status.EffectiveTarget = "Заблокировано (Kill-Switch)";
-                status.PingMs = null;
-                continue;
-            }
-
-            if (!tunnel.AlwaysOn && !_config.MainVpnEnabled)
-            {
-                status.EffectiveTarget = HumanizeTargetName("DIRECT");
-                status.PingMs = null;
-                continue;
-            }
-
-            string rawGroup = $"TUNNEL_{tunnel.Id}";
-            if (liveProxies is not null && liveProxies.TryGetValue(rawGroup, out MihomoProxyInfo? liveGroup) && !string.IsNullOrWhiteSpace(liveGroup.Now))
-            {
-                status.EffectiveTarget = HumanizeTargetName(ResolveLiveSelector(liveGroup.Now, liveProxies));
-            }
-            else
-            {
-                string rawTarget = tunnel.RouteMode switch
-                {
-                    TunnelRouteMode.Direct => "DIRECT",
-                    TunnelRouteMode.Block => "REJECT",
-                    TunnelRouteMode.MainVpn => "MAIN-VPN",
-                    TunnelRouteMode.MoscowAuto => "MOSCOW-AUTO",
-                    TunnelRouteMode.CountryAuto => ResolveCountryTargetName(tunnel.TargetKey),
-                    TunnelRouteMode.PinnedServer => tunnel.TargetKey,
-                    _ => status.EffectiveTarget
-                };
-                status.EffectiveTarget = HumanizeTargetName(rawTarget);
-            }
-
-            if (byName.TryGetValue(status.EffectiveTarget, out var active))
-            {
-                status.PingMs = active.PingMs;
-                continue;
-            }
-
-            status.PingMs = tunnel.RouteMode switch
-            {
-                TunnelRouteMode.PinnedServer => byName.TryGetValue(tunnel.TargetKey, out ServerNode? pinned) ? pinned.PingMs : null,
-                TunnelRouteMode.MoscowAuto => bestMoscowPing,
-                TunnelRouteMode.CountryAuto => _countries.FirstOrDefault(c => string.Equals(c.CountryCode, tunnel.TargetKey, StringComparison.OrdinalIgnoreCase))?.BestPingMs,
-                TunnelRouteMode.MainVpn => _config.MainVpnEnabled
-                    ? _countries.FirstOrDefault(c => string.Equals(c.CountryCode, _config.MainCountryCode, StringComparison.OrdinalIgnoreCase))?.BestPingMs
-                    : null,
-                _ => null
-            };
-        }
-    }
-
-    private void StartRadarPolling()
-    {
-        StopRadarPolling();
-        lock (_radarLock)
-        {
-            _lastRadarSampleAt = DateTimeOffset.MinValue;
-            _hasTrafficSample = false;
-        }
-        _radarPollingCts = new CancellationTokenSource();
-        CancellationToken token = _radarPollingCts.Token;
-
-        _radarPollingTask = Task.Run(async () =>
-        {
-            int ticks = 0;
-            using PeriodicTimer timer = new(TimeSpan.FromSeconds(2));
-            try
-            {
-                while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
-                {
-                    if (!_supervisor.IsRunning)
-                    {
-                        break;
-                    }
-
-                    try
-                    {
-                        await CollectTrafficAsync(token).ConfigureAwait(false);
-                        List<RadarItem> items = await GetRadarAsync(token).ConfigureAwait(false);
-                        RadarUpdated?.Invoke(items);
-                        if ((++ticks % 5 == 0 || !_mainConfirmed) && await _opLock.WaitAsync(0, token).ConfigureAwait(false))
-                        {
-                            try
-                            {
-                                using var refresh = CancellationTokenSource.CreateLinkedTokenSource(token);
-                                refresh.CancelAfter(900);
-                                var previous = (_mainConfirmed, _mainBlocked, _mainDirect, _activeMainNode);
-                                await RefreshActiveNodeFromApiAsync(refresh.Token).ConfigureAwait(false);
-                                if (previous != (_mainConfirmed, _mainBlocked, _mainDirect, _activeMainNode))
-                                    EmitState(); // Also refresh the native tray when an automatic selector switches.
-                            }
-                            finally { _opLock.Release(); }
-                        }
-                        token.ThrowIfCancellationRequested();
-                        TelemetryUpdated?.Invoke(new
-                        {
-                            sampledAt = _hasTrafficSample ? _lastRadarSampleAt.ToUnixTimeMilliseconds() : (long?)null,
-                            uploadSpeedBps = _uploadSpeedBps, downloadSpeedBps = _downloadSpeedBps,
-                            totalUploadBytes = _totalUploadBytes, totalDownloadBytes = _totalDownloadBytes,
-                            activeMainNode = _activeMainNode, mainBlocked = _mainBlocked,
-                            mainConfirmed = _mainConfirmed, mainDirect = _mainDirect, specialRoutes = SpecialRoutes(),
-                            tunnelStatuses = CloneTunnelStatuses(_tunnelStatuses)
-                        });
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested)
-                    {
-                        break;
-                    }
-                    catch
-                    {
-                        // Ignore transient API polling errors.
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected on stop.
-            }
-        }, token);
-    }
-
-    private void StopRadarPolling()
-    {
-        if (_radarPollingCts is null)
-        {
-            return;
-        }
-
-        try
-        {
-            _radarPollingCts.Cancel();
-            _radarPollingTask?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore task cancellation wait errors.
-        }
-        finally
-        {
-            _radarPollingCts.Dispose();
-            _radarPollingCts = null;
-            _radarPollingTask = null;
-        }
-    }
-
-    internal static List<ServerNode> SelectAutoPingTargets(
+    private async Task OnCatalogReloadCommittedAsync(
+        AppConfig oldConfig,
+        AppConfig proposed,
         IReadOnlyList<ServerNode> nodes,
-        IReadOnlyList<string> favoriteServers,
-        string? activeMainNode,
-        string? mainPinnedServer,
-        int fullPingThreshold = AutoPingFullThreshold,
-        int fallbackTopCount = AutoPingFallbackTopCount)
+        CancellationToken ct)
     {
-        if (nodes is null || nodes.Count == 0)
-        {
-            return [];
-        }
-
-        if (nodes.Count <= fullPingThreshold)
-        {
-            return [.. nodes];
-        }
-
-        Dictionary<string, ServerNode> byName = new(StringComparer.Ordinal);
-        foreach (ServerNode node in nodes)
-        {
-            byName.TryAdd(node.Name, node);
-        }
-
-        HashSet<string> added = new(StringComparer.Ordinal);
-        List<ServerNode> selected = [];
-
-        void TryAddByName(string? name)
-        {
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                return;
-            }
-
-            string trimmed = name.Trim();
-            if (byName.TryGetValue(trimmed, out ServerNode? match) && added.Add(match.Name))
-            {
-                selected.Add(match);
-            }
-        }
-
-        if (favoriteServers is not null)
-        {
-            foreach (string fav in favoriteServers)
-            {
-                TryAddByName(fav);
-            }
-        }
-
-        TryAddByName(activeMainNode);
-        TryAddByName(mainPinnedServer);
-
-        foreach (ServerNode node in nodes.Take(Math.Max(0, fallbackTopCount)))
-        {
-            if (added.Add(node.Name))
-            {
-                selected.Add(node);
-            }
-        }
-
-        return selected;
+        bool forceReload = oldConfig.AllowLanEnabled != proposed.AllowLanEnabled;
+        GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct, force: forceReload)
+            .ConfigureAwait(false);
+        await _routing.CloseMainConnectionsBestEffortAsync(
+            _core.ApiClient,
+            _core.IsRunning,
+            proposed,
+            generated.AllSelectorTargets(proposed.Tunnels),
+            ct).ConfigureAwait(false);
+        _gemini.PruneUnavailableNodes(nodes);
     }
 
-    private void StartAutoPingLoop()
+    private async Task OnCatalogRollbackReloadAsync()
     {
-        StopAutoPingLoop();
-        if (_disposed || IsPreviewMode || !_config.AutoPingEnabled || !_supervisor.IsRunning)
-        {
-            return;
-        }
-
-        CancellationTokenSource cts = new();
-        CancellationToken token = cts.Token;
-        TimeSpan interval = AutoPingInterval > TimeSpan.Zero ? AutoPingInterval : DefaultAutoPingInterval;
-
-        lock (_autoPingLoopLock)
-        {
-            if (_disposed)
-            {
-                cts.Dispose();
-                return;
-            }
-
-            _autoPingCts = cts;
-            _autoPingSummary = null;
-            _autoPingTask = Task.Run(() => BackgroundChecks.RunPingLoopAsync(interval,
-                () => !_disposed && _supervisor.IsRunning && _config.AutoPingEnabled,
-                RunAutoPingTickAsync, token), token);
-        }
+        try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false); }
+        catch { _lastError = AppLocalization.T("controller.rollbackRoutesFailed"); }
     }
 
-    private void StartAutoUpdateSubscriptionLoop()
+    private void OnPostBackupRestoreSync()
     {
-        StopAutoUpdateSubscriptionLoop();
-        if (_disposed || IsPreviewMode || IsSelfTestMode && AutoUpdateSubscriptionCheckIntervalOverride == null ||
-            !_config.AutoUpdateSubscriptionEnabled)
+        if (AppLanguages.IsSupported(_config.Language))
         {
-            return;
+            AppLocalization.SetDefaultLanguage(_config.Language);
         }
-
-        CancellationTokenSource cts = new();
-        CancellationToken token = cts.Token;
-        TimeSpan checkInterval = AutoUpdateSubscriptionCheckIntervalOverride is { } ov && ov > TimeSpan.Zero
-            ? ov
-            : AutoUpdateSubscriptionCheckInterval;
-
-        lock (_autoSubUpdateLoopLock)
-        {
-            if (_disposed)
-            {
-                cts.Dispose();
-                return;
-            }
-
-            _autoSubUpdateCts = cts;
-            _autoSubUpdateTask = Task.Run(async () =>
-            {
-                bool first = true;
-                try
-                {
-                    while (!token.IsCancellationRequested)
-                    {
-                        var now = DateTimeOffset.UtcNow;
-                        var delay = _profiles.Where(e => e.Scheduled)
-                            .Select(e => BackgroundChecks.SubscriptionDelay(now, e.Profile.Meta.UpdatedAt,
-                                TimeSpan.FromHours(e.Profile.IntervalHours), checkInterval, first))
-                            .DefaultIfEmpty(checkInterval).Min();
-                        first = false;
-                        await Task.Delay(delay < TimeSpan.FromMilliseconds(1) ? TimeSpan.FromMilliseconds(1) : delay, token)
-                            .ConfigureAwait(false);
-                        if (_disposed || !_config.AutoUpdateSubscriptionEnabled)
-                        {
-                            break;
-                        }
-
-                        try
-                        {
-                            await RunAutoUpdateSubscriptionTickAsync(token).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException) when (token.IsCancellationRequested)
-                        {
-                            break;
-                        }
-                        catch
-                        {
-                            // Background subscription auto-update must stay silent on transient network errors.
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    // Expected on stop or disable.
-                }
-            }, token);
-        }
+        _foreignVpn = ForeignVpnDetector.RebuildSummary(_foreignVpn);
+        _routing.RefreshLocalizedMetadata(GenerateConfigForCurrentRuntime(), _config, _subscriptions.Nodes, _subscriptions.Countries);
+        _ping.StartAutoPingLoop();
+        _subscriptions.StartAutoUpdateLoop();
+        _gemini.SyncAfterBackupRestore();
+        QueueSmartUpdates();
     }
 
-    private void StopAutoUpdateSubscriptionLoop()
+    private void OnPingsCommitted(IReadOnlyList<ServerNode> catalog)
     {
-        CancellationTokenSource? cts;
-        Task? task;
-        lock (_autoSubUpdateLoopLock)
-        {
-            cts = _autoSubUpdateCts;
-            task = _autoSubUpdateTask;
-            _autoSubUpdateCts = null;
-            _autoSubUpdateTask = null;
-        }
-
-        if (cts is null)
-        {
-            return;
-        }
-
-        try
-        {
-            cts.Cancel();
-            task?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore cancellation wait errors.
-        }
-        finally
-        {
-            cts.Dispose();
-        }
+        _subscriptions.RebuildCountries(catalog);
+        _routing.RefreshTunnelStatusMetadata(_config, _subscriptions.Nodes, _subscriptions.Countries);
+        EmitState();
     }
 
-    private async Task RunAutoUpdateSubscriptionTickAsync(CancellationToken ct)
-    {
-        if (!_disposed && !IsPreviewMode && _profiles.Any(e => e.IsDue(DateTimeOffset.UtcNow)))
-            await ManageSubscriptionAsync(new("scheduled"), ct).ConfigureAwait(false);
-    }
-
-    private void StopAutoPingLoop()
-    {
-        CancellationTokenSource? cts;
-        Task? task;
-        lock (_autoPingLoopLock)
+    private object BuildTelemetryPayload(
+        long? sampledAt,
+        long uploadSpeedBps,
+        long downloadSpeedBps,
+        long totalUploadBytes,
+        long totalDownloadBytes) => new
         {
-            cts = _autoPingCts;
-            task = _autoPingTask;
-            _autoPingCts = null;
-            _autoPingTask = null;
-        }
+            sampledAt,
+            uploadSpeedBps,
+            downloadSpeedBps,
+            totalUploadBytes,
+            totalDownloadBytes,
+            activeMainNode = _routing.ActiveMainNode,
+            mainBlocked = _routing.MainBlocked,
+            mainConfirmed = _routing.MainConfirmed,
+            mainDirect = _routing.MainDirect,
+            specialRoutes = _routing.BuildSpecialRoutes(_config, _subscriptions.Countries),
+            tunnelStatuses = _routing.CloneTunnelStatuses()
+        };
 
-        if (cts is null)
-        {
-            return;
-        }
+    private int? GetRunningMixedPortOrNull() => _core.IsRunning ? _core.EffectiveRunningMixedPort(_config) : null;
 
-        try
-        {
-            cts.Cancel();
-            task?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore cancellation wait errors.
-        }
-        finally
-        {
-            cts.Dispose();
-        }
-    }
+    private string NodeLabel(string? id) =>
+        _subscriptions.NodeLabel(id, target => _routing.HumanizeTargetName(target, _config, _subscriptions.Countries));
 
-    private async Task<bool> RunAutoPingTickAsync(CancellationToken ct)
-    {
-        if (_supervisor.ApiClient is not { } api || !await _autoPingRunLock.WaitAsync(0, ct).ConfigureAwait(false))
-            return false;
-        try
-        {
-            var catalog = _nodes;
-            var version = Volatile.Read(ref _manualPingVersion);
-            bool Superseded() => _disposed || ct.IsCancellationRequested || !_config.AutoPingEnabled ||
-                !_supervisor.IsRunning || catalog != _nodes || Volatile.Read(ref _manualPingInFlight) > 0 ||
-                Volatile.Read(ref _manualPingVersion) != version;
+    private bool GetEffectivePreferredHotspotInterfaceIsUp(bool reprobeTunInterface) =>
+        _core.GetEffectivePreferredHotspotInterfaceIsUp(reprobeTunInterface, IsPreferredHotspotInterfaceUp);
 
-            if (Superseded()) return false;
-            var targets = SelectAutoPingTargets(catalog, [.. _config.FavoriteServers], _activeMainNode, _config.MainPinnedServer);
-            if (targets.Count == 0) return false;
-
-            var results = await BackgroundChecks.MeasureAsync(targets, Superseded,
-                api.MeasureServerDelayAsync, ct).ConfigureAwait(false);
-            if (results is null || !await _opLock.WaitAsync(0, ct).ConfigureAwait(false)) return false;
-            try
-            {
-                if (Superseded()) return false;
-                for (int i = 0; i < targets.Count; i++) targets[i].PingMs = results[i];
-                _countries = NodeCatalog.BuildCountries(catalog);
-                SyncTunnelStatusMetadata(_lastSelectors);
-                _autoPingSummary = new(DateTimeOffset.UtcNow, targets.Count);
-                EmitState();
-                return true;
-            }
-            finally { _opLock.Release(); }
-        }
-        finally { _autoPingRunLock.Release(); }
-    }
-
-    private static string ResolveMatchedTunnelId(List<string> chains)
-    {
-        for (int i = chains.Count - 1; i >= 0; i--)
-        {
-            string c = chains[i];
-            if (c.StartsWith("TUNNEL_", StringComparison.Ordinal))
-            {
-                return c["TUNNEL_".Length..];
-            }
-        }
-
-        for (int i = chains.Count - 1; i >= 0; i--)
-        {
-            string c = chains[i];
-            if (string.Equals(c, "MAIN-VPN", StringComparison.Ordinal))
-            {
-                return "main";
-            }
-
-            if (string.Equals(c, "DIRECT", StringComparison.Ordinal))
-            {
-                return "direct";
-            }
-
-            if (string.Equals(c, "REJECT", StringComparison.Ordinal))
-            {
-                return "reject";
-            }
-        }
-
-        return string.Empty;
-    }
-
-    private string ResolveCountryTargetName(string? targetKey)
-    {
-        string cc = string.IsNullOrWhiteSpace(targetKey)
-            ? _config.MainCountryCode
-            : targetKey.Trim().ToUpperInvariant();
-        if (_config.HotspotLteMode &&
-            _nodes.Any(n => string.Equals(n.CountryCode, cc, StringComparison.OrdinalIgnoreCase) && n.IsLte))
-        {
-            return $"COUNTRY_LTE_{cc}";
-        }
-
-        return $"COUNTRY_{cc}";
-    }
-
-    private bool IsPreferredHotspotInterfaceUp()
-    {
-        if (string.IsNullOrWhiteSpace(_config.PreferredHotspotInterface) || _adapters.Count == 0)
-        {
-            return true;
-        }
-
-        AdapterCandidate? match = _adapters.FirstOrDefault(a =>
-            string.Equals(a.Name, _config.PreferredHotspotInterface, StringComparison.OrdinalIgnoreCase));
-        return match is not null && match.IsUp && match.HasInternetAccess;
-    }
+    private bool IsPreferredHotspotInterfaceUp() =>
+        RoutingEngine.IsPreferredHotspotInterfaceUp(_config, _adapters);
 
     private void OnSupervisorUnexpectedExit(int exitCode, string recentLog)
     {
@@ -3529,708 +1770,20 @@ public sealed partial class VpnController : IDisposable
             return;
         }
 
-        _pingRun?.Cancel("Ядро остановлено");
-        if (_config.GuardEnabled)
-        {
-            _guardState = "locked";
-            _ = StopGuardAsync(revoke: false);
-        }
-        StopGeminiWatchdogLoop();
-        CancelGeminiReserveRefill();
-        CancelActiveGeminiCalibration();
-        StopAutoPingLoop();
-        StopRadarPolling();
-        _activeProbePorts = [];
-        _connectedSinceUtc = null;
-        _uploadSpeedBps = 0;
-        _downloadSpeedBps = 0;
-        _coreStartedWithVpnDns = false;
-        _runningPreferredHotspotInterfaceIsUp = true;
+        _core.ResetAfterUnexpectedExit();
+        _ping.CancelActiveRunNonBlocking(AppLocalization.T("ping.reason.coreStopped"));
+        _guard.HandleUnexpectedCoreExit();
+        _gemini.OnCoreStoppedOrCrashed();
+        _ping.StopAutoPingLoop();
+        _radar.StopPolling();
+        _radar.ResetSpeeds();
 
         // The core log may contain hosts or a proxy URI. Keep it out of IPC.
-        string msg = $"Ядро mihomo неожиданно завершилось (код {exitCode}).";
+        string msg = AppLocalization.F("controller.coreUnexpectedExit", exitCode);
 
         _lastError = msg;
         EmitToast("error", msg);
         EmitState();
-    }
-
-    internal static bool UsesPreviousSelection(List<string> chains, IReadOnlyDictionary<string, string> targets) =>
-        chains.Any(group => targets.TryGetValue(group, out string? target) && !chains.Contains(target));
-
-    internal static bool ShouldCloseConnectionForTunnelChange(
-        MihomoConnectionItem conn,
-        TunnelRule? previousRule,
-        TunnelRuntimeStatus? previousStatus,
-        TunnelRule? updatedRule,
-        TunnelRuntimeStatus? updatedStatus,
-        string? subscriptionHost)
-    {
-        if (conn.Metadata.DestinationIP.StartsWith("127.", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrWhiteSpace(subscriptionHost) &&
-            string.Equals(conn.Metadata.Host, subscriptionHost, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        string tunnelId = updatedRule?.Id ?? previousRule?.Id ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(tunnelId))
-        {
-            return false;
-        }
-
-        string groupName = $"TUNNEL_{tunnelId}";
-        bool inTunnelGroup = conn.Chains.Contains(groupName, StringComparer.Ordinal);
-
-        if (updatedRule is null || !updatedRule.Enabled)
-        {
-            return previousRule is { Enabled: true } && inTunnelGroup;
-        }
-
-        string newTarget = updatedStatus?.EffectiveTarget ?? string.Empty;
-
-        if (previousRule is null || !previousRule.Enabled)
-        {
-            if (inTunnelGroup)
-            {
-                return !string.IsNullOrWhiteSpace(newTarget) &&
-                       !conn.Chains.Contains(newTarget, StringComparer.Ordinal);
-            }
-
-            return ConnectionMatchesTunnel(conn, updatedRule);
-        }
-
-        string? previousTarget = previousStatus?.EffectiveTarget;
-        bool routeChanged =
-            !string.Equals(previousTarget, newTarget, StringComparison.Ordinal) ||
-            previousStatus?.IsBlockedKillSwitch != updatedStatus?.IsBlockedKillSwitch ||
-            previousRule.RouteMode != updatedRule.RouteMode ||
-            !string.Equals(previousRule.TargetKey, updatedRule.TargetKey, StringComparison.Ordinal);
-
-        if (routeChanged)
-        {
-            if (inTunnelGroup)
-            {
-                bool missingNewTarget = string.IsNullOrWhiteSpace(newTarget) ||
-                                        !conn.Chains.Contains(newTarget, StringComparer.Ordinal);
-                bool stillOnOldGroupTarget = !string.IsNullOrWhiteSpace(previousTarget) &&
-                                             !string.Equals(previousTarget, newTarget, StringComparison.Ordinal) &&
-                                             conn.Chains.Contains(previousTarget, StringComparer.Ordinal);
-                if (missingNewTarget || stillOnOldGroupTarget)
-                {
-                    return true;
-                }
-            }
-            else if (ConnectionMatchesTunnel(conn, updatedRule))
-            {
-                return true;
-            }
-        }
-
-        (List<string> removedProcs, List<string> addedProcs) = DiffNormalized(
-            previousRule.Processes, updatedRule.Processes, MihomoConfigGenerator.NormalizeProcessName);
-        (List<string> removedDomains, List<string> addedDomains) = DiffNormalized(
-            previousRule.Domains, updatedRule.Domains, MihomoConfigGenerator.NormalizeDomain);
-        (List<string> removedCidrs, List<string> addedCidrs) = DiffNormalized(
-            previousRule.IpCidrs, updatedRule.IpCidrs, MihomoConfigGenerator.NormalizeIpCidr);
-
-        if (inTunnelGroup && ConnectionMatchesSelectors(conn, removedProcs, removedDomains, removedCidrs))
-        {
-            return true;
-        }
-
-        if (!inTunnelGroup && ConnectionMatchesSelectors(conn, addedProcs, addedDomains, addedCidrs))
-        {
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool HasOnlyVisualFavoriteChanged(TunnelRule previous, TunnelRule updated) =>
-        string.Equals(previous.Id, updated.Id, StringComparison.OrdinalIgnoreCase) &&
-        string.Equals(previous.Name, updated.Name, StringComparison.Ordinal) &&
-        string.Equals(previous.Icon, updated.Icon, StringComparison.Ordinal) &&
-        previous.Enabled == updated.Enabled &&
-        previous.AlwaysOn == updated.AlwaysOn &&
-        previous.KillSwitch == updated.KillSwitch &&
-        previous.RouteMode == updated.RouteMode &&
-        string.Equals(previous.TargetKey, updated.TargetKey, StringComparison.Ordinal) &&
-        previous.IsBuiltInPreset == updated.IsBuiltInPreset &&
-        previous.IsHidden == updated.IsHidden &&
-        previous.Processes.SequenceEqual(updated.Processes, StringComparer.OrdinalIgnoreCase) &&
-        previous.Domains.SequenceEqual(updated.Domains, StringComparer.OrdinalIgnoreCase) &&
-        previous.IpCidrs.SequenceEqual(updated.IpCidrs, StringComparer.OrdinalIgnoreCase);
-
-    private static bool ConnectionMatchesTunnel(MihomoConnectionItem conn, TunnelRule rule)
-    {
-        List<string> procs = NormalizeDistinct(rule.Processes, MihomoConfigGenerator.NormalizeProcessName);
-        List<string> domains = NormalizeDistinct(rule.Domains, MihomoConfigGenerator.NormalizeDomain);
-        List<string> cidrs = NormalizeDistinct(rule.IpCidrs, MihomoConfigGenerator.NormalizeIpCidr);
-        return ConnectionMatchesSelectors(conn, procs, domains, cidrs);
-    }
-
-    private static bool ConnectionMatchesSelectors(
-        MihomoConnectionItem conn,
-        IReadOnlyList<string> processes,
-        IReadOnlyList<string> domains,
-        IReadOnlyList<string> cidrs)
-    {
-        if (processes.Count > 0)
-        {
-            string connProc = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.Process);
-            if (string.IsNullOrWhiteSpace(connProc) && !string.IsNullOrWhiteSpace(conn.Metadata.ProcessPath))
-            {
-                connProc = MihomoConfigGenerator.NormalizeProcessName(conn.Metadata.ProcessPath);
-            }
-
-            if (!string.IsNullOrWhiteSpace(connProc) &&
-                processes.Any(p => string.Equals(p, connProc, StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
-            }
-        }
-
-        if (domains.Count > 0)
-        {
-            string connHost = MihomoConfigGenerator.NormalizeDomain(conn.Metadata.Host);
-            if (!string.IsNullOrWhiteSpace(connHost) &&
-                domains.Any(d => string.Equals(connHost, d, StringComparison.OrdinalIgnoreCase) ||
-                                 connHost.EndsWith("." + d, StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
-            }
-        }
-
-        if (cidrs.Count > 0 && IPAddress.TryParse(conn.Metadata.DestinationIP, out IPAddress? destIp))
-        {
-            if (cidrs.Any(cidr => IsIpInCidr(destIp, cidr)))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static List<string> NormalizeDistinct(IEnumerable<string> items, Func<string, string> normalizer)
-    {
-        List<string> result = [];
-        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string item in items)
-        {
-            string norm = normalizer(item);
-            if (!string.IsNullOrWhiteSpace(norm) && seen.Add(norm))
-            {
-                result.Add(norm);
-            }
-        }
-
-        return result;
-    }
-
-    private static (List<string> Removed, List<string> Added) DiffNormalized(
-        IEnumerable<string> previous,
-        IEnumerable<string> updated,
-        Func<string, string> normalizer)
-    {
-        HashSet<string> prevSet = NormalizeDistinct(previous, normalizer).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        HashSet<string> nextSet = NormalizeDistinct(updated, normalizer).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        List<string> removed = [.. prevSet.Where(item => !nextSet.Contains(item))];
-        List<string> added = [.. nextSet.Where(item => !prevSet.Contains(item))];
-        return (removed, added);
-    }
-
-    private static bool IsIpInCidr(IPAddress address, string cidr)
-    {
-        int slash = cidr.IndexOf('/');
-        if (slash <= 0 ||
-            !IPAddress.TryParse(cidr[..slash], out IPAddress? network) ||
-            !int.TryParse(cidr[(slash + 1)..], out int prefixLength))
-        {
-            return false;
-        }
-
-        if (address.AddressFamily != network.AddressFamily)
-        {
-            return false;
-        }
-
-        byte[] addrBytes = address.GetAddressBytes();
-        byte[] netBytes = network.GetAddressBytes();
-        int maxBits = addrBytes.Length * 8;
-        if (prefixLength < 0 || prefixLength > maxBits)
-        {
-            return false;
-        }
-
-        int fullBytes = prefixLength / 8;
-        int remainingBits = prefixLength % 8;
-
-        for (int i = 0; i < fullBytes; i++)
-        {
-            if (addrBytes[i] != netBytes[i])
-            {
-                return false;
-            }
-        }
-
-        if (remainingBits > 0)
-        {
-            byte mask = (byte)(0xFF << (8 - remainingBits));
-            if ((addrBytes[fullBytes] & mask) != (netBytes[fullBytes] & mask))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private string? GetSubscriptionHost() =>
-        Uri.TryCreate(_config.SubscriptionUrl, UriKind.Absolute, out Uri? subUri) &&
-        !string.IsNullOrWhiteSpace(subUri.Host)
-            ? subUri.Host
-            : null;
-
-    private async Task CloseTunnelConnectionsBestEffortAsync(
-        TunnelRule? previousRule,
-        TunnelRuntimeStatus? previousStatus,
-        TunnelRule? updatedRule,
-        TunnelRuntimeStatus? updatedStatus,
-        CancellationToken ct)
-    {
-        MihomoApiClient? api = _supervisor.ApiClient;
-        if (api is null || !_supervisor.IsRunning)
-        {
-            return;
-        }
-
-        string? subHost = GetSubscriptionHost();
-        try
-        {
-            MihomoConnectionsSnapshot snap = await api.GetConnectionsAsync(ct).ConfigureAwait(false);
-            foreach (MihomoConnectionItem conn in snap.Connections)
-            {
-                if (_config.SubscriptionHosts.Contains(conn.Metadata.Host, StringComparer.OrdinalIgnoreCase) ||
-                    !ShouldCloseConnectionForTunnelChange(conn, previousRule, previousStatus, updatedRule, updatedStatus, subHost))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    await api.CloseConnectionAsync(conn.Id, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch
-                {
-                    // Non-fatal if a single connection already closed.
-                }
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Non-fatal cleanup of stale tunnel connections.
-        }
-    }
-
-    private async Task CloseMainConnectionsBestEffortAsync(IReadOnlyDictionary<string, string> targets, CancellationToken ct)
-    {
-        MihomoApiClient? api = _supervisor.ApiClient;
-        if (api is null || !_supervisor.IsRunning)
-        {
-            return;
-        }
-
-        string? subHost = GetSubscriptionHost();
-
-        try
-        {
-            MihomoConnectionsSnapshot snap = await api.GetConnectionsAsync(ct).ConfigureAwait(false);
-            foreach (MihomoConnectionItem conn in snap.Connections)
-            {
-                if (conn.Metadata.DestinationIP.StartsWith("127.", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (_config.SubscriptionHosts.Contains(conn.Metadata.Host, StringComparer.OrdinalIgnoreCase) ||
-                    (!string.IsNullOrWhiteSpace(subHost) && string.Equals(conn.Metadata.Host, subHost, StringComparison.OrdinalIgnoreCase)))
-                {
-                    continue;
-                }
-
-                if (UsesPreviousSelection(conn.Chains, targets))
-                {
-                    try
-                    {
-                        await api.CloseConnectionAsync(conn.Id, ct).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch
-                    {
-                        // Non-fatal if a single connection already closed.
-                    }
-                }
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Non-fatal cleanup of stale main/direct connections.
-        }
-    }
-
-    private void CleanupOrphanedOwnMihomoProcesses()
-    {
-        string ownExe = Path.GetFullPath(Path.Combine(_runtimeDir, "mihomo.exe"));
-        int? activePid = _supervisor.ProcessId;
-        int? probePid = _probeSupervisor.ProcessId;
-
-        try
-        {
-            using ManagementObjectSearcher searcher = new(
-                "SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = 'mihomo.exe'");
-            foreach (ManagementBaseObject obj in searcher.Get())
-            {
-                if (obj["ProcessId"] is not uint rawPid)
-                {
-                    continue;
-                }
-
-                int pid = (int)rawPid;
-                if ((activePid.HasValue && pid == activePid.Value) ||
-                    (probePid.HasValue && pid == probePid.Value))
-                {
-                    continue;
-                }
-
-                if (!string.Equals(obj["ExecutablePath"] as string, ownExe, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                string cmd = obj["CommandLine"] as string ?? string.Empty;
-                if (!HasCoreWorkArguments(cmd, _workDir) && !HasCoreWorkArguments(cmd, _probeWorkDir))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    using Process p = Process.GetProcessById(pid);
-                    if (!p.HasExited && string.Equals(p.MainModule?.FileName, ownExe, StringComparison.OrdinalIgnoreCase))
-                    {
-                        p.Kill(entireProcessTree: true);
-                        p.WaitForExit(1500);
-                    }
-                }
-                catch
-                {
-                    // Ignore race or access denied on orphaned child exit.
-                }
-            }
-        }
-        catch
-        {
-            // WMI query failure is non-fatal.
-        }
-    }
-
-    internal static bool HasCoreWorkArguments(string commandLine, string workDir)
-    {
-        string dir = Path.GetFullPath(workDir);
-        string expected = $" -d \"{dir}\" -f \"{Path.Combine(dir, "config.yaml")}\"";
-        return commandLine.EndsWith(expected, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private async Task<MihomoApiClient?> EnsureProbeApiAsync(CancellationToken ct)
-    {
-        if (_disposed || _nodes.Count == 0)
-        {
-            return null;
-        }
-
-        string mihomoExe = Path.Combine(_runtimeDir, "mihomo.exe");
-        if (!File.Exists(mihomoExe))
-        {
-            return null;
-        }
-
-        string sig = $"{_nodes.Count}:{_nodes[0].Name}:{_nodes[^1].Name}:{_config.HotspotLteMode}:{_config.PreferredHotspotInterface}";
-
-        await _probeLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (_probeSupervisor.IsRunning &&
-                _probeSupervisor.ApiClient is { } existing &&
-                string.Equals(_probeNodesSignature, sig, StringComparison.Ordinal))
-            {
-                ResetProbeIdleTimer();
-                return existing;
-            }
-
-            List<AdapterCandidate> adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
-            _adapters = adapters;
-            string? uplinkName = _config.HotspotLteMode && !string.IsNullOrWhiteSpace(_config.PreferredHotspotInterface)
-                ? _config.PreferredHotspotInterface
-                : (adapters.FirstOrDefault(a => a.HasInternetAccess)?.Name
-                   ?? adapters.FirstOrDefault(a => a.IsUp)?.Name);
-
-            int probeApiPort = GetFreeLoopbackPort();
-            SyncGeoAssets(_runtimeDir, _probeWorkDir);
-
-            GeneratedMihomoConfig probeCfg = MihomoConfigGenerator.Generate(
-                _config,
-                _nodes,
-                enableTun: false,
-                overrideMixedPort: 0,
-                overrideApiPort: probeApiPort,
-                overrideInterfaceName: uplinkName,
-                preferredInterfaceIsUp: IsPreferredHotspotInterfaceUp(),
-                overrideProbePort: 0);
-
-            await _probeSupervisor.StartAsync(
-                probeCfg.Yaml,
-                _probeWorkDir,
-                mihomoExe,
-                probeApiPort,
-                _config.ApiSecret,
-                ct).ConfigureAwait(false);
-
-            _probeNodesSignature = sig;
-            ResetProbeIdleTimer();
-            return _probeSupervisor.ApiClient;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch
-        {
-            return null;
-        }
-        finally
-        {
-            _probeLock.Release();
-        }
-    }
-
-    private async Task StopProbeSupervisorAsync()
-    {
-        CancelProbeIdleTimer();
-        await _probeLock.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            _probeNodesSignature = string.Empty;
-            await _probeSupervisor.StopAsync().ConfigureAwait(false);
-        }
-        finally
-        {
-            _probeLock.Release();
-        }
-    }
-
-    private void ResetProbeIdleTimer()
-    {
-        CancellationTokenSource nextCts = new();
-        CancellationTokenSource? prevCts;
-        lock (_probeTimerLock)
-        {
-            if (_disposed)
-            {
-                nextCts.Dispose();
-                return;
-            }
-
-            prevCts = _probeIdleCts;
-            _probeIdleCts = nextCts;
-        }
-
-        try { prevCts?.Cancel(); } catch { }
-        prevCts?.Dispose();
-
-        CancellationToken token = nextCts.Token;
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                do
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(60), token).ConfigureAwait(false);
-                } while (Volatile.Read(ref _manualPingInFlight) > 0);
-                if (!token.IsCancellationRequested && !_disposed)
-                {
-                    await StopProbeSupervisorAsync().ConfigureAwait(false);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected when reset or disposed.
-            }
-            catch
-            {
-                // Ignore idle cleanup failures.
-            }
-        }, token);
-    }
-
-    private void CancelProbeIdleTimer()
-    {
-        CancellationTokenSource? prevCts;
-        lock (_probeTimerLock)
-        {
-            prevCts = _probeIdleCts;
-            _probeIdleCts = null;
-        }
-
-        try { prevCts?.Cancel(); } catch { }
-        prevCts?.Dispose();
-    }
-
-    private static int GetFreeLoopbackPort()
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
-
-    private async Task<string?> GetBestPhysicalIpv4Async(CancellationToken ct)
-    {
-        List<AdapterCandidate> adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(ct).ConfigureAwait(false);
-        _adapters = adapters;
-        return adapters
-            .FirstOrDefault(a => a.IsUp && a.HasDefaultGateway && !string.IsNullOrWhiteSpace(a.IpAddress))
-            ?.IpAddress;
-    }
-
-    private static async Task<int?> MeasureTcpPingAsync(
-        string host,
-        int port,
-        string? localBindIp,
-        int timeoutMs,
-        CancellationToken ct)
-    {
-        if (string.IsNullOrWhiteSpace(host) || port is <= 0 or > 65535)
-        {
-            return null;
-        }
-
-        try
-        {
-            IPAddress? targetIp = null;
-            if (!IPAddress.TryParse(host, out targetIp))
-            {
-                IPAddress[] resolved = await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, ct).ConfigureAwait(false);
-                targetIp = resolved.FirstOrDefault();
-            }
-
-            if (targetIp is null)
-            {
-                return null;
-            }
-
-            using Socket socket = new(targetIp.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-            if (!string.IsNullOrWhiteSpace(localBindIp) &&
-                IPAddress.TryParse(localBindIp, out IPAddress? bindIp) &&
-                bindIp.AddressFamily == targetIp.AddressFamily)
-            {
-                socket.Bind(new IPEndPoint(bindIp, 0));
-            }
-
-            using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(timeoutMs);
-
-            Stopwatch sw = Stopwatch.StartNew();
-            await socket.ConnectAsync(targetIp, port, cts.Token).ConfigureAwait(false);
-            sw.Stop();
-            return Math.Max(1, (int)sw.ElapsedMilliseconds);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static void SyncGeoAssets(string runtimeDir, string workDir)
-    {
-        Directory.CreateDirectory(workDir);
-        foreach (string asset in GeoAssets)
-        {
-            string src = Path.Combine(runtimeDir, asset);
-            string dst = Path.Combine(workDir, asset);
-            if (File.Exists(src) && !File.Exists(dst))
-            {
-                File.Copy(src, dst, overwrite: false);
-            }
-        }
-    }
-
-    private static string ResolveRuntimeDir(string? explicitDir)
-    {
-        if (!string.IsNullOrWhiteSpace(explicitDir))
-        {
-            return explicitDir;
-        }
-
-        string appRuntime = Path.Combine(AppContext.BaseDirectory, "runtime");
-        if (File.Exists(Path.Combine(appRuntime, "mihomo.exe")))
-        {
-            return appRuntime;
-        }
-
-        DirectoryInfo? dir = new(AppContext.BaseDirectory);
-        for (int i = 0; i < 8 && dir is not null; i++)
-        {
-            string candidate = Path.Combine(dir.FullName, "runtime");
-            if (File.Exists(Path.Combine(candidate, "mihomo.exe")))
-            {
-                return candidate;
-            }
-
-            dir = dir.Parent;
-        }
-
-        string cwdRuntime = Path.Combine(Directory.GetCurrentDirectory(), "runtime");
-        if (File.Exists(Path.Combine(cwdRuntime, "mihomo.exe")))
-        {
-            return cwdRuntime;
-        }
-
-        return appRuntime;
-    }
-
-    private static bool IsProcessElevated()
-    {
-        try
-        {
-            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
-            WindowsPrincipal principal = new(identity);
-            return principal.IsInRole(WindowsBuiltInRole.Administrator);
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     private AppStateSnapshot EmitState()
@@ -4244,129 +1797,5 @@ public sealed partial class VpnController : IDisposable
     {
         _lastToast = message;
         ToastEmitted?.Invoke(level, message);
-    }
-
-    private List<RadarItem> BuildPreviewRadarItems()
-    {
-        List<RadarItem> items =
-        [
-            new RadarItem
-            {
-                Key = "browser.exe|example.com",
-                ProcessName = "browser.exe",
-                Host = "example.com",
-                DestinationIp = "93.184.216.34",
-                CurrentChain = _config.MainVpnEnabled
-                    ? $"MAIN-VPN -> {HumanizeTargetName($"COUNTRY_{_config.MainCountryCode}")}"
-                    : "DIRECT",
-                MatchedRule = "DOMAIN-SUFFIX:example.com",
-                MatchedTunnelId = _config.MainVpnEnabled ? "main" : "direct",
-                UploadBytes = 128_400,
-                DownloadBytes = 1_450_200,
-                DownloadSpeedBps = 24_500,
-                ConnectionCount = 2
-            },
-            new RadarItem
-            {
-                Key = "app.exe|api.example.org",
-                ProcessName = "app.exe",
-                Host = "api.example.org",
-                DestinationIp = "198.51.100.42",
-                CurrentChain = "DIRECT",
-                MatchedRule = "PROCESS-NAME:app.exe",
-                MatchedTunnelId = "direct",
-                UploadBytes = 42_100,
-                DownloadBytes = 685_000,
-                DownloadSpeedBps = 12_800,
-                ConnectionCount = 3
-            },
-            new RadarItem
-            {
-                Key = "browser.exe|docs.example.net",
-                ProcessName = "browser.exe",
-                Host = "docs.example.net",
-                DestinationIp = "203.0.113.15",
-                CurrentChain = _config.MainVpnEnabled
-                    ? $"MAIN-VPN -> {HumanizeTargetName($"COUNTRY_{_config.MainCountryCode}")}"
-                    : "DIRECT",
-                MatchedRule = "MATCH",
-                MatchedTunnelId = _config.MainVpnEnabled ? "main" : "direct",
-                UploadBytes = 84_500,
-                DownloadBytes = 1_920_000,
-                DownloadSpeedBps = 48_200,
-                ConnectionCount = 4
-            }
-        ];
-
-        foreach (RunningAppInfo app in RunningAppsScanner.Scan().Take(2))
-        {
-            if (items.Any(i => string.Equals(i.ProcessName, app.ProcessName, StringComparison.OrdinalIgnoreCase)))
-            {
-                continue;
-            }
-
-            items.Add(new RadarItem
-            {
-                Key = $"{app.ProcessName}|preview-demo",
-                ProcessName = app.ProcessName,
-                ProcessPath = app.ExecutablePath ?? string.Empty,
-                IconBase64 = app.IconBase64,
-                Host = "api.github.com",
-                DestinationIp = "140.82.121.6",
-                CurrentChain = _config.MainVpnEnabled
-                    ? $"MAIN-VPN -> {HumanizeTargetName($"COUNTRY_{_config.MainCountryCode}")}"
-                    : "DIRECT",
-                MatchedRule = "MATCH (превью)",
-                MatchedTunnelId = _config.MainVpnEnabled ? "main" : "direct",
-                UploadBytes = 15_200,
-                DownloadBytes = 210_400,
-                DownloadSpeedBps = 6_400,
-                ConnectionCount = 1
-            });
-        }
-
-        return items;
-    }
-
-    public void Dispose()
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        _disposed = true;
-        StopGuardAsync().GetAwaiter().GetResult();
-        EndPingAsync("Приложение закрывается").GetAwaiter().GetResult();
-        _supervisor.UnexpectedExit -= OnSupervisorUnexpectedExit;
-        CancelProbeIdleTimer();
-        StopGeminiWatchdogLoop();
-        CancelGeminiReserveRefill();
-        CancelActiveGeminiCalibration();
-        StopAutoUpdateSubscriptionLoop();
-        StopAutoPingLoop();
-        StopRadarPolling();
-        _geminiCalibration.Dispose();
-        _probeSupervisor.Dispose();
-        _probeLock.Dispose();
-        _autoPingRunLock.Dispose();
-        _updateLock.Dispose();
-        _supervisor.Dispose();
-        _opLock.Dispose();
-    }
-
-    private sealed class RadarAggregate
-    {
-        public string Key { get; set; } = string.Empty;
-        public string ProcessName { get; set; } = string.Empty;
-        public string ProcessPath { get; set; } = string.Empty;
-        public string Host { get; set; } = string.Empty;
-        public string DestinationIp { get; set; } = string.Empty;
-        public string CurrentChain { get; set; } = string.Empty;
-        public string MatchedRule { get; set; } = string.Empty;
-        public string MatchedTunnelId { get; set; } = string.Empty;
-        public long UploadBytes { get; set; }
-        public long DownloadBytes { get; set; }
-        public int ConnectionCount { get; set; }
     }
 }

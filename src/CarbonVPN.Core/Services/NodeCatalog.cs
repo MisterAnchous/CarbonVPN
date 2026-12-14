@@ -16,14 +16,26 @@ public static partial class NodeCatalog
         "vless",
         "hysteria2",
         "hy2",
+        "hysteria",
         "trojan",
         "vmess",
         "shadowsocks",
         "ss",
+        "ssr",
         "tuic",
         "wireguard",
         "socks5",
-        "http"
+        "http",
+        "anytls",
+        "mieru",
+        "masque",
+        "ssh",
+        "snell",
+        "shadowquic",
+        "sudoku",
+        "trusttunnel",
+        "gost-relay",
+        "openvpn"
     };
 
     private static readonly HashSet<string> NonRoutableHosts = new(StringComparer.OrdinalIgnoreCase)
@@ -34,59 +46,18 @@ public static partial class NodeCatalog
         "localhost"
     };
 
-    private static readonly string[] PreferredCountryOrder =
-    [
-        "DE", "NL", "FI", "SE", "PL", "GB", "US", "RU",
-        "FR", "IT", "CH", "NO", "LV", "EE", "TR", "KZ"
-    ];
-
-    private sealed record CountryRule(string Code, string NameRu, string[] Flags, string[] Keywords);
-
-    // Flags are matched first across all countries so e.g. "🇯🇵 Хабаровск - Япония" resolves to JP, not RU.
-    // Non-RU country keywords are checked before RU city keywords for the same reason.
-    private static readonly CountryRule[] CountryRules =
-    [
-        new("DE", "Германия", ["🇩🇪"], ["герман", "germany", "frankfurt", "berlin", "munich", "dusseldorf"]),
-        new("NL", "Нидерланды", ["🇳🇱"], ["нидерланд", "голланди", "netherlands", "amsterdam"]),
-        new("FI", "Финляндия", ["🇫🇮"], ["финлянд", "finland", "helsinki"]),
-        new("SE", "Швеция", ["🇸🇪"], ["швеци", "sweden", "stockholm"]),
-        new("PL", "Польша", ["🇵🇱"], ["польш", "poland", "warsaw"]),
-        new("GB", "Великобритания", ["🇬🇧"], ["великобрит", "англия", "london", "united kingdom", "britain", "uk "]),
-        new("FR", "Франция", ["🇫🇷"], ["франц", "france", "paris"]),
-        new("IT", "Италия", ["🇮🇹"], ["итали", "italy", "milan", "rome"]),
-        new("CH", "Швейцария", ["🇨🇭"], ["швейцар", "switzerland", "zurich"]),
-        new("NO", "Норвегия", ["🇳🇴"], ["норвег", "norway", "oslo"]),
-        new("LV", "Латвия", ["🇱🇻"], ["латви", "latvia", "riga"]),
-        new("EE", "Эстония", ["🇪🇪"], ["эстони", "estonia", "tallinn"]),
-        new("AT", "Австрия", ["🇦🇹"], ["австри", "austria", "vienna"]),
-        new("ES", "Испания", ["🇪🇸"], ["испан", "spain", "madrid", "barcelona"]),
-        new("US", "США", ["🇺🇸"], ["сша", "united states", "usa", "new york", "los angeles", "miami", "dallas", "chicago"]),
-        new("CA", "Канада", ["🇨🇦"], ["канад", "canada", "toronto", "montreal"]),
-        new("TR", "Турция", ["🇹🇷"], ["турц", "turkey", "istanbul"]),
-        new("KZ", "Казахстан", ["🇰🇿"], ["казахст", "kazakhstan", "almaty", "astana"]),
-        new("JP", "Япония", ["🇯🇵"], ["япон", "japan", "tokyo", "osaka"]),
-        new("KR", "Южная Корея", ["🇰🇷"], ["корея", "korea", "seoul"]),
-        new("RU", "Россия", ["🇷🇺"], ["росси", "russia", "москв", "moscow", "мск", "спб", "петербург", "екб", "екатеринбург", "новосиб", "хабаровск", "владивосток"]),
-        new("EU", "Евросоюз", ["🇪🇺"], ["евросоюз", "europe"])
-    ];
-
-    private static readonly string[] ExcludedMoscowCities =
-    [
-        "екатеринбург",
-        "петербург",
-        "новосибирск",
-        "владивосток",
-        "хабаровск"
-    ];
-
-    [GeneratedRegex(@"(?:^|[\s\-|])(0\.1X|0\.5X|1X)(?:$|[\s\-|])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex LteMultiplierRegex();
-
-    public static List<ServerNode> ParseNodes(IEnumerable<Dictionary<string, object?>> rawProxies, string? sourceFormat = null)
+    public static List<ServerNode> ParseNodes(
+        IEnumerable<Dictionary<string, object?>> rawProxies,
+        string? sourceFormat = null,
+        ProviderHeuristicsProfile? heuristics = null)
     {
+        ProviderHeuristicsCatalog catalog = PresetCatalog.ProviderHeuristics;
+        ProviderHeuristicsProfile profile = heuristics ?? catalog.EffectiveDefault;
+        Regex? lteMultRegex = profile.CompiledLteMultiplierRegex;
+
         List<ServerNode> result = [];
         HashSet<string> seenNames = new(StringComparer.Ordinal);
-        string currentSection = "Автовыбор";
+        string currentSection = catalog.DefaultSectionTitle;
         int subIndex = 0;
 
         foreach (Dictionary<string, object?> source in rawProxies)
@@ -97,11 +68,10 @@ public static partial class NodeCatalog
             }
 
             string name = GetString(source, "name").Trim();
-            string protocol = GetString(source, "type").Trim().ToLowerInvariant();
-            string server = GetString(source, "server").Trim();
-            int port = GetInt(source, "port");
+            string rawProtocol = GetString(source, "type").Trim().ToLowerInvariant();
+            string protocol = CanonicalizeProtocol(rawProtocol);
 
-            if (TryDetectSectionDivider(name, out string? nextSection))
+            if (profile.TryDetectSectionDivider(name, out string? nextSection))
             {
                 if (!string.IsNullOrWhiteSpace(nextSection))
                 {
@@ -110,7 +80,9 @@ public static partial class NodeCatalog
                 continue;
             }
 
-            if (IsPlaceholderOrInvalid(name, protocol, server, port))
+            (string server, int port, bool hasTopLevelServer) = ExtractEndpoint(source, protocol);
+
+            if (IsPlaceholderOrInvalid(name, protocol, server, port, profile))
             {
                 continue;
             }
@@ -123,16 +95,23 @@ public static partial class NodeCatalog
             Dictionary<string, object?> rawCopy = new(source, StringComparer.Ordinal)
             {
                 ["name"] = name,
-                ["server"] = server
+                ["type"] = protocol
             };
-            if (!rawCopy.ContainsKey("udp") || rawCopy["udp"] is null)
+            if (hasTopLevelServer)
+            {
+                rawCopy["server"] = server;
+            }
+
+            NormalizeProtocolFields(protocol, rawCopy);
+
+            if ((!rawCopy.ContainsKey("udp") || rawCopy["udp"] is null) && ShouldDefaultUdp(protocol, rawCopy))
             {
                 rawCopy["udp"] = true;
             }
 
-            (string countryCode, string countryNameRu) = DetectCountry(name);
-            Match multMatch = LteMultiplierRegex().Match(name);
-            string? lteMult = multMatch.Success
+            (string countryCode, string countryNameRu) = DetectCountry(name, profile);
+            Match? multMatch = lteMultRegex?.Match(name);
+            string? lteMult = multMatch is { Success: true }
                 ? multMatch.Groups[1].Value.ToUpperInvariant()
                 : null;
 
@@ -145,14 +124,14 @@ public static partial class NodeCatalog
                 SourceFormat = sourceFormat,
                 Server = server,
                 Port = port,
-                IsGaming = name.Contains("🎮", StringComparison.Ordinal),
-                IsAiReady = name.Contains("⭐️", StringComparison.Ordinal) || name.Contains('⭐'),
-                IsAdFreeYt = name.Contains("⚡️", StringComparison.Ordinal) || name.Contains('⚡'),
-                IsLte = name.Contains("LTE", StringComparison.OrdinalIgnoreCase),
+                IsGaming = ProviderHeuristicsProfile.ContainsToken(name, profile.GamingTokens, ordinalCaseSensitive: true),
+                IsAiReady = ProviderHeuristicsProfile.ContainsToken(name, profile.AiReadyTokens, ordinalCaseSensitive: true),
+                IsAdFreeYt = ProviderHeuristicsProfile.ContainsToken(name, profile.AdFreeYtTokens, ordinalCaseSensitive: true),
+                IsLte = ProviderHeuristicsProfile.ContainsToken(name, profile.LteTokens),
                 LteMultiplier = lteMult,
-                IsAuto = name.Contains("Авто", StringComparison.OrdinalIgnoreCase),
-                IsBridge = name.Contains("Мост", StringComparison.OrdinalIgnoreCase),
-                IsTorrentFriendly = name.Contains("Torrent", StringComparison.OrdinalIgnoreCase),
+                IsAuto = ProviderHeuristicsProfile.ContainsToken(name, profile.AutoTokens),
+                IsBridge = ProviderHeuristicsProfile.ContainsToken(name, profile.BridgeTokens),
+                IsTorrentFriendly = ProviderHeuristicsProfile.ContainsToken(name, profile.TorrentTokens),
                 SubscriptionIndex = subIndex++,
                 Section = currentSection,
                 RawProxy = rawCopy
@@ -162,53 +141,12 @@ public static partial class NodeCatalog
         return result;
     }
 
-    private static bool TryDetectSectionDivider(string name, out string? sectionTitle)
-    {
-        if (name.Contains("до 10 Гбит", StringComparison.OrdinalIgnoreCase))
-        {
-            sectionTitle = "Быстрые · до 10 Гбит/с";
-            return true;
-        }
-
-        if (name.Contains("Для моб. операторов", StringComparison.OrdinalIgnoreCase))
-        {
-            sectionTitle = "Для мобильных операторов (LTE)";
-            return true;
-        }
-
-        if (name.Contains("Если другие не работают", StringComparison.OrdinalIgnoreCase))
-        {
-            sectionTitle = null;
-            return true;
-        }
-
-        if (name.Contains("Остальные по алфавиту", StringComparison.OrdinalIgnoreCase))
-        {
-            sectionTitle = "Остальные по алфавиту";
-            return true;
-        }
-
-        if (name.StartsWith("💎", StringComparison.Ordinal) ||
-            name.EndsWith("💎", StringComparison.Ordinal) ||
-            name.StartsWith("⬇️", StringComparison.Ordinal) ||
-            name.EndsWith("⬇️", StringComparison.Ordinal) ||
-            name.StartsWith("⚠️", StringComparison.Ordinal) ||
-            name.StartsWith("⚠", StringComparison.Ordinal))
-        {
-            string cleaned = name.Replace("⬇️", string.Empty)
-                .Replace("💎", string.Empty)
-                .Replace("⚠️", string.Empty)
-                .Replace("⚠", string.Empty)
-                .Trim();
-            sectionTitle = string.IsNullOrWhiteSpace(cleaned) ? null : cleaned;
-            return true;
-        }
-
-        sectionTitle = null;
-        return false;
-    }
-
-    public static bool IsPlaceholderOrInvalid(string name, string protocol, string server, int port)
+    public static bool IsPlaceholderOrInvalid(
+        string name,
+        string protocol,
+        string server,
+        int port,
+        ProviderHeuristicsProfile? heuristics = null)
     {
         if (string.IsNullOrWhiteSpace(name) ||
             string.IsNullOrWhiteSpace(protocol) ||
@@ -228,34 +166,25 @@ public static partial class NodeCatalog
             return true;
         }
 
-        if (name.StartsWith("⬇️", StringComparison.Ordinal) ||
-            name.EndsWith("⬇️", StringComparison.Ordinal) ||
-            name.StartsWith("💎", StringComparison.Ordinal) ||
-            name.EndsWith("💎", StringComparison.Ordinal) ||
-            name.StartsWith("⚠️", StringComparison.Ordinal) ||
-            name.StartsWith("⚠", StringComparison.Ordinal) ||
-            name.Contains("до 10 Гбит", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("Для моб. операторов", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("Остальные по алфавиту", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("Если другие не работают", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        return false;
+        ProviderHeuristicsProfile profile = heuristics ?? PresetCatalog.ProviderHeuristics.EffectiveDefault;
+        return profile.IsDividerOrPlaceholderName(name);
     }
 
-    public static (string Code, string NameRu) DetectCountry(string name)
+    public static (string Code, string NameRu) DetectCountry(string name, ProviderHeuristicsProfile? heuristics = null)
     {
         if (string.IsNullOrWhiteSpace(name))
         {
             return ("OTHER", "Другие");
         }
 
+        ProviderHeuristicsCatalog catalog = PresetCatalog.ProviderHeuristics;
+        ProviderHeuristicsProfile profile = heuristics ?? catalog.EffectiveDefault;
+
         string? flagIso = TryExtractRegionalFlagIso(name);
         if (!string.IsNullOrEmpty(flagIso))
         {
-            CountryRule? matchedRule = CountryRules.FirstOrDefault(r => string.Equals(r.Code, flagIso, StringComparison.OrdinalIgnoreCase));
+            CountryRulePreset? matchedRule = catalog.CountryRules.FirstOrDefault(r =>
+                string.Equals(r.Code, flagIso, StringComparison.OrdinalIgnoreCase));
             if (matchedRule is not null)
             {
                 return (matchedRule.Code, matchedRule.NameRu);
@@ -265,7 +194,7 @@ public static partial class NodeCatalog
             return (flagIso, cleanRu);
         }
 
-        foreach (CountryRule rule in CountryRules)
+        foreach (CountryRulePreset rule in catalog.CountryRules)
         {
             foreach (string flag in rule.Flags)
             {
@@ -276,7 +205,7 @@ public static partial class NodeCatalog
             }
         }
 
-        foreach (CountryRule rule in CountryRules)
+        foreach (CountryRulePreset rule in catalog.CountryRules)
         {
             foreach (string keyword in rule.Keywords)
             {
@@ -287,9 +216,10 @@ public static partial class NodeCatalog
             }
         }
 
-        if (name.Contains("Авто", StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(profile.AutoFallbackCountryCode) &&
+            ProviderHeuristicsProfile.ContainsToken(name, profile.AutoTokens))
         {
-            return ("EU", "Евросоюз");
+            return (profile.AutoFallbackCountryCode, profile.AutoFallbackCountryNameRu ?? profile.AutoFallbackCountryCode);
         }
 
         return ("OTHER", "Другие");
@@ -358,10 +288,11 @@ public static partial class NodeCatalog
 
     public static List<CountrySummary> BuildCountries(IEnumerable<ServerNode> nodes)
     {
+        IReadOnlyList<string> preferredOrder = PresetCatalog.ProviderHeuristics.PreferredCountryOrder;
         Dictionary<string, int> orderIndex = new(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < PreferredCountryOrder.Length; i++)
+        for (int i = 0; i < preferredOrder.Count; i++)
         {
-            orderIndex[PreferredCountryOrder[i]] = i;
+            orderIndex[preferredOrder[i]] = i;
         }
 
         List<CountrySummary> summaries = [];
@@ -425,26 +356,32 @@ public static partial class NodeCatalog
         return summaries;
     }
 
-    public static List<ServerNode> GetCleanMoscowNodes(IEnumerable<ServerNode> nodes, bool lteMode)
+    public static List<ServerNode> GetCleanMoscowNodes(
+        IEnumerable<ServerNode> nodes,
+        bool lteMode,
+        ProviderHeuristicsProfile? heuristics = null)
     {
+        ProviderHeuristicsProfile profile = heuristics ?? PresetCatalog.ProviderHeuristics.EffectiveDefault;
+        IReadOnlyList<string> matchKeywords = profile.MoscowMatchKeywords;
+        IReadOnlyList<string> excludedCities = profile.MoscowExcludedCities;
+
         List<ServerNode> moscowAll =
         [
             .. nodes.Where(n =>
             {
-                if (n.CountryCode != "RU" && !n.DisplayName.Contains("москва", StringComparison.OrdinalIgnoreCase) && !n.DisplayName.Contains("moscow", StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-
-                bool hasMoscow = n.DisplayName.Contains("москва", StringComparison.OrdinalIgnoreCase)
-                              || n.DisplayName.Contains("moscow", StringComparison.OrdinalIgnoreCase)
-                              || n.DisplayName.Contains("мск", StringComparison.OrdinalIgnoreCase);
+                bool hasMoscow = matchKeywords.Any(k => n.DisplayName.Contains(k, StringComparison.OrdinalIgnoreCase));
                 if (!hasMoscow)
                 {
                     return false;
                 }
 
-                foreach (string excluded in ExcludedMoscowCities)
+                if (n.CountryCode != "RU" &&
+                    !matchKeywords.Any(k => k.Length >= 4 && n.DisplayName.Contains(k, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return false;
+                }
+
+                foreach (string excluded in excludedCities)
                 {
                     if (n.DisplayName.Contains(excluded, StringComparison.OrdinalIgnoreCase))
                     {
@@ -501,7 +438,8 @@ public static partial class NodeCatalog
         else if (node.Protocol == "vless")
         {
             if (node.RawProxy.ContainsKey("reality-opts") ||
-                string.Equals(GetString(node.RawProxy, "flow"), "xtls-rprx-vision", StringComparison.OrdinalIgnoreCase))
+                string.Equals(GetString(node.RawProxy, "flow"), "xtls-rprx-vision", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(GetString(node.RawProxy, "network"), "xhttp", StringComparison.OrdinalIgnoreCase))
             {
                 score += 25;
             }
@@ -509,6 +447,14 @@ public static partial class NodeCatalog
             {
                 score += 15;
             }
+        }
+        else if (node.Protocol is "anytls" or "tuic" or "shadowquic" or "masque")
+        {
+            score += 20;
+        }
+        else if (node.Protocol is "wireguard" or "mieru" or "trusttunnel" or "sudoku")
+        {
+            score += 15;
         }
         else if (node.Protocol == "trojan")
         {
@@ -521,6 +467,151 @@ public static partial class NodeCatalog
         }
 
         return score;
+    }
+
+    private static string CanonicalizeProtocol(string rawProtocol) => rawProtocol switch
+    {
+        "hy2" => "hysteria2",
+        "shadowsocks" => "ss",
+        _ => rawProtocol
+    };
+
+    private static void NormalizeProtocolFields(string protocol, Dictionary<string, object?> rawCopy)
+    {
+        if (protocol == "vless" &&
+            string.Equals(GetString(rawCopy, "network"), "splithttp", StringComparison.OrdinalIgnoreCase))
+        {
+            rawCopy["network"] = "xhttp";
+            if (!rawCopy.ContainsKey("xhttp-opts") &&
+                rawCopy.TryGetValue("splithttp-opts", out object? splitOpts) &&
+                splitOpts is not null)
+            {
+                rawCopy["xhttp-opts"] = splitOpts;
+                rawCopy.Remove("splithttp-opts");
+            }
+        }
+    }
+
+    private static bool ShouldDefaultUdp(string protocol, Dictionary<string, object?> rawCopy) => protocol switch
+    {
+        "ssh" => false,
+        "snell" => GetInt(rawCopy, "version") >= 3,
+        "masque" => !string.Equals(GetString(rawCopy, "network"), "h3-l4proxy", StringComparison.OrdinalIgnoreCase),
+        _ => true
+    };
+
+    private static (string Server, int Port, bool HasTopLevelServer) ExtractEndpoint(
+        Dictionary<string, object?> source,
+        string protocol)
+    {
+        string server = GetString(source, "server").Trim();
+        int port = GetInt(source, "port");
+        bool hasTopLevelServer = !string.IsNullOrWhiteSpace(server);
+
+        if (protocol == "wireguard" && (string.IsNullOrWhiteSpace(server) || port <= 0) &&
+            source.TryGetValue("peers", out object? peersObj) &&
+            peersObj is List<object?> peersList)
+        {
+            foreach (object? item in peersList)
+            {
+                if (item is not Dictionary<string, object?> peer)
+                {
+                    continue;
+                }
+
+                string peerServer = GetString(peer, "server").Trim();
+                int peerPort = GetInt(peer, "port");
+                if (!string.IsNullOrWhiteSpace(peerServer) && peerPort is > 0 and <= 65535)
+                {
+                    if (string.IsNullOrWhiteSpace(server))
+                    {
+                        server = peerServer;
+                    }
+
+                    if (port <= 0)
+                    {
+                        port = peerPort;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        if (protocol == "mieru" && port <= 0)
+        {
+            if (TryParsePortRangeFirstPort(GetString(source, "port-range"), out int rangeStart))
+            {
+                port = rangeStart;
+            }
+        }
+        else if (protocol is "hysteria" or "hysteria2" && port <= 0)
+        {
+            if (TryParseFirstPortFromPortList(GetString(source, "ports"), out int firstPort))
+            {
+                port = firstPort;
+            }
+        }
+
+        return (server, port, hasTopLevelServer);
+    }
+
+    private static bool TryParsePortRangeFirstPort(string rawRange, out int firstPort)
+    {
+        firstPort = 0;
+        if (string.IsNullOrWhiteSpace(rawRange))
+        {
+            return false;
+        }
+
+        string[] parts = rawRange.Trim().Split('-');
+        if (parts.Length != 2)
+        {
+            return false;
+        }
+
+        if (!int.TryParse(parts[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int begin) ||
+            !int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int end))
+        {
+            return false;
+        }
+
+        if (begin is < 1 or > 65535 || end is < 1 or > 65535 || begin > end)
+        {
+            return false;
+        }
+
+        firstPort = begin;
+        return true;
+    }
+
+    private static bool TryParseFirstPortFromPortList(string rawPorts, out int firstPort)
+    {
+        firstPort = 0;
+        if (string.IsNullOrWhiteSpace(rawPorts))
+        {
+            return false;
+        }
+
+        foreach (string segment in rawPorts.Split([',', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (segment.Contains('-', StringComparison.Ordinal))
+            {
+                if (TryParsePortRangeFirstPort(segment, out int rangeStart))
+                {
+                    firstPort = rangeStart;
+                    return true;
+                }
+            }
+            else if (int.TryParse(segment, NumberStyles.Integer, CultureInfo.InvariantCulture, out int singlePort) &&
+                     singlePort is >= 1 and <= 65535)
+            {
+                firstPort = singlePort;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string GetString(Dictionary<string, object?> dict, string key)

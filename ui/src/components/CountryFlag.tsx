@@ -1,4 +1,5 @@
 import React from 'react';
+import { useI18n } from '../i18n';
 
 export type FlagSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 
@@ -15,32 +16,6 @@ const SIZE_CLASS: Record<FlagSize, string> = {
   md: 'w-6 h-4 rounded-[3px]',
   lg: 'w-9 h-6 rounded-[5px]',
   xl: 'w-12 h-8 rounded-[6px]',
-};
-
-const COUNTRY_NAMES_RU: Record<string, string> = {
-  DE: 'Германия',
-  NL: 'Нидерланды',
-  RU: 'Россия',
-  FI: 'Финляндия',
-  SE: 'Швеция',
-  PL: 'Польша',
-  GB: 'Великобритания',
-  FR: 'Франция',
-  IT: 'Италия',
-  CH: 'Швейцария',
-  NO: 'Норвегия',
-  LV: 'Латвия',
-  EE: 'Эстония',
-  AT: 'Австрия',
-  ES: 'Испания',
-  US: 'США',
-  CA: 'Канада',
-  TR: 'Турция',
-  KZ: 'Казахстан',
-  JP: 'Япония',
-  KR: 'Южная Корея',
-  EU: 'Европа',
-  OTHER: 'Другая страна',
 };
 
 function renderFlagGraphics(code: string): React.ReactNode {
@@ -406,8 +381,9 @@ export const CountryFlag: React.FC<CountryFlagProps> = ({
   className = '',
   title,
 }) => {
+  const { getCountryName } = useI18n();
   const normalized = (code || 'OTHER').trim().toUpperCase();
-  const label = title || COUNTRY_NAMES_RU[normalized] || normalized;
+  const label = title || getCountryName(normalized) || normalized;
 
   return (
     <svg

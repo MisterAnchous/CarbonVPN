@@ -1,6 +1,7 @@
 import { connection } from '../power';
 import { profilesOf } from '../subscriptions';
 import { ActionIcon } from '../motion';
+import { useI18n } from '../i18n';
 import React from 'react';
 import { Maximize2, Minus, X } from 'lucide-react';
 import type { AppStateSnapshot } from '../types';
@@ -17,7 +18,7 @@ interface TopBarProps {
   onWindowAction: (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') => void;
 }
 
-export const TopBar: React.FC<TopBarProps> = ({
+export const TopBar: React.FC<TopBarProps> = React.memo(({
   state,
   isNativeHost,
   showMode,
@@ -27,10 +28,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   onRefreshSubscription,
   onWindowAction,
 }) => {
+  const { t, language } = useI18n();
   const { mode, label } = connection(state);
   const enabled = profilesOf(state).filter(p => p.enabled && p.meta.hasSourceUrl);
   const latest = enabled.map(p => p.meta.updatedAt).filter(Boolean).sort().at(-1);
-  const caption = enabled.length > 1 ? 'Обновить подписки' : 'Обновить подписку';
+  const caption = enabled.length > 1 ? t('topbar.refreshSubscriptions') : t('topbar.refreshSubscription');
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
@@ -123,19 +125,19 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {state.isPreviewMode && (
           <span
-            title="Безопасный просмотр UI: ваш активный VPN не затрагивается, TUN и процессы не запускаются."
+            title={t('topbar.previewTitle')}
             className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#18181c] text-zinc-300 border border-[#2f2f38]"
           >
-            Превью UI · VPN не трогается
+            {t('topbar.previewBadge')}
           </span>
         )}
 
-        {!state.isElevated && !state.isSelfTestMode && !state.isPreviewMode && (
+        {!state.serviceModeAvailable && !state.isElevated && !state.coreRunning && !state.isSelfTestMode && !state.isPreviewMode && (
           <span
-            title="При нажатии на «Запустить CarbonVPN» Windows запросит права администратора (UAC) для создания TUN-адаптера."
+            title={t('topbar.uacTitle')}
             className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#16161a] text-zinc-400 border border-[#292930]"
           >
-            Потребует UAC при старте
+            {t('topbar.uacBadge')}
           </span>
         )}
       </div>
@@ -148,11 +150,11 @@ export const TopBar: React.FC<TopBarProps> = ({
           disabled={busy || !enabled.length}
           className="refresh-capsule"
           aria-busy={isRefreshingSub}
-          title={enabled.length ? 'Обновить все включённые подписки' : 'Нет активных подписок для обновления'}
+          title={enabled.length ? t('topbar.refreshActiveTitle') : t('topbar.refreshEmptyTitle')}
         >
           <ActionIcon busy={isRefreshingSub} done={refreshDone} />
           <span>{caption}</span>
-          {latest && <span className="refresh-time">{formatUpdatedTime(latest)}</span>}
+          {latest && <span className="refresh-time">{formatUpdatedTime(latest, language)}</span>}
         </button>
 
         <div className="h-4 w-px bg-[#24242a] mx-1" />
@@ -162,7 +164,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             data-caption
             onClick={() => onWindowAction('minimize')}
-            title="Свернуть"
+            title={t('topbar.minimize')}
             className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#1b1b20] transition-colors cursor-pointer"
           >
             <Minus className="w-4 h-4" />
@@ -171,7 +173,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             data-caption
             onClick={() => onWindowAction('maximize')}
-            title="Развернуть / Восстановить"
+            title={t('topbar.maximize')}
             className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#1b1b20] transition-colors cursor-pointer"
           >
             <Maximize2 className="w-3.5 h-3.5" />
@@ -180,7 +182,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             data-caption
             onClick={() => onWindowAction('close')}
-            title="Закрыть в трей"
+            title={t('topbar.closeToTray')}
             className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-[#272024] transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -189,4 +191,4 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
     </header>
   );
-};
+});

@@ -1,20 +1,31 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
 
 public sealed record BackupSlot(string Id, string Name, bool Enabled, bool AutoUpdate, int IntervalHours);
 public sealed record BackupSummary(DateTimeOffset CreatedAt, int Tunnels, int PreviousTunnels, int Favorites,
-    int Profiles, int MissingSources, string Accent, bool ChangesRouting, bool Undo);
+    int Profiles, int MissingSources, string Accent, bool ChangesRouting, bool Undo, string Source = "file",
+    string? Language = null);
 
 // Separate allow-list, not a redacted AppConfig. No controller keys, provider
 // responses, source links, device bindings or OS security settings.
 public sealed record SettingsBackup(
     int Version, DateTimeOffset CreatedAt, string Accent, bool ChromeCompatibility, bool AutoPing,
     bool HotspotLte, bool Gemini, bool Faceit, string? FaceitMoscow, string? FaceitFar,
-    string SelectionMode, string Country, string? Pinned, string[] Favorites, TunnelRule[] Tunnels, BackupSlot[] Profiles)
+    string SelectionMode, string Country, string? Pinned, string[] Favorites, TunnelRule[] Tunnels, BackupSlot[] Profiles,
+    bool ProviderRules = false, string? DnsPreset = null, string[]? CustomDnsServers = null,
+    string? RegionalDnsPreset = null, bool DnsFakeIp = false, bool Ipv6 = false,
+    bool AllowLan = false, bool HideDeviceHwid = false,
+    bool TlsFragment = false, string? TlsFragmentPreset = null,
+    string? TlsFragmentLength = null, string? TlsFragmentInterval = null,
+    bool Ech = false, string? EchQueryServerName = null, string? EchConfig = null,
+    bool Smux = false, string? SmuxProtocol = null, int? SmuxMaxConnections = null,
+    bool? SmuxPadding = null, bool SmuxOnlyTcp = false, bool RuDirect = false, bool AdBlock = false,
+    string? Language = null)
 {
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {
@@ -26,13 +37,36 @@ public sealed record SettingsBackup(
     internal static SettingsBackup Capture(AppConfig config, string accent)
     {
         var slots = (config.Profiles ?? []).Select((p, i) => new BackupSlot(p.Id,
-            string.IsNullOrEmpty(p.Alias) ? $"Подписка {i + 1}" : p.Alias,
+            string.IsNullOrEmpty(p.Alias) ? AppLocalization.F("backup.defaultProfileSlot", i + 1) : p.Alias,
             p.Enabled, p.AutoUpdate, p.IntervalHours)).ToArray();
+        string? language = AppLanguages.TryNormalize(config.Language, out string normalizedLanguage)
+            ? normalizedLanguage
+            : null;
         return new(1, DateTimeOffset.UtcNow, accent, config.ChromeCompatibilityEnabled, config.AutoPingEnabled,
             config.HotspotLteMode, config.GeminiCalibrationEnabled, config.FaceitMoscowWhitelistEnabled,
             config.FaceitMoscowServer, config.FaceitFarServer, config.MainSelectionMode,
             config.MainCountryCode, config.MainPinnedServer, [.. config.FavoriteServers],
-            [.. config.Tunnels.Select(t => t.Clone())], slots);
+            [.. config.Tunnels.Select(t => t.Clone())], slots,
+            config.ProviderRulesEnabled,
+            DnsSettings.NormalizePresetId(config.DnsPreset),
+            [.. DnsSettings.SanitizeStoredCustomServers(config.CustomDnsServers)],
+            PresetCatalog.Dns.NormalizeRegionalPresetId(config.RegionalDnsPreset),
+            config.DnsFakeIpEnabled,
+            config.Ipv6Enabled,
+            config.AllowLanEnabled,
+            config.HideDeviceHwid,
+            config.TlsFragmentEnabled,
+            AntiDpiSettings.NormalizeTlsFragmentPreset(config.TlsFragmentPreset),
+            config.TlsFragmentLength,
+            config.TlsFragmentInterval,
+            config.EchEnabled,
+            string.IsNullOrWhiteSpace(config.EchQueryServerName) ? null : config.EchQueryServerName,
+            string.IsNullOrWhiteSpace(config.EchConfig) ? null : config.EchConfig,
+            config.SmuxEnabled,
+            AntiDpiSettings.NormalizeSmuxProtocol(config.SmuxProtocol),
+            AntiDpiSettings.NormalizeSmuxMaxConnections(config.SmuxMaxConnections),
+            config.SmuxPadding,
+            config.SmuxOnlyTcp, config.RuDirectEnabled, config.AdBlockEnabled, language);
     }
 
     private const int SizeLimit = 8 * 1024 * 1024;
@@ -41,16 +75,37 @@ public sealed record SettingsBackup(
     {
         static void Check(bool valid)
         {
-            if (!valid) throw new InvalidDataException("Состав копии не соответствует формату CarbonVPN.");
+            if (!valid) throw new InvalidDataException(AppLocalization.T("backup.invalidFormat"));
         }
         static bool Text(string? s, int max) => s != null && s.Length <= max && !s.Any(char.IsControl)
             && !s.Contains("://", StringComparison.Ordinal);
         static bool Server(string? key) => key is null or "" || Regex.IsMatch(key, @"^cvpn-[a-f0-9]{32}-[a-f0-9]{24}\z");
 
-        if (Version != 1) throw new InvalidDataException("Эта версия резервной копии не поддерживается.");
+        if (Version != 1) throw new InvalidDataException(AppLocalization.T("backup.unsupportedVersion"));
         Check(UiPreferences.ColorOf(Accent) != null && CreatedAt != default && Text(Country, 12) &&
             Regex.IsMatch(Country, @"^[A-Za-z0-9_-]+$") && SelectionMode is "CountryAuto" or "PinnedServer");
+        if (Language is not null) Check(AppLanguages.IsSupported(Language));
         Check(Server(Pinned) && (FaceitMoscow == "DIRECT" || Server(FaceitMoscow)) && Server(FaceitFar));
+        if (DnsPreset is not null) Check(DnsSettings.IsValidPresetId(DnsPreset));
+        if (RegionalDnsPreset is not null) Check(PresetCatalog.Dns.TryGetRegionalPreset(RegionalDnsPreset, out _));
+        if (CustomDnsServers is not null)
+        {
+            Check(CustomDnsServers.Length <= DnsSettings.MaxCustomServers);
+            foreach (string dns in CustomDnsServers)
+                Check(DnsSettings.TryNormalizeCustomServer(dns, out _, out _));
+        }
+        if (TlsFragmentPreset is not null) Check(AntiDpiSettings.IsValidTlsFragmentPreset(TlsFragmentPreset));
+        if (TlsFragmentLength is not null)
+            Check(AntiDpiSettings.TryNormalizeRange(TlsFragmentLength, AntiDpiSettings.MinFragmentLength, AntiDpiSettings.MaxFragmentLength, out _, out _));
+        if (TlsFragmentInterval is not null)
+            Check(AntiDpiSettings.TryNormalizeRange(TlsFragmentInterval, AntiDpiSettings.MinFragmentIntervalMs, AntiDpiSettings.MaxFragmentIntervalMs, out _, out _));
+        if (EchQueryServerName is not null)
+            Check(AntiDpiSettings.TryNormalizeEchQueryServerName(EchQueryServerName, out _, out _));
+        if (EchConfig is not null)
+            Check(AntiDpiSettings.TryNormalizeEchConfig(EchConfig, out _, out _));
+        if (SmuxProtocol is not null) Check(AntiDpiSettings.IsValidSmuxProtocol(SmuxProtocol));
+        if (SmuxMaxConnections is not null)
+            Check(SmuxMaxConnections.Value is >= AntiDpiSettings.MinSmuxMaxConnections and <= AntiDpiSettings.MaxSmuxMaxConnections);
         Check(Profiles.Length <= 2048 && Profiles.Select(p => p.Id).Distinct().Count() == Profiles.Length);
         foreach (var slot in Profiles)
             Check(Guid.TryParseExact(slot.Id, "N", out _) && Text(slot.Name, 80) && slot.IntervalHours is >= 1 and <= 168);
@@ -68,11 +123,33 @@ public sealed record SettingsBackup(
         }
     }
 
-    public void Write(string path)
+    public byte[] SerializeToUtf8Bytes()
     {
         Validate();
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(this, Options);
-        if (bytes.Length > SizeLimit) throw new InvalidDataException("Копия превышает 8 МБ.");
+        if (bytes.Length > SizeLimit) throw new InvalidDataException(AppLocalization.T("backup.tooLarge"));
+        return bytes;
+    }
+
+    public static SettingsBackup ReadBytes(ReadOnlySpan<byte> bytes)
+    {
+        try
+        {
+            if (bytes.Length is <= 0 or > SizeLimit) throw new InvalidDataException(AppLocalization.T("backup.emptyOrTooLarge"));
+            var backup = JsonSerializer.Deserialize<SettingsBackup>(bytes, Options) ?? throw new JsonException();
+            backup.Validate();
+            return backup;
+        }
+        catch (InvalidDataException) { throw; }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            throw new InvalidDataException(AppLocalization.T("backup.readFailed"));
+        }
+    }
+
+    public void Write(string path)
+    {
+        byte[] bytes = SerializeToUtf8Bytes();
         string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
@@ -87,7 +164,7 @@ public sealed record SettingsBackup(
         try
         {
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (file.Length is <= 0 or > SizeLimit) throw new InvalidDataException("Копия пуста или превышает 8 МБ.");
+            if (file.Length is <= 0 or > SizeLimit) throw new InvalidDataException(AppLocalization.T("backup.emptyOrTooLarge"));
             var backup = JsonSerializer.Deserialize<SettingsBackup>(file, Options) ?? throw new JsonException();
             backup.Validate();
             return backup;
@@ -95,7 +172,7 @@ public sealed record SettingsBackup(
         catch (InvalidDataException) { throw; }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            throw new InvalidDataException("Не удалось прочитать копию. Проверьте формат и целостность файла.");
+            throw new InvalidDataException(AppLocalization.T("backup.readFailed"));
         }
     }
 
@@ -115,6 +192,38 @@ public sealed record SettingsBackup(
         cfg.MainPinnedServer = Pinned;
         cfg.FavoriteServers = [.. Favorites];
         cfg.Tunnels = [.. Tunnels.Select(t => t.Clone())];
+        cfg.ProviderRulesEnabled = ProviderRules;
+        cfg.RuDirectEnabled = RuDirect;
+        cfg.AdBlockEnabled = AdBlock;
+        if (DnsPreset is not null) cfg.DnsPreset = DnsSettings.NormalizePresetId(DnsPreset);
+        if (CustomDnsServers is not null) cfg.CustomDnsServers = DnsSettings.SanitizeStoredCustomServers(CustomDnsServers);
+        if (RegionalDnsPreset is not null) cfg.RegionalDnsPreset = PresetCatalog.Dns.NormalizeRegionalPresetId(RegionalDnsPreset);
+        cfg.DnsFakeIpEnabled = DnsFakeIp;
+        cfg.Ipv6Enabled = Ipv6;
+        cfg.AllowLanEnabled = AllowLan;
+        cfg.HideDeviceHwid = HideDeviceHwid;
+        cfg.TlsFragmentEnabled = TlsFragment;
+        if (TlsFragmentPreset is not null) cfg.TlsFragmentPreset = AntiDpiSettings.NormalizeTlsFragmentPreset(TlsFragmentPreset);
+        if (TlsFragmentLength is not null &&
+            AntiDpiSettings.TryNormalizeRange(TlsFragmentLength, AntiDpiSettings.MinFragmentLength, AntiDpiSettings.MaxFragmentLength, out string normLen, out _))
+            cfg.TlsFragmentLength = normLen;
+        if (TlsFragmentInterval is not null &&
+            AntiDpiSettings.TryNormalizeRange(TlsFragmentInterval, AntiDpiSettings.MinFragmentIntervalMs, AntiDpiSettings.MaxFragmentIntervalMs, out string normInt, out _))
+            cfg.TlsFragmentInterval = normInt;
+        cfg.EchEnabled = Ech;
+        cfg.EchQueryServerName = EchQueryServerName is not null &&
+            AntiDpiSettings.TryNormalizeEchQueryServerName(EchQueryServerName, out string normEchQuery, out _)
+            ? normEchQuery : string.Empty;
+        cfg.EchConfig = EchConfig is not null &&
+            AntiDpiSettings.TryNormalizeEchConfig(EchConfig, out string normEchCfg, out _)
+            ? normEchCfg : string.Empty;
+        cfg.SmuxEnabled = Smux;
+        if (SmuxProtocol is not null) cfg.SmuxProtocol = AntiDpiSettings.NormalizeSmuxProtocol(SmuxProtocol);
+        if (SmuxMaxConnections is not null) cfg.SmuxMaxConnections = AntiDpiSettings.NormalizeSmuxMaxConnections(SmuxMaxConnections.Value);
+        if (SmuxPadding is not null) cfg.SmuxPadding = SmuxPadding.Value;
+        cfg.SmuxOnlyTcp = SmuxOnlyTcp;
+        if (Language is not null && AppLanguages.TryNormalize(Language, out string restoredLanguage))
+            cfg.Language = restoredLanguage;
 
         List<CatalogEntry> entries = [];
         foreach (var slot in Profiles)
@@ -124,7 +233,7 @@ public sealed record SettingsBackup(
             profile = profile with
             {
                 Enabled = slot.Enabled, AutoUpdate = slot.AutoUpdate, IntervalHours = slot.IntervalHours,
-                Alias = slot.Name == $"Подписка {entries.Count + 1}" && match?.Source != null ? "" : slot.Name
+                Alias = AppLocalization.IsDefaultSubscriptionSlotName(slot.Name, entries.Count + 1) && match?.Source != null ? "" : slot.Name
             };
             entries.Add(new(profile, match?.Source, match?.Nodes ?? []));
         }

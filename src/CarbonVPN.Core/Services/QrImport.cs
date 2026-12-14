@@ -1,3 +1,4 @@
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using ZXing;
 using ZXing.Common;
@@ -12,7 +13,7 @@ public sealed class QrImport
     public ImportPreview? Decode(byte[] pixels, int width, int height)
     {
         if (width <= 0 || height <= 0 || (long)width * height > 24_000_000 ||
-            (long)width * height * 4 != pixels.Length) throw new InvalidDataException("Проверьте размер изображения.");
+            (long)width * height * 4 != pixels.Length) throw new InvalidDataException(AppLocalization.T("qr.invalidImageSize"));
         var reader = new BarcodeReaderGeneric
         {
             AutoRotate = true,
@@ -20,17 +21,39 @@ public sealed class QrImport
         };
         var code = reader.Decode(pixels, width, height, RGBLuminanceSource.BitmapFormat.BGRA32);
         if (code == null) return null;
+        if (DeepLinkParser.IsDeepLink(code.Text))
+        {
+            ParsedDeepLink link = DeepLinkParser.Parse(code.Text);
+            return Stage(link.Source, link.IsLocal, link.Description, link.SuggestedTitle, link.Scheme);
+        }
+
         var source = SubscriptionCatalog.Inspect(code.Text);
-        var pending = new Pending(Guid.NewGuid().ToString("N"), source.Source, DateTimeOffset.UtcNow.AddMinutes(3));
+        return Stage(source.Source, source.Local, source.Description);
+    }
+
+    public ImportPreview Stage(
+        string source,
+        bool isLocal,
+        string description,
+        string? suggestedTitle = null,
+        string? scheme = null)
+    {
+        var pending = new Pending(Guid.NewGuid().ToString("N"), source, DateTimeOffset.UtcNow.AddMinutes(3));
         Interlocked.Exchange(ref _pending, pending);
-        return new(pending.Token, source.Description, source.Local);
+        return new(pending.Token, description, isLocal, suggestedTitle, scheme);
+    }
+
+    public ImportPreview StageDeepLink(string rawDeepLink)
+    {
+        ParsedDeepLink link = DeepLinkParser.Parse(rawDeepLink);
+        return Stage(link.Source, link.IsLocal, link.Description, link.SuggestedTitle, link.Scheme);
     }
 
     public string Resolve(string token)
     {
         var pending = Volatile.Read(ref _pending);
         if (pending == null || token != pending.Token || pending.Expires <= DateTimeOffset.UtcNow)
-            throw new InvalidOperationException("Срок подтверждения истёк. Считайте QR-код ещё раз.");
+            throw new InvalidOperationException(AppLocalization.T("qr.tokenExpired"));
         return pending.Value;
     }
 

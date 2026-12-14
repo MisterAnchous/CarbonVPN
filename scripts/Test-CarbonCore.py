@@ -83,6 +83,20 @@ class Dns(socketserver.BaseRequestHandler):
                       bytes.fromhex("c00c000100010000003c0004c0000201"), self.client_address)
 
 
+def free_tcp_udp_port():
+    for _ in range(128):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+            tcp.bind((LOCAL, 0))
+            port = tcp.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                try:
+                    udp.bind((LOCAL, port))
+                    return port
+                except OSError:
+                    continue
+    raise RuntimeError("Could not allocate a free TCP+UDP loopback port")
+
+
 def test(root):
     with ExitStack() as stack:
         def serve(handler, udp=False):
@@ -97,10 +111,10 @@ def test(root):
         socks.udp_port = serve(UdpEcho, udp=True).server_address[1]
         direct = serve(Echo).server_address[1]
         resolver = serve(Dns, udp=True).server_address[1]
-        with socket.socket() as a, socket.socket() as b:
+        with socket.socket() as a:
             a.bind((LOCAL, 0))
-            b.bind((LOCAL, 0))
-            api, mixed = a.getsockname()[1], b.getsockname()[1]
+            api = a.getsockname()[1]
+        mixed = free_tcp_udp_port()
         path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="CarbonVPN-Core-Test-")))
         secret = secrets.token_hex(24)
         config = {
@@ -119,12 +133,27 @@ def test(root):
         stack.callback(core.terminate)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-        def call(route, method="GET", auth=True):
-            req = urllib.request.Request(f"http://{LOCAL}:{api}/{route}", method=method)
+        def call(route, method="GET", auth=True, body=None, headers=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            req = urllib.request.Request(f"http://{LOCAL}:{api}/{route}", data=data, method=method)
+            if body is not None:
+                req.add_header("Content-Type", "application/json")
             if auth:
                 req.add_header("Authorization", "Bearer " + secret)
+            if headers:
+                for k, v in headers.items():
+                    req.add_header(k, v)
             with opener.open(req, timeout=4) as resp:
                 return json.loads(resp.read() or b"null")
+
+        def expect_status(route, expected_codes, method="GET", auth=True, body=None, headers=None):
+            try:
+                call(route, method=method, auth=auth, body=body, headers=headers)
+                raise AssertionError(f"Expected HTTP {expected_codes} for {method} /{route}, succeeded")
+            except urllib.error.HTTPError as ex:
+                assert ex.code in expected_codes, f"{method} /{route}: expected {expected_codes}, got {ex.code}"
+                assert not ex.headers.get("Access-Control-Allow-Origin"), f"Unexpected CORS header on {route}"
+                assert not ex.headers.get("Access-Control-Allow-Private-Network"), f"Unexpected PNA header on {route}"
 
         for _ in range(120):
             try:
@@ -143,6 +172,22 @@ def test(root):
         except urllib.error.HTTPError as ex:
             assert ex.code == 401
         assert not call("carbon/traffic")["rows"]
+
+        # Verify REST controller hardening against live mihomo.exe
+        expect_status("upgrade?force=true", (404, 405), method="POST")
+        expect_status("upgrade/ui", (404, 405), method="POST")
+        expect_status("restart", (404, 405), method="POST")
+        expect_status("storage/evil", (404, 405), method="PUT", body={"k": "v"})
+        expect_status("configs", (405,), method="PATCH", body={"mode": "direct"})
+        expect_status("configs/geo", (404, 405), method="POST")
+        expect_status("configs", (403,), method="PUT", body={"payload": "mode: direct\n"})
+        expect_status("configs", (403,), method="PUT", body={"path": str(path / "other.yaml")})
+        expect_status("version", (403,), headers={"Origin": "https://evil.invalid"})
+        expect_status("version", (403,), headers={"Host": f"evil.invalid:{api}"})
+        expect_status("configs", (403,), method="OPTIONS")
+        # Reloading the active validated config path still succeeds
+        call("configs?force=false", method="PUT", body={"path": str(cfg)})
+        print("Controller hardening (upgrade/restart/storage/PATCH/payload/path/Host/Origin) OK.")
 
         assert call("carbon/main") == {"id": WIRE, "addresses": []}
         assert call("carbon/main?resolve=1") == {"id": WIRE, "addresses": [LOCAL]}
@@ -194,6 +239,88 @@ def test(root):
         except urllib.error.HTTPError as ex:
             assert ex.code == 410
         print("DNS request, answer, upstream, cache, cursor and unsubscribe OK.")
+
+        # Verify real TLS ClientHello fragmentation on the wire via tls-fragment outbound
+        captured = []
+        captured_done = threading.Event()
+
+        class TlsTrap(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(3)
+                buf = bytearray()
+                try:
+                    while len(buf) < 4096:
+                        chunk = self.request.recv(4096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        # Count TLS Handshake records (0x16 0x03 ...)
+                        pos = 0
+                        records = []
+                        while pos + 5 <= len(buf) and buf[pos] == 0x16 and buf[pos + 1] == 0x03:
+                            rlen = (buf[pos + 3] << 8) | buf[pos + 4]
+                            if pos + 5 + rlen > len(buf):
+                                break
+                            records.append(bytes(buf[pos:pos + 5 + rlen]))
+                            pos += 5 + rlen
+                        if len(records) >= 5:
+                            captured.extend(records)
+                            captured_done.set()
+                            break
+                except OSError:
+                    pass
+
+        trap_port = serve(TlsTrap).server_address[1]
+        with socket.socket() as a2:
+            a2.bind((LOCAL, 0))
+            api2 = a2.getsockname()[1]
+        mixed2 = free_tcp_udp_port()
+        frag_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="CarbonVPN-Frag-Test-")))
+        frag_cfg = {
+            "mixed-port": mixed2, "external-controller": f"{LOCAL}:{api2}", "secret": secret,
+            "allow-lan": False, "tun": {"enable": False}, "log-level": "error",
+            "proxies": [{
+                "name": "frag-trojan", "type": "trojan", "server": LOCAL, "port": trap_port,
+                "password": "test-password", "sni": "fragmented-sni.example.invalid",
+                "skip-cert-verify": True,
+                "tls-fragment": {"enabled": True, "length": "10-20", "interval": "1-2"},
+            }],
+            "proxy-groups": [{"name": "MAIN-VPN", "type": "select", "proxies": ["frag-trojan"]}],
+            "rules": ["MATCH,MAIN-VPN"],
+        }
+        frag_cfg_path = frag_path / "config.yaml"
+        frag_cfg_path.write_text(json.dumps(frag_cfg), encoding="utf-8")
+        core2 = subprocess.Popen([str(root / "artifacts/core/mihomo.exe"), "-d", str(frag_path), "-f", str(frag_cfg_path)],
+                                 cwd=frag_path, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        stack.callback(core2.wait, timeout=6)
+        stack.callback(core2.terminate)
+        for _ in range(120):
+            try:
+                req = urllib.request.Request(f"http://{LOCAL}:{api2}/version")
+                req.add_header("Authorization", "Bearer " + secret)
+                with opener.open(req, timeout=4) as resp:
+                    assert "carbon.5" in json.loads(resp.read())["version"]
+                    break
+            except urllib.error.URLError:
+                if core2.poll() is not None:
+                    raise RuntimeError("Fragment core did not start")
+                time.sleep(.025)
+        else:
+            raise TimeoutError("Fragment controller is not ready")
+
+        try:
+            with socket.create_connection((LOCAL, mixed2), 4) as conn:
+                conn.settimeout(2)
+                negotiate(conn)
+                conn.sendall(b"\x05\x01\x00" + addr(443))
+                conn.recv(16)
+        except OSError:
+            pass
+        assert captured_done.wait(4), f"Expected fragmented TLS ClientHello records, got {len(captured)}"
+        assert len(captured) >= 5, len(captured)
+        assert all((r[3] << 8 | r[4]) <= 20 for r in captured), captured
+        assert all(b"fragmented-sni.example.invalid" not in r for r in captured), "SNI leaked in single TLS record"
+        print(f"TLS ClientHello fragmentation OK ({len(captured)} records, <=20B each, SNI split).")
 
 
 if __name__ == "__main__":

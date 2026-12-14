@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Microsoft.Web.WebView2.Core;
@@ -27,13 +28,20 @@ public partial class App : System.Windows.Application
         bool StartOnLaunch,
         bool BypassForeignCheck,
         bool CheckUpdates,
+        bool ApplyUpdate,
+        bool SetAutostartTask,
+        int ParentPid,
+        string? StagedUpdateFile,
+        int? ProxyPort,
         string? ScreenshotPath,
-        string? ReportPath);
+        string? ReportPath,
+        string? DeepLinkUri);
 
     private readonly CancellationTokenSource _shutdownCts = new();
     private Mutex? _singleInstanceMutex;
     private bool _ownsMutex;
     private EventWaitHandle? _showWindowEvent;
+    private EventWaitHandle? _startupFailure;
     private VpnController? _controller;
     private MainWindow? _mainWindow;
     private TrayController? _trayController;
@@ -42,9 +50,50 @@ public partial class App : System.Windows.Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        AppLocalization.SetDefaultLanguage(AppLanguages.DetectSystemLanguage());
         DispatcherUnhandledException += OnDispatcherUnhandledException;
+        SessionEnding += OnSessionEnding;
+        AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
 
         var options = ParseArgs(e.Args);
+        if (options.ApplyUpdate)
+        {
+            int code = 1;
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(11));
+                var updater = new AppUpdateService();
+                code = await updater.RunElevatedUpdateStagerAsync(
+                    options.ParentPid,
+                    options.StagedUpdateFile,
+                    options.StartOnLaunch,
+                    options.ProxyPort,
+                    cts.Token);
+            }
+            catch
+            {
+                code = 1;
+            }
+            Shutdown(code);
+            return;
+        }
+
+        if (options.SetAutostartTask)
+        {
+            int code;
+            try
+            {
+                code = AutostartService.ApplyElevatedTaskFromTrustedSelf(options.Minimized);
+            }
+            catch
+            {
+                code = 1;
+            }
+            Shutdown(code);
+            return;
+        }
+
         if (options.SelfTest && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CARBONVPN_DATA_DIR")))
         {
             // CLI self-tests must never migrate or refresh the real profile.
@@ -55,12 +104,27 @@ public partial class App : System.Windows.Application
         {
             if (!TryAcquireSingleInstance(waitForElevationHandoff: options.StartOnLaunch || options.CheckUpdates))
             {
-                SignalExistingInstance();
+                bool forwarded = !string.IsNullOrWhiteSpace(options.DeepLinkUri)
+                    ? SingleInstanceChannel.TrySend(new SingleInstanceMessage("deepLink", options.DeepLinkUri))
+                    : SingleInstanceChannel.TrySend(new SingleInstanceMessage("activate"));
+                if (!forwarded)
+                {
+                    SignalExistingInstance();
+                }
                 Shutdown(0);
                 return;
             }
 
             StartShowWindowListener();
+            StartSingleInstancePipeListener();
+            try
+            {
+                ProtocolRegistrationService.EnsureDefaultRegistrations(Environment.ProcessPath);
+            }
+            catch
+            {
+                // Protocol handler registration is best-effort and must never block app launch.
+            }
         }
 
         Task<CoreWebView2Environment>? prewarmedEnvTask = null;
@@ -73,7 +137,8 @@ public partial class App : System.Windows.Application
                 return;
             }
 
-            if (!options.Minimized || options.Preview)
+            bool showImmediately = !options.Minimized || options.Preview || !string.IsNullOrWhiteSpace(options.DeepLinkUri);
+            if (showImmediately)
             {
                 prewarmedEnvTask = PrewarmWebViewEnvironmentAsync(isPreviewOrSelfTest: options.Preview);
             }
@@ -85,6 +150,10 @@ public partial class App : System.Windows.Application
             await _controller.InitializeAsync(_shutdownCts.Token);
 
             _mainWindow = new MainWindow(_controller, RequestStartCoreAsync, RequestInstallAppUpdateAsync, prewarmedEnvTask);
+            if (!string.IsNullOrWhiteSpace(options.DeepLinkUri))
+            {
+                _mainWindow.HandleIncomingDeepLink(options.DeepLinkUri);
+            }
             if (options.Preview)
             {
                 _mainWindow.AllowClose = true;
@@ -96,10 +165,11 @@ public partial class App : System.Windows.Application
                     _controller,
                     Dispatcher,
                     ShowMainWindow,
+                    RequestStartCoreAsync,
                     ExitApplicationAsync);
             }
 
-            if (!options.Minimized || options.Preview)
+            if (showImmediately)
             {
                 _mainWindow.ShowAndActivate();
             }
@@ -113,19 +183,22 @@ public partial class App : System.Windows.Application
             {
                 try
                 {
-                    await RequestStartCoreAsync(bypassForeignCheck: options.BypassForeignCheck);
+                    var state = await RequestStartCoreAsync(bypassForeignCheck: options.BypassForeignCheck);
+                    if (!state.CoreRunning) SignalStartupFailure("Blocked");
                 }
                 catch (Exception ex)
                 {
+                    SignalStartupFailure(ex is UnauthorizedAccessException ? "Access" : "Core");
                     _trayController?.ShowBalloon("CarbonVPN", ex.Message, Forms.ToolTipIcon.Warning);
                 }
             }
         }
         catch (Exception ex)
         {
+            if (options.StartOnLaunch && !options.Preview && !options.SelfTest) SignalStartupFailure("App");
             ObserveFaultedTask(prewarmedEnvTask);
             System.Windows.MessageBox.Show(
-                $"Ошибка запуска CarbonVPN:\n{ex.Message}",
+                AppLocalization.F("app.startup.error", ex.Message),
                 "CarbonVPN",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
@@ -209,13 +282,13 @@ public partial class App : System.Windows.Application
             if (string.IsNullOrWhiteSpace(options.ScreenshotPath))
             {
                 await _mainWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-dashboard.png"));
-                await _mainWindow.SwitchUiTabAndWaitAsync("Мои туннели");
+                await _mainWindow.SwitchUiTabAndWaitAsync("tunnels");
                 await _mainWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-tunnels.png"));
-                await _mainWindow.SwitchUiTabAndWaitAsync("Диспетчер");
+                await _mainWindow.SwitchUiTabAndWaitAsync("radar");
                 await _mainWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-dispatcher.png"));
-                await _mainWindow.SwitchUiTabAndWaitAsync("Настройки");
+                await _mainWindow.SwitchUiTabAndWaitAsync("settings");
                 await _mainWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-settings.png"));
-                await _mainWindow.SwitchUiTabAndWaitAsync("Главная");
+                await _mainWindow.SwitchUiTabAndWaitAsync("dashboard");
             }
 
             ok = true;
@@ -278,63 +351,9 @@ public partial class App : System.Windows.Application
             throw new InvalidOperationException("Controller is not initialized.");
         }
 
-        if (_controller.IsPreviewMode || _controller.IsSelfTestMode || IsAdministrator())
-        {
-            return await _controller.StartCoreAsync(bypassForeignCheck, _shutdownCts.Token);
-        }
-
-        var args = new List<string> { "--start-on-launch" };
-        if (bypassForeignCheck)
-        {
-            args.Add("--bypass-foreign-check");
-        }
-        if (_mainWindow is not null && !_mainWindow.IsVisible)
-        {
-            args.Add("--minimized");
-        }
-
-        return RelaunchElevated(args, "Запуск VPN отменён.");
-    }
-
-    private AppStateSnapshot RelaunchElevated(List<string> args, string cancelled)
-    {
-        var controller = _controller ?? throw new InvalidOperationException("Controller is not initialized.");
-        var exePath = Environment.ProcessPath
-            ?? Process.GetCurrentProcess().MainModule?.FileName
-            ?? throw new InvalidOperationException("Не удалось определить путь к CarbonVPN.exe.");
-
-        ReleaseSingleInstanceMutex();
-
-        try
-        {
-            var psi = new ProcessStartInfo(exePath)
-            {
-                UseShellExecute = true,
-                Verb = "runas",
-                Arguments = string.Join(' ', args),
-                WorkingDirectory = AppContext.BaseDirectory
-            };
-
-            var started = Process.Start(psi);
-            if (started is null)
-            {
-                throw new InvalidOperationException("Не удалось запустить повышенный процесс CarbonVPN.");
-            }
-        }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
-        {
-            TryAcquireSingleInstance(waitForElevationHandoff: false);
-            throw new InvalidOperationException(cancelled, ex);
-        }
-        catch
-        {
-            TryAcquireSingleInstance(waitForElevationHandoff: false);
-            throw;
-        }
-
-        var snapshot = controller.GetSnapshot();
-        _ = Dispatcher.BeginInvoke(() => _ = ExitApplicationAsync(stopCore: false, exitCode: 0));
-        return snapshot;
+        // Core TUN elevation is handled by the CarbonVPN Windows Service (or portable core helper),
+        // keeping WPF + WebView2 strictly unprivileged without UAC relaunches.
+        return await _controller.StartCoreAsync(bypassForeignCheck, _shutdownCts.Token);
     }
 
     private async Task<AppStateSnapshot> RequestInstallAppUpdateAsync()
@@ -342,15 +361,6 @@ public partial class App : System.Windows.Application
         if (_controller is null)
         {
             throw new InvalidOperationException("Controller is not initialized.");
-        }
-
-        if (!_controller.IsPreviewMode && !_controller.IsSelfTestMode && !IsAdministrator())
-        {
-            var state = _controller.GetSnapshot();
-            if (!state.CoreRunning && state.AppUpdate.UpdateAvailable)
-            {
-                return RelaunchElevated(["--check-updates"], "Обновление отменено.");
-            }
         }
 
         PreparedAppUpdate? prepared = await _controller.PrepareAppUpdateAsync(_shutdownCts.Token);
@@ -361,15 +371,49 @@ public partial class App : System.Windows.Application
 
         try
         {
-            AppUpdateService.LaunchPreparedUpdate(prepared);
+            using Process updaterProc = AppUpdateService.StartPreparedUpdate(prepared);
+            if (prepared.RequiresElevation)
+            {
+                // Keep VPN/TUN alive while the elevated trusted stager re-verifies GitHub metadata
+                // and copies the verified asset into an Admins/SYSTEM-only staging directory.
+                await updaterProc.WaitForExitAsync(_shutdownCts.Token);
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(prepared.WorkingDirectory) && Directory.Exists(prepared.WorkingDirectory))
+                    {
+                        Directory.Delete(prepared.WorkingDirectory, recursive: true);
+                    }
+                }
+                catch
+                {
+                    // Best-effort cleanup of unprivileged download cache.
+                }
+
+                if (updaterProc.ExitCode != 0)
+                {
+                    return _controller.MarkUpdateFailed(
+                        AppLocalization.F("update.elevatedStageFailed", updaterProc.ExitCode));
+                }
+            }
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
-            return _controller.MarkUpdateFailed("Установка обновления отменена пользователем (UAC).");
+            try
+            {
+                if (prepared.RequiresElevation && Directory.Exists(prepared.WorkingDirectory))
+                {
+                    Directory.Delete(prepared.WorkingDirectory, recursive: true);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup on UAC cancel.
+            }
+            return _controller.MarkUpdateFailed(AppLocalization.T("app.update.uacCancelled"));
         }
         catch (Exception ex)
         {
-            return _controller.MarkUpdateFailed($"Не удалось запустить установщик обновления: {ex.Message}");
+            return _controller.MarkUpdateFailed(AppLocalization.F("app.update.launchFailed", ex.Message));
         }
 
         var snapshot = _controller.GetSnapshot();
@@ -487,6 +531,21 @@ public partial class App : System.Windows.Application
         _singleInstanceMutex = null;
     }
 
+    // Let the updater roll back promptly even if a failed launch leaves the tray
+    // running. Only fixed failure categories cross the integrity boundary.
+    private void SignalStartupFailure(string category)
+    {
+        try
+        {
+            _startupFailure ??= new EventWaitHandle(true, EventResetMode.ManualReset,
+                $@"Local\CarbonVPN.StartFailed.{Environment.ProcessId}.{category}");
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException)
+        {
+            // The updater still has its normal readiness timeout.
+        }
+    }
+
     private static void SignalExistingInstance()
     {
         try
@@ -567,8 +626,28 @@ public partial class App : System.Windows.Application
         });
     }
 
+    private void StartSingleInstancePipeListener()
+    {
+        _ = SingleInstanceChannel.StartServerAsync(message =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                ShowMainWindow();
+                if (string.Equals(message.Action, "deepLink", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(message.Uri))
+                {
+                    _mainWindow?.HandleIncomingDeepLink(message.Uri);
+                }
+            });
+        }, _shutdownCts.Token);
+    }
+
     private void CleanupResources()
     {
+        SessionEnding -= OnSessionEnding;
+        AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+        AppDomain.CurrentDomain.UnhandledException -= OnDomainUnhandledException;
+
         if (!_shutdownCts.IsCancellationRequested)
         {
             _shutdownCts.Cancel();
@@ -577,15 +656,33 @@ public partial class App : System.Windows.Application
         _trayController?.Dispose();
         _trayController = null;
 
+        _controller?.RestoreSystemProxySyncBestEffort();
         _controller?.Dispose();
         _controller = null;
 
         _showWindowEvent?.Dispose();
         _showWindowEvent = null;
+        _startupFailure?.Dispose();
+        _startupFailure = null;
 
         ReleaseSingleInstanceMutex();
 
         _shutdownCts.Dispose();
+    }
+
+    private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e)
+    {
+        _controller?.RestoreSystemProxySyncBestEffort();
+    }
+
+    private void OnProcessExit(object? sender, EventArgs e)
+    {
+        _controller?.RestoreSystemProxySyncBestEffort();
+    }
+
+    private void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        _controller?.RestoreSystemProxySyncBestEffort();
     }
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
@@ -652,8 +749,14 @@ public partial class App : System.Windows.Application
         bool startOnLaunch = false;
         bool bypassForeignCheck = false;
         bool checkUpdates = false;
+        bool applyUpdate = false;
+        bool setAutostartTask = false;
+        int parentPid = 0;
+        string? stagedUpdateFile = null;
+        int? proxyPort = null;
         string? screenshotPath = null;
         string? reportPath = null;
+        string? deepLinkUri = null;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -673,6 +776,32 @@ public partial class App : System.Windows.Application
             else if (string.Equals(arg, "--check-updates", StringComparison.OrdinalIgnoreCase))
             {
                 checkUpdates = true;
+            }
+            else if (string.Equals(arg, "--apply-update", StringComparison.OrdinalIgnoreCase))
+            {
+                applyUpdate = true;
+            }
+            else if (string.Equals(arg, "--set-autostart-task", StringComparison.OrdinalIgnoreCase))
+            {
+                setAutostartTask = true;
+            }
+            else if (string.Equals(arg, "--parent-pid", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (int.TryParse(args[++i], out int parsedPid) && parsedPid > 0)
+                {
+                    parentPid = parsedPid;
+                }
+            }
+            else if (string.Equals(arg, "--staged-file", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                stagedUpdateFile = args[++i].Trim('"');
+            }
+            else if (string.Equals(arg, "--proxy-port", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (int.TryParse(args[++i], out int parsedProxy) && parsedProxy is > 0 and <= 65535)
+                {
+                    proxyPort = parsedProxy;
+                }
             }
             else if (string.Equals(arg, "--start-on-launch", StringComparison.OrdinalIgnoreCase))
             {
@@ -698,8 +827,42 @@ public partial class App : System.Windows.Application
             {
                 reportPath = args[++i].Trim('"');
             }
+            else if (arg.StartsWith("--import-uri=", StringComparison.OrdinalIgnoreCase))
+            {
+                deepLinkUri = arg["--import-uri=".Length..].Trim().Trim('"');
+            }
+            else if (string.Equals(arg, "--import-uri", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                deepLinkUri = args[++i].Trim().Trim('"');
+            }
+            else if (arg.StartsWith("--uri=", StringComparison.OrdinalIgnoreCase))
+            {
+                deepLinkUri = arg["--uri=".Length..].Trim().Trim('"');
+            }
+            else if (string.Equals(arg, "--uri", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                deepLinkUri = args[++i].Trim().Trim('"');
+            }
+            else if (deepLinkUri is null && DeepLinkParser.IsDeepLink(arg.Trim().Trim('"')))
+            {
+                deepLinkUri = arg.Trim().Trim('"');
+            }
         }
 
-        return new CliOptions(minimized, selfTest, preview, startOnLaunch, bypassForeignCheck, checkUpdates, screenshotPath, reportPath);
+        return new CliOptions(
+            minimized,
+            selfTest,
+            preview,
+            startOnLaunch,
+            bypassForeignCheck,
+            checkUpdates,
+            applyUpdate,
+            setAutostartTask,
+            parentPid,
+            stagedUpdateFile,
+            proxyPort,
+            screenshotPath,
+            reportPath,
+            deepLinkUri);
     }
 }

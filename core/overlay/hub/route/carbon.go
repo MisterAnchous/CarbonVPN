@@ -4,7 +4,10 @@ package route
 import (
 	"net"
 	"net/netip"
+	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -15,6 +18,124 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/component/carbon"
 )
+
+func carbonControllerGuard(listenAddr string) func(http.Handler) http.Handler {
+	expectedPort := ""
+	if listenAddr != "" {
+		if _, p, err := net.SplitHostPort(listenAddr); err == nil {
+			expectedPort = p
+		}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Origin") != "" ||
+				r.Header.Get("Access-Control-Request-Method") != "" ||
+				r.Header.Get("Access-Control-Request-Private-Network") != "" ||
+				r.Method == http.MethodOptions {
+				render.Status(r, http.StatusForbidden)
+				render.JSON(w, r, newError("cross-origin requests are forbidden"))
+				return
+			}
+			if !isAllowedLoopbackHost(r.Host, expectedPort) {
+				render.Status(r, http.StatusForbidden)
+				render.JSON(w, r, newError("invalid Host header"))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func isAllowedLoopbackHost(hostHeader string, expectedPort string) bool {
+	if hostHeader == "" {
+		return false
+	}
+	host := hostHeader
+	port := ""
+	if strings.HasPrefix(hostHeader, "[") {
+		h, p, err := net.SplitHostPort(hostHeader)
+		if err != nil {
+			if strings.HasSuffix(hostHeader, "]") {
+				host = hostHeader[1 : len(hostHeader)-1]
+			} else {
+				return false
+			}
+		} else {
+			host = h
+			port = p
+		}
+	} else if strings.Contains(hostHeader, ":") {
+		h, p, err := net.SplitHostPort(hostHeader)
+		if err != nil {
+			return false
+		}
+		host = h
+		port = p
+	}
+	if expectedPort != "" && port != "" && port != expectedPort {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+func isSameConfigPath(candidate, active string) bool {
+	c := filepath.Clean(candidate)
+	a := filepath.Clean(active)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(c, a)
+	}
+	return c == a
+}
+
+// Guard probes the complete exit but bootstraps only its physical first hop.
+// Use the dialer's destination for load-balanced groups. Bound the walk
+// independently of the client-side cycle and depth checks.
+func carbonMainRoute(proxies map[string]C.Proxy) (exit, first C.Proxy) {
+	proxy := proxies["MAIN-VPN"]
+	meta := &C.Metadata{}
+	for i := 0; i < 24 && proxy != nil; i++ {
+		if next := proxy.Unwrap(meta, false); next != nil {
+			proxy = next
+			continue
+		}
+		if proxy.Name() == "DIRECT" {
+			return exit, first
+		}
+		if !carbon.IsServer(proxy.Name()) {
+			return nil, nil
+		}
+		if exit == nil {
+			exit = proxy
+		}
+		first = proxy
+		via := proxy.ProxyInfo().DialerProxy
+		if via == "" {
+			return exit, first
+		}
+		meta = &C.Metadata{Type: C.INNER}
+		if meta.SetRemoteAddress(proxy.Addr()) != nil {
+			return nil, nil
+		}
+		proxy = proxies[via]
+	}
+	return nil, nil
+}
 
 // Mounted only inside the authenticated controller group.
 func carbonRouter() http.Handler {
@@ -28,21 +149,14 @@ func carbonRouter() http.Handler {
 	// The guard may resolve only the active outbound. This is the same
 	// resolver and cache that the dialer uses for the server handshake.
 	r.Get("/main", func(w http.ResponseWriter, r *http.Request) {
-		proxy := tunnel.Proxies()["MAIN-VPN"]
-		for i := 0; i < 6 && proxy != nil; i++ {
-			next := proxy.Unwrap(&C.Metadata{}, false)
-			if next == nil {
-				break
-			}
-			proxy = next
-		}
-		if proxy == nil || !carbon.IsServer(proxy.Name()) {
+		exit, first := carbonMainRoute(tunnel.Proxies())
+		if first == nil {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
 		ips := []netip.Addr{}
 		if r.URL.Query().Get("resolve") == "1" {
-			host, _, err := net.SplitHostPort(proxy.Addr())
+			host, _, err := net.SplitHostPort(first.Addr())
 			if err != nil || host == "" {
 				w.WriteHeader(http.StatusConflict)
 				return
@@ -57,7 +171,11 @@ func carbonRouter() http.Handler {
 				}
 			}
 		}
-		render.JSON(w, r, render.M{"id": proxy.Name(), "addresses": ips})
+		result := render.M{"id": exit.Name(), "addresses": ips}
+		if first.Name() != exit.Name() {
+			result["firstHop"] = first.Name()
+		}
+		render.JSON(w, r, result)
 	})
 	r.Get("/traffic", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()

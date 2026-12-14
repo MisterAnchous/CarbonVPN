@@ -1,6 +1,7 @@
 import { PingBadge } from '../ping';
-import { nodeCount } from '../subscriptions';
 import { NavHighlight, useValueFlash } from '../motion';
+import { useActiveRadarCount } from '../radarStore';
+import { useI18n } from '../i18n';
 import React from 'react';
 import { Activity, Home, KeyRound, Route, Settings } from 'lucide-react';
 import type { AppStateSnapshot, NavTabId } from '../types';
@@ -14,17 +15,17 @@ interface SidebarProps {
   showPing: () => void;
   onSelectTab: (tab: NavTabId) => void;
   state: AppStateSnapshot;
-  activeRadarCount: number;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+export const Sidebar: React.FC<SidebarProps> = React.memo(({
   activeTab,
   openSubscription,
   showPing,
   onSelectTab,
   state,
-  activeRadarCount,
 }) => {
+  const { t, language, formatNodeCount } = useI18n();
+  const activeRadarCount = useActiveRadarCount();
   const countRef = useValueFlash(activeRadarCount);
   const alwaysOnCount = state.tunnels.filter((t) => !t.isHidden && t.enabled && t.alwaysOn).length;
 
@@ -40,25 +41,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }> = [
     {
       id: 'dashboard',
-      label: 'Главная',
+      label: t('nav.dashboard'),
       icon: <Home className="w-4 h-4" />,
       badge: null,
     },
     {
       id: 'tunnels',
-      label: 'Мои туннели',
+      label: t('nav.tunnels'),
       icon: <Route className="w-4 h-4" />,
       badge: alwaysOnCount > 0 ? alwaysOnCount : null,
     },
     {
       id: 'radar',
-      label: 'Диспетчер',
+      label: t('nav.radar'),
       icon: <Activity className="w-4 h-4" />,
       badge: state.coreRunning && activeRadarCount > 0 ? activeRadarCount : null,
     },
     {
       id: 'settings',
-      label: 'Настройки',
+      label: t('nav.settings'),
       icon: <Settings className="w-4 h-4" />,
     },
   ];
@@ -119,29 +120,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="space-y-2">
         {state.hotspotLteMode && (
           <div className="px-3 py-2 rounded-xl lte-active border flex items-center justify-between">
-            <span className="text-[11px] font-medium text-sky-200">Режим LTE-обхода</span>
+            <span className="text-[11px] font-medium text-sky-200">{t('sidebar.lteMode')}</span>
             <span className="w-1.5 h-1.5 rounded-full bg-sky-300 shadow-[0_0_8px_#7dd3fc55]" />
           </div>
         )}
 
-        <button className="subscription-card" onClick={openSubscription} title="Управление подписками">
+        <button className="subscription-card" onClick={openSubscription} title={t('sidebar.manageSubscriptions')}>
           <strong>
             <KeyRound size={15} />
-            <span className="truncate">{state.subscription.title || 'Подписка VPN'}</span>
+            <span className="truncate">{state.subscription.title || t('sidebar.defaultSubTitle')}</span>
             {(state.subscriptions?.length ?? 0) > 1 && <small className="profile-count">+{state.subscriptions!.length - 1}</small>}
           </strong>
           <span>
-            {nodeCount(state.subscription.nodeCount)} ·{' '}
+            {formatNodeCount(state.subscription.nodeCount)} ·{' '}
             {state.subscription.lastError
-              ? 'Ошибка'
+              ? t('sidebar.subStatusError')
               : state.subscription.hasSourceUrl
-                ? 'Готова'
-                : state.subscription.nodeCount > 0 ? 'Локально' : 'Нет ссылки'}
+                ? t('sidebar.subStatusReady')
+                : state.subscription.nodeCount > 0
+                  ? t('sidebar.subStatusLocal')
+                  : t('sidebar.subStatusNoLink')}
           </span>
           {totalBytes > 0 && (
             <>
               <span>
-                {formatBytes(usedBytes)} / {formatBytes(totalBytes)}
+                {formatBytes(usedBytes, language)} / {formatBytes(totalBytes, language)}
               </span>
               <div className="run-track">
                 <i style={{ transform: 'scaleX(' + usagePct / 100 + ')' }} />
@@ -149,10 +152,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </>
           )}
           {state.subscription.expireUnix > 0 && (
-            <span>{formatExpireDate(state.subscription.expireUnix)}</span>
+            <span>{formatExpireDate(state.subscription.expireUnix, language)}</span>
+          )}
+          {state.subscription.deviceLimitReached && (
+            <span className="warn-text">{t('sidebar.deviceLimit')}</span>
           )}
         </button>
       </div>
     </aside>
   );
-};
+});

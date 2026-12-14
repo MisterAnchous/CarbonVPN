@@ -23,15 +23,28 @@ import {
   Square,
   Wifi,
 } from 'lucide-react';
-import type { AppStateSnapshot, EditSubscription, ServerNodeDto } from '../types';
-import { formatDuration, formatPing, getPingTone, stripFlagEmojis } from '../utils/formatters';
+import type { AppStateSnapshot, ConnectionMode, EditSubscription, ServerNodeDto } from '../types';
+import { matchesCountryQuery, useI18n } from '../i18n';
+import { formatDuration, formatPing, formatProtocolLabel, getPingTone, stripFlagEmojis } from '../utils/formatters';
 import { CountryFlag } from './CountryFlag';
+
+function isLteInlineWarning(warning: string): boolean {
+  return (
+    warning.startsWith('Режим LTE активен: выбранный узел') ||
+    warning.startsWith('LTE mode is active: selected node') ||
+    warning.startsWith('LTE 模式已开启：所选节点') ||
+    (warning.startsWith('Выбранный адаптер ') && warning.endsWith('используется автоопределение интерфейса.')) ||
+    (warning.startsWith('Selected adapter ') && warning.endsWith('auto interface detection is used.')) ||
+    (warning.startsWith('所选网卡') && warning.endsWith('自动检测网络接口。'))
+  );
+}
 
 interface DashboardViewProps {
   state: AppStateSnapshot;
   isBusyCore: boolean;
   onStartCore: (bypassForeignCheck?: boolean) => void;
   onStopCore: () => void;
+  onSetConnectionMode: (mode: ConnectionMode, startCore?: boolean, bypassForeignCheck?: boolean) => Promise<void> | void;
   onRecheckForeignVpn: () => Promise<void> | void;
   onToggleMainVpn: (enabled: boolean) => void;
   onSelectAndConnectServer: (countryCode: string, serverName: string) => Promise<void> | void;
@@ -59,13 +72,14 @@ function PingCell({
   pinging: boolean;
   onClick: () => void;
 }) {
+  const { t, language } = useI18n();
   const row = usePingRow(serverId(srv));
   const busy = pinging || row === 'active';
   const value = row === null ? null : typeof row === 'number' ? row : srv.pingMs;
   return (
     <button
       className={'ping-cell ' + getPingTone(value)}
-      title="Измерить пинг до этого узла"
+      title={t('ping.measureServerTitle')}
       disabled={busy || row === 'queued'}
       onClick={(e) => {
         e.stopPropagation();
@@ -77,7 +91,13 @@ function PingCell({
         <RefreshGlyph busy size={14} />
       ) : (
         <PingResult>
-          {row === null ? 'Нет ответа' : value ? formatPing(value) : row === 'queued' ? '—' : 'Пинг'}
+          {row === null
+            ? t('common.noReply')
+            : value
+              ? formatPing(value, language)
+              : row === 'queued'
+                ? '—'
+                : t('common.ping')}
         </PingResult>
       )}
     </button>
@@ -99,11 +119,12 @@ function Match({ text, query }: { text: string; query: string }) {
 }
 
 function ServerDetails({ srv, query }: { srv: ServerNodeDto; query: string }) {
+  const { t } = useI18n();
   const parts = [
-    ['Протокол', srv.protocol === 'hysteria2' ? 'Hysteria2' : srv.protocol.toUpperCase()],
-    ['Транспорт', srv.transport],
-    ['Защита', srv.security],
-    ['Формат подписки', srv.sourceFormat],
+    [t('dashboard.detailProtocol'), formatProtocolLabel(srv.protocol)],
+    [t('dashboard.detailTransport'), srv.transport],
+    [t('dashboard.detailSecurity'), srv.security],
+    [t('dashboard.detailFormat'), srv.sourceFormat],
   ].filter((pair): pair is [string, string] => !!pair[1]);
   const hint = parts.map(([label, value]) => label + ' — ' + value).join('\n');
   return (
@@ -120,13 +141,18 @@ function ServerDetails({ srv, query }: { srv: ServerNodeDto; query: string }) {
 function cleanName(srv: ServerNodeDto) {
   const name = stripFlagEmojis(srv.name).replace(/^⭐\s*/, '');
   const suffix = name.split('|').at(-1)?.trim();
-  return suffix && name.includes('|') && suffix.toLowerCase() === srv.protocol.toLowerCase()
+  const label = formatProtocolLabel(srv.protocol);
+  return suffix &&
+    name.includes('|') &&
+    (suffix.toLowerCase() === srv.protocol.toLowerCase() ||
+      suffix.toLowerCase() === label.toLowerCase())
     ? name.slice(0, name.lastIndexOf('|')).trim()
     : name;
 }
 
 // Keep the one-second clock local; long server lists do not need a timer render.
 function Uptime({ state }: { state: AppStateSnapshot }) {
+  const { t } = useI18n();
   const connectedSinceMs =
     state.coreRunning && state.mainVpnEnabled && state.connectedSinceUtc
       ? Date.parse(state.connectedSinceUtc)
@@ -151,7 +177,7 @@ function Uptime({ state }: { state: AppStateSnapshot }) {
   return uptimeLabel ? (
     <div
       data-testid="vpn-uptime-timer"
-      title="Время работы активной VPN-сессии"
+      title={t('dashboard.uptimeTitle')}
       className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#121216] border border-[#26262e] text-[11px] font-mono font-medium text-zinc-300 tabular-nums"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-emerald-500/90" />
@@ -162,11 +188,12 @@ function Uptime({ state }: { state: AppStateSnapshot }) {
   );
 }
 
-export const DashboardView: React.FC<DashboardViewProps> = ({
+export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   state,
   isBusyCore,
   onStartCore,
   onStopCore,
+  onSetConnectionMode,
   onRecheckForeignVpn,
   onToggleMainVpn,
   onSelectAndConnectServer,
@@ -184,6 +211,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   editSubscription,
   openProfiles,
 }) => {
+  const { t, language, getCountryName } = useI18n();
   const [importing, setImporting] = useState(false);
   const providers = profilesOf(state).filter(p => p.enabled && !p.needsSource);
   const [provider, setProvider] = useState(view.provider ?? '');
@@ -277,14 +305,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return list.filter(
       (srv) =>
         stripFlagEmojis(serverLabel(srv)).toLowerCase().includes(q) ||
-        srv.countryNameRu.toLowerCase().includes(q) ||
-        srv.countryCode.toLowerCase().includes(q) ||
-        [srv.protocol, srv.transport, srv.security, srv.sourceFormat].some((value) =>
+        matchesCountryQuery(srv.countryCode, srv.countryNameRu, q, language) ||
+        [srv.protocol, formatProtocolLabel(srv.protocol), srv.transport, srv.security, srv.sourceFormat].some((value) =>
           value?.toLowerCase().includes(q),
         ) ||
         (srv.section ?? '').toLowerCase().includes(q),
     );
-  }, [orderedServers, search, selectedProvider]);
+  }, [orderedServers, search, selectedProvider, language]);
 
   const visibleServers = useMemo(
     () => filteredServers.slice(0, visibleLimit),
@@ -445,15 +472,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
+  const isSystemProxy = state.connectionMode === 'SystemProxy';
   const { mode, label, action } = connection(state);
   const main = state.servers.find((s) => serverId(s) === state.activeMainNode);
   const mainPing = usePingRow(main ? serverId(main) : '');
   const latency = mainPing === null ? null : typeof mainPing === 'number' ? mainPing : main?.pingMs;
   const exit = main ? cleanName(main) : stripFlagEmojis(targetLabel(state.servers, state.activeMainNode));
+  const localizedMainCountry = main ? getCountryName(main.countryCode, main.countryNameRu) : '';
   const split =
     main && exit.startsWith(main.countryNameRu + ', ')
-      ? [main.countryNameRu, exit.slice(main.countryNameRu.length + 2)]
-      : [exit];
+      ? [localizedMainCountry || main.countryNameRu, exit.slice(main.countryNameRu.length + 2)]
+      : main && localizedMainCountry && exit.startsWith(localizedMainCountry + ', ')
+        ? [localizedMainCountry, exit.slice(localizedMainCountry.length + 2)]
+        : [exit];
   const routes = state.tunnels.filter((t) => t.enabled && !t.isHidden);
   const missingMoscow = routes.filter(
     (t) => t.routeMode === 'MoscowAuto' && state.tunnelStatuses[t.id]?.isBlockedKillSwitch,
@@ -468,23 +499,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
   const explanation =
     state.guardEnabled && state.guardState !== 'connected'
-      ? 'Доступ к интернету вернётся после подключения VPN или выключения защиты.'
+      ? t('dashboard.explGuardBlocked')
       : mode === 'mainOn'
-      ? !state.hotspotLteMode &&
-        state.mainSelectionMode === 'PinnedServer' &&
-        state.mainPinnedServer &&
-        state.mainPinnedServer !== state.activeMainNode
-        ? 'Подключено через другой сервер'
-        : ''
-      : mode === 'tunnelsOnly'
-        ? 'Основной трафик идёт напрямую. Отдельные правила продолжают работать.'
-        : mode === 'direct'
-          ? 'Ядро не использует выбранный сервер.'
-          : mode === 'blocked'
-            ? 'Нет доступного сервера. Выберите другой выход.'
-            : mode === 'pending'
-              ? 'Ожидаем подтверждения от ядра.'
-              : 'Правила CarbonVPN не работают.';
+        ? !state.hotspotLteMode &&
+          state.mainSelectionMode === 'PinnedServer' &&
+          state.mainPinnedServer &&
+          state.mainPinnedServer !== state.activeMainNode
+          ? t('dashboard.explDifferentServer')
+          : ''
+        : mode === 'tunnelsOnly'
+          ? t('dashboard.explTunnelsOnly')
+          : mode === 'direct'
+            ? t('dashboard.explDirect')
+            : mode === 'blocked'
+              ? t('dashboard.explBlocked')
+              : mode === 'pending'
+                ? t('dashboard.explPending')
+                : t('dashboard.explStopped');
   return (
     <div className="space-y-4 pb-6">
       {/* Foreign VPN warning banner */}
@@ -496,11 +527,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <div className="space-y-1">
               <div className="text-sm font-semibold text-zinc-100">
-                Обнаружен другой активный VPN или туннель
+                {t('dashboard.foreignTitle')}
               </div>
               <p className="text-xs text-zinc-400 leading-relaxed">
-                {state.foreignVpn.summary ||
-                  'Сейчас в системе уже запущен другой VPN-клиент. Одновременная работа двух TUN-адаптеров может перехватывать трафик.'}
+                {state.foreignVpn.summary || t('dashboard.foreignFallback')}
               </p>
               {(state.foreignVpn.activeAdapters.length > 0 ||
                 state.foreignVpn.activeProcesses.length > 0) && (
@@ -510,7 +540,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       key={`ad_${a}`}
                       className="px-2 py-0.5 rounded-md text-[11px] bg-[#1e1a13] text-zinc-300 border border-[#342c1e]"
                     >
-                      Адаптер: {a}
+                      {t('dashboard.foreignAdapter', { name: a })}
                     </span>
                   ))}
                   {state.foreignVpn.activeProcesses.map((p) => (
@@ -518,7 +548,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       key={`pr_${p}`}
                       className="px-2 py-0.5 rounded-md text-[11px] bg-[#1e1a13] text-zinc-300 border border-[#342c1e]"
                     >
-                      Процесс: {p}
+                      {t('dashboard.foreignProcess', { name: p })}
                     </span>
                   ))}
                 </div>
@@ -534,7 +564,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-[#1d1a14] hover:bg-[#272219] text-zinc-200 border border-[#3a3122] transition-colors cursor-pointer disabled:opacity-60"
             >
               <RefreshGlyph busy={isRecheckingEnv} size={15} />
-              <span>Перепроверить</span>
+              <span>{t('dashboard.foreignRecheck')}</span>
             </button>
 
             {!state.coreRunning && state.isSelfTestMode ? (
@@ -544,20 +574,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 disabled={isBusyCore}
                 className="shrink-0 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#221d14] hover:bg-[#2c251a] text-zinc-100 border border-[#453924] transition-colors cursor-pointer"
               >
-                Запустить (Self-Test без TUN)
+                {t('dashboard.foreignStartSelfTest')}
               </button>
-            ) : !state.coreRunning && state.foreignVpn.activeAdapters.length === 0 ? (
+            ) : !state.coreRunning && (state.foreignVpn.activeAdapters.length === 0 || isSystemProxy) ? (
               <button
                 type="button"
                 onClick={() => onStartCore(true)}
                 disabled={isBusyCore}
                 className="shrink-0 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#221d14] hover:bg-[#2c251a] text-zinc-100 border border-[#453924] transition-colors cursor-pointer"
               >
-                Запустить всё равно
+                {t('dashboard.foreignStartAnyway')}
               </button>
             ) : !state.coreRunning ? (
               <div className="shrink-0 px-3 py-2 rounded-xl text-[11px] font-medium bg-[#1d1a14] text-zinc-300 border border-[#382f20]">
-                Отключите другой VPN и повторите проверку
+                {t('dashboard.foreignStopOther')}
               </div>
             ) : null}
           </div>
@@ -568,15 +598,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="intro">
           <section className="material carbon-surface" data-light>
             <Shield className="mx-auto" size={46} strokeWidth={1.4} />
-            <h1>{state.subscription.hasSourceUrl ? 'Загрузим серверы' : 'Начнём с подписки'}</h1>
-            <p>Вставьте ссылку, которую вы получили у своего VPN-провайдера.</p>
+            <h1>
+              {state.subscription.hasSourceUrl
+                ? t('dashboard.introLoadServers')
+                : t('dashboard.introStartWithSub')}
+            </h1>
+            <p>{t('dashboard.introSubtitle')}</p>
             <form onSubmit={handleSaveSubscription}>
               <div className="field">
                 <input
-                  aria-label="Ссылка подписки"
+                  aria-label={t('dashboard.subLinkPlaceholder')}
                   autoComplete="off"
                   type="password"
-                  placeholder="Ссылка подписки"
+                  placeholder={t('dashboard.subLinkPlaceholder')}
                   aria-invalid={subError}
                   value={subUrlInput}
                   onChange={(e) => {
@@ -595,30 +629,37 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     }
                   }}
                 >
-                  Вставить
+                  {t('dashboard.paste')}
                 </button>
               </div>
               {subError && !state.subscription.lastError && (
-                <span role="alert">Проверьте ссылку или вставьте её вручную через Ctrl+V.</span>
+                <span role="alert">{t('dashboard.pasteError')}</span>
               )}
               {state.subscription.lastError && <span role="alert">{state.subscription.lastError}</span>}
               <button className="primary" disabled={!subUrlInput.trim() || isSavingSub}>
                 <SaveLabel busy={isSavingSub}>
-                  {isSavingSub ? 'Загружаем…' : 'Добавить подписку'}
+                  {isSavingSub ? t('dashboard.loadingSub') : t('dashboard.addSubscription')}
                 </SaveLabel>
               </button>
               {state.subscription.hasSourceUrl && (
                 <button type="button" className="soft" onClick={() => void onRefreshSubscription()}>
-                  Повторить загрузку
+                  {t('dashboard.retryDownload')}
                 </button>
               )}
             </form>
             <small>
-              <LockKeyhole size={13} /> Ссылка хранится на этом компьютере в зашифрованном виде.
+              <LockKeyhole size={13} /> {t('dashboard.encryptedNote')}
             </small>
             <div className="intro-methods">
-              <button className="soft" onClick={() => setImporting(true)}><ScanQrCode size={16} />Считать QR-код</button>
-              {!!state.subscriptions?.length && <button className="soft" onClick={openProfiles}>Подписки</button>}
+              <button className="soft" onClick={() => setImporting(true)}>
+                <ScanQrCode size={16} />
+                {t('dashboard.scanQr')}
+              </button>
+              {!!state.subscriptions?.length && (
+                <button className="soft" onClick={openProfiles}>
+                  {t('dashboard.subscriptionsBtn')}
+                </button>
+              )}
             </div>
             {importing && <SourceDialog edit={editSubscription} close={() => setImporting(false)} />}
           </section>
@@ -635,14 +676,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {(isBusyCore || mode !== 'mainOn') && (
                   <small>
                     <i />
-                    {isBusyCore ? 'Меняем режим…' : label}
+                    {isBusyCore ? t('dashboard.switchingMode') : label}
                   </small>
                 )}
                 {mode === 'mainOn' ? (
                   <>
                     <h1 title={exit}>
                       {main && <CountryFlag code={main.countryCode} />}
-                      {split[0] || 'Основной VPN'}
+                      {split[0] || t('dashboard.mainVpnTitle')}
                     </h1>
                     {split[1] && (
                       <div className="city truncate" title={split[1]}>
@@ -650,27 +691,43 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       </div>
                     )}
                     <div className="protocol">
-                      {main?.protocol.toUpperCase()} {latency ? ' · ' + formatPing(latency) : ''}
+                      {formatProtocolLabel(main?.protocol)}
+                      {latency ? ' · ' + formatPing(latency, language) : ''}
+                      {isSystemProxy ? ` · ${t('dashboard.proxyBadge')}` : ''}
                     </div>
                   </>
                 ) : (
-                  <h1>{isBusyCore ? 'Подключаемся…' : action}</h1>
+                  <h1>{isBusyCore ? t('dashboard.connecting') : action}</h1>
                 )}
                 {explanation && <p>{explanation}</p>}
-                {!state.isElevated && !state.coreRunning && !state.isPreviewMode && (
-                  <p>Для запуска Windows запросит права администратора.</p>
+                {!isSystemProxy && !state.serviceModeAvailable && !state.isElevated && !state.coreRunning && !state.isPreviewMode && !state.guardEnabled && (
+                  <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>{t('dashboard.tunNeedsAdmin')}</span>
+                    <button
+                      type="button"
+                      data-testid="quick-proxy-switch-btn"
+                      disabled={isBusyCore}
+                      onClick={() => void onSetConnectionMode('SystemProxy', true)}
+                      className="inline-flex items-center gap-1 font-medium text-zinc-100 underline underline-offset-4 decoration-zinc-500 hover:decoration-zinc-200 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <span>{t('dashboard.quickProxyBtn')}</span>
+                      <ArrowRight size={13} />
+                    </button>
+                  </p>
                 )}
                 {state.coreRunning && (
                   <div className="power-actions">
                     <button onClick={() => setModal('routes')}>
-                      Активные маршруты
+                      {t('dashboard.activeRoutes')}
                       {blockedCount > 0 && (
-                        <span className="muted text-xs">· заблокировано {blockedCount}</span>
+                        <span className="muted text-xs">
+                          {t('dashboard.blockedCount', { count: blockedCount })}
+                        </span>
                       )}
                       <ArrowRight size={14} />
                     </button>
                     <button disabled={isBusyCore} onClick={() => setModal('stop')}>
-                      <Square size={10} /> Остановить ядро
+                      <Square size={10} /> {t('dashboard.stopCore')}
                     </button>
                   </div>
                 )}
@@ -686,66 +743,88 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {error}
             </div>
           )}
+          {state.suggestSystemProxyFallback && !isSystemProxy && !state.coreRunning && !state.guardEnabled && (
+            <div
+              data-testid="system-proxy-fallback-banner"
+              className="p-4 rounded-2xl bg-[#13171d] border border-zinc-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="text-xs font-semibold text-zinc-100">
+                  {t('dashboard.proxyFallbackTitle')}
+                </div>
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  {t('dashboard.proxyFallbackBody')}
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="system-proxy-fallback-btn"
+                disabled={isBusyCore}
+                onClick={() => void onSetConnectionMode('SystemProxy', true)}
+                className="soft shrink-0"
+              >
+                {t('dashboard.proxyFallbackBtn')} <ArrowRight size={14} />
+              </button>
+            </div>
+          )}
           {state.configWarnings
-            ?.filter(
-              (w) =>
-                !(
-                  state.hotspotLteMode &&
-                  (w.startsWith('Режим LTE активен: выбранный узел') ||
-                    (w.startsWith('Выбранный адаптер ') &&
-                      w.endsWith('используется автоопределение интерфейса.')))
-                ),
-            )
+            ?.filter((w) => !(state.hotspotLteMode && isLteInlineWarning(w)))
             .map((w) => (
               <p className="warning" key={w}>
                 {w}
               </p>
             ))}
           {modal === 'lock' && (
-            <Confirm title="Отключить VPN?"
-              body="Усиленная защита заблокирует интернет для всех приложений. Доступ вернётся после подключения VPN или выключения защиты."
-              action="Отключить VPN" close={() => setModal(null)} accept={() => onToggleMainVpn(false)} />
+            <Confirm
+              title={t('dashboard.confirmLockTitle')}
+              body={t('dashboard.confirmLockBody')}
+              action={t('dashboard.confirmLockAction')}
+              close={() => setModal(null)}
+              accept={() => onToggleMainVpn(false)}
+            />
           )}
           {modal === 'stop' && (
             <Confirm
-              title="Остановить ядро?"
-              body={state.guardEnabled
-                ? 'Усиленная защита останется включённой. Интернет будет заблокирован для всего компьютера.'
-                : 'Все правила CarbonVPN, включая отдельные туннели и блокировки, перестанут работать. Активные соединения могут прерваться.'}
-              action="Остановить"
+              title={t('dashboard.confirmStopTitle')}
+              body={
+                state.guardEnabled
+                  ? t('dashboard.confirmStopBodyGuard')
+                  : t('dashboard.confirmStopBodyNormal')
+              }
+              action={t('dashboard.confirmStopAction')}
               close={() => setModal(null)}
               accept={onStopCore}
             />
           )}
           {modal === 'routes' && (
-            <Dialog title="Активные маршруты" close={() => setModal(null)}>
+            <Dialog title={t('dashboard.activeRoutes')} close={() => setModal(null)}>
               {blockedCount > 0 && (
                 <div className="space-y-2 mb-4 text-xs leading-relaxed">
-                  <p>
-                    В подписке нет серверов Москвы. Блокировка касается только указанных ниже правил.
-                  </p>
+                  <p>{t('dashboard.routesNoMoscow')}</p>
                   {missingMoscow.length > 0 && (
                     <button className="soft" onClick={goTunnels}>
-                      Изменить маршруты для {missingMoscow.map((t) => t.name).join(', ')}{' '}
+                      {t('dashboard.routesEditFor', {
+                        names: missingMoscow.map((r) => r.name).join(', '),
+                      })}{' '}
                       <ArrowRight size={14} />
                     </button>
                   )}
                   {state.faceitWebBlocked && (
                     <button className="soft" onClick={goFaceit}>
-                      Выбрать сервер для сайта и API FACEIT <ArrowRight size={14} />
+                      {t('dashboard.routesChooseFaceit')} <ArrowRight size={14} />
                     </button>
                   )}
                 </div>
               )}
               <dl className="route-list">
-                <dt>По умолчанию</dt>
+                <dt>{t('dashboard.routesDefault')}</dt>
                 <dd>
                   {mode === 'blocked'
-                    ? 'Заблокировано'
+                    ? t('common.blocked')
                     : mode === 'tunnelsOnly' || mode === 'direct'
-                      ? 'Напрямую'
+                      ? t('common.direct')
                       : mode === 'pending'
-                        ? 'Уточняем выход…'
+                        ? t('dashboard.routesResolvingExit')
                         : exit}
                 </dd>
                 {Object.entries(state.specialRoutes ?? {}).map(([name, value]) => (
@@ -754,17 +833,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <dd>{stripFlagEmojis(targetLabel(state.servers, value))}</dd>
                   </React.Fragment>
                 ))}
-                {routes.map((t) => (
-                  <React.Fragment key={t.id}>
-                    <dt>{t.name}</dt>
+                {routes.map((r) => (
+                  <React.Fragment key={r.id}>
+                    <dt>{r.name}</dt>
                     <dd>
-                      {stripFlagEmojis(targetLabel(state.servers, state.tunnelStatuses[t.id]?.effectiveTarget)) || 'Уточняем…'}
+                      {stripFlagEmojis(targetLabel(state.servers, state.tunnelStatuses[r.id]?.effectiveTarget)) ||
+                        t('dashboard.routesResolving')}
                     </dd>
                   </React.Fragment>
                 ))}
               </dl>
               <button className="soft" onClick={goRadar}>
-                Посмотреть активные соединения <ArrowRight size={15} />
+                {t('dashboard.routesViewConnections')} <ArrowRight size={15} />
               </button>
             </Dialog>
           )}
@@ -786,13 +866,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-zinc-100 truncate">
-                    Раздача с телефона (LTE)
+                    {t('dashboard.lteTitle')}
                   </div>
                   {state.hotspotLteMode && isDeadAdapterSelected && (
                     <div className="text-xs text-zinc-400">
                       {state.networkAdapters.length
-                        ? 'Адаптер недоступен. Выберите другой.'
-                        : 'Нет доступных адаптеров.'}
+                        ? t('dashboard.lteAdapterUnavailable')
+                        : t('dashboard.lteNoAdapters')}
                     </div>
                   )}
                 </div>
@@ -801,7 +881,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <button
                 type="button"
                 role="switch"
-                aria-label="Раздача с телефона (LTE)"
+                aria-label={t('dashboard.lteTitle')}
                 aria-checked={state.hotspotLteMode}
                 onClick={() => onToggleHotspotLte(!state.hotspotLteMode, selectedInterface || null)}
                 className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
@@ -827,18 +907,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   value={selectedInterface}
                   onChange={(e) => onToggleHotspotLte(state.hotspotLteMode, e.target.value)}
                   className="w-full appearance-none bg-transparent text-xs font-medium text-zinc-200 pr-5 focus:outline-none cursor-pointer truncate"
-                  title="Сетевой интерфейс для исходящего трафика"
+                  title={t('dashboard.lteAdapterSelectTitle')}
                 >
                   {!selectedAdapterObj && (
                     <option value={selectedInterface} disabled>
-                      {selectedInterface} (недоступен)
+                      {selectedInterface}
+                      {t('dashboard.adapterUnavailableSuffix')}
                     </option>
                   )}
                   {state.networkAdapters.map((ad) => (
                     <option key={ad.name} value={ad.name} className="bg-[#121215] text-zinc-100">
                       {ad.type === 'Wi-Fi' && !/wi-?fi/i.test(ad.name) ? 'Wi-Fi · ' : ''}
                       {ad.name}
-                      {!ad.isUp ? ' (Откл.)' : !ad.hasInternetAccess ? ' (Без интернета)' : ''}
+                      {!ad.isUp
+                        ? t('dashboard.adapterOfflineSuffix')
+                        : !ad.hasInternetAccess
+                          ? t('dashboard.adapterNoInternetSuffix')
+                          : ''}
                     </option>
                   ))}
                 </select>
@@ -855,8 +940,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <Search size={16} />
                   <input
                     ref={inputRef}
-                    aria-label="Найти сервер"
-                    placeholder="Найти сервер, страну или протокол"
+                    aria-label={t('dashboard.searchAria')}
+                    placeholder={t('dashboard.searchPlaceholder')}
                     value={search}
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') resetSearch();
@@ -869,17 +954,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {search && (
                     <>
                       <span>{names.length}</span>
-                      <button aria-label="Очистить" onClick={resetSearch}>
+                      <button aria-label={t('common.clear')} onClick={resetSearch}>
                         <X size={15} />
                       </button>
                     </>
                   )}
                 </div>
-                {providers.length > 1 && <select className="provider-filter" value={selectedProvider}
-                  aria-label="Фильтр подписок" onChange={e => { setProvider(e.target.value); setVisibleLimit(80); }}>
-                  <option value="">Все подписки</option>
-                  {providers.map(p => <option key={p.id} value={p.id}>{p.title}</option>)}
-                </select>}
+                {providers.length > 1 && (
+                  <select
+                    className="provider-filter"
+                    value={selectedProvider}
+                    aria-label={t('dashboard.providerFilterAria')}
+                    onChange={(e) => {
+                      setProvider(e.target.value);
+                      setVisibleLimit(80);
+                    }}
+                  >
+                    <option value="">{t('common.allSubscriptions')}</option>
+                    {providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.title}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <PingButton names={names} filtered={!!search.trim() || !!selectedProvider} />
               </div>
               <PingPanel />
@@ -888,16 +986,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div ref={rows.list} className="relative server-rows">
               {visibleServers.length === 0 ? (
                 <div className="py-10 text-center rounded-2xl bg-[#121215] border border-zinc-800/80 text-xs text-zinc-500">
-                  По запросу серверы не найдены
+                  {t('dashboard.serversEmptySearch')}
                 </div>
               ) : (
                 visibleServers.map((srv, idx) => {
                   const isFavorite = favoriteNameSet.has(serverId(srv));
-                  const sectionTitle = isFavorite ? 'Избранное' : srv.section?.trim() || '';
+                  const sectionTitle = isFavorite
+                    ? t('dashboard.favoritesSection')
+                    : srv.section?.trim() || '';
                   const prevSrv = idx > 0 ? visibleServers[idx - 1] : null;
                   const prevSectionTitle = prevSrv
                     ? favoriteNameSet.has(serverId(prevSrv))
-                      ? 'Избранное'
+                      ? t('dashboard.favoritesSection')
                       : prevSrv.section?.trim() || ''
                     : '';
                   const showSectionHeader =
@@ -989,7 +1089,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             {isCurrentMain && (
                               <span
                                 data-testid="active-server-indicator"
-                                title="Активный сервер"
+                                title={t('dashboard.activeServerTitle')}
                                 className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500/15 border border-emerald-400/40 text-emerald-400 shrink-0"
                               >
                                 <Check className="w-2.5 h-2.5 stroke-[2.75]" />
@@ -1012,7 +1112,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                                 handleFavoritePointerDown(e, serverId(srv));
                               }}
                               aria-pressed={isFavorite}
-                              aria-label={'Избранное · ' + serverLabel(srv)}
+                              aria-label={t('dashboard.favoriteAria', { name: serverLabel(srv) })}
                               aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
                               onKeyDown={(e) => {
                                 if (
@@ -1032,8 +1132,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               }}
                               title={
                                 isFavorite
-                                  ? 'Открепить из избранного (или потяните вверх/вниз для смены порядка)'
-                                  : 'Закрепить в избранное'
+                                  ? t('dashboard.favoriteUnpinTitle')
+                                  : t('dashboard.favoritePinTitle')
                               }
                               className={`w-8 h-8 rounded-xl border flex items-center justify-center transition-colors select-none touch-none ${
                                 isFavorite
@@ -1058,7 +1158,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     onClick={() => setVisibleLimit((v) => v + 100)}
                     className="px-4 py-2 rounded-xl text-xs font-semibold bg-[#121215] hover:bg-[#1a1a20] text-zinc-300 border border-zinc-800 cursor-pointer"
                   >
-                    Показать ещё ({filteredServers.length - visibleLimit} осталось)
+                    {t('dashboard.showMore', { count: filteredServers.length - visibleLimit })}
                   </button>
                 </div>
               )}
@@ -1068,4 +1168,4 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       )}
     </div>
   );
-};
+});

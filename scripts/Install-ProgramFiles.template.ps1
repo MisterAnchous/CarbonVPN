@@ -1,11 +1,11 @@
-# Тело одноразового установщика CarbonVPN в Program Files.
+﻿# Тело одноразового установщика CarbonVPN в Program Files.
 # New-ProgramFilesInstaller.ps1 склеивает этот файл с bat-заголовком и манифестом SHA-256.
 # Режимы (переменная окружения CVPN_MODE): -CheckOnly — только проверки без изменений; -Elevated/пусто — установка.
 
 $ErrorActionPreference = 'Stop'
 $checkOnly = ($env:CVPN_MODE -eq '-CheckOnly')
 $selfPath = $env:CVPN_SELF
-$logPath = Join-Path $env:TEMP 'CarbonVPN-Install.log'
+$logPath = Join-Path $env:TEMP $(if ($checkOnly) { 'CarbonVPN-CheckOnly.log' } else { 'CarbonVPN-Install.log' })
 $installDir = Join-Path $env:ProgramFiles 'CarbonVPN'
 $newExe = Join-Path $installDir 'CarbonVPN.exe'
 $newCore = Join-Path $installDir 'runtime\mihomo.exe'
@@ -15,7 +15,8 @@ $script:step = 'подготовка'
 $script:taskBackupXml = $null
 $script:shortcutBackups = @()
 $script:previousProfile = $null
-$script:guardWasInstalled = $false
+$script:serviceWasInstalled = $false
+$script:serviceInstalledByUpdate = $false
 
 function Log([string]$m) {
     $line = '{0:HH:mm:ss} {1}' -f (Get-Date), $m
@@ -153,12 +154,86 @@ function Restore-PreviousProfile {
     Log 'Настройки и подписки прежней версии восстановлены.'
 }
 
-function Set-GuardUpdateMode([string]$mode) {
+function Invoke-ServiceMaintenance([string]$mode) {
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
-    if (-not $script:guardWasInstalled) { return }
     $helper = Join-Path $installDir 'guard\CarbonVPN.Guard.exe'
     $p = Start-Process -FilePath $helper -ArgumentList $mode -WorkingDirectory $installDir -Wait -PassThru -WindowStyle Hidden
-    if ($p.ExitCode -ne 0) { throw "Ошибка обслуживания CarbonVPN Guard ($($p.ExitCode))." }
+    if ($p.ExitCode -ne 0) { throw "Ошибка обслуживания службы CarbonVPN ($mode, код $($p.ExitCode))." }
+}
+
+function Start-CarbonClientDeElevated([string]$exe, [string]$workDir, [string[]]$argList) {
+    if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
+    $argString = if ($argList -and $argList.Count -gt 0) { $argList -join ' ' } else { '' }
+    try {
+        $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($t -and $t.State -ne 'Disabled' -and $t.Principal.RunLevel -eq 'Limited' -and
+            $t.Actions.Count -gt 0 -and $t.Actions[0].Execute -ieq $exe -and $t.Actions[0].Arguments -eq $argString) {
+            Start-ScheduledTask -TaskName $taskName
+            Log 'Запуск CarbonVPN выполнен без прав администратора через задачу планировщика.'
+            return
+        }
+    } catch {
+        Log "Запуск через задачу не сработал: $($_.Exception.Message)"
+    }
+    try {
+        $explorer = New-Object -ComObject Shell.Application
+        $hwnd = 0
+        $desktop = $explorer.Windows().FindWindowSW(0, 0, 8, [ref]$hwnd, 1)
+        if ($desktop -and $desktop.Document -and $desktop.Document.Application) {
+            $desktop.Document.Application.ShellExecute($exe, $argString, $workDir, 'open', 1)
+            Log 'Запуск CarbonVPN выполнен без прав администратора через рабочий стол Explorer.'
+            return
+        }
+    } catch {
+        Log "Непривилегированный запуск через Explorer недоступен: $($_.Exception.Message)"
+    }
+    throw 'Не удалось запустить CarbonVPN без повышения прав через планировщик или Explorer.'
+}
+
+function Get-StartupFailure([int]$clientId) {
+    # Only failures can be signalled by the UI. Success always requires independent OS checks.
+    $reasons = @{
+        Access = 'Клиенту отказано в доступе или не удалось подтвердить подлинность службы CarbonVPN.'
+        Core = 'Клиент сообщил об ошибке запуска ядра mihomo.'
+        Blocked = 'Запуск ядра заблокирован. Проверьте, нет ли другого активного VPN.'
+        App = 'Ошибка инициализации клиента CarbonVPN.'
+    }
+    foreach ($key in $reasons.Keys) {
+        $signal = $null
+        $name = "Local\CarbonVPN.StartFailed.$clientId.$key"
+        if ([Threading.EventWaitHandle]::TryOpenExisting($name, [ref]$signal)) {
+            try { if ($signal.WaitOne(0)) { return $reasons[$key] } }
+            finally { $signal.Dispose() }
+        }
+    }
+}
+
+function Wait-CarbonStartup {
+    $deadline = (Get-Date).AddSeconds(90)
+    $stable = 0
+    $lastState = ''
+    while ((Get-Date) -lt $deadline) {
+        $svc = Get-CimInstance Win32_Service -Filter "Name='CarbonVPNGuard' AND State='Running'"
+        $app = @(Get-CimInstance Win32_Process -Filter "Name='CarbonVPN.exe'" | Where-Object { $_.ExecutablePath -ieq $newExe })
+        foreach ($client in $app) {
+            $failure = Get-StartupFailure $client.ProcessId
+            if ($failure) { throw $failure }
+        }
+        $core = @(Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" | Where-Object {
+            $_.ExecutablePath -ieq $newCore -and $_.SessionId -eq 0 -and $svc -and $_.ParentProcessId -eq $svc.ProcessId
+        })
+        $tun = Get-NetAdapter -Name 'CarbonVPN-TUN' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }
+        $state = "CarbonVPNGuard PID=$($svc.ProcessId), CarbonVPN PID=$($app.ProcessId), mihomo службы PID=$($core.ProcessId), CarbonVPN-TUN Up=$([bool]$tun)"
+        if ($state -ne $lastState) {
+            Log $state
+            $lastState = $state
+            $stable = 0
+        }
+        if ($svc -and $app.Count -and $core.Count -and $tun) { $stable++ } else { $stable = 0 }
+        if ($stable -ge 3) { return }
+        Start-Sleep -Seconds 1
+    }
+    throw "Нет стабильного подключения за 90 секунд. $lastState"
 }
 
 function Get-OtherClientProcesses {
@@ -222,6 +297,30 @@ function Find-Shortcuts {
     }
 }
 
+function Register-ProtocolHandlers([string]$exe) {
+    if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
+    foreach ($scheme in @('carbonvpn', 'clash')) {
+        $base = "Registry::HKEY_LOCAL_MACHINE\Software\Classes\$scheme"
+        if ($scheme -eq 'clash') {
+            $existing = (Get-ItemProperty -LiteralPath "$base\shell\open\command" -Name '(default)' -ErrorAction SilentlyContinue).'(default)'
+            if ($existing -and $existing -notmatch 'CarbonVPN\.exe') {
+                $targetExe = if ($existing -match '^"([^"]+)"') { $Matches[1] } else { ($existing -split '\s+')[0] }
+                if ($targetExe -and (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
+                    Log "Протокол clash:// уже привязан к другому приложению ($targetExe) — не перезаписываем."
+                    continue
+                }
+            }
+        }
+        [void](New-Item -Path "$base\DefaultIcon" -Force)
+        [void](New-Item -Path "$base\shell\open\command" -Force)
+        Set-ItemProperty -LiteralPath $base -Name '(default)' -Value ("URL:" + ($scheme.Substring(0,1).ToUpper() + $scheme.Substring(1)) + " Protocol")
+        Set-ItemProperty -LiteralPath $base -Name 'URL Protocol' -Value ''
+        Set-ItemProperty -LiteralPath "$base\DefaultIcon" -Name '(default)' -Value "`"$exe`",0"
+        Set-ItemProperty -LiteralPath "$base\shell\open\command" -Name '(default)' -Value "`"$exe`" `"%1`""
+        Log "Зарегистрирован обработчик ссылок ${scheme}:// -> $exe"
+    }
+}
+
 function Restore-Switch {
     if ($script:taskBackupXml) {
         try { Register-ScheduledTask -TaskName $taskName -Xml $script:taskBackupXml -Force | Out-Null; Log 'Откат: задача CarbonVPN возвращена к прежнему виду.' }
@@ -249,30 +348,43 @@ try {
     $bad = @(Get-DataAclViolations)
     if ($bad.Count) { throw "Посторонний доступ к данным: $($bad -join '; ')" }
     Log 'Настройки и подписки на месте. Проверка прав пройдена.'
-    $script:guardWasInstalled = $null -ne (Get-Service -Name 'CarbonVPNGuard' -ErrorAction SilentlyContinue)
-    if ($script:guardWasInstalled -and -not (Test-Path -LiteralPath (Join-Path $installDir 'guard\CarbonVPN.Guard.exe') -PathType Leaf)) {
-        throw 'Не найдена установленная служба усиленной защиты.'
+    $script:serviceWasInstalled = $null -ne (Get-Service -Name 'CarbonVPNGuard' -ErrorAction SilentlyContinue)
+    if ($script:serviceWasInstalled -and -not (Test-Path -LiteralPath (Join-Path $installDir 'guard\CarbonVPN.Guard.exe') -PathType Leaf)) {
+        throw 'Не найдена установленная служба CarbonVPN.'
     }
+    Log "Служба CarbonVPNGuard сейчас: $(if ($script:serviceWasInstalled) { 'установлена' } else { 'не установлена (будет установлена автоматически)' })."
+
+    $repo = $sourceDir -replace '\\src\\CarbonVPN\.App\\bin\\.*$', ''
+    if ($repo -eq $sourceDir) { throw 'Неизвестный каталог сборки.' }
+    $distExe = Join-Path $repo 'dist\CarbonVPN.exe'
 
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    if (-not $task) { throw 'Задача планировщика CarbonVPN не найдена.' }
-    $action = $task.Actions[0]
-    Log "Задача сейчас: $($action.Execute) $($action.Arguments) (RunLevel=$($task.Principal.RunLevel))"
-    if ($action.Arguments -ne '--start-on-launch --minimized') { throw "Неожиданные аргументы задачи: '$($action.Arguments)'" }
+    $runRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $runValue = (Get-ItemProperty -Path $runRegPath -Name 'CarbonVPN' -ErrorAction SilentlyContinue).CarbonVPN
+    if ($task) {
+        $action = $task.Actions[0]
+        Log "Задача сейчас: $($action.Execute) $($action.Arguments) (RunLevel=$($task.Principal.RunLevel))"
+        if ($action.Arguments -ne '--start-on-launch --minimized') { throw "Неожиданные аргументы задачи: '$($action.Arguments)'" }
+        $previousExe = $action.Execute
+        if ($previousExe -ine $newExe -and $previousExe -ine $distExe) { throw 'Неизвестный путь задачи CarbonVPN.' }
+        if ($task.State -eq 'Disabled') { throw 'Задача CarbonVPN отключена.' }
+    } elseif ($runValue) {
+        Log "Автозапуск сейчас (HKCU Run): $runValue"
+        $previousExe = if ($runValue -match '^"([^"]+)"') { $Matches[1] } else { $newExe }
+    } elseif (Test-Path -LiteralPath $newExe -PathType Leaf) {
+        Log 'Задача планировщика не используется; найдена существующая установка в Program Files.'
+        $previousExe = $newExe
+    } else {
+        throw 'Не найдена задача планировщика или существующая установка CarbonVPN.'
+    }
+
     $shortcuts = @(Find-Shortcuts)
     foreach ($s in $shortcuts) { Log "Ярлык: $($s.Path) -> $($s.Target)" }
     foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='CarbonVPN.exe' or Name='mihomo.exe'")) {
         Log "Процесс: PID $($p.ProcessId) $($p.ExecutablePath)"
     }
-
-    $repo = $sourceDir -replace '\\src\\CarbonVPN\.App\\bin\\.*$', ''
-    if ($repo -eq $sourceDir) { throw 'Неизвестный каталог сборки.' }
-    $distExe = Join-Path $repo 'dist\CarbonVPN.exe'
-    $previousExe = $action.Execute
-    if ($previousExe -ine $newExe -and $previousExe -ine $distExe) { throw 'Неизвестный путь задачи CarbonVPN.' }
-    if ($task.State -eq 'Disabled') { throw 'Задача CarbonVPN отключена.' }
     if ($checkOnly) {
-        Log "Режим -CheckOnly: установка в $installDir, перенастройка задачи и ярлыков ($($shortcuts.Count)) не выполнялись."
+        Log "Режим -CheckOnly: установка в $installDir, установка службы CarbonVPNGuard, перенастройка автозапуска и ярлыков ($($shortcuts.Count)) не выполнялись."
         exit 0
     }
 
@@ -287,15 +399,17 @@ try {
     foreach ($other in @(Get-OtherClientProcesses)) {
         if ($other.ExecutablePath -notin $allowed) { throw 'Обнаружена посторонняя копия VPN. Обновление отменено.' }
     }
+    $icaclsExe = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    $robocopyExe = Join-Path $env:SystemRoot 'System32\robocopy.exe'
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-    & icacls.exe $installDir /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
-    & icacls.exe $installDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
+    & $icaclsExe $installDir /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+    & $icaclsExe $installDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls (корень) завершился с кодом $LASTEXITCODE" }
-    & robocopy.exe $sourceDir $installDir /MIR /COPY:D /DCOPY:D /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | ForEach-Object { if ($_.Trim()) { Log $_ } }
+    & $robocopyExe $sourceDir $installDir /MIR /COPY:D /DCOPY:D /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | ForEach-Object { if ($_.Trim()) { Log $_ } }
     if ($LASTEXITCODE -ge 8) { throw "robocopy завершился с кодом $LASTEXITCODE" }
-    & icacls.exe "$installDir\*" /reset /T /C /Q | Out-Null
+    & $icaclsExe "$installDir\*" /reset /T /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset завершился с кодом $LASTEXITCODE" }
-    & icacls.exe $installDir /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+    & $icaclsExe $installDir /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
 
     Step '4. Проверка целостности и прав установленных файлов'
     Test-TreeHashes $installDir 'Program Files'
@@ -308,7 +422,7 @@ try {
     Stop-CarbonClient $newExe
     Stop-CarbonClient $distExe
     Save-ProfileForRollback
-    Set-GuardUpdateMode '--prepare-update'
+    if ($script:serviceWasInstalled) { Invoke-ServiceMaintenance '--prepare-update' }
     if (Test-Path -LiteralPath $installDir) {
         Wait-InstallFilesUnlocked
         [IO.Directory]::Move($installDir, $backupDir)
@@ -316,22 +430,26 @@ try {
     }
     [IO.Directory]::Move($stageDir, $installDir)
     $installedNew = $true
-    Set-GuardUpdateMode '--resume'
+    Invoke-ServiceMaintenance '--install-service'
+    $script:serviceInstalledByUpdate = -not $script:serviceWasInstalled
 
     Step '6. Проверка автозапуска и ярлыков'
-    if ($previousExe -ine $newExe) {
+    if ($task -and ($previousExe -ine $newExe -or $task.Principal.RunLevel -ne 'Limited')) {
         $script:taskBackupXml = Export-ScheduledTask -TaskName $taskName
         Set-Content -LiteralPath (Join-Path $env:TEMP 'CarbonVPN-Task-backup.xml') -Value $script:taskBackupXml -Encoding Unicode
         $task = Get-ScheduledTask -TaskName $taskName
         $task.Actions[0].Execute = $newExe
         $task.Actions[0].WorkingDirectory = $installDir
+        $task.Principal.RunLevel = 'Limited'
         Set-ScheduledTask -InputObject $task | Out-Null
         $check = Get-ScheduledTask -TaskName $taskName
         if ($check.Actions[0].Execute -ne $newExe -or $check.Actions[0].Arguments -ne '--start-on-launch --minimized' -or $check.Actions[0].WorkingDirectory -ne $installDir) {
             throw 'Задача после изменения не совпадает с ожидаемой.'
         }
-        if ($check.Principal.RunLevel -ne $task.Principal.RunLevel) { throw 'Изменился уровень прав задачи.' }
+        if ($check.Principal.RunLevel -ne 'Limited') { throw 'Не удалось перевести задачу автозапуска в непривилегированный режим (Limited).' }
         Log "Задача: $newExe --start-on-launch --minimized (RunLevel=$($check.Principal.RunLevel))."
+    }
+    if ($previousExe -ine $newExe) {
         $shell = New-Object -ComObject WScript.Shell
         foreach ($s in $shortcuts) {
             $script:shortcutBackups += $s
@@ -340,26 +458,15 @@ try {
             if ($shell.CreateShortcut($s.Path).TargetPath -ine $newExe) { throw "Ярлык не обновился: $($s.Path)" }
             Log "Ярлык обновлён: $($s.Path)"
         }
-
     }
+    Register-ProtocolHandlers $newExe
 
-    Step '7. Запуск новой копии и проверка CarbonVPN-TUN'
-    Start-Process -FilePath $newExe -WorkingDirectory $installDir -ArgumentList '--start-on-launch','--minimized' -WindowStyle Hidden
-    $deadline = (Get-Date).AddSeconds(90)
-    $ready = $false
-    $stable = 0
-    while ((Get-Date) -lt $deadline) {
-        $app = @(Get-CimInstance Win32_Process -Filter "Name='CarbonVPN.exe'" | Where-Object { $_.ExecutablePath -ieq $newExe })
-        $core = @(Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" | Where-Object { $_.ExecutablePath -ieq $newCore })
-        $tun = Get-NetAdapter -Name 'CarbonVPN-TUN' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }
-        if ($app.Count -and $core.Count -and $tun) { $stable++ } else { $stable = 0 }
-        if ($stable -ge 3) { $ready = $true; break }
-        Start-Sleep -Seconds 1
-    }
-    if (-not $ready) { throw 'За 90 секунд не подтвердились CarbonVPN.exe и mihomo.exe из Program Files с поднятым CarbonVPN-TUN.' }
+    Step '7. Запуск новой копии без прав администратора и проверка службы и CarbonVPN-TUN'
+    Start-CarbonClientDeElevated $newExe $installDir @('--start-on-launch', '--minimized')
+    Wait-CarbonStartup
     $foreign = @(Get-OtherClientProcesses)
     if ($foreign.Count) { throw "Работает посторонняя копия: $($foreign[0].ExecutablePath)" }
-    Log "CarbonVPN работает из $installDir, CarbonVPN-TUN Up."
+    Log "CarbonVPN и служба CarbonVPNGuard работают из $installDir, CarbonVPN-TUN Up."
 
     Step '8. Повторная проверка прав на данные'
     Test-ProfileFiles
@@ -381,21 +488,25 @@ catch {
         try {
             if ($installedNew) {
                 Stop-CarbonClient $newExe
-                Set-GuardUpdateMode '--prepare-update'
+                if ($script:serviceInstalledByUpdate) { Invoke-ServiceMaintenance '--uninstall' }
+                elseif ($script:serviceWasInstalled) { Invoke-ServiceMaintenance '--prepare-update' }
                 Wait-InstallFilesUnlocked
                 [IO.Directory]::Move($installDir, $stageDir)
             }
             if ($savedOld) { [IO.Directory]::Move($backupDir, $installDir) }
             if ($installedNew) { Restore-PreviousProfile }
-            Set-GuardUpdateMode '--resume'
-            if ($script:taskBackupXml) { Restore-Switch }
-            Start-ScheduledTask -TaskName $taskName
+            if ($script:serviceWasInstalled) { Invoke-ServiceMaintenance '--resume' }
+            if ($script:taskBackupXml -or $script:shortcutBackups.Count) { Restore-Switch }
+            if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+                Start-ScheduledTask -TaskName $taskName
+            } elseif (Test-Path -LiteralPath $previousExe -PathType Leaf) {
+                Start-CarbonClientDeElevated $previousExe (Split-Path -Parent $previousExe) @('--start-on-launch', '--minimized')
+            }
             Log 'Запрошен запуск прежней версии.'
         } catch { Log "Ошибка восстановления: $($_.Exception.Message)" }
     }
     Write-Host ''
     Write-Host "Установка остановлена на шаге: $($script:step)" -ForegroundColor Red
     Write-Host "Журнал: $logPath" -ForegroundColor Red
-    if (-not $checkOnly) { Read-Host 'Нажмите Enter, чтобы закрыть окно' | Out-Null }
     exit 1
 }
