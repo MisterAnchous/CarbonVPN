@@ -15,6 +15,7 @@ permissions:
 
 env:
   INNO_SETUP_VERSION: '6.7.3'
+  PYTHONUTF8: '1'
 
 defaults:
   run:
