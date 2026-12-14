@@ -11,6 +11,10 @@ on:
         required: false
         default: ''
         type: string
+      build_from_tag:
+        description: 'Build from the existing version tag using the current workflow (requires version)'
+        type: boolean
+        default: false
       publish_release:
         description: 'Publish signed GitHub Release (requires build_run_id and offline-signed release_signature)'
         required: false
@@ -53,6 +57,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.build_from_tag && format('refs/tags/v{0}', inputs.version) || github.ref }}
 
       - name: Resolve release version
         id: meta
@@ -118,35 +123,25 @@ jobs:
 
       - name: Ensure Inno Setup 6.7.3 (exact pinned version)
         run: |
-          function Get-IsccVersion([string]$path) {
-            $out = "" | & $path - 2>&1
-            foreach ($line in $out) {
-              if ("$line" -match 'Compiler engine version:\s+Inno Setup\s+([0-9]+\.[0-9]+\.[0-9]+)') { return $Matches[1] }
-            }
-            return $null
+          $version = $env:INNO_SETUP_VERSION
+          $tag = 'is-' + $version.Replace('.', '_')
+          $installer = Join-Path $env:RUNNER_TEMP "innosetup-$version.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "iscc-$version"
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$version.exe" -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732') {
+            throw 'Inno Setup installer SHA-256 mismatch.'
           }
-          function Find-PinnedIscc([string]$expected) {
-            $cands = @(
-              (Get-Command iscc -ErrorAction SilentlyContinue)?.Source,
-              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-              'C:\Program Files\Inno Setup 6\ISCC.exe',
-              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique
-            foreach ($c in $cands) {
-              if ((Get-IsccVersion $c) -eq $expected) { return $c }
-            }
-            return $null
+          $process = Start-Process $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/SP-', "/DIR=`"$dir`""
+          )
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed ($($process.ExitCode))." }
+          # Compile a valid in-memory script so the version probe also checks the compiler exit code.
+          $probe = "[Setup]`nAppName=Probe`nAppVersion=1`nDefaultDirName={tmp}\Probe`nOutput=no`nUninstallable=no"
+          $output = $probe | & (Join-Path $dir 'ISCC.exe') - 2>&1
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch "Compiler engine version:\s+Inno Setup\s+$([regex]::Escape($version))\s") {
+            throw "Inno Setup $version verification failed. $output"
           }
-          $pinned = Find-PinnedIscc $env:INNO_SETUP_VERSION
-          if (-not $pinned) {
-            Write-Host "Installing exact Inno Setup $($env:INNO_SETUP_VERSION) via Chocolatey..."
-            choco install innosetup --version=$env:INNO_SETUP_VERSION --force -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup $($env:INNO_SETUP_VERSION) via Chocolatey." }
-            $pinned = Find-PinnedIscc $env:INNO_SETUP_VERSION
-          }
-          if (-not $pinned) { throw "Exact Inno Setup $($env:INNO_SETUP_VERSION) not found after installation." }
-          (Split-Path -Parent $pinned) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          Write-Host "Verified pinned Inno Setup $($env:INNO_SETUP_VERSION) at $pinned"
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Build modified Go core and GPL-3.0 source archive
         run: |
