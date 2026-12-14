@@ -284,6 +284,7 @@ page.add_init_script(
        case 'refreshSubscription':if(payload?.subscriptionUrl?.includes('fail.invalid'))return send(null,false);s.servers=window.all;return send(s)
        case 'getState':return send(s)
        case 'uiReady':window.ready=true;return send({})
+       case 'analyzeRoute':return send({conflicts:[],affected:[]})
        case 'getRadar':return send(radar)
        case 'stopCore':case 'startCore':case 'toggleMainVpn':
          waiting=ok=>{
@@ -426,7 +427,8 @@ for width, height in [(1220, 780), (980, 640), (860, 600)]:
     }""")
 row.locator("button").nth(1).click()
 wait(320)
-assert "TUNNEL_discord -> MOSCOW-AUTO" in row.locator("dl").inner_text()
+row.locator(".route-fold summary").last.press("Enter")
+assert "TUNNEL_discord -> MOSCOW-AUTO" in row.locator("dl").first.inner_text()
 assert ev(
     "document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth"
 )

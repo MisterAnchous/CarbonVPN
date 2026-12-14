@@ -1,4 +1,5 @@
 import { serverId, serverLabel, targetLabel } from '../utils/servers';
+import type { TunnelDraftState } from '../bridge';
 import { menuKeys, Confirm } from './Controls';
 import { SwitchThumb, PingResult, Disclosure, usePresentationState } from '../motion';
 import { AnimatePresence, motion } from 'motion/react';
@@ -20,6 +21,7 @@ import {
   ShieldAlert,
   Terminal,
   Trash2,
+  Waypoints,
 } from 'lucide-react';
 import type {
   AppStateSnapshot,
@@ -37,16 +39,22 @@ import {
   inferCountryCodeFromName,
   stripFlagEmojis,
 } from '../utils/formatters';
-import { tunnelHasGoogleAiConflict } from '../utils/googleAiConflicts';
 import { CountryFlag } from './CountryFlag';
 import { TunnelIcon } from './TunnelIcon';
+import { ChainDialog } from './ChainDialog';
+import { PriorityEditor } from './PriorityEditor';
 import { TunnelModal } from './TunnelModal';
 
 interface TunnelsViewProps {
   state: AppStateSnapshot;
+  initialDraft?: TunnelDraftState | null;
+  onDraftChange?: (draft: TunnelDraftState | null) => void;
   onSaveTunnel: (rule: TunnelRule) => Promise<boolean>;
   onToggleFavorite: (rule: TunnelRule) => Promise<void> | void;
   onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
+  onCreateChain: (first: string, exit: string) => Promise<boolean>;
+  onDeleteChain: (id: string) => Promise<boolean>;
+  onApplyPriority: (ids: string[]) => Promise<boolean>;
   onReorderTunnels: (tunnelIds: string[]) => Promise<void> | void;
   onDeleteTunnel: (id: string) => Promise<void> | void;
   onLoadRunningApps: () => Promise<RunningAppInfo[]>;
@@ -115,7 +123,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
         className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#0a0a0d] hover:bg-[#15151a] border border-[#2a2a32] hover:border-[#3e3e48] text-xs text-zinc-200 transition-colors cursor-pointer"
       >
         <div className="flex items-center gap-2 min-w-0">
-          <CountryFlag code={flagCode} size="xs" />
+          <CountryFlag code={flagCode} serverName={selectedServer?.name || value} size="xs" />
           <span className="truncate font-medium">
             {value ? stripFlagEmojis(targetLabel(servers, value)) : t('tunnels.pickServer')}
           </span>
@@ -171,7 +179,7 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
                         }`}
                       >
                         <div className="flex items-center gap-2 min-w-0">
-                          <CountryFlag code={srv.countryCode} size="xs" />
+                          <CountryFlag code={srv.countryCode} serverName={srv.name} size="xs" />
                           <span className="truncate">{stripFlagEmojis(serverLabel(srv))}</span>
                         </div>
                         <span
@@ -196,22 +204,32 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
 
 export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
   state,
+  initialDraft = null,
+  onDraftChange,
   onSaveTunnel,
   onToggleFavorite,
   onToggleHidden,
   onReorderTunnels,
+  onCreateChain,
+  onDeleteChain,
+  onApplyPriority,
   onDeleteTunnel,
   onLoadRunningApps,
   onPingTunnelTarget,
 }) => {
   const { t, language, getCountryName } = useI18n();
-  const [modalRule, setModalRule] = useState<TunnelRule | null | undefined>(undefined);
+  const [modalRule, setModalRule] = useState<TunnelRule | null | undefined>(() =>
+    initialDraft ? (initialDraft.mode === 'edit' ? initialDraft.initialRule : null) : undefined,
+  );
+  const [activeDraft, setActiveDraft] = useState<TunnelDraftState | null>(() => initialDraft);
   const [pingingTunnelIds, setPingingTunnelIds] = useState<Record<string, boolean>>({});
   const [draggingTunnelId, setDraggingTunnelId] = useState<string | null>(null);
   const [dragTunnelOrder, setDragTunnelOrder] = useState<string[] | null>(null);
   const tunnelRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const suppressStarClickRef = useRef<string | null>(null);
 
+  const [chains, setChains] = useState(false);
+  const [priority, setPriority] = useState(false);
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ id: string; above: boolean } | null>(null);
@@ -241,7 +259,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
   }, [state.tunnels, dragTunnelOrder]);
 
   const filtered = orderedTunnels.filter((t) =>
-    [t.name, ...t.processes, ...t.domains, ...t.ipCidrs, targetLabel(state.servers, t.targetKey)]
+    [t.name, ...t.processes, ...(t.processPaths ?? []), ...t.domains, ...t.ipCidrs, targetLabel(state.servers, t.targetKey)]
       .join(' ')
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
@@ -380,7 +398,10 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
     return () => clearTimeout(timeout);
   }, [confirmed]);
 
-  const openCreateModal = () => setModalRule(null);
+  const openCreateModal = () => {
+    setActiveDraft(null);
+    setModalRule(null);
+  };
 
   const handleRouteModeChange = (rule: TunnelRule, nextMode: TunnelRouteMode) => {
     let nextTarget = rule.targetKey;
@@ -409,9 +430,14 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
   return (
     <div className="space-y-5 pb-8">
       {/* Header */}
-      <div className="flex items-center justify-between gap-4">
-        <h1 className="text-lg font-bold text-zinc-100">{t('tunnels.title')}</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="mr-auto text-lg font-bold text-zinc-100">{t('tunnels.title')}</h1>
 
+        <button type="button" className="soft" data-chain-toggle="" onClick={() => setChains(true)}>
+          <Waypoints size={15} />{t('chain.title')}
+        </button>
+        <button type="button" className="soft" data-priority-toggle="" aria-expanded={priority}
+          onClick={() => setPriority(!priority)}>{t('route.priority')}</button>
         <button type="button" onClick={openCreateModal} className="primary">
           {confirmed && !confirmed.id ? (
             <Check className="draw-check w-4 h-4" />
@@ -422,7 +448,11 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
         </button>
       </div>
 
-      <div className="field w-full">
+      {chains && <ChainDialog state={state} create={onCreateChain} remove={onDeleteChain} close={() => setChains(false)} />}
+      {priority && <PriorityEditor state={state} apply={onApplyPriority} close={() => setPriority(false)}
+        key={JSON.stringify([state.tunnelPriority, state.tunnels])} />}
+      <div hidden={priority}>
+      <div className="field w-full mb-3.5">
         <Search size={16} />
         <input
           aria-label={t('tunnels.searchAria')}
@@ -461,7 +491,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
         <AnimatePresence initial={false}>
           {filtered.map((rule, index) => {
             const show = expanded === rule.id;
-            const targets = [...rule.processes, ...rule.domains, ...rule.ipCidrs];
+            const targets = [...rule.processes, ...(rule.processPaths ?? []), ...rule.domains, ...rule.ipCidrs];
             const group = index === 0 || !!filtered[index - 1].isFavorite !== !!rule.isFavorite;
 
             const runtime = state.tunnelStatuses[rule.id];
@@ -469,7 +499,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
               rule.enabled && rule.routeMode === 'MoscowAuto' && !state.hasMoscowServers;
             const isDragging = draggingTunnelId === rule.id;
             const hasGoogleAiOverlap =
-              Boolean(state.geminiCalibration?.enabled) && tunnelHasGoogleAiConflict(rule);
+              state.geminiConflicts?.includes(rule.id);
 
             return (
               <motion.div
@@ -604,7 +634,10 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
                                 setMenu(null);
                               }}
                             >
-                              <button autoFocus onClick={() => setModalRule(rule)}>
+                              <button autoFocus onClick={() => {
+                                setActiveDraft(null);
+                                setModalRule(rule);
+                              }}>
                                 <Pencil />
                                 {t('tunnels.actionEdit')}
                               </button>
@@ -758,6 +791,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
                       {/* Matte Platinum / Graphite Pill Toggles */}
                       <button
                         type="button"
+                        disabled={rule.routeMode === 'PinnedServer' && rule.targetKey.includes('-chain-')}
                         title={t('tunnels.killSwitchTitle')}
                         onClick={() => void saveQuick({ ...rule, killSwitch: !rule.killSwitch })}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
@@ -772,6 +806,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
 
                       <button
                         type="button"
+                        disabled={rule.routeMode === 'PinnedServer' && rule.targetKey.includes('-chain-')}
                         title={t('tunnels.alwaysOnTitle')}
                         onClick={() => void saveQuick({ ...rule, alwaysOn: !rule.alwaysOn })}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
@@ -786,17 +821,17 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
                     </div>
 
                     {/* Matched Processes & Domains Chips */}
-                    {(rule.processes.length > 0 ||
+                    {(rule.processes.length > 0 || !!rule.processPaths?.length ||
                       rule.domains.length > 0 ||
                       rule.ipCidrs.length > 0) && (
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {rule.processes.map((proc) => (
+                        {[...rule.processes, ...(rule.processPaths ?? [])].map((proc) => (
                           <span
                             key={`p_${proc}`}
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#18181d] text-zinc-300 border border-[#282830]"
                           >
                             <Terminal className="w-3 h-3 text-zinc-400" />
-                            <span>{proc}</span>
+                            <span className="break-all">{proc}</span>
                           </span>
                         ))}
                         {rule.domains.map((dom) => (
@@ -826,26 +861,35 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
         </AnimatePresence>
       </div>
 
+      </div>
       {/* Add / Edit Modal */}
       <AnimatePresence>
         {modalRule !== undefined && (
           <TunnelModal
             key={modalRule?.id ?? 'new'}
+            state={state}
             initialRule={modalRule}
+            initialDraft={activeDraft}
+            onDraftChange={onDraftChange}
             hasMoscowServers={state.hasMoscowServers}
             servers={state.servers}
             countries={state.countries}
-            geminiCalibrationEnabled={Boolean(state.geminiCalibration?.enabled)}
             onLoadRunningApps={onLoadRunningApps}
             onSave={async (rule) => {
               const success = await onSaveTunnel(rule);
               if (success) {
                 setConfirmed({ id: rule.id });
                 setQuery('');
+                setActiveDraft(null);
+                onDraftChange?.(null);
               }
               return success;
             }}
-            onClose={() => setModalRule(undefined)}
+            onClose={() => {
+              setActiveDraft(null);
+              onDraftChange?.(null);
+              setModalRule(undefined);
+            }}
           />
         )}
       </AnimatePresence>

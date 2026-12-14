@@ -1,10 +1,19 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, CalendarClock, Clock3, ExternalLink, KeyRound, LifeBuoy, Link2, MonitorSmartphone, MoreHorizontal, Pencil, Plus, Server, Trash2 } from 'lucide-react';
+import { AlertCircle, CalendarClock, Clock3, ExternalLink, Fingerprint, KeyRound, LifeBuoy, Link2, MonitorSmartphone, MoreHorizontal, Pencil, Plus, Route, Server, ShieldOff, Trash2 } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useI18n } from '../i18n';
-import { ActionIcon, Disclosure, SwitchThumb } from '../motion';
-import { profilesOf } from '../subscriptions';
-import type { AppStateSnapshot, EditSubscription, ProtocolRegistrationStatus, SubscriptionChange, SubscriptionView } from '../types';
+import { ActionIcon, Disclosure, SwitchThumb, useDeepSleepBlocker } from '../motion';
+import { extractHwidConsentRequest, formatCompatibilityDifference, profilesOf } from '../subscriptions';
+import type {
+  AppStateSnapshot,
+  EditSubscription,
+  HwidConsentRequest,
+  ProtocolRegistrationStatus,
+  SubscriptionChange,
+  SubscriptionImportIssue,
+  SubscriptionImportReport,
+  SubscriptionView,
+} from '../types';
 import { formatBytes, formatExpireDate, formatUpdatedTime } from '../utils/formatters';
 import { Dialog } from './Controls';
 import { SourceDialog } from './SourceDialog';
@@ -16,7 +25,95 @@ export function Toggle({ label, checked, onChange, disabled = false }: {
     disabled={disabled} onClick={onChange}><SwitchThumb checked={checked} /></button>;
 }
 
-type Action = { mode: 'add' | 'source' | 'rename' | 'remove' | 'disable'; profile?: SubscriptionView };
+type Action = {
+  mode: 'add' | 'source' | 'rename' | 'remove' | 'disable' | 'routing' | 'hwidConsent';
+  profile?: SubscriptionView;
+  hwidConsent?: HwidConsentRequest;
+};
+
+function hasImportWarnings(report?: SubscriptionImportReport | null): boolean {
+  if (!report) return false;
+  return (
+    report.skippedNodes > 0 ||
+    report.brokenChains > 0 ||
+    report.skippedParameters > 0 ||
+    report.skippedRules > 0 ||
+    report.truncatedNodes > 0 ||
+    (report.partialNodes ?? 0) > 0 ||
+    (report.incompatibleNodes ?? 0) > 0 ||
+    (report.ignoredClientSections ?? 0) > 0 ||
+    Boolean(report.usedFallbackUserAgent)
+  );
+}
+
+function formatFallbackUa(id?: string | null): string {
+  switch (id) {
+    case 'clash-verge':
+      return 'clash-verge';
+    case 'flclashx':
+      return 'FlClashX';
+    case 'v2rayn':
+      return 'v2rayN';
+    default:
+      return id || 'legacy';
+  }
+}
+
+function formatImportFormat(format: string, t: ReturnType<typeof useI18n>['t']): string {
+  switch (format) {
+    case 'wireguard-conf':
+      return 'WireGuard';
+    case 'clash-yaml':
+      return 'Clash YAML';
+    case 'base64-yaml':
+      return 'Base64 YAML';
+    case 'xray-json':
+      return 'Xray JSON';
+    case 'base64-xray-json':
+      return 'Base64 Xray JSON';
+    case 'singbox-json':
+      return 'sing-box JSON';
+    case 'base64-singbox-json':
+      return 'Base64 sing-box JSON';
+    case 'uri-list':
+      return 'URI';
+    case 'base64-uri':
+      return 'Base64 URI';
+    case 'single-uri':
+      return 'URI';
+    default:
+      return format || t('profiles.importFormatUnknown');
+  }
+}
+
+function formatImportIssue(issue: SubscriptionImportIssue, t: ReturnType<typeof useI18n>['t']): string {
+  switch (issue.code) {
+    case 'broken_chain':
+      return t('profiles.issueBrokenChain', { count: issue.count });
+    case 'unsupported_protocol':
+      return issue.detail
+        ? t('profiles.issueUnsupportedProtocolDetail', { count: issue.count, detail: issue.detail })
+        : t('profiles.issueUnsupportedProtocol', { count: issue.count });
+    case 'invalid_node':
+      return t('profiles.issueInvalidNode', { count: issue.count });
+    case 'duplicate_node':
+      return t('profiles.issueDuplicateNode', { count: issue.count });
+    case 'truncated_nodes':
+      return t('profiles.issueTruncatedNodes', { count: issue.count });
+    case 'incompatible_parameters':
+      return t('profiles.issueIncompatibleParams', { count: issue.count });
+    case 'unsupported_rules':
+      return t('profiles.issueUnsupportedRules', { count: issue.count });
+    case 'invalid_groups':
+      return t('profiles.issueInvalidGroups', { count: issue.count });
+    case 'partial_compatibility':
+      return t('profiles.issuePartialCompat', { count: issue.count });
+    case 'ignored_client_sections':
+      return t('profiles.issueIgnoredClientSections', { count: issue.count });
+    default:
+      return t('profiles.issueGeneric', { count: issue.count });
+  }
+}
 
 export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscriptionUrl }: {
   state: AppStateSnapshot;
@@ -29,6 +126,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
   const { t, language, formatNodeCount } = useI18n();
   const profiles = profilesOf(state);
   const [dialog, setDialog] = useState<Action>();
+  useDeepSleepBlocker(Boolean(dialog));
   const [menu, setMenu] = useState('');
   const [title, setTitle] = useState('');
   const [error, setError] = useState('');
@@ -58,10 +156,18 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
     }
   };
   const close = () => { setDialog(undefined); setError(''); };
-  const submit = async (change: SubscriptionChange) => {
+  const submit = async (change: SubscriptionChange, profileForConsent?: SubscriptionView) => {
     setError('');
     try { await edit(change); close(); }
-    catch (ex) { setError(ex instanceof Error ? ex.message : t('profiles.changeError')); }
+    catch (ex) {
+      const consent = extractHwidConsentRequest(ex);
+      if (consent && change.action === 'refresh' && change.id) {
+        const target = profileForConsent ?? profiles.find(p => p.id === change.id);
+        setDialog({ mode: 'hwidConsent', profile: target, hwidConsent: consent });
+        return;
+      }
+      setError(ex instanceof Error ? ex.message : t('profiles.changeError'));
+    }
   };
   const current = state.servers.find(s => (s.id ?? s.name) === state.activeMainNode)?.providerId;
   const impacts = (id: string) => state.tunnels.filter(t => t.routeMode === 'PinnedServer' && t.targetKey.startsWith('cvpn-' + id + '-'));
@@ -130,7 +236,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
             <button className="soft" disabled={!!busy} onClick={() => open('source')}>{t('profiles.connectBtn')}</button> : <>
               {!p.isLocal && <button className="icon-btn" disabled={!!busy}
                 aria-label={t('profiles.refreshAria', { title: p.title })} title={t('profiles.refreshTitle')}
-                onClick={() => void submit({ action: 'refresh', id })}>
+                onClick={() => void submit({ action: 'refresh', id }, p)}>
                 <ActionIcon busy={busy === id || (busy === '*' && active)}
                   done={lastRefresh === id || (lastRefresh === '*' && active) ? done : 0} />
               </button>}
@@ -147,6 +253,22 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
             }}>
               <button onClick={() => open('rename')}><Pencil size={15} />{t('profiles.rename')}</button>
               <button onClick={() => open('source')}><Link2 size={15} />{p.needsSource ? t('profiles.linkSource') : t('profiles.changeSource')}</button>
+              {!p.isLocal && !p.needsSource && (p.hwidMode === 'pseudonym' || p.hwidMode === 'legacy') && (
+                <button
+                  data-testid="profile-hwid-revoke"
+                  onClick={() => { setMenu(''); void submit({ action: 'edit', id, hwidMode: 'denied' }); }}
+                >
+                  <ShieldOff size={15} />{t('profiles.hwidRevoke')}
+                </button>
+              )}
+              {!p.isLocal && !p.needsSource && p.hwidMode === 'denied' && (
+                <button
+                  data-testid="profile-hwid-reset"
+                  onClick={() => { setMenu(''); void submit({ action: 'edit', id, hwidMode: 'private' }); }}
+                >
+                  <Fingerprint size={15} />{t('profiles.hwidResetDeny')}
+                </button>
+              )}
               {meta.supportUrl && <button onClick={() => { setMenu(''); void onOpenSubscriptionUrl(id, 'support'); }}>
                 <LifeBuoy size={15} />{t('profiles.support')}
               </button>}
@@ -210,9 +332,105 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
             <Toggle checked={p.autoUpdate} label={t('profiles.autoUpdateAria')} disabled={!!busy || !active}
               onChange={() => void submit({ action: 'edit', id, autoUpdate: !p.autoUpdate })} />
           </div>
+          {meta.routingOffer && meta.routingOffer.totalRules > 0 && (
+            <div className="profile-routing-row" data-testid="profile-routing-row">
+              <div className="min-w-0 flex items-center gap-2">
+                <Route size={15} className="shrink-0" />
+                <span className="truncate">
+                  {meta.routingOffer.approved
+                    ? t('profiles.routingAppliedSummary', { count: meta.routingOffer.totalRules })
+                    : t('profiles.routingAvailableSummary', { count: meta.routingOffer.totalRules })}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="soft profile-routing-btn"
+                data-testid="profile-routing-open"
+                disabled={!!busy}
+                onClick={() => open('routing')}
+              >
+                {meta.routingOffer.approved ? t('profiles.routingManageBtn') : t('profiles.routingReviewBtn')}
+              </button>
+            </div>
+          )}
+          {meta.hwidConsentNeeded && !state.hideDeviceHwid && (
+            <div className="profile-routing-row" data-testid="profile-hwid-needed">
+              <div className="min-w-0 flex items-center gap-2">
+                <Fingerprint size={15} className="shrink-0" />
+                <span className="truncate">{t('profiles.hwidNeededRow')}</span>
+              </div>
+              <button
+                type="button"
+                className="soft profile-routing-btn"
+                data-testid="profile-hwid-confirm-btn"
+                disabled={!!busy}
+                onClick={() => void submit({ action: 'refresh', id }, p)}
+              >
+                {t('profiles.hwidConfirmBtn')}
+              </button>
+            </div>
+          )}
           {meta.announceText && <details className="profile-announcement">
             <summary>{t('profiles.announcement')}</summary><p>{meta.announceText}</p></details>}
         </>}
+        {!p.needsSource && hasImportWarnings(meta.importReport) && meta.importReport && (() => {
+          const rep = meta.importReport;
+          const affectedNodes = (rep.nodeDetails ?? []).filter(n => n.status !== 'compatible');
+          return (
+            <details className="profile-announcement profile-report" data-testid="profile-import-report">
+              <summary>
+                {rep.skippedNodes > 0
+                  ? t('profiles.importReportSkipped', { count: rep.skippedNodes })
+                  : t('profiles.importReportNotes')}
+              </summary>
+              {rep.issues.length > 0 && (
+                <ul>
+                  {rep.issues.map((issue, idx) => (
+                    <li key={`${issue.code}-${idx}`}>{formatImportIssue(issue, t)}</li>
+                  ))}
+                </ul>
+              )}
+              {affectedNodes.length > 0 && (
+                <details className="profile-report-nodes">
+                  <summary>{t('profiles.importReportNodeDetails', { count: affectedNodes.length })}</summary>
+                  <ul className="compat-node-list">
+                    {affectedNodes.map((node, idx) => (
+                      <li key={`${node.name}-${idx}`} className="compat-node-item">
+                        <div className="compat-node-head">
+                          <strong>{node.name}</strong>
+                          <span className="compat-badge">{node.protocol}</span>
+                          <span className="compat-status">
+                            {node.status === 'partial' ? t('compat.statusPartial') : t('compat.statusIncompatible')}
+                          </span>
+                        </div>
+                        {node.differences.length > 0 && (
+                          <ul className="compat-node-diffs">
+                            {node.differences.map((code, dIdx) => (
+                              <li key={dIdx}>{formatCompatibilityDifference(code, t)}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              {rep.usedFallbackUserAgent && (
+                <p className="profile-report-meta" data-testid="profile-fallback-ua">
+                  {t('profiles.importReportFallbackUa', {
+                    agent: formatFallbackUa(rep.fallbackUserAgentId),
+                  })}
+                </p>
+              )}
+              <p className="profile-report-meta">
+                {t('profiles.importReportMeta', {
+                  format: formatImportFormat(rep.format, t),
+                  imported: rep.importedNodes,
+                })}
+              </p>
+            </details>
+          );
+        })()}
         <Disclosure open={!!meta.lastError}><div className="inline-warning"><AlertCircle size={16} />{meta.lastError}</div></Disclosure>
       </article>;
     })}
@@ -241,6 +459,97 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
           <button className="primary" disabled={!!busy || !title.trim()}>{t('common.save')}</button></div>
       </form>
     </Dialog>}
+    {dialog?.mode === 'routing' && selected && selected.meta.routingOffer && (() => {
+      const offer = selected.meta.routingOffer;
+      return (
+        <Dialog title={t('profiles.routingDialogTitle')} close={close}>
+          <div className="source-form" data-testid="provider-routing-dialog">
+            <p className="muted">
+              {t('profiles.routingDialogLead', { name: offer.name || selected.title })}
+            </p>
+            <dl className="route-list routing-offer-stats">
+              <div><dt>{t('profiles.routingStatDirect')}</dt><dd>{offer.directCount}</dd></div>
+              <div><dt>{t('profiles.routingStatVpn')}</dt><dd>{offer.proxyCount}</dd></div>
+              <div><dt>{t('profiles.routingStatBlock')}</dt><dd>{offer.blockCount}</dd></div>
+            </dl>
+            {offer.sampleRules.length > 0 && (
+              <div className="routing-offer-samples">
+                <p className="muted">{t('profiles.routingSamplesTitle')}</p>
+                <ul>
+                  {offer.sampleRules.map((sample, idx) => <li key={idx}>{sample}</li>)}
+                </ul>
+              </div>
+            )}
+            <p className="muted">{t('profiles.routingPriorityNote')}</p>
+            {(offer.ignoredSystemSettings || offer.ignoredCount > 0) && (
+              <p className="muted" data-testid="provider-routing-ignored">
+                {t('profiles.routingIgnoredNote', { count: offer.ignoredCount })}
+              </p>
+            )}
+            {state.guardEnabled && offer.directCount > 0 && (
+              <p className="warn-text">{t('profiles.routingGuardNote')}</p>
+            )}
+            {error && <p role="alert" className="error-box">{error}</p>}
+            <div className="dialog-actions">
+              <button type="button" className="soft" disabled={!!busy} onClick={close}>{t('common.close')}</button>
+              {offer.approved ? (
+                <button
+                  type="button"
+                  className="soft danger"
+                  disabled={!!busy}
+                  data-testid="provider-routing-revoke"
+                  onClick={() => void submit({ action: 'edit', id: selected.id, approveRoutingFingerprint: '' })}
+                >
+                  {t('profiles.routingDisableBtn')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={!!busy}
+                  data-testid="provider-routing-approve"
+                  onClick={() => void submit({ action: 'edit', id: selected.id, approveRoutingFingerprint: offer.fingerprint })}
+                >
+                  {t('profiles.routingApplyBtn')}
+                </button>
+              )}
+            </div>
+          </div>
+        </Dialog>
+      );
+    })()}
+    {dialog?.mode === 'hwidConsent' && selected && dialog.hwidConsent && (
+      <Dialog title={t('profiles.hwidConsentTitle')} close={close}>
+        <div className="source-form" data-testid="hwid-consent-dialog">
+          <p>{t('profiles.hwidConsentOrigin', { origin: dialog.hwidConsent.origin })}</p>
+          <p className="muted">{t('profiles.hwidConsentDesc')}</p>
+          {dialog.hwidConsent.deviceLimit != null && dialog.hwidConsent.deviceLimit > 0 && (
+            <p className="muted">{t('profiles.devicesLimit', { limit: dialog.hwidConsent.deviceLimit })}</p>
+          )}
+          {error && <p role="alert" className="error-box">{error}</p>}
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="soft"
+              disabled={!!busy}
+              data-testid="hwid-consent-deny"
+              onClick={() => void submit({ action: 'refresh', id: selected.id, hwidConsent: false })}
+            >
+              {t('profiles.hwidConsentDeny')}
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={!!busy}
+              data-testid="hwid-consent-allow"
+              onClick={() => void submit({ action: 'refresh', id: selected.id, hwidConsent: true })}
+            >
+              {t('profiles.hwidConsentAllow')}
+            </button>
+          </div>
+        </div>
+      </Dialog>
+    )}
     {(removing || dialog?.mode === 'disable') && selected && (
       <Dialog title={removing ? t('profiles.removeDialogTitle') : t('profiles.disableDialogTitle')} close={close}>
         <div className="source-form">

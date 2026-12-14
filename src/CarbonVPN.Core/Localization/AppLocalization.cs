@@ -4,15 +4,28 @@ namespace CarbonVPN.Core.Localization;
 
 public static partial class AppLocalization
 {
+    private sealed class MutableLanguageBox(string value)
+    {
+        public volatile string Value = value;
+    }
+
     private static volatile string _defaultLanguage = AppLanguages.Ru;
     private static readonly AsyncLocal<string?> ScopedLanguage = new();
+    private static readonly AsyncLocal<MutableLanguageBox?> IsolatedDefaultLanguage = new();
 
-    public static string CurrentLanguage => ScopedLanguage.Value ?? _defaultLanguage;
+    public static string CurrentLanguage =>
+        ScopedLanguage.Value ?? IsolatedDefaultLanguage.Value?.Value ?? _defaultLanguage;
 
     public static void SetDefaultLanguage(string? language)
     {
         if (AppLanguages.TryNormalize(language, out string normalized))
         {
+            if (IsolatedDefaultLanguage.Value is { } isolated)
+            {
+                isolated.Value = normalized;
+                return;
+            }
+
             _defaultLanguage = normalized;
         }
     }
@@ -23,6 +36,18 @@ public static partial class AppLocalization
         string? previous = ScopedLanguage.Value;
         ScopedLanguage.Value = normalized;
         return new LanguageScope(previous);
+    }
+
+    /// <summary>
+    /// Isolates <see cref="SetDefaultLanguage"/> mutations to the current async execution flow
+    /// so parallel tests cannot observe or overwrite the process-wide default language.
+    /// </summary>
+    internal static IDisposable BeginIsolatedDefaultScope(string? initialLanguage = null)
+    {
+        string resolved = AppLanguages.Normalize(initialLanguage, fallback: CurrentLanguage);
+        MutableLanguageBox? previous = IsolatedDefaultLanguage.Value;
+        IsolatedDefaultLanguage.Value = new MutableLanguageBox(resolved);
+        return new IsolatedDefaultLanguageScope(previous);
     }
 
     private static readonly Lazy<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>> LazyDictionaries =
@@ -132,6 +157,22 @@ public static partial class AppLocalization
 
             _disposed = true;
             ScopedLanguage.Value = previous;
+        }
+    }
+
+    private sealed class IsolatedDefaultLanguageScope(MutableLanguageBox? previous) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            IsolatedDefaultLanguage.Value = previous;
         }
     }
 }

@@ -318,7 +318,7 @@ internal static class CoreServiceClient
         }
 
         await CoreProtocol.WriteMessageAsync(pipe, request, CoreProtocol.MaxRequestBytes, timeout.Token).ConfigureAwait(false);
-        return await CoreProtocol.ReadMessageAsync<CoreIpcResponse>(pipe, CoreProtocol.MaxResponseBytes, timeout.Token).ConfigureAwait(false);
+        return await CoreProtocol.ReadResponseAsync(pipe, CoreProtocol.MaxResponseBytes, timeout.Token).ConfigureAwait(false);
     }
 
     /// <summary>

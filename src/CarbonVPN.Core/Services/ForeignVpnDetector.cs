@@ -218,11 +218,15 @@ public static class ForeignVpnDetector
         {
             using ManagementObjectSearcher searcher = new(
                 "SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = 'sing-box.exe' OR Name = 'mihomo.exe'");
-            foreach (ManagementBaseObject obj in searcher.Get())
+            using ManagementObjectCollection results = searcher.Get();
+            foreach (ManagementBaseObject obj in results)
             {
-                if (obj["ProcessId"] is uint pid)
+                using (obj)
                 {
-                    map[(int)pid] = (obj["ExecutablePath"]?.ToString(), obj["CommandLine"]?.ToString());
+                    if (obj["ProcessId"] is uint pid)
+                    {
+                        map[(int)pid] = (obj["ExecutablePath"]?.ToString(), obj["CommandLine"]?.ToString());
+                    }
                 }
             }
         }

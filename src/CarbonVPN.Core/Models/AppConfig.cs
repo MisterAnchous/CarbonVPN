@@ -35,8 +35,12 @@ public sealed record SubscriptionMeta
     public int? DeviceLimit { get; set; }
     public int? ActiveDevices { get; set; }
     public bool DeviceLimitReached { get; set; }
+    public bool HwidActive { get; set; }
+    public bool HwidConsentNeeded { get; set; }
     public int? SuggestedUpdateIntervalHours { get; set; }
     public long? RefillUnix { get; set; }
+    public SubscriptionImportReport? ImportReport { get; set; }
+    public ProviderRoutingOffer? RoutingOffer { get; set; }
 }
 
 public sealed class AppConfig
@@ -99,7 +103,21 @@ public sealed class AppConfig
     public string ApiSecret { get; set; } = string.Empty;
     public bool GeminiCalibrationEnabled { get; set; }
     public string? GeminiCalibrationActiveNode { get; set; }
+    // A route edit owns only the tunnel graph. Preserve non-serialized session data
+    // (Guard, smart lists, subscription hosts and ephemeral controller secret).
+    internal AppConfig CopyForRoutes()
+    {
+        var copy = (AppConfig)MemberwiseClone();
+        copy.Tunnels = [.. Tunnels.Select(t => t.Clone())];
+        copy.NodeCompatibilityOverrides = NodeCompatibilityOverrides is null
+            ? new(StringComparer.Ordinal)
+            : new(NodeCompatibilityOverrides, StringComparer.Ordinal);
+        return copy;
+    }
+
+    public List<UserChain> UserChains { get; set; } = [];
     public List<TunnelRule> Tunnels { get; set; } = [];
     public List<string> FavoriteServers { get; set; } = [];
+    public Dictionary<string, NodeCompatibilityOverride> NodeCompatibilityOverrides { get; set; } = new(StringComparer.Ordinal);
     public SubscriptionMeta? CachedMeta { get; set; }
 }

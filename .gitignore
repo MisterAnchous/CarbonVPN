@@ -46,8 +46,11 @@ Thumbs.db
 *.bak
 *.key
 *.pem
+*.p8
+*.priv
 *.pfx
 *.secret
+release-keys/
 subscription.dat
 subscription.txt
 config.json

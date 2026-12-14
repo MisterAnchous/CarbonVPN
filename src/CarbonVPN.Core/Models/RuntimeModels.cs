@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using CarbonVPN.Core.Localization;
 
 namespace CarbonVPN.Core.Models;
@@ -52,6 +53,9 @@ public sealed class RadarItem
     public string? IconBase64 { get; set; }
     public string Host { get; set; } = string.Empty;
     public string DestinationIp { get; set; } = string.Empty;
+    public string Network { get; set; } = "";
+    public string DestinationPort { get; set; } = "";
+    public string DnsMode { get; set; } = "";
     public string CurrentChain { get; set; } = string.Empty;
     public string MatchedRule { get; set; } = string.Empty;
     public string MatchedTunnelId { get; set; } = string.Empty;
@@ -71,7 +75,7 @@ public sealed class RunningAppInfo
 
 public sealed class AppUpdateInfo
 {
-    public string CurrentVersion { get; set; } = "2.0.0";
+    public string CurrentVersion { get; set; } = "2.1.0";
     public string? LatestVersion { get; set; }
     public bool UpdateAvailable { get; set; }
     public string Status { get; set; } = "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "installing" | "error"
@@ -82,6 +86,14 @@ public sealed class AppUpdateInfo
     public string? AssetKind { get; set; } // "installer" | "portable"
     public string? DownloadUrl { get; set; }
     public string? ExpectedSha256 { get; set; }
+    public string? ManifestUrl { get; set; }
+    public string? SignatureUrl { get; set; }
+    public string? VerifiedKeyId { get; set; }
+    public DateTimeOffset? ManifestExpiresAt { get; set; }
+    [JsonIgnore]
+    internal byte[]? ManifestBytes { get; set; }
+    [JsonIgnore]
+    internal byte[]? SignatureBytes { get; set; }
     public string? ReleaseUrl { get; set; }
     public string? ReleaseNotes { get; set; }
     public DateTimeOffset? PublishedAt { get; set; }
@@ -101,6 +113,12 @@ public sealed class AppUpdateInfo
         AssetKind = AssetKind,
         DownloadUrl = DownloadUrl,
         ExpectedSha256 = ExpectedSha256,
+        ManifestUrl = ManifestUrl,
+        SignatureUrl = SignatureUrl,
+        VerifiedKeyId = VerifiedKeyId,
+        ManifestExpiresAt = ManifestExpiresAt,
+        ManifestBytes = ManifestBytes is null ? null : (byte[])ManifestBytes.Clone(),
+        SignatureBytes = SignatureBytes is null ? null : (byte[])SignatureBytes.Clone(),
         ReleaseUrl = ReleaseUrl,
         ReleaseNotes = ReleaseNotes,
         PublishedAt = PublishedAt,
@@ -141,6 +159,7 @@ public sealed class GeminiCalibrationStatus
 
 public sealed class AppStateSnapshot
 {
+    public bool FirstRun { get; set; }
     public bool CoreRunning { get; set; }
     public string Language { get; set; } = AppLanguages.Ru;
     public DateTimeOffset? ConnectedSinceUtc { get; set; }
@@ -209,6 +228,10 @@ public sealed class AppStateSnapshot
     public List<CountrySummary> Countries { get; set; } = [];
     public List<ServerNodeDto> Servers { get; set; } = [];
     public IReadOnlyList<string> FavoriteServers { get; init; } = [];
+    public string[] GeminiConflicts { get; set; } = [];
+    public bool CanUndoRoute { get; set; }
+    public string[] TunnelPriority { get; set; } = [];
+    public List<UserChain> UserChains { get; set; } = [];
     public List<TunnelRule> Tunnels { get; set; } = [];
     public Dictionary<string, TunnelRuntimeStatus> TunnelStatuses { get; set; } = new(StringComparer.Ordinal);
     public ForeignVpnWarning ForeignVpn { get; set; } = new();

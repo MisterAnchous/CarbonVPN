@@ -72,8 +72,14 @@ func isAllowedLoopbackHost(hostHeader string, expectedPort string) bool {
 		host = h
 		port = p
 	}
-	if expectedPort != "" && port != "" && port != expectedPort {
-		return false
+	if expectedPort != "" {
+		effectivePort := port
+		if effectivePort == "" {
+			effectivePort = "80"
+		}
+		if effectivePort != expectedPort {
+			return false
+		}
 	}
 	if strings.EqualFold(host, "localhost") {
 		return true

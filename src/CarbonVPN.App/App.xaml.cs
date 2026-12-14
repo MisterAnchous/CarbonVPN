@@ -21,7 +21,7 @@ public partial class App : System.Windows.Application
     private const string SingleInstanceMutexName = @"Local\CarbonVPN_SingleInstance";
     private const string ShowWindowEventName = @"Local\CarbonVPN_ShowWindow";
 
-    private sealed record CliOptions(
+    internal sealed record CliOptions(
         bool Minimized,
         bool SelfTest,
         bool Preview,
@@ -35,7 +35,12 @@ public partial class App : System.Windows.Application
         int? ProxyPort,
         string? ScreenshotPath,
         string? ReportPath,
-        string? DeepLinkUri);
+        string? DeepLinkUri,
+        int BenchCycles = 0,
+        int HoldMs = 0,
+        int DeepSleepMs = 0,
+        string? SeedFile = null,
+        bool StartIsolatedCore = false);
 
     private readonly CancellationTokenSource _shutdownCts = new();
     private Mutex? _singleInstanceMutex;
@@ -43,7 +48,7 @@ public partial class App : System.Windows.Application
     private EventWaitHandle? _showWindowEvent;
     private EventWaitHandle? _startupFailure;
     private VpnController? _controller;
-    private MainWindow? _mainWindow;
+    private WindowLifecycleManager? _windowLifecycle;
     private TrayController? _trayController;
     private bool _isExiting;
 
@@ -104,9 +109,7 @@ public partial class App : System.Windows.Application
         {
             if (!TryAcquireSingleInstance(waitForElevationHandoff: options.StartOnLaunch || options.CheckUpdates))
             {
-                bool forwarded = !string.IsNullOrWhiteSpace(options.DeepLinkUri)
-                    ? SingleInstanceChannel.TrySend(new SingleInstanceMessage("deepLink", options.DeepLinkUri))
-                    : SingleInstanceChannel.TrySend(new SingleInstanceMessage("activate"));
+                bool forwarded = SingleInstanceChannel.TrySend(CreateSecondaryLaunchMessage(options));
                 if (!forwarded)
                 {
                     SignalExistingInstance();
@@ -127,21 +130,22 @@ public partial class App : System.Windows.Application
             }
         }
 
-        Task<CoreWebView2Environment>? prewarmedEnvTask = null;
-
         try
         {
             if (options.SelfTest)
             {
-                await RunSelfTestAsync(options);
+                if (options.Minimized || options.BenchCycles > 0 || options.HoldMs > 0)
+                {
+                    await RunSelfTestPerfBenchAsync(options);
+                }
+                else
+                {
+                    await RunSelfTestAsync(options);
+                }
                 return;
             }
 
-            bool showImmediately = !options.Minimized || options.Preview || !string.IsNullOrWhiteSpace(options.DeepLinkUri);
-            if (showImmediately)
-            {
-                prewarmedEnvTask = PrewarmWebViewEnvironmentAsync(isPreviewOrSelfTest: options.Preview);
-            }
+            bool showImmediately = ShouldShowMainWindowImmediately(options);
 
             _controller = new VpnController
             {
@@ -149,29 +153,38 @@ public partial class App : System.Windows.Application
             };
             await _controller.InitializeAsync(_shutdownCts.Token);
 
-            _mainWindow = new MainWindow(_controller, RequestStartCoreAsync, RequestInstallAppUpdateAsync, prewarmedEnvTask);
-            if (!string.IsNullOrWhiteSpace(options.DeepLinkUri))
-            {
-                _mainWindow.HandleIncomingDeepLink(options.DeepLinkUri);
-            }
-            if (options.Preview)
-            {
-                _mainWindow.AllowClose = true;
-                _mainWindow.Closed += async (_, _) => await ExitApplicationAsync(stopCore: false, exitCode: 0);
-            }
-            else
+            _windowLifecycle = new WindowLifecycleManager(
+                _controller,
+                Dispatcher,
+                RequestStartCoreAsync,
+                RequestInstallAppUpdateAsync,
+                enableDeepSleep: !options.Preview,
+                allowCloseExitsWindow: options.Preview,
+                onPreviewWindowClosed: options.Preview
+                    ? () => _ = ExitApplicationAsync(stopCore: false, exitCode: 0)
+                    : null);
+
+            if (!options.Preview)
             {
                 _trayController = new TrayController(
                     _controller,
                     Dispatcher,
                     ShowMainWindow,
-                    RequestStartCoreAsync,
+                    RequestStartCoreForTrayAsync,
                     ExitApplicationAsync);
             }
 
+            // Cold launch with --minimized never creates MainWindow or any WebView2 process.
             if (showImmediately)
             {
-                _mainWindow.ShowAndActivate();
+                if (!string.IsNullOrWhiteSpace(options.DeepLinkUri))
+                {
+                    _windowLifecycle.HandleIncomingDeepLink(options.DeepLinkUri);
+                }
+                else
+                {
+                    _windowLifecycle.ShowWindow();
+                }
             }
 
             if (options.CheckUpdates && !options.Preview && !options.StartOnLaunch)
@@ -183,8 +196,16 @@ public partial class App : System.Windows.Application
             {
                 try
                 {
-                    var state = await RequestStartCoreAsync(bypassForeignCheck: options.BypassForeignCheck);
-                    if (!state.CoreRunning) SignalStartupFailure("Blocked");
+                    if (showImmediately)
+                    {
+                        var state = await RequestStartCoreAsync(bypassForeignCheck: options.BypassForeignCheck);
+                        if (!state.CoreRunning) SignalStartupFailure("Blocked");
+                    }
+                    else
+                    {
+                        var trayState = await RequestStartCoreForTrayAsync(bypassForeignCheck: options.BypassForeignCheck);
+                        if (!trayState.CoreRunning) SignalStartupFailure("Blocked");
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -196,7 +217,6 @@ public partial class App : System.Windows.Application
         catch (Exception ex)
         {
             if (options.StartOnLaunch && !options.Preview && !options.SelfTest) SignalStartupFailure("App");
-            ObserveFaultedTask(prewarmedEnvTask);
             System.Windows.MessageBox.Show(
                 AppLocalization.F("app.startup.error", ex.Message),
                 "CarbonVPN",
@@ -230,6 +250,7 @@ public partial class App : System.Windows.Application
         string? windowFrame = null;
         long screenshotBytes = 0;
         Task<CoreWebView2Environment>? prewarmedEnvTask = null;
+        MainWindow? selfTestWindow = null;
 
         try
         {
@@ -240,14 +261,14 @@ public partial class App : System.Windows.Application
             };
             await _controller.InitializeAsync(_shutdownCts.Token);
 
-            _mainWindow = new MainWindow(_controller, RequestStartCoreAsync, RequestInstallAppUpdateAsync, prewarmedEnvTask)
+            selfTestWindow = new MainWindow(_controller, RequestStartCoreAsync, RequestInstallAppUpdateAsync, prewarmedEnvTask)
             {
                 AllowClose = true,
                 ShowActivated = false
             };
-            _mainWindow.Show();
+            selfTestWindow.Show();
 
-            await _mainWindow.WaitForSelfTestReadyAsync(TimeSpan.FromSeconds(30));
+            await selfTestWindow.WaitForSelfTestReadyAsync(TimeSpan.FromSeconds(30));
 
             var snapshot = _controller.GetSnapshot();
             serverCount = snapshot.Servers.Count;
@@ -255,9 +276,9 @@ public partial class App : System.Windows.Application
             tunnelCount = snapshot.Tunnels.Count;
             coreRunning = snapshot.CoreRunning;
             isSelfTestMode = snapshot.IsSelfTestMode;
-            ipcGetStateVerified = _mainWindow.SelfTestGetStateVerified;
-            uiReadyReceived = _mainWindow.UiReadyReceived;
-            windowFrame = _mainWindow.GetFrameMode();
+            ipcGetStateVerified = selfTestWindow.SelfTestGetStateVerified;
+            uiReadyReceived = selfTestWindow.UiReadyReceived;
+            windowFrame = selfTestWindow.GetFrameMode();
 
             if (!isSelfTestMode)
             {
@@ -273,7 +294,7 @@ public partial class App : System.Windows.Application
                     $"Self-test IPC verification failed (verified={ipcGetStateVerified}, servers={serverCount}, tunnels={tunnelCount}).");
             }
 
-            screenshotBytes = await _mainWindow.CaptureScreenshotAsync(screenshotPath);
+            screenshotBytes = await selfTestWindow.CaptureScreenshotAsync(screenshotPath);
             if (screenshotBytes <= 0)
             {
                 throw new InvalidOperationException("Captured UI preview screenshot is empty.");
@@ -281,14 +302,14 @@ public partial class App : System.Windows.Application
 
             if (string.IsNullOrWhiteSpace(options.ScreenshotPath))
             {
-                await _mainWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-dashboard.png"));
-                await _mainWindow.SwitchUiTabAndWaitAsync("tunnels");
-                await _mainWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-tunnels.png"));
-                await _mainWindow.SwitchUiTabAndWaitAsync("radar");
-                await _mainWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-dispatcher.png"));
-                await _mainWindow.SwitchUiTabAndWaitAsync("settings");
-                await _mainWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-settings.png"));
-                await _mainWindow.SwitchUiTabAndWaitAsync("dashboard");
+                await selfTestWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-dashboard.png"));
+                await selfTestWindow.SwitchUiTabAndWaitAsync("tunnels");
+                await selfTestWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-tunnels.png"));
+                await selfTestWindow.SwitchUiTabAndWaitAsync("radar");
+                await selfTestWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-dispatcher.png"));
+                await selfTestWindow.SwitchUiTabAndWaitAsync("settings");
+                await selfTestWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-settings.png"));
+                await selfTestWindow.SwitchUiTabAndWaitAsync("dashboard");
             }
 
             ok = true;
@@ -333,15 +354,297 @@ public partial class App : System.Windows.Application
                 Console.Error.WriteLine($"[CarbonVPN SelfTest Report Write Error] {reportEx}");
             }
 
-            if (_mainWindow is not null)
+            if (selfTestWindow is not null)
             {
-                _mainWindow.AllowClose = true;
-                _mainWindow.Close();
+                selfTestWindow.AllowClose = true;
+                selfTestWindow.Close();
             }
 
             CleanupResources();
             Shutdown(ok ? 0 : 1);
         }
+    }
+
+    // Isolated self-test performance/deep-sleep harness: strictly runs in IsSelfTestMode with a temp
+    // CARBONVPN_DATA_DIR, never touches SingleInstanceMutex, TUN, Guard, Program Files, or dist.
+    private async Task RunSelfTestPerfBenchAsync(CliOptions options)
+    {
+        var artifactsDir = ResolveArtifactsDirectory();
+        var reportPath = options.ReportPath ?? Path.Combine(artifactsDir, "self-test-perf-report.json");
+
+        bool ok = false;
+        string? error = null;
+        int windowCreateCount = 0;
+        int deepSleepCount = 0;
+        bool coldTrayZeroWindows = false;
+        bool webViewExitedAfterDeepSleep = false;
+        int? corePidBefore = null;
+        int? corePidAfter = null;
+        int serverCount = 0;
+        List<double> reopenLatenciesMs = [];
+        List<double> deepSleepReopenLatenciesMs = [];
+        int startHandles = 0;
+        int endHandles = 0;
+        long startPrivateBytes = 0;
+        long endPrivateBytes = 0;
+
+        try
+        {
+            string dataDir = ConfigStore.ResolveDefaultDataDirectory();
+            string? seedFile = !string.IsNullOrWhiteSpace(options.SeedFile) && File.Exists(options.SeedFile)
+                ? options.SeedFile
+                : null;
+
+            if (options.StartIsolatedCore)
+            {
+                var store = new ConfigStore(dataDir);
+                var cfg = store.Load();
+                cfg.ConnectionMode = ConnectionModes.Tun;
+                cfg.MixedPort = VpnController.GetFreeLoopbackPort(requireUdp: true);
+                cfg.ApiPort = VpnController.GetFreeLoopbackPort(requireUdp: true);
+                cfg.ProbePort = VpnController.GetFreeLoopbackPort(requireUdp: true);
+                cfg.AutoPingEnabled = false;
+                cfg.AutoUpdateSubscriptionEnabled = false;
+                store.Save(cfg);
+            }
+
+            _controller = new VpnController(dataDir, runtimeDir: null, seedSubscriptionFile: seedFile)
+            {
+                IsSelfTestMode = true
+            };
+            await _controller.InitializeAsync(_shutdownCts.Token);
+            serverCount = _controller.GetTrayQuickSelectData().Countries.Sum(c => c.ServerCount);
+
+            if (options.StartIsolatedCore)
+            {
+                var started = await _controller.StartCoreForTrayAsync(bypassForeignCheck: true, _shutdownCts.Token);
+                if (!started.CoreRunning)
+                {
+                    throw new InvalidOperationException("Isolated no-TUN self-test core failed to start.");
+                }
+                corePidBefore = _controller.CoreProcessId;
+            }
+
+            TimeSpan deepSleepDelay = options.DeepSleepMs > 0
+                ? TimeSpan.FromMilliseconds(options.DeepSleepMs)
+                : TimeSpan.FromMilliseconds(1500);
+
+            _windowLifecycle = new WindowLifecycleManager(
+                _controller,
+                Dispatcher,
+                RequestStartCoreAsync,
+                RequestInstallAppUpdateAsync,
+                preferencesDataDir: dataDir,
+                enableDeepSleep: true,
+                deepSleepDelay: deepSleepDelay)
+            {
+                OffscreenForTests = true
+            };
+
+            coldTrayZeroWindows = _windowLifecycle.CurrentWindow is null &&
+                                  _windowLifecycle.WindowCreateCount == 0 &&
+                                  _windowLifecycle.State == UiLifecycleState.DeepSleep;
+
+            if (options.BenchCycles > 0)
+            {
+                using (Process self = Process.GetCurrentProcess())
+                {
+                    startHandles = self.HandleCount;
+                    startPrivateBytes = self.PrivateMemorySize64;
+                }
+
+                // Warm up one open -> deep-sleep cycle so WebView2 runtime binaries/cache are warm.
+                MainWindow? warm = _windowLifecycle.ShowWindow();
+                if (warm is null) throw new InvalidOperationException("Failed to create warmup window.");
+                await warm.WaitForUiReadyAsync(TimeSpan.FromSeconds(30), _shutdownCts.Token);
+                int warmBrowserPid = warm.BrowserProcessId;
+                _windowLifecycle.HideWindowToTray();
+                await WaitForLifecycleStateAsync(_windowLifecycle, UiLifecycleState.DeepSleep, deepSleepDelay + TimeSpan.FromSeconds(10));
+                webViewExitedAfterDeepSleep = await WindowLifecycleManager.WaitForWebViewProcessesExitAsync(
+                    warmBrowserPid, TimeSpan.FromSeconds(15), _shutdownCts.Token);
+
+                using (Process selfWarm = Process.GetCurrentProcess())
+                {
+                    startHandles = selfWarm.HandleCount;
+                    startPrivateBytes = selfWarm.PrivateMemorySize64;
+                }
+
+                for (int cycle = 0; cycle < options.BenchCycles; cycle++)
+                {
+                    bool wakingFromDeepSleep = _windowLifecycle.State == UiLifecycleState.DeepSleep;
+                    Stopwatch sw = Stopwatch.StartNew();
+                    MainWindow? win = _windowLifecycle.ShowWindow();
+                    if (win is null) throw new InvalidOperationException($"Failed to open window on cycle {cycle + 1}.");
+                    await win.WaitForUiReadyAsync(TimeSpan.FromSeconds(30), _shutdownCts.Token);
+                    sw.Stop();
+                    double elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2);
+                    reopenLatenciesMs.Add(elapsedMs);
+                    if (wakingFromDeepSleep)
+                    {
+                        deepSleepReopenLatenciesMs.Add(elapsedMs);
+                    }
+
+                    _windowLifecycle.HideWindowToTray();
+                    // Exercise both fast-sleep and full deep-sleep cycles across the 100-cycle run.
+                    bool triggerDeepSleep = ((cycle + 1) % 5 == 0) || (cycle == options.BenchCycles - 1);
+                    if (triggerDeepSleep)
+                    {
+                        int browserPid = win.BrowserProcessId;
+                        await WaitForLifecycleStateAsync(_windowLifecycle, UiLifecycleState.DeepSleep, deepSleepDelay + TimeSpan.FromSeconds(10));
+                        bool exited = await WindowLifecycleManager.WaitForWebViewProcessesExitAsync(
+                            browserPid, TimeSpan.FromSeconds(15), _shutdownCts.Token);
+                        if (!exited)
+                        {
+                            throw new TimeoutException($"Owned WebView2 browser process {browserPid} did not exit after deep sleep on cycle {cycle + 1}.");
+                        }
+                        webViewExitedAfterDeepSleep = true;
+                    }
+                    else
+                    {
+                        await Task.Delay(50, _shutdownCts.Token);
+                    }
+                }
+
+                using (Process selfEnd = Process.GetCurrentProcess())
+                {
+                    endHandles = selfEnd.HandleCount;
+                    endPrivateBytes = selfEnd.PrivateMemorySize64;
+                }
+            }
+
+            if (options.HoldMs > 0)
+            {
+                await Task.Delay(options.HoldMs, _shutdownCts.Token);
+            }
+
+            windowCreateCount = _windowLifecycle.WindowCreateCount;
+            deepSleepCount = _windowLifecycle.DeepSleepCount;
+            corePidAfter = _controller.CoreProcessId;
+
+            if (options.StartIsolatedCore && (corePidBefore is null || corePidBefore != corePidAfter))
+            {
+                throw new InvalidOperationException($"Isolated core PID changed during UI sleep benchmark ({corePidBefore} -> {corePidAfter}).");
+            }
+
+            ok = true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.ToString();
+            Console.Error.WriteLine($"[CarbonVPN SelfTest PerfBench Error] {ex}");
+        }
+        finally
+        {
+            try
+            {
+                if (_controller is not null && options.StartIsolatedCore)
+                {
+                    using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                    await _controller.StopCoreForTrayAsync(stopCts.Token);
+                }
+            }
+            catch { }
+
+            try
+            {
+                var reportDir = Path.GetDirectoryName(reportPath);
+                if (!string.IsNullOrWhiteSpace(reportDir))
+                {
+                    Directory.CreateDirectory(reportDir);
+                }
+
+                double[] sorted = [.. reopenLatenciesMs.OrderBy(x => x)];
+                double? p50 = ComputePercentile(sorted, 50);
+                double? p95 = ComputePercentile(sorted, 95);
+                double? max = sorted.Length > 0 ? sorted[^1] : null;
+                double[] deepSorted = [.. deepSleepReopenLatenciesMs.OrderBy(x => x)];
+                double? deepP50 = ComputePercentile(deepSorted, 50);
+                double? deepP95 = ComputePercentile(deepSorted, 95);
+                double? deepMax = deepSorted.Length > 0 ? deepSorted[^1] : null;
+
+                var reportJson = JsonSerializer.Serialize(new
+                {
+                    ok,
+                    timestampUtc = DateTimeOffset.UtcNow,
+                    coldTrayZeroWindows,
+                    webViewExitedAfterDeepSleep,
+                    windowCreateCount,
+                    deepSleepCount,
+                    serverCount,
+                    corePidBefore,
+                    corePidAfter,
+                    cycles = options.BenchCycles,
+                    reopenP50Ms = p50,
+                    reopenP95Ms = p95,
+                    reopenMaxMs = max,
+                    deepSleepReopenCount = deepSorted.Length,
+                    deepSleepReopenP50Ms = deepP50,
+                    deepSleepReopenP95Ms = deepP95,
+                    deepSleepReopenMaxMs = deepMax,
+                    reopenLatenciesMs,
+                    startHandles,
+                    endHandles,
+                    handleDelta = endHandles - startHandles,
+                    startPrivateMiB = Math.Round(startPrivateBytes / 1048576.0, 2),
+                    endPrivateMiB = Math.Round(endPrivateBytes / 1048576.0, 2),
+                    snapshotBuildCount = _controller?.SnapshotBuildCount ?? 0,
+                    radarWakeCount = _controller?.RadarBackgroundLoopWakeCount ?? 0,
+                    error
+                }, new JsonSerializerOptions { WriteIndented = true });
+
+                await File.WriteAllTextAsync(reportPath, reportJson, new UTF8Encoding(false));
+            }
+            catch (Exception reportEx)
+            {
+                Console.Error.WriteLine($"[CarbonVPN SelfTest PerfBench Report Error] {reportEx}");
+            }
+
+            CleanupResources();
+            Shutdown(ok ? 0 : 1);
+        }
+    }
+
+    private static async Task WaitForLifecycleStateAsync(WindowLifecycleManager lifecycle, UiLifecycleState expected, TimeSpan timeout)
+    {
+        if (lifecycle.State == expected)
+        {
+            return;
+        }
+
+        TaskCompletionSource<bool> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Handler(UiLifecycleState state)
+        {
+            if (state == expected)
+            {
+                tcs.TrySetResult(true);
+            }
+        }
+
+        lifecycle.LifecycleStateChanged += Handler;
+        try
+        {
+            if (lifecycle.State == expected)
+            {
+                return;
+            }
+
+            await tcs.Task.WaitAsync(timeout);
+        }
+        finally
+        {
+            lifecycle.LifecycleStateChanged -= Handler;
+        }
+    }
+
+    private static double? ComputePercentile(double[] sorted, double percentile)
+    {
+        if (sorted.Length == 0) return null;
+        if (sorted.Length == 1) return sorted[0];
+        double rank = (percentile / 100.0) * (sorted.Length - 1);
+        int low = (int)Math.Floor(rank);
+        int high = (int)Math.Ceiling(rank);
+        if (low == high) return sorted[low];
+        return Math.Round(sorted[low] + (rank - low) * (sorted[high] - sorted[low]), 2);
     }
 
     private async Task<AppStateSnapshot> RequestStartCoreAsync(bool bypassForeignCheck)
@@ -354,6 +657,16 @@ public partial class App : System.Windows.Application
         // Core TUN elevation is handled by the CarbonVPN Windows Service (or portable core helper),
         // keeping WPF + WebView2 strictly unprivileged without UAC relaunches.
         return await _controller.StartCoreAsync(bypassForeignCheck, _shutdownCts.Token);
+    }
+
+    private async Task<TrayState> RequestStartCoreForTrayAsync(bool bypassForeignCheck)
+    {
+        if (_controller is null)
+        {
+            throw new InvalidOperationException("Controller is not initialized.");
+        }
+
+        return await _controller.StartCoreForTrayAsync(bypassForeignCheck, _shutdownCts.Token);
     }
 
     private async Task<AppStateSnapshot> RequestInstallAppUpdateAsync()
@@ -423,12 +736,7 @@ public partial class App : System.Windows.Application
 
     private void ShowMainWindow()
     {
-        if (_mainWindow is null)
-        {
-            return;
-        }
-
-        _mainWindow.ShowAndActivate();
+        _windowLifecycle?.ShowWindow();
     }
 
     private Task ExitApplicationAsync() => ExitApplicationAsync(stopCore: true, exitCode: 0);
@@ -456,12 +764,7 @@ public partial class App : System.Windows.Application
         }
         finally
         {
-            if (_mainWindow is not null)
-            {
-                _mainWindow.AllowClose = true;
-                _mainWindow.Close();
-            }
-
+            _windowLifecycle?.ShutdownWindow();
             CleanupResources();
             Shutdown(exitCode);
         }
@@ -632,11 +935,14 @@ public partial class App : System.Windows.Application
         {
             Dispatcher.BeginInvoke(() =>
             {
-                ShowMainWindow();
                 if (string.Equals(message.Action, "deepLink", StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(message.Uri))
                 {
-                    _mainWindow?.HandleIncomingDeepLink(message.Uri);
+                    _windowLifecycle?.HandleIncomingDeepLink(message.Uri);
+                }
+                else
+                {
+                    ShowMainWindow();
                 }
             });
         }, _shutdownCts.Token);
@@ -652,6 +958,9 @@ public partial class App : System.Windows.Application
         {
             _shutdownCts.Cancel();
         }
+
+        _windowLifecycle?.Dispose();
+        _windowLifecycle = null;
 
         _trayController?.Dispose();
         _trayController = null;
@@ -710,7 +1019,7 @@ public partial class App : System.Windows.Application
         return Path.Combine(ConfigStore.ResolveDefaultDataDirectory(), webViewSubdir);
     }
 
-    private static Task<CoreWebView2Environment> PrewarmWebViewEnvironmentAsync(bool isPreviewOrSelfTest)
+    internal static Task<CoreWebView2Environment> PrewarmWebViewEnvironmentAsync(bool isPreviewOrSelfTest)
     {
         var userDataFolder = GetWebViewUserDataFolder(isPreviewOrSelfTest);
         Directory.CreateDirectory(userDataFolder);
@@ -741,7 +1050,15 @@ public partial class App : System.Windows.Application
         return local;
     }
 
-    private static CliOptions ParseArgs(string[] args)
+    internal static bool ShouldShowMainWindowImmediately(CliOptions options) =>
+        !options.Minimized || options.Preview || !string.IsNullOrWhiteSpace(options.DeepLinkUri);
+
+    internal static SingleInstanceMessage CreateSecondaryLaunchMessage(CliOptions options) =>
+        !string.IsNullOrWhiteSpace(options.DeepLinkUri)
+            ? new SingleInstanceMessage("deepLink", options.DeepLinkUri)
+            : new SingleInstanceMessage("activate");
+
+    internal static CliOptions ParseArgs(string[] args)
     {
         bool minimized = false;
         bool selfTest = false;
@@ -757,6 +1074,11 @@ public partial class App : System.Windows.Application
         string? screenshotPath = null;
         string? reportPath = null;
         string? deepLinkUri = null;
+        int benchCycles = 0;
+        int holdMs = 0;
+        int deepSleepMs = 0;
+        string? seedFile = null;
+        bool startIsolatedCore = false;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -843,6 +1165,35 @@ public partial class App : System.Windows.Application
             {
                 deepLinkUri = args[++i].Trim().Trim('"');
             }
+            else if (string.Equals(arg, "--bench-cycles", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (int.TryParse(args[++i], out int parsedCycles) && parsedCycles is > 0 and <= 500)
+                {
+                    benchCycles = parsedCycles;
+                }
+            }
+            else if (string.Equals(arg, "--hold-ms", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (int.TryParse(args[++i], out int parsedHold) && parsedHold is > 0 and <= 600_000)
+                {
+                    holdMs = parsedHold;
+                }
+            }
+            else if (string.Equals(arg, "--deep-sleep-ms", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (int.TryParse(args[++i], out int parsedDeepSleep) && parsedDeepSleep is > 0 and <= 600_000)
+                {
+                    deepSleepMs = parsedDeepSleep;
+                }
+            }
+            else if (string.Equals(arg, "--seed-file", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                seedFile = args[++i].Trim('"');
+            }
+            else if (string.Equals(arg, "--start-isolated-core", StringComparison.OrdinalIgnoreCase))
+            {
+                startIsolatedCore = true;
+            }
             else if (deepLinkUri is null && DeepLinkParser.IsDeepLink(arg.Trim().Trim('"')))
             {
                 deepLinkUri = arg.Trim().Trim('"');
@@ -863,6 +1214,11 @@ public partial class App : System.Windows.Application
             proxyPort,
             screenshotPath,
             reportPath,
-            deepLinkUri);
+            deepLinkUri,
+            benchCycles,
+            holdMs,
+            deepSleepMs,
+            seedFile,
+            startIsolatedCore);
     }
 }

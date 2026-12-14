@@ -71,7 +71,7 @@ internal static class GuardClient
             [.. addresses.Select(IPAddress.Parse).Distinct().Take(GuardProtocol.MaxAddresses)]);
     }
 
-    private static byte ResolveTransportProtocol(ServerNode node)
+    internal static byte ResolveTransportProtocol(ServerNode node)
     {
         string proto = node.Protocol.ToLowerInvariant();
         string? network = node.RawProxy.GetValueOrDefault("network")?.ToString()?.Trim().ToLowerInvariant();
@@ -142,7 +142,7 @@ internal static class GuardClient
 internal sealed class GuardMonitor(int pid, IReadOnlyDictionary<string, ServerNode> nodes,
     Func<bool, CancellationToken, Task<MihomoApiClient.MainRoute>> main,
     Func<string, CancellationToken, Task<bool>> probe,
-    Func<GuardRequest, CancellationToken, Task<long>> send)
+    Func<GuardRequest, CancellationToken, Task<long>> send, string? requiredChain = null)
 {
     private long _token;
     private (string Exit, string Endpoint)? _selected;
@@ -157,7 +157,8 @@ internal sealed class GuardMonitor(int pid, IReadOnlyDictionary<string, ServerNo
             var route = await main(false, token).ConfigureAwait(false);
             if (!nodes.TryGetValue(route.Id, out var exit) ||
                 !nodes.TryGetValue(route.Endpoint, out var node) ||
-                node.ProviderId != exit.ProviderId)
+                requiredChain != null && route.Id != requiredChain ||
+                !Permitted(exit, node))
                 throw new InvalidDataException();
             var selection = (route.Id, route.Endpoint);
             // The service may have revoked while the UI was asleep. Avoid
@@ -170,10 +171,6 @@ internal sealed class GuardMonitor(int pid, IReadOnlyDictionary<string, ServerNo
             }
             if (_selected != selection || _token == 0)
             {
-                if (exit.RawProxy.ContainsKey("dialer-proxy")
-                    ? exit.Routing?.CanStartAt(exit, node) != true
-                    : node != exit)
-                    throw new InvalidDataException();
                 if (_token != 0) await LockAsync().ConfigureAwait(false);
                 bool host = !IPAddress.TryParse(node.Server, out var ip);
                 if (host)
@@ -200,6 +197,17 @@ internal sealed class GuardMonitor(int pid, IReadOnlyDictionary<string, ServerNo
             await LockAsync().ConfigureAwait(false);
             return false;
         }
+    }
+
+    private bool Permitted(ServerNode exit, ServerNode first)
+    {
+        if (exit.Chain != null)
+            return UserChains.Matches(exit, first, nodes);
+        if (UserChains.IsChain(exit.Name) || first.Chain != null || first.ProviderId != exit.ProviderId)
+            return false;
+        return exit.RawProxy.ContainsKey("dialer-proxy")
+            ? exit.Routing?.CanStartAt(exit, first) == true
+            : first == exit;
     }
 
     internal async Task LockAsync()

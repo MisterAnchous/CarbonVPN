@@ -1,6 +1,7 @@
 import { SettingsFold } from './SettingsFold';
 import { Profiles } from './Profiles';
 import { BackupCard } from './BackupCard';
+import { Diagnostics } from './Diagnostics';
 import { GuardCard } from './GuardCard';
 import { SmartRulesCard } from './SmartRulesCard';
 import { serverId, serverLabel, targetLabel } from '../utils/servers';
@@ -31,7 +32,6 @@ import {
 import { LANGUAGE_META, SUPPORTED_LANGUAGES, useI18n } from '../i18n';
 import type { AntiDpiSettingsPayload, AppStateSnapshot, ConnectionMode, EditSubscription, TunnelRule } from '../types';
 import { formatBytes, formatPing, formatProtocolLabel, formatUpdatedTime, stripFlagEmojis } from '../utils/formatters';
-import { findConflictingActiveTunnels } from '../utils/googleAiConflicts';
 import { TunnelIcon } from './TunnelIcon';
 
 interface ServersSettingsViewProps {
@@ -105,20 +105,25 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
 }) => {
   const { t, language, locale, setLanguage, savingLanguage, getCountryName } = useI18n();
   const [showSmartCalibration, setShowSmartCalibration] = useState(false);
+  const [scenarios, setScenarios] = useState(state.faceitWebBlocked);
   const [showFaceitRouting, setShowFaceitRouting] = useState(state.faceitWebBlocked);
   const [showArchive, setShowArchive] = useState(false);
   // The dashboard sends blocked FACEIT users directly to the server picker.
   const faceitCard = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
     if (category !== 3 || !state.faceitWebBlocked) return;
+    setScenarios(true);
     setShowFaceitRouting(true);
+  }, [category, state.faceitWebBlocked]);
+  React.useEffect(() => {
+    if (category !== 3 || !state.faceitWebBlocked || !scenarios) return;
     // App resets the main scroll position on navigation. Reveal the picker afterwards.
     const frame = requestAnimationFrame(() => faceitCard.current?.scrollIntoView({ block: 'start' }));
     return () => cancelAnimationFrame(frame);
-  }, [category, state.faceitWebBlocked]);
+  }, [category, state.faceitWebBlocked, scenarios]);
 
   const appUpdate = state.appUpdate ?? {
-    currentVersion: '2.0.0',
+    currentVersion: '2.1.0',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',
@@ -151,8 +156,8 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
   const hiddenTunnels = useMemo(() => state.tunnels.filter((t) => Boolean(t.isHidden)), [state.tunnels]);
 
   const conflictingGoogleTunnels = useMemo(
-    () => findConflictingActiveTunnels(state.tunnels),
-    [state.tunnels],
+    () => state.tunnels.filter(t => state.geminiConflicts?.includes(t.id)),
+    [state.tunnels, state.geminiConflicts],
   );
 
   const faceitEnabled = Boolean(state.faceitMoscowWhitelistEnabled);
@@ -478,7 +483,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
             <SettingsFold id="dns" icon={Globe} title={t('advanced.dnsGroup')} hint={t('advanced.dnsHint')}
               status={enabledSummary([
                 dnsPresets[savedDnsPreset] ?? savedDnsPreset,
-                state.regionalDnsPreset === 'ru' && 'RU', state.dnsFakeIpEnabled && 'Fake-IP',
+                state.dnsFakeIpEnabled && 'Fake-IP',
               ])} warning={dnsError}>
               <div
                 data-testid="advanced-dns-card"
@@ -551,29 +556,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
                   </div>
                 )}
 
-                <div className="pt-2.5 border-t border-zinc-800/70 space-y-1.5">
-                  <label
-                    htmlFor="regional-dns-preset"
-                    className="block text-[12px] font-semibold text-zinc-300"
-                  >
-                    {t('advanced.regionalDnsTitle')}
-                  </label>
-                  <p className="text-[12px] text-zinc-400 leading-relaxed">
-                    {t('advanced.regionalDnsDesc')}
-                  </p>
-                  <select
-                    id="regional-dns-preset"
-                    aria-label={t('advanced.regionalDnsAria')}
-                    data-testid="regional-dns-select"
-                    disabled={dnsSaving}
-                    value={state.regionalDnsPreset || 'none'}
-                    onChange={(e) => void handleRegionalDnsChange(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs font-medium text-zinc-100 cursor-pointer disabled:opacity-60"
-                  >
-                    <option value="none">{t('advanced.regionalDnsUniversal')}</option>
-                    <option value="ru">{t('advanced.regionalDnsRu')}</option>
-                  </select>
-                </div>
+
               </div>
               {/* Fake-IP toggle */}
               <div className="flex items-center justify-between gap-4 advanced-line">
@@ -967,6 +950,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
         )}
         {category === 4 && (
           <>
+            <Diagnostics />
             {/* App Self-Update Card (On-Demand Only) */}
             <div
               data-testid="app-update-card"
@@ -1109,7 +1093,39 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
           <>
             <SmartRulesCard state={state} onSnapshot={onSnapshot} busy={isBusyCore}
               onSetProviderRules={onSetProviderRules} />
-            <h2 className="services-title">{t('routes.services')}</h2>
+            <section className="space-y-3">
+              <button type="button" className="service-card w-full px-5 py-4 flex items-center justify-between text-sm font-semibold"
+                data-testid="scenarios" aria-expanded={scenarios} onClick={() => setScenarios(!scenarios)}>
+                {t('start.scenarios')}<ChevronDown size={16} className={scenarios ? 'rotate-180' : ''} />
+              </button>
+              {scenarios && <>
+              <SmartRulesCard regional state={state} onSnapshot={onSnapshot} busy={isBusyCore}
+                onSetProviderRules={onSetProviderRules}>
+                <div className="pt-2.5 border-t border-zinc-800/70 space-y-1.5">
+                  <label
+                    htmlFor="regional-dns-preset"
+                    className="block text-[12px] font-semibold text-zinc-300"
+                  >
+                    {t('advanced.regionalDnsTitle')}
+                  </label>
+                  <p className="text-[12px] text-zinc-400 leading-relaxed">
+                    {t('advanced.regionalDnsDesc')}
+                  </p>
+                  <select
+                    id="regional-dns-preset"
+                    aria-label={t('advanced.regionalDnsAria')}
+                    data-testid="regional-dns-select"
+                    disabled={dnsSaving}
+                    value={state.regionalDnsPreset || 'none'}
+                    onChange={(e) => void handleRegionalDnsChange(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs font-medium text-zinc-100 cursor-pointer disabled:opacity-60"
+                  >
+                    <option value="none">{t('advanced.regionalDnsUniversal')}</option>
+                    <option value="ru">{t('advanced.regionalDnsRu')}</option>
+                  </select>
+                </div>
+                {dnsError && <p role="alert" className="error-box">{dnsError}</p>}
+              </SmartRulesCard>
             {/* Smart Calibration (collapsed by default) */}
             <div
               data-testid="smart-calibration-card"
@@ -1472,6 +1488,9 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
                 </div>
               </Disclosure>
             </div>
+
+              </>}
+            </section>
 
             {/* Hidden Tunnels Archive (collapsed by default) */}
             <div className="route-archive overflow-hidden">

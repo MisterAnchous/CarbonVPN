@@ -193,3 +193,46 @@ func TestTrafficCachedDayClock(t *testing.T) {
 		t.Fatalf("expected cachedDay rollover bucket (20261231), got %+v", snap.Rows)
 	}
 }
+
+func TestWatchDeferredTraceCompletesOnPanicAndCancellation(t *testing.T) {
+	id := StartWatch()
+	defer StopWatch(id)
+
+	q := D.Question{Name: "panic-trace.invalid.", Qtype: D.TypeA}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected simulated handler panic")
+			}
+		}()
+		_, tr := Begin(context.Background(), q)
+		if tr == nil {
+			t.Fatal("expected active trace")
+		}
+		var (
+			resp *D.Msg
+			err  error
+		)
+		defer func() { tr.End(resp, err, "raw") }()
+		panic("simulated handler failure")
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, tr2 := Begin(ctx, D.Question{Name: "cancelled.invalid.", Qtype: D.TypeAAAA})
+	if tr2 == nil {
+		t.Fatal("expected active trace for cancelled query")
+	}
+	tr2.End(nil, context.Canceled, "raw")
+
+	rows, ok := Queries(id, 0)
+	if !ok || len(rows) != 2 {
+		t.Fatalf("expected 2 recorded traces, got %d (%+v)", len(rows), rows)
+	}
+	if rows[0].Domain != "panic-trace.invalid" || rows[0].Code != "ERROR" {
+		t.Fatalf("unexpected panic trace row: %+v", rows[0])
+	}
+	if rows[1].Domain != "cancelled.invalid" || rows[1].Code != "ERROR" || rows[1].Type != "AAAA" {
+		t.Fatalf("unexpected cancelled trace row: %+v", rows[1])
+	}
+}

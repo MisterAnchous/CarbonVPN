@@ -5,18 +5,33 @@ param(
     [switch]$DisposableVm,
     [System.Net.IPAddress]$TestAddress,
     [ValidateRange(1,65535)][int]$TestPort = 443,
+    [System.Net.IPAddress]$TestAddressV6,
+    [System.Net.IPAddress]$TestDnsAddress,
     [string]$SetupPath,
+    [string]$ExpectedSetupSha256,
+    [string]$UpgradeSetupPath,
+    [string]$RollbackSetupPath,
     [string]$DhcpAdapter,
     [ValidateSet('Quick','BeforeReboot','AfterReboot')][string]$Phase = 'Quick',
-    [switch]$PauseForTransitions
+    [switch]$PauseForTransitions,
+    [switch]$IncludeCrashRecovery,
+    [string]$ReportPath
 )
 $ErrorActionPreference = 'Stop'
 if (-not $DisposableVm) { throw 'Requires -DisposableVm on a clean, offline-recoverable Windows test VM.' }
 if (-not $TestAddress -or [Net.IPAddress]::IsLoopback($TestAddress)) { throw 'Supply a controlled TCP endpoint outside the guest.' }
+if ($TestAddressV6 -and ([Net.IPAddress]::IsLoopback($TestAddressV6) -or $TestAddressV6.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetworkV6)) {
+    throw 'TestAddressV6 must be a non-loopback IPv6 address.'
+}
+if ($TestDnsAddress -and [Net.IPAddress]::IsLoopback($TestDnsAddress)) {
+    throw 'TestDnsAddress must be a non-loopback DNS server IP outside the guest.'
+}
+
 $model = (Get-CimInstance Win32_ComputerSystem).Model
 if ($model -notmatch '^(Virtual Machine|VMware Virtual Platform|VMware[0-9]+,[0-9]+|VirtualBox|KVM|QEMU|Standard PC \(.*\))$') {
     throw 'Physical and unknown machines are excluded.'
 }
+
 function Test-AllowedGuestSession([string]$sessionName, [bool]$is64Bit, [bool]$isSandbox, [string]$phase) {
     if (-not $is64Bit) { throw 'Use the local VM console (or Windows Sandbox) and x64 PowerShell.' }
     if ($isSandbox) {
@@ -37,12 +52,37 @@ if (Get-Process CarbonVPN,mihomo -ErrorAction SilentlyContinue) { throw 'Client 
 if (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and ($_.Name + ' ' + $_.InterfaceDescription) -match 'VPN|TUN|WireGuard|TAP-' }) {
     throw 'An active VPN adapter is excluded.'
 }
+
 $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CarbonVPN'
 $exe = Join-Path $root 'guard\CarbonVPN.Guard.exe'
 $guardDll = Join-Path $root 'CarbonVPN.Guard.dll'
 $marker = Join-Path $root 'guard-vm-reboot.json'
 $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks.ToString()
 $parameters = 'HKLM:\SYSTEM\CurrentControlSet\Services\CarbonVPNGuard\Parameters'
+$matrixResults = [Collections.Generic.List[object]]::new()
+
+function Add-MatrixResult([string]$check, [ValidateSet('PASS','FAIL','SKIPPED')][string]$status, [string]$detail) {
+    $entry = [pscustomobject]@{ Check = $check; Status = $status; Detail = $detail }
+    $matrixResults.Add($entry)
+}
+
+function Format-MatrixReport {
+    $passed = @($matrixResults | Where-Object { $_.Status -eq 'PASS' }).Count
+    $failed = @($matrixResults | Where-Object { $_.Status -eq 'FAIL' }).Count
+    $skipped = @($matrixResults | Where-Object { $_.Status -eq 'SKIPPED' }).Count
+    $lines = [Collections.Generic.List[string]]::new()
+    $lines.Add("# Guard VM Verification Report ($Phase)")
+    $lines.Add("")
+    $lines.Add("- Summary: PASS=$passed, FAIL=$failed, SKIPPED=$skipped")
+    $lines.Add("")
+    $lines.Add("| Check | Status | Detail |")
+    $lines.Add("| --- | --- | --- |")
+    foreach ($row in $matrixResults) {
+        $safeDetail = ($row.Detail -replace '\|', '/')
+        $lines.Add("| $($row.Check) | $($row.Status) | $safeDetail |")
+    }
+    return ($lines -join [Environment]::NewLine)
+}
 
 function Assert-ServiceState([int]$enabled, [string]$state = 'Running') {
     $service = Get-CimInstance Win32_Service -Filter "Name='CarbonVPNGuard'"
@@ -71,11 +111,20 @@ function Assert-WfpDump([string]$xml, [bool]$enabled) {
         if (($xml -match $key) -ne $enabled) { throw "Unexpected Guard WFP object state ($key)." }
     }
     if ($xml -match 'CarbonVPN [^<]*Dynamic') { throw 'Stray dynamic permits.' }
-    foreach ($direction in 'In','Out') {
-        foreach ($family in 'IPv4','IPv6') {
-            $block = "CarbonVPN [^<]*Persistent [^<]*Block [^<]*$direction [^<]*$family"
-            if (($xml -match $block) -ne $enabled) { throw "Unexpected persistent block ($direction $family)." }
+    foreach ($lifetime in 'Persistent','Boot') {
+        foreach ($direction in 'In','Out') {
+            foreach ($family in 'IPv4','IPv6') {
+                $block = "CarbonVPN [^<]*$lifetime [^<]*Block [^<]*$direction [^<]*$family"
+                if (($xml -match $block) -ne $enabled) { throw "Unexpected $lifetime block ($direction $family)." }
+            }
         }
+    }
+}
+
+function Assert-ClashSchemeNotHijacked {
+    $clashCmd = (Get-ItemProperty -LiteralPath 'HKLM:\Software\Classes\clash\shell\open\command' -Name '(default)' -ErrorAction SilentlyContinue).'(default)'
+    if ($clashCmd -and $clashCmd -match 'CarbonVPN\.exe') {
+        throw "Default/silent Setup unexpectedly hijacked HKLM clash:// handler: $clashCmd"
     }
 }
 
@@ -83,6 +132,20 @@ function Invoke-TestAgent([string]$mode) {
     $child = Start-Process -FilePath $exe -ArgumentList $mode -WorkingDirectory $root -WindowStyle Hidden -PassThru -Wait
     if ($child.ExitCode -ne 0) { throw "Guard failed ($mode), code $($child.ExitCode)." }
 }
+
+function Invoke-SilentSetup([string]$installerPath, [string]$expectedSha256) {
+    $setup = Get-Item -LiteralPath $installerPath
+    if ($setup.Name -notlike 'CarbonVPN-Setup-*-win-x64.exe') { throw 'Expected a CarbonVPN x64 Setup.' }
+    if ($expectedSha256) {
+        $actualHash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash
+        if ($actualHash -ne $expectedSha256.Trim().ToUpperInvariant()) {
+            throw "Setup SHA-256 mismatch: expected $expectedSha256, got $actualHash."
+        }
+    }
+    $child = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -PassThru -Wait
+    if ($child.ExitCode -ne 0) { throw "Setup failed ($($child.ExitCode))." }
+}
+
 function Test-LabTcp([Net.IPAddress]$address,[int]$port) {
     $client = [Net.Sockets.TcpClient]::new($address.AddressFamily)
     try {
@@ -99,8 +162,33 @@ function Test-LabTcp([Net.IPAddress]$address,[int]$port) {
     }
     finally { $client.Dispose() }
 }
+
+function Test-LabUdpBlocked([Net.IPAddress]$address,[int]$port) {
+    $udp = [Net.Sockets.UdpClient]::new($address.AddressFamily)
+    try {
+        $payload = [byte[]](0x12,0x34,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x65,0x78,0x61,0x6d,0x70,0x6c,0x65,0x03,0x63,0x6f,0x6d,0x00,0x00,0x01,0x00,0x01)
+        $udp.Connect($address, $port)
+        [void]$udp.Send($payload, $payload.Length)
+        return $false
+    }
+    catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -eq [Net.Sockets.SocketError]::AccessDenied) {
+            return $true
+        }
+        throw
+    }
+    finally { $udp.Dispose() }
+}
+
 function Assert-Locked {
-    if (Test-LabTcp $TestAddress $TestPort) { throw 'Physical-interface connection was not blocked.' }
+    if (Test-LabTcp $TestAddress $TestPort) { throw 'Physical-interface IPv4 TCP connection was not blocked.' }
+    if ($TestAddressV6 -and (Test-LabTcp $TestAddressV6 $TestPort)) {
+        throw 'Physical-interface IPv6 TCP connection was not blocked.'
+    }
+    if ($TestDnsAddress -and -not (Test-LabUdpBlocked $TestDnsAddress 53)) {
+        throw 'Physical-interface UDP/53 DNS probe was not blocked by WFP.'
+    }
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     try {
         $listener.Start()
@@ -108,10 +196,46 @@ function Assert-Locked {
     } finally { $listener.Stop() }
 }
 
+function Invoke-ServiceCrashRecoveryCheck {
+    $svcProc = Get-CimInstance Win32_Service -Filter "Name='CarbonVPNGuard'"
+    if (-not $svcProc -or $svcProc.ProcessId -le 0) { throw 'Cannot locate running Guard service PID for crash check.' }
+    $oldPid = [int]$svcProc.ProcessId
+    Stop-Process -Id $oldPid -Force
+    Assert-Locked
+    $deadline = [Environment]::TickCount64 + 15000
+    $restarted = $false
+    while ([Environment]::TickCount64 -lt $deadline) {
+        $cur = Get-CimInstance Win32_Service -Filter "Name='CarbonVPNGuard'"
+        if ($cur -and $cur.State -eq 'Running' -and [int]$cur.ProcessId -ne $oldPid -and [int]$cur.ProcessId -gt 0) {
+            $restarted = $true
+            break
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    if (-not $restarted) { throw 'SCM did not automatically restart CarbonVPNGuard after crash.' }
+    Assert-ServiceState 1
+    Assert-Locked
+    Assert-WfpState $true
+}
+
 function Invoke-LockedChecks {
     Assert-ServiceState 1
     Assert-WfpState $true
     Assert-Locked
+    Add-MatrixResult 'WfpBaselineAndBlockV4' 'PASS' "IPv4 TCP blocked ($TestAddress`:$TestPort), loopback allowed, Boot+Persistent filters intact."
+
+    if ($TestAddressV6) {
+        Add-MatrixResult 'WfpBlockV6' 'PASS' "IPv6 TCP blocked ($TestAddressV6`:$TestPort)."
+    } else {
+        Add-MatrixResult 'WfpBlockV6' 'SKIPPED' 'No -TestAddressV6 endpoint provided.'
+    }
+
+    if ($TestDnsAddress) {
+        Add-MatrixResult 'WfpBlockDnsUdp53' 'PASS' "Direct UDP/53 DNS blocked ($TestDnsAddress)."
+    } else {
+        Add-MatrixResult 'WfpBlockDnsUdp53' 'SKIPPED' 'No -TestDnsAddress provided.'
+    }
+
     if ($DhcpAdapter) {
         $adapter = @(Get-NetAdapter | Where-Object { $_.Name -eq $DhcpAdapter -and $_.Status -eq 'Up' })
         if ($adapter.Count -ne 1) { throw 'Specify one active DHCP adapter by exact name.' }
@@ -120,15 +244,30 @@ function Invoke-LockedChecks {
             throw 'Guest DHCP renewal failed.'
         }
         Assert-Locked
+        Add-MatrixResult 'DhcpRenewalWhileLocked' 'PASS' "DHCP renewed on '$DhcpAdapter' while WFP lock remained enforced."
         Write-Host 'PASS DHCP renewal'
+    } else {
+        Add-MatrixResult 'DhcpRenewalWhileLocked' 'SKIPPED' 'No -DhcpAdapter specified.'
     }
+
     if ($PauseForTransitions) {
         do {
-            $answer = Read-Host 'Switch guest Wi-Fi or sleep/wake the guest. Press Enter to check, or type done to finish'
+            $answer = Read-Host 'Switch guest Wi-Fi/vSwitch or sleep/wake the guest. Press Enter to check, or type done to finish'
             Assert-ServiceState 1
             Assert-Locked
         } until ($answer -eq 'done')
+        Add-MatrixResult 'SleepWakeAndNetworkSwitch' 'PASS' 'Verified service state and WFP block across interactive transitions.'
+    } else {
+        Add-MatrixResult 'SleepWakeAndNetworkSwitch' 'SKIPPED' 'Interactive -PauseForTransitions not requested (requires real VM sleep/vSwitch).'
     }
+
+    if ($IncludeCrashRecovery) {
+        Invoke-ServiceCrashRecoveryCheck
+        Add-MatrixResult 'GuardServiceCrashRecovery' 'PASS' 'SCM restarted CarbonVPNGuard after forced kill while persistent WFP blocks stayed active.'
+    } else {
+        Add-MatrixResult 'GuardServiceCrashRecovery' 'SKIPPED' '-IncludeCrashRecovery not requested.'
+    }
+
     Invoke-TestAgent '--prepare-update'
     Assert-ServiceState 1 'Stopped'
     Assert-Locked
@@ -136,6 +275,27 @@ function Invoke-LockedChecks {
     Assert-ServiceState 1
     Assert-Locked
     Assert-WfpState $true
+    Add-MatrixResult 'PrepareUpdateAndResume' 'PASS' 'Service stopped/resumed cleanly while persistent WFP lock remained intact.'
+
+    if ($UpgradeSetupPath) {
+        Invoke-SilentSetup $UpgradeSetupPath ''
+        Assert-ServiceState 1
+        Assert-WfpState $true
+        Assert-Locked
+        Add-MatrixResult 'InPlaceUpgradeUnderGuard' 'PASS' "Upgraded from $UpgradeSetupPath with Guard active."
+        if ($RollbackSetupPath) {
+            Invoke-SilentSetup $RollbackSetupPath ''
+            Assert-ServiceState 1
+            Assert-WfpState $true
+            Assert-Locked
+            Add-MatrixResult 'RollbackUnderGuard' 'PASS' "Rolled back with $RollbackSetupPath with Guard active."
+        } else {
+            Add-MatrixResult 'RollbackUnderGuard' 'SKIPPED' 'No -RollbackSetupPath provided.'
+        }
+    } else {
+        Add-MatrixResult 'InPlaceUpgradeUnderGuard' 'SKIPPED' 'No -UpgradeSetupPath provided.'
+        Add-MatrixResult 'RollbackUnderGuard' 'SKIPPED' 'No -RollbackSetupPath provided.'
+    }
 }
 
 function Invoke-GuardTrial {
@@ -146,17 +306,30 @@ function Invoke-GuardTrial {
         if ($Phase -eq 'BeforeReboot') {
             $record = @{ Boot = $boot; Address = $TestAddress.ToString(); Port = $TestPort; Hash = (Get-FileHash $guardDll).Hash }
             [IO.File]::WriteAllText($marker, ($record | ConvertTo-Json))
+            Add-MatrixResult 'RebootPersistence' 'SKIPPED' 'Awaiting manual VM reboot and -Phase AfterReboot run.'
             Write-Host 'LOCKED. Restart the guest manually and run -Phase AfterReboot with the same endpoint.'
             $keepLocked = $true
+        } elseif ($Phase -eq 'AfterReboot') {
+            Add-MatrixResult 'RebootPersistence' 'PASS' 'Boot-time and persistent WFP lock survived real OS reboot.'
+        } else {
+            Add-MatrixResult 'RebootPersistence' 'SKIPPED' 'Quick phase does not reboot the guest OS.'
         }
+        Add-MatrixResult 'ExternalHostPacketCapture' 'SKIPPED' 'Requires external host/vSwitch packet capture outside the guest.'
     } finally {
         if (-not $keepLocked) {
+            Invoke-TestAgent '--disable-guard'
             Invoke-TestAgent '--disable-guard'
             Assert-ServiceState 0
             Assert-WfpState $false
             if (-not (Test-LabTcp $TestAddress $TestPort)) { throw 'Lab TCP unreachable after Guard disable.' }
             if ([IO.File]::Exists($marker)) { [IO.File]::Delete($marker) }
+            Add-MatrixResult 'DisableGuardIdempotentAndRestore' 'PASS' 'Repeated --disable-guard removed WFP objects and restored TCP.'
         }
+        $reportText = Format-MatrixReport
+        if ($ReportPath) {
+            [IO.File]::WriteAllText($ReportPath, $reportText)
+        }
+        Write-Host $reportText
     }
     if (-not $keepLocked) { Write-Host "PASS $Phase. Guard off, service running, WFP objects removed, TCP restored." }
 }
@@ -180,11 +353,12 @@ if ($Phase -eq 'AfterReboot') {
         if ((Test-Path -LiteralPath $root) -or (Get-Service CarbonVPNGuard -ErrorAction SilentlyContinue)) {
             throw 'Setup requires a clean snapshot.'
         }
-        $setup = Get-Item -LiteralPath $SetupPath
-        if ($setup.Name -notlike 'CarbonVPN-Setup-*-win-x64.exe') { throw 'Expected a CarbonVPN x64 Setup.' }
-        $child = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -PassThru -Wait
-        if ($child.ExitCode -ne 0) { throw "Setup failed ($($child.ExitCode))." }
+        Invoke-SilentSetup $SetupPath $ExpectedSetupSha256
         Assert-WfpState $false
+        Assert-ClashSchemeNotHijacked
+        Add-MatrixResult 'ReleaseSetupCleanInstall' 'PASS' 'Silent Setup installed service without enabling WFP or hijacking clash://.'
+    } else {
+        Add-MatrixResult 'ReleaseSetupCleanInstall' 'SKIPPED' 'No -SetupPath provided (using existing VM install).'
     }
     Assert-ServiceState 0
     if (-not (Test-LabTcp $TestAddress $TestPort)) { throw 'TCP unavailable with Guard off.' }

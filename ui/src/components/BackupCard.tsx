@@ -24,7 +24,7 @@ import {
   useI18n,
   type TranslationKey,
 } from '../i18n';
-import { accents, type Accent } from '../motion';
+import { accents, useDeepSleepBlocker, type Accent } from '../motion';
 import type {
   AppStateSnapshot,
   BackupSummary,
@@ -168,6 +168,7 @@ export function BackupCard({
   // Cloud WebDAV state
   const [configOpen, setConfigOpen] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  useDeepSleepBlocker(configOpen || backup !== null || confirmClear);
   const [cloudBusy, setCloudBusy] = useState<'save' | 'test' | 'upload' | 'restore' | 'clear' | null>(null);
   const [cloudMessage, setCloudMessage] = useState('');
   const [cloudError, setCloudError] = useState('');

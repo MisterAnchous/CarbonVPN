@@ -1,10 +1,14 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [string]$Version = "2.0.0",
+    [string]$Version = "2.1.0",
     [string]$OutputDir = "",
     [switch]$SkipUiBuild,
     [switch]$FrameworkDependent,
-    [switch]$SkipPortableZip
+    [switch]$SkipPortableZip,
+    [string]$ExpectedInnoSetupVersion = "6.7.3",
+    [switch]$AllowAnyInnoSetupVersion,
+    [int]$ManifestValidDays = 180,
+    [string]$ManifestIssuedAtUtc = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,21 +18,53 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $repoRoot "out"
 }
 
-function Find-Iscc {
-    $cmd = Get-Command iscc -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-
-    $candidates = @(
-        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-        "C:\Program Files\Inno Setup 6\ISCC.exe"
-    )
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate) {
-            return $candidate
+function Get-IsccVersion([string]$isccPath) {
+    $output = "" | & $isccPath - 2>&1
+    foreach ($line in $output) {
+        if ("$line" -match 'Compiler engine version:\s+Inno Setup\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            return $Matches[1]
         }
     }
-    throw "Inno Setup 6 compiler (ISCC.exe) not found. Install Inno Setup 6 and retry."
+    return $null
+}
+
+function Find-Iscc {
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates.Add($cmd.Source) }
+
+    foreach ($candidate in @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            $full = (Resolve-Path -LiteralPath $candidate).Path
+            if (-not ($candidates | Where-Object { $_ -ieq $full })) {
+                $candidates.Add($full)
+            }
+        }
+    }
+
+    if ($candidates.Count -eq 0) {
+        throw "Inno Setup $ExpectedInnoSetupVersion compiler (ISCC.exe) not found. Install Inno Setup $ExpectedInnoSetupVersion and retry."
+    }
+
+    $foundSummary = @()
+    foreach ($candidate in $candidates) {
+        $ver = Get-IsccVersion $candidate
+        $foundSummary += "$candidate (version=$($ver ?? 'unknown'))"
+        if ($ver -eq $ExpectedInnoSetupVersion) {
+            return [pscustomobject]@{ Path = $candidate; Version = $ver }
+        }
+    }
+
+    if ($AllowAnyInnoSetupVersion) {
+        $first = $candidates[0]
+        return [pscustomobject]@{ Path = $first; Version = (Get-IsccVersion $first) }
+    }
+
+    throw "Expected pinned Inno Setup $ExpectedInnoSetupVersion for reproducible builds, but found: $($foundSummary -join '; '). Install Inno Setup $ExpectedInnoSetupVersion or pass -AllowAnyInnoSetupVersion for local experiments."
 }
 
 function Remove-NonRuntimeFiles([string]$publishDir) {
@@ -95,8 +131,9 @@ function Assert-PublishLayout([string]$publishDir, [bool]$expectSelfContained) {
 
 . "$PSScriptRoot/New-DeterministicZip.ps1"
 
-$isccPath = Find-Iscc
-Write-Host "Using ISCC: $isccPath"
+$isccInfo = Find-Iscc
+$isccPath = $isccInfo.Path
+Write-Host "Using ISCC: $isccPath (Inno Setup $($isccInfo.Version))"
 
 # 1. Build React UI
 if (-not $SkipUiBuild) {
@@ -205,6 +242,21 @@ try {
     $checksumFile = Join-Path $OutputDir "SHA256SUMS.txt"
     [System.IO.File]::WriteAllText($checksumFile, ($checksumLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
+    # 8. Generate unsigned release.json manifest (signed offline by project owner with Release-Sign.ps1)
+    $manifestArgs = @{
+        Action = 'GenerateManifest'
+        Version = $Version
+        ReleaseDir = $OutputDir
+        ValidDays = $ManifestValidDays
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ManifestIssuedAtUtc)) {
+        $manifestArgs['IssuedAtUtc'] = $ManifestIssuedAtUtc
+    }
+    if ($SkipPortableZip) {
+        $manifestArgs['AllowPartial'] = $true
+    }
+    & (Join-Path $PSScriptRoot 'Release-Sign.ps1') @manifestArgs
+
     Write-Host ""
     Write-Host "Release artifacts produced in ${OutputDir}:"
     foreach ($assetPath in ($releaseAssets | Sort-Object { [System.IO.Path]::GetFileName($_) })) {
@@ -214,6 +266,7 @@ try {
         Write-Host ("  {0,-42} {1,11:N0} B ({2,6:N2} MB)  sha256:{3}" -f $item.Name, $item.Length, $mb, $hash)
     }
     Write-Host "  SHA256SUMS.txt"
+    Write-Host "  release.json (unsigned — sign locally offline with scripts/Release-Sign.ps1)"
 } finally {
     if (Test-Path -LiteralPath $stageRoot) {
         Remove-Item -LiteralPath $stageRoot -Recurse -Force

@@ -560,10 +560,7 @@ public sealed class MihomoConfigGeneratorTests
     [Fact]
     public async Task VpnController_SelfTestMode_TunnelAlwaysOnDisableAndModeSwitch_ClosesActiveSocketsWithoutTouchingOtherTunnels()
     {
-        if (!File.Exists(MihomoExe))
-        {
-            return;
-        }
+        Assert.True(File.Exists(MihomoExe), $"Expected mihomo.exe at '{MihomoExe}'.");
 
         string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_SocketResetTest_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
@@ -595,11 +592,14 @@ public sealed class MihomoConfigGeneratorTests
 
         int mixedPort = GetFreePort();
         int apiPort = GetFreePort();
+        int probePort = GetFreePort();
         ConfigStore store = new(tempDir);
         AppConfig cfg = store.Load();
         cfg.MainVpnEnabled = false;
         cfg.MixedPort = mixedPort;
         cfg.ApiPort = apiPort;
+        cfg.ProbePort = probePort;
+        cfg.AutoPingEnabled = false;
         cfg.Tunnels.Add(new TunnelRule
         {
             Id = "tg",
@@ -632,7 +632,8 @@ public sealed class MihomoConfigGeneratorTests
         try
         {
             await controller.InitializeAsync();
-            await controller.StartCoreAsync(bypassForeignCheck: true);
+            AppStateSnapshot started = await controller.StartCoreAsync(bypassForeignCheck: true);
+            mixedPort = started.MixedPort;
 
             // 1. Open persistent connections through TUNNEL_tg (AlwaysOn=true -> DE) and TUNNEL_keep (RU).
             using TcpClient tgClient1 = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443);
@@ -642,17 +643,48 @@ public sealed class MihomoConfigGeneratorTests
             Assert.True(await EchoPingAsync(tgClient1));
             Assert.True(await EchoPingAsync(keepClient));
 
+            // A card move preserves /rules. Priority, undo and DNS use the real profile order.
+            using var api = new MihomoApiClient(controller.ActiveApiPort!.Value, controller.ActiveApiSecret!);
+            async Task<string[]> Order() => [.. (await api.GetRulesAsync()).Where(r => r.Proxy.StartsWith("TUNNEL_")).Select(r => r.Proxy)];
+            await controller.ReorderTunnelsAsync(["keep", "tg"]);
+            Assert.Equal(["TUNNEL_tg", "TUNNEL_keep"], await Order());
+            await controller.ApplyPriorityAsync(["keep", "tg"]);
+            Assert.Equal(["TUNNEL_keep", "TUNNEL_tg"], await Order());
+            await controller.UndoRouteAsync();
+            Assert.Equal(["TUNNEL_tg", "TUNNEL_keep"], await Order());
+            Assert.True(await EchoPingAsync(tgClient1));
+            Assert.True(await EchoPingAsync(keepClient));
+
+            // Two tabs from one process. Preview must not close either connection.
+            var site = new RouteAssignment("chrome.exe", "tg-reset.invalid", "keep");
+            var impact = await controller.AnalyzeRouteAsync(assignment: site);
+            Assert.Equal("tg-reset.invalid", Assert.Single(impact.Affected).Host);
+            Assert.True(await EchoPingAsync(tgClient1));
+            using (var tab = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443))
+            {
+                Assert.True(await EchoPingAsync(tab));
+                await controller.ReassignRadarItemAsync(site.ProcessName, site.Host, site.TargetTunnelId);
+                await AssertClientClosedAsync(tab);
+                Assert.True(await EchoPingAsync(keepClient));
+                using var changedTab = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443);
+                Assert.True(await EchoPingAsync(changedTab));
+                await controller.UndoRouteAsync();
+                await AssertClientClosedAsync(changedTab);
+                Assert.True(await EchoPingAsync(keepClient));
+            }
+            using TcpClient restoredTab = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443);
+
             // 1b. Toggling IsFavorite (via dedicated API and via SaveTunnelAsync) MUST NOT hot-reload or drop any active sockets.
             AppStateSnapshot pinned = await controller.SetTunnelFavoriteAsync("tg", true);
             Assert.True(pinned.Tunnels.Single(t => t.Id == "tg").IsFavorite);
-            Assert.True(await EchoPingAsync(tgClient1));
+            Assert.True(await EchoPingAsync(restoredTab));
             Assert.True(await EchoPingAsync(keepClient));
 
             TunnelRule tgFavoriteOnly = controller.GetSnapshot().Tunnels.Single(t => t.Id == "tg");
             tgFavoriteOnly.IsFavorite = false;
             AppStateSnapshot unpinnedViaSave = await controller.SaveTunnelAsync(tgFavoriteOnly);
             Assert.False(unpinnedViaSave.Tunnels.Single(t => t.Id == "tg").IsFavorite);
-            Assert.True(await EchoPingAsync(tgClient1));
+            Assert.True(await EchoPingAsync(restoredTab));
             Assert.True(await EchoPingAsync(keepClient));
 
             // 2. Turn AlwaysOn OFF on tg (with MainVpnEnabled=false): existing tg socket MUST drop immediately.
@@ -661,7 +693,7 @@ public sealed class MihomoConfigGeneratorTests
             AppStateSnapshot afterAlwaysOnOff = await controller.SaveTunnelAsync(tgRule);
             Assert.Equal(AppLocalization.T("routing.target.direct", afterAlwaysOnOff.Language), afterAlwaysOnOff.TunnelStatuses["tg"].EffectiveTarget);
 
-            await AssertClientClosedAsync(tgClient1);
+            await AssertClientClosedAsync(restoredTab);
             Assert.True(await EchoPingAsync(keepClient));
 
             // 3. Switch tg to PinnedServer NL (AlwaysOn=true) and verify RouteMode change drops socket too.
@@ -756,7 +788,8 @@ public sealed class MihomoConfigGeneratorTests
             }];
             store.Save(cfg);
             await controller.InitializeAsync();
-            await controller.StartCoreAsync(bypassForeignCheck: true);
+            AppStateSnapshot started = await controller.StartCoreAsync(bypassForeignCheck: true);
+            cfg.MixedPort = started.MixedPort;
             using MihomoApiClient api = new(Assert.IsType<int>(controller.ActiveApiPort), Assert.IsType<string>(controller.ActiveApiSecret));
 
             async Task<TcpClient> ConnectAsync(string host, string group)
@@ -1048,8 +1081,23 @@ public sealed class MihomoConfigGeneratorTests
 
         byte[] buf = new byte[512];
         using CancellationTokenSource cts = new(TimeSpan.FromSeconds(5));
-        int read = await stream.ReadAsync(buf, cts.Token);
-        string resp = Encoding.ASCII.GetString(buf, 0, read);
+        int total = 0;
+        string resp = string.Empty;
+        while (total < buf.Length)
+        {
+            int read = await stream.ReadAsync(buf.AsMemory(total, buf.Length - total), cts.Token);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            total += read;
+            resp = Encoding.ASCII.GetString(buf, 0, total);
+            if (resp.Contains("\r\n\r\n", StringComparison.Ordinal))
+            {
+                break;
+            }
+        }
         Assert.Contains("200", resp);
         return client;
     }
@@ -1061,8 +1109,9 @@ public sealed class MihomoConfigGeneratorTests
             NetworkStream stream = client.GetStream();
             byte[] payload = "PING"u8.ToArray();
             await stream.WriteAsync(payload);
+            await stream.FlushAsync();
             byte[] buf = new byte[4];
-            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(3));
+            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(5));
             int total = 0;
             while (total < 4)
             {
@@ -1096,6 +1145,73 @@ public sealed class MihomoConfigGeneratorTests
         {
             // Connection reset by Mihomo is also expected.
         }
+    }
+
+    [Fact]
+    public async Task SameExecutableInTwoDirectoriesUsesIndependentLoopbackRoutes()
+    {
+        var root = Directory.CreateTempSubdirectory("CarbonPaths-");
+        try
+        {
+            using FakeSocks5Proxy left = new();
+            using FakeSocks5Proxy right = new();
+            left.Start();
+            right.Start();
+            string StageProbe(string folder)
+            {
+                string dir = root.CreateSubdirectory(folder).FullName;
+                foreach (string file in Directory.GetFiles(AppContext.BaseDirectory, "CarbonVPN.RouteProbe.*"))
+                    File.Copy(file, Path.Combine(dir, Path.GetFileName(file)));
+                return Path.Combine(dir, "CarbonVPN.RouteProbe.exe");
+            }
+            string a = StageProbe("first app"), b = StageProbe("second app");
+            var seed = Path.Combine(root.FullName, "seed.yaml");
+            File.WriteAllText(seed, $$"""
+                proxies:
+                  - { name: Berlin, type: socks5, server: 127.0.0.2, port: {{left.Port}} }
+                  - { name: London, type: socks5, server: 127.0.0.2, port: {{right.Port}} }
+                """);
+            using var controller = new VpnController(root.FullName, RuntimeDir, seed) { IsSelfTestMode = true };
+            await controller.InitializeAsync();
+            foreach (var (id, path, node) in new[] { ("left", a, "Berlin"), ("right", b, "London") })
+                await controller.SaveTunnelAsync(new TunnelRule
+                {
+                    Id = id, Name = node, ProcessPaths = [path], AlwaysOn = true,
+                    RouteMode = TunnelRouteMode.PinnedServer, TargetKey = node, KillSwitch = true
+                });
+            await controller.SaveTunnelAsync(new TunnelRule
+            {
+                Id = "fallback", Domains = ["path-check.invalid"], RouteMode = TunnelRouteMode.Block
+            });
+            var started = await controller.StartCoreAsync(bypassForeignCheck: true);
+            Assert.True(started.IsSelfTestMode && started.CoreRunning);
+            try
+            {
+                System.Diagnostics.Process Start(string path) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path)
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                    RedirectStandardOutput = true, ArgumentList = { started.MixedPort.ToString() }
+                })!;
+                using var first = Start(a);
+                using var second = Start(b);
+                try
+                {
+                    Assert.Equal("ready", await first.StandardOutput.ReadLineAsync());
+                    Assert.Equal("ready", await second.StandardOutput.ReadLineAsync());
+                    var radar = await controller.GetRadarAsync();
+                    Assert.Contains(radar, r => r.ProcessPath == a && r.MatchedTunnelId == "left");
+                    Assert.Contains(radar, r => r.ProcessPath == b && r.MatchedTunnelId == "right");
+                }
+                finally
+                {
+                    first.StandardInput.Close();
+                    second.StandardInput.Close();
+                    await Task.WhenAll(first.WaitForExitAsync(), second.WaitForExitAsync());
+                }
+            }
+            finally { await controller.StopCoreAsync(); }
+        }
+        finally { root.Delete(true); }
     }
 
     private sealed class FakeSocks5Proxy : IDisposable
@@ -1134,15 +1250,33 @@ public sealed class MihomoConfigGeneratorTests
                 try
                 {
                     NetworkStream s = client.GetStream();
-                    byte[] buf = new byte[512];
-                    int n = await s.ReadAsync(buf, _cts.Token);
-                    if (n < 2 || buf[0] != 5) return;
+                    byte[] header = new byte[2];
+                    await s.ReadExactlyAsync(header, _cts.Token);
+                    if (header[0] != 5) return;
+                    int methodCount = header[1];
+                    if (methodCount > 0)
+                    {
+                        byte[] methods = new byte[methodCount];
+                        await s.ReadExactlyAsync(methods, _cts.Token);
+                    }
                     await s.WriteAsync(new byte[] { 5, 0 }, _cts.Token);
 
-                    n = await s.ReadAsync(buf, _cts.Token);
-                    if (n < 7 || buf[0] != 5 || buf[1] != 1) return;
+                    byte[] reqHead = new byte[4];
+                    await s.ReadExactlyAsync(reqHead, _cts.Token);
+                    if (reqHead[0] != 5 || reqHead[1] != 1) return;
+                    int addrLen = reqHead[3] switch
+                    {
+                        1 => 4,
+                        4 => 16,
+                        3 => await ReadDomainLenAsync(s, _cts.Token),
+                        _ => -1
+                    };
+                    if (addrLen < 0) return;
+                    byte[] addrAndPort = new byte[addrLen + 2];
+                    await s.ReadExactlyAsync(addrAndPort, _cts.Token);
                     await s.WriteAsync(new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 }, _cts.Token);
 
+                    byte[] buf = new byte[512];
                     while (!_cts.IsCancellationRequested)
                     {
                         int read = await s.ReadAsync(buf, _cts.Token);
@@ -1155,6 +1289,13 @@ public sealed class MihomoConfigGeneratorTests
                     // Normal client/server disconnect.
                 }
             }
+        }
+
+        private static async Task<int> ReadDomainLenAsync(NetworkStream s, CancellationToken ct)
+        {
+            byte[] lenBuf = new byte[1];
+            await s.ReadExactlyAsync(lenBuf, ct);
+            return lenBuf[0];
         }
 
         public void Dispose()

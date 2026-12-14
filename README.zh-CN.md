@@ -35,13 +35,23 @@
 
 ![流量监控显示每条连接命中的规则、出口节点和切换路由的菜单](docs/screenshots/zh-CN/monitor.png)
 
-*截图展示 CarbonVPN 2.0.0，使用虚构的演示数据。连接前请自备订阅或服务器配置。*
+*截图使用虚构数据。请自备订阅或配置文件。*
 
-## 从一条连接开始分流
+[威胁模型与网络恢复](SECURITY.md) · [本地数据与网络请求](PRIVACY.md)
 
-1. **导入订阅。** 打开「设置 → 订阅」，粘贴链接或扫描二维码。确认来源后再导入。可以同时添加多个订阅。
-2. **选择默认节点。** 在首页测试延迟，点击节点即可连接。图中，未命中其他规则的流量都走阿姆斯特丹节点。
-3. **添加例外。** 打开「流量监控 → 实时连接」，按住 <kbd>Ctrl</kbd> 暂停列表刷新。点击连接右侧的双箭头，新建规则或加入已有分流。切换路由时，相关连接可能会断开重连。
+## 首次连接
+
+1. **安装。** 在 Windows 10 或 11 x64 上运行安装程序，保留系统 VPN（TUN）模式。没有管理员权限时，请解压便携版 ZIP 并选择系统代理。只有遵循 Windows 代理设置的应用才会使用它。
+2. **核对来源。** 客户端根据 Windows 设置选择语言，也可以立即切换。粘贴链接、扫描二维码或打开文件。保存前，请核对服务商地址，查看可添加和已跳过的服务器数量。
+3. **连接。** 保留推荐服务器或另选一台。客户端会通过 CarbonVPN 检查测试网站的响应。如果检查失败，请换一台服务器重试。增强保护需单独开启。
+
+![选择语言并添加订阅](docs/screenshots/zh-CN/welcome.png)
+
+![推荐服务器和连接模式](docs/screenshots/zh-CN/connect.png)
+
+## 查看连接路线
+
+**添加例外。** 打开「流量监控 → 实时连接」，按住 <kbd>Ctrl</kbd> 暂停列表刷新。点击连接右侧的双箭头，新建规则或加入已有分流。切换路由时，相关连接可能会断开重连。
 
 ![首页显示当前的阿姆斯特丹节点、实时上下行速率和五个节点的延迟](docs/screenshots/zh-CN/home.png)
 
@@ -51,7 +61,11 @@
 
 ![我的分流中分别设置了固定节点、按国家自动选择和直连](docs/screenshots/zh-CN/tunnels.png)
 
-在「设置 → 路由」的 **智能规则** 中，可一键开启「广告拦截」或「俄罗斯网站直连」。直连时，网站可以看到你的真实出口 IP。自定义分流优先于智能规则和订阅中的规则。
+在**「设置 → 路由」**中可以开启广告拦截。**「其他场景」**集中管理俄罗斯网站直连、区域 DNS、Gemini 和 FACEIT。直连时网站可见你的真实出口 IP。现有设置将保留。
+
+支持导入 [Xray 和 sing-box JSON](docs/json-import-compatibility.md)、[WireGuard 和现成的 WARP 配置](docs/wireguard-and-chains.md)。在「我的分流」中可以设置双跳代理链并调整规则顺序。流量监控可查看冲突，[兼容性检查](docs/core-and-compatibility.md)可帮助定位连接故障。
+
+![其他场景](docs/screenshots/zh-CN/scenarios.png)
 
 ## 安装版与便携版
 
@@ -68,10 +82,14 @@
 - **备份与恢复** 使用独立密码和 AES-256-GCM 在本机加密备份，再上传到 WebDAV。备份不包含订阅链接或登录凭据。换电脑后，请重新关联订阅源。
 - **高级设置** 集中了 DNS、Fake-IP、IPv6 和抗 DPI 选项。建议先使用默认设置。TLS 分片、ECH 和 smux 是否可用取决于协议和服务器。
 
+在**「设置 → 更新 → 导出诊断信息」**中，保存前可预览完整 JSON。文件仅保存在本机，不包含凭据、密钥、链接、个人路径、设备标识符或日志。
+
+![本地数据与网络请求](docs/screenshots/zh-CN/diagnostics.png)
+
 ## 构建与校验
 
-[构建指南](docs/build.md)与 [Windows CI](.github/workflows/ci.yml) 采用相同的步骤。[发布流程](.github/workflows/release.yml)生成安装包、便携版 ZIP、对应的内核源码压缩包和 `SHA256SUMS.txt`。请将下载文件的 SHA-256 与同一版本中对应文件的校验值进行比对。可从源码复现构建流程，但每次生成的安装包可能存在字节差异。
+v2.0.0 仅提供校验和。对于已签名的版本，请在运行安装程序前[验证分离式签名](SECURITY.md#verify-a-download-before-opening-it)。从 v2.1.0 开始，客户端使用内置公钥验证更新签名。参阅[构建指南](docs/build.md)和[签名指南](docs/release-signing.md)。
 
 Windows 客户端采用 [MIT 许可证](LICENSE)。独立运行的 [mihomo 内核及 CarbonVPN 对它的修改](core/BUILD.md)采用 [GNU GPL v3](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE)。新版软件包内含 `runtime/mihomo-LICENSE.txt`，对应的内核源码以 `mihomo-carbon-source.zip` 单独附在同一版本的发布页。
 
-[分流、隐私与恢复](docs/guide.zh-CN.md) · [WinGet 和 Scoop 模板](packaging/README.md) · [重新截取界面](scripts/Capture-Readme.py)
+[分流、隐私与恢复](docs/guide.zh-CN.md) · [服务商与机器人接入说明](docs/providers/README.md) · [WinGet 和 Scoop 模板](packaging/README.md) · [重新截取界面](scripts/Capture-Readme.py)

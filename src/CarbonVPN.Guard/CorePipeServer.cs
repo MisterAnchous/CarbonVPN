@@ -94,7 +94,7 @@ internal sealed class CorePipeServer : IDisposable
                     }
 
                     CoreIpcRequest request = await CoreProtocol
-                        .ReadMessageAsync<CoreIpcRequest>(pipe, CoreProtocol.MaxRequestBytes, reqTimeout.Token)
+                        .ReadRequestAsync(pipe, CoreProtocol.MaxRequestBytes, reqTimeout.Token)
                         .ConfigureAwait(false);
 
                     CoreIpcResponse response = _host.HandleRequest(client, request);

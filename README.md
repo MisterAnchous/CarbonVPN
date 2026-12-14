@@ -35,13 +35,23 @@
 
 ![Flow Monitor showing the matching rule, exit server and route menu for a live connection](docs/screenshots/en/monitor.png)
 
-*Screenshots show CarbonVPN 2.0.0 with sample data. Bring your own subscription or server configuration.*
+*Screenshots use fictional data. Bring your own subscription or profile.*
 
-## From a connection to a rule
+[Threat model and recovery](SECURITY.md) · [Data and network requests](PRIVACY.md)
 
-1. **Import.** In **Settings → Subscriptions**, add a link or scan a QR code. Check the source before confirming. You can keep several subscriptions side by side.
-2. **Connect.** On **Home**, measure latency and pick your default server. In the example, traffic goes through Amsterdam unless a rule matches.
-3. **Make an exception.** Open **Monitor → Connections** and hold <kbd>Ctrl</kbd> to freeze the list. Use the two arrows on a row to create a rule or add it to a tunnel. Matching connections may reconnect.
+## First connection
+
+1. **Install.** Choose Setup on Windows 10 or 11 x64. Keep TUN for system-wide routing. Without admin access, extract the portable ZIP and choose System Proxy. Only apps that follow the Windows proxy use it.
+2. **Check the source.** CarbonVPN starts in your Windows language when supported. Paste a link, scan a QR code or choose a file. Check the provider address, then review the number of usable and skipped servers before saving.
+3. **Connect.** Keep the suggested server or choose another. CarbonVPN checks the exit through the running client. If the check fails, retry with another server. Guard stays off until you choose it separately.
+
+![First launch with language, link, file and QR options](docs/screenshots/en/welcome.png)
+
+![Suggested server and mode](docs/screenshots/en/connect.png)
+
+## Inspect a connection
+
+**Make an exception.** Open **Monitor → Connections** and hold <kbd>Ctrl</kbd> to freeze the list. Use the two arrows on a row to create a rule or add it to a tunnel. Matching connections may reconnect.
 
 ![Home with Amsterdam selected, live traffic graphs and latency for five servers](docs/screenshots/en/home.png)
 
@@ -51,7 +61,11 @@ In **My Tunnels → Add tunnel**, match an executable, domain, IP or CIDR range.
 
 ![My Tunnels with a pinned server, automatic country selection and a direct route](docs/screenshots/en/tunnels.png)
 
-**Smart Rules** live in **Settings → Routes**. Toggle the ad blocker or let listed Russian sites connect directly. Direct connections expose your regular IP. Your own tunnels take priority over smart rules and imported subscription rules.
+In **Settings → Routes**, you can block ads. **Additional scenarios** groups direct access to listed Russian sites, regional DNS, Gemini and FACEIT. Direct connections expose your regular IP. Existing settings are preserved.
+
+Import [Xray and sing-box JSON](docs/json-import-compatibility.md), [WireGuard or ready-made WARP profiles](docs/wireguard-and-chains.md). Link two servers in My Tunnels, reorder rules and inspect conflicts in Monitor. [Compatibility checks](docs/core-and-compatibility.md) can help explain why a server fails.
+
+![Additional scenarios](docs/screenshots/en/scenarios.png)
 
 ## Choose how Windows connects
 
@@ -68,10 +82,14 @@ In **My Tunnels → Add tunnel**, match an executable, domain, IP or CIDR range.
 - **Backup & Restore** encrypts WebDAV uploads on your PC with AES-256-GCM and a separate password. Subscription links and credentials stay out of the backup. Reconnect your sources after moving to another PC.
 - **Advanced** groups DNS, Fake-IP, IPv6 and Anti-DPI controls. Start with the defaults. Support for TLS fragmentation, ECH and smux depends on the protocol and server.
 
+In **Settings → Updates → Export diagnostics**, review the exact JSON before saving locally. It excludes credentials, URLs, paths, identifiers and logs.
+
+![Data and network requests](docs/screenshots/en/diagnostics.png)
+
 ## Build and verify
 
-The [build guide](docs/build.md) follows the same steps as [Windows CI](.github/workflows/ci.yml). The [release workflow](.github/workflows/release.yml) generates Setup, the portable ZIP, the matching core source archive and `SHA256SUMS.txt`. Compare the SHA-256 of your download with the entry for that exact file and version. You can repeat the build from source, though installer bytes can vary.
+v2.0.0 has checksums only. For signed builds, [verify the detached signature](SECURITY.md#verify-a-download-before-opening-it) before running Setup. From v2.1.0, the client verifies updates with embedded public keys. See [build instructions](docs/build.md) and [release signing](docs/release-signing.md).
 
 The Windows client uses the [MIT license](LICENSE). The separate [mihomo process and CarbonVPN modifications](core/BUILD.md) use [GNU GPL v3](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE). Each new package includes `runtime/mihomo-LICENSE.txt`. The corresponding source ships separately as `mihomo-carbon-source.zip` in the same release.
 
-[Routing, privacy and recovery](docs/guide.md) · [WinGet and Scoop templates](packaging/README.md) · [Recreate the screenshots](scripts/Capture-Readme.py)
+[Routing, privacy and recovery](docs/guide.md) · [Provider & bot integration](docs/providers/README.md) · [WinGet and Scoop templates](packaging/README.md) · [Recreate the screenshots](scripts/Capture-Readme.py)

@@ -289,6 +289,30 @@ public sealed class ClashRoutingTests : IDisposable
     }
 
     [Fact]
+    public void AnalyzerHonorsSmartDomainSemanticsAndGuardProviderFiltering()
+    {
+        var entry = Entry(Profile);
+        var cfg = Config(entry);
+        cfg.AdBlockEnabled = cfg.RuDirectEnabled = cfg.ProviderRulesEnabled = true;
+        cfg.SmartLists.RuDirect = new(["+.ru"], DateTimeOffset.UtcNow);
+        cfg.SmartLists.AdBlock = new(["+.ads.ru", "only.invalid"], DateTimeOffset.UtcNow);
+        RouteAnalyzer Build() => new(MihomoConfigGenerator.Generate(cfg, entry.Nodes, false).Plan);
+        var normal = Build();
+        Assert.Equal("REJECT", normal.Predict(new(Host: "sub.ads.ru")).Target);
+        Assert.Equal("Smart", normal.Predict(new(Host: "only.invalid")).Source);
+        Assert.Equal("Default", normal.Predict(new(Host: "other.only.invalid")).Source);
+        Assert.Equal("DIRECT", normal.Predict(new(Host: "site.ru")).Target);
+        Assert.Equal("Subscription", normal.Predict(new(Host: "protected.invalid")).Source);
+        Assert.Equal("Subscription", normal.Predict(new(Host: "some-example.net")).Source);
+        cfg.GuardEnabled = true;
+        var guarded = Build();
+        Assert.Equal("Default", guarded.Predict(new(Host: "site.ru")).Source);
+        Assert.Equal("Default", guarded.Predict(new(Host: "protected.invalid")).Source);
+        Assert.Equal("Default", guarded.Predict(new("game.exe", Host: "test.invalid")).Source);
+        Assert.Equal("REJECT", guarded.Predict(new(Host: "blocked.invalid")).Target);
+    }
+
+    [Fact]
     public async Task SmartRulesFollowExplicitRoutesAndGuardBeforeSubscriptionRules()
     {
         var entry = Entry(Profile);
@@ -367,12 +391,7 @@ public sealed class ClashRoutingTests : IDisposable
         await app.StopCoreAsync();
     }
 
-    private static int FreePort()
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
+    private static int FreePort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
     [Fact]
     public async Task EncryptedReloadAndHotSwitch_RealCoreUsesTheCorrectLocalFirstHopWithoutTun()

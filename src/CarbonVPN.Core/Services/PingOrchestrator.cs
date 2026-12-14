@@ -45,6 +45,7 @@ internal sealed class PingOrchestrator : IDisposable
     private readonly SemaphoreSlim _probeLock = new(1, 1);
     private readonly SemaphoreSlim _manualSlots = new(10, 10);
     private readonly SemaphoreSlim _autoPingRunLock = new(1, 1);
+    private readonly CancellationTokenSource _disposeCts = new();
     private readonly object _autoPingLoopLock = new();
     private readonly object _probeTimerLock = new();
 
@@ -56,7 +57,7 @@ internal sealed class PingOrchestrator : IDisposable
     private Task? _autoPingTask;
     private volatile AutoPingSummary? _autoPingSummary;
     private CancellationTokenSource? _probeIdleCts;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public PingOrchestrator(PingOrchestratorHost host)
     {
@@ -99,16 +100,21 @@ internal sealed class PingOrchestrator : IDisposable
 
     public async Task<int?> PingServerAsync(string name, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(name))
+        if (_disposed || _host.IsDisposed() || string.IsNullOrWhiteSpace(name))
         {
             return null;
         }
 
         if (_pingRun?.Join(name) is { } pending) return await pending.WaitAsync(ct).ConfigureAwait(false);
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CancellationToken disposeToken;
+        try { disposeToken = _disposeCts.Token; }
+        catch (ObjectDisposedException) { return null; }
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, disposeToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(8));
         try { return await MeasureSingleAsync(name, deadline.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        catch (ObjectDisposedException) when (_disposed) { return null; }
     }
 
     public async Task<AppStateSnapshot> PingCountryServersAsync(string? countryCode = null, CancellationToken ct = default)
@@ -228,7 +234,15 @@ internal sealed class PingOrchestrator : IDisposable
     public async Task StopProbeSupervisorAsync()
     {
         CancelProbeIdleTimer();
-        await _probeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await _probeLock.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+            return;
+        }
+
         try
         {
             _probeNodesSignature = string.Empty;
@@ -236,7 +250,7 @@ internal sealed class PingOrchestrator : IDisposable
         }
         finally
         {
-            _probeLock.Release();
+            try { _probeLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -311,12 +325,22 @@ internal sealed class PingOrchestrator : IDisposable
         }
 
         _disposed = true;
-        EndPingAsync(AppLocalization.T("ping.appClosing")).GetAwaiter().GetResult();
+        try { _disposeCts.Cancel(); } catch { }
+        try { EndPingAsync(AppLocalization.T("ping.appClosing")).Wait(TimeSpan.FromSeconds(2)); } catch { }
         CancelProbeIdleTimer();
         StopAutoPingLoop();
+
+        long drainDeadline = Environment.TickCount64 + 1500;
+        while (Volatile.Read(ref _manualPingInFlight) > 0 && Environment.TickCount64 < drainDeadline)
+        {
+            Thread.Sleep(15);
+        }
+
         _probeSupervisor.Dispose();
+        _manualSlots.Dispose();
         _probeLock.Dispose();
         _autoPingRunLock.Dispose();
+        _disposeCts.Dispose();
     }
 
     private async Task<PingRun> BeginPingAsync(string id, string[] names, CancellationToken ct)
@@ -357,7 +381,10 @@ internal sealed class PingOrchestrator : IDisposable
                                     ? await api.MeasureServerDelayAsync(name, request).ConfigureAwait(false)
                                     : await MeasureTcpPingAsync(node.Server, node.Port, bind, 2500, request).ConfigureAwait(false);
                             }
-                            finally { _manualSlots.Release(); }
+                            finally
+                            {
+                                try { _manualSlots.Release(); } catch (ObjectDisposedException) { }
+                            }
                         };
                     }, results =>
                     {
@@ -430,7 +457,7 @@ internal sealed class PingOrchestrator : IDisposable
         }
         finally
         {
-            _manualSlots.Release();
+            try { _manualSlots.Release(); } catch (ObjectDisposedException) { }
             Interlocked.Decrement(ref _manualPingInFlight);
         }
     }
@@ -580,7 +607,7 @@ internal sealed class PingOrchestrator : IDisposable
         }
         finally
         {
-            _probeLock.Release();
+            try { _probeLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 

@@ -78,8 +78,8 @@ public sealed class ProviderImportAndAntiDpiTests
             server: 198.51.100.16
             port: 51820
             ip: 10.66.0.2/32
-            private-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-            public-key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+            private-key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+            public-key: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
           - name: "🇵🇱 Poland SS V2Ray TLS"
             type: ss
             server: 198.51.100.17
@@ -239,13 +239,26 @@ public sealed class ProviderImportAndAntiDpiTests
             File.WriteAllText(carbonExe, string.Empty);
             File.WriteAllText(otherExe, string.Empty);
 
-            // 1. Clean state -> EnsureDefaultRegistrations claims both carbonvpn:// and clash://
+            // 1. Clean state -> EnsureDefaultRegistrations claims ONLY carbonvpn://, never auto-claims clash://
             ProtocolRegistrationStatus status1 = ProtocolRegistrationService.EnsureDefaultRegistrations(carbonExe, classesSubKey);
             Assert.True(status1.CarbonVpnRegistered);
-            Assert.True(status1.ClashRegistered);
+            Assert.False(status1.ClashRegistered);
             Assert.False(status1.ClashClaimedByOther);
 
-            // 2. Simulate existing third-party Clash client claiming clash://
+            // 2. Simulate existing third-party Clash client claiming clash:// (even if its exe is absent on disk)
+            string missingThirdPartyExe = Path.Combine(tempDir, "DeletedClashVerge.exe");
+            using (RegistryKey cmd = Registry.CurrentUser.CreateSubKey($@"{classesSubKey}\clash\shell\open\command")!)
+            {
+                cmd.SetValue(null, $"\"{missingThirdPartyExe}\" \"%1\"", RegistryValueKind.String);
+            }
+
+            ProtocolRegistrationStatus statusMissingOther = ProtocolRegistrationService.EnsureDefaultRegistrations(carbonExe, classesSubKey);
+            Assert.True(statusMissingOther.CarbonVpnRegistered);
+            Assert.False(statusMissingOther.ClashRegistered);
+            Assert.True(statusMissingOther.ClashClaimedByOther);
+            Assert.Equal("DeletedClashVerge", statusMissingOther.ClashCurrentHandler);
+
+            // 3. Simulate live third-party Clash client claiming clash://
             using (RegistryKey cmd = Registry.CurrentUser.CreateSubKey($@"{classesSubKey}\clash\shell\open\command")!)
             {
                 cmd.SetValue(null, $"\"{otherExe}\" \"%1\"", RegistryValueKind.String);
@@ -257,7 +270,7 @@ public sealed class ProviderImportAndAntiDpiTests
             Assert.True(statusOther.ClashClaimedByOther);
             Assert.Equal("OtherClash", statusOther.ClashCurrentHandler);
 
-            // 3. Explicit user opt-in reclaims clash:// for CarbonVPN
+            // 4. Explicit user opt-in registers clash:// for CarbonVPN
             ProtocolRegistrationStatus statusReclaimed = ProtocolRegistrationService.RegisterSchemes(carbonExe, includeClash: true, classesSubKey);
             Assert.True(statusReclaimed.CarbonVpnRegistered);
             Assert.True(statusReclaimed.ClashRegistered);

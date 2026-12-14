@@ -398,7 +398,7 @@ public sealed class ControllerDecompositionTests
             ]
         };
 
-        Assert.True(RoutingEngine.ApplyReorderTunnels(config, ["c", "a"]));
+        Assert.True(RoutingEngine.ApplyReorderTunnels(config, ["c", "a", "b"]));
         Assert.Equal(["c", "a", "b"], config.Tunnels.Select(t => t.Id).ToArray());
 
         HideTunnelMutation hideEnabled = routing.ApplySetTunnelHidden(config, "a", true);
@@ -563,7 +563,7 @@ public sealed class ControllerDecompositionTests
                     Chains = ["cvpn-nl-1", "TUNNEL_youtube"],
                     Rule = "DOMAIN-SUFFIX",
                     RulePayload = "youtube.com",
-                    Metadata = new MihomoConnectionMetadata { Process = "chrome.exe", Host = "youtube.com", DestinationIP = "142.250.1.2" }
+                    Metadata = new MihomoConnectionMetadata { Process = "chrome.exe", Host = "youtube.com", DestinationIP = "142.250.1.1" }
                 }
             ]
         };
@@ -591,7 +591,9 @@ public sealed class ControllerDecompositionTests
                     Upload = 2_000,
                     Download = 20_000,
                     Chains = ["cvpn-nl-1", "TUNNEL_youtube"],
-                    Metadata = new MihomoConnectionMetadata { Process = "chrome.exe", Host = "youtube.com" }
+                    Rule = "DOMAIN-SUFFIX",
+                    RulePayload = "youtube.com",
+                    Metadata = new MihomoConnectionMetadata { Process = "chrome.exe", Host = "youtube.com", DestinationIP = "142.250.1.1" }
                 }
             ]
         };
@@ -601,6 +603,16 @@ public sealed class ControllerDecompositionTests
         Assert.Equal(1_000, radar.UploadSpeedBps);
         Assert.Equal(5_000, radar.DownloadSpeedBps);
         Assert.Equal(5_000, second[0].DownloadSpeedBps);
+
+        var other = snap1.Connections.Last();
+        other.Chains = ["other", "MAIN-VPN"];
+        Assert.Equal(2, radar.AggregateConnections(snap1, t0.AddSeconds(3)).Count);
+        other.Chains = snap1.Connections[1].Chains;
+        other.RulePayload = "com";
+        Assert.Equal(2, radar.AggregateConnections(snap1, t0.AddSeconds(4)).Count);
+        other.RulePayload = "youtube.com";
+        other.Metadata.ProcessPath = @"C:\Other\chrome.exe";
+        Assert.Equal(2, radar.AggregateConnections(snap1, t0.AddSeconds(5)).Count);
 
         // Preview-mode behavior: empty when stopped, populated when simulated running.
         previewMode = true;

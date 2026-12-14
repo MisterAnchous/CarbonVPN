@@ -7,6 +7,7 @@ namespace CarbonVPN.Core.Services;
 
 public sealed class QrImport
 {
+    public const int MaxLocalConfigBytes = 8 * 1024 * 1024;
     private sealed record Pending(string Token, string Value, DateTimeOffset Expires);
     private Pending? _pending;
 
@@ -43,10 +44,32 @@ public sealed class QrImport
         return new(pending.Token, description, isLocal, suggestedTitle, scheme);
     }
 
+    public ImportPreview StageSource(string source)
+    {
+        if (DeepLinkParser.IsDeepLink(source)) return StageDeepLink(source);
+        var item = SubscriptionCatalog.Inspect(source);
+        return Stage(item.Source, item.Local, item.Description, scheme: item.Local ? "file" : new Uri(item.Source).Scheme);
+    }
+
     public ImportPreview StageDeepLink(string rawDeepLink)
     {
         ParsedDeepLink link = DeepLinkParser.Parse(rawDeepLink);
         return Stage(link.Source, link.IsLocal, link.Description, link.SuggestedTitle, link.Scheme);
+    }
+
+    public ImportPreview StageLocalConfig(string rawContent, string? suggestedTitle = null)
+    {
+        var inspected = SubscriptionCatalog.Inspect(rawContent);
+        string? safeTitle = null;
+        if (!string.IsNullOrWhiteSpace(suggestedTitle))
+        {
+            string trimmed = suggestedTitle.Trim();
+            if (trimmed.Length <= 80 && !trimmed.Any(char.IsControl) && !trimmed.Contains("://", StringComparison.Ordinal))
+            {
+                safeTitle = trimmed;
+            }
+        }
+        return Stage(inspected.Source, inspected.Local, inspected.Description, safeTitle, scheme: "file");
     }
 
     public string Resolve(string token)

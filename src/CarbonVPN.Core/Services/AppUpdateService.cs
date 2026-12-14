@@ -74,9 +74,22 @@ public sealed class AppUpdateService
     ];
 
     private readonly Func<IWebProxy?, HttpMessageHandler> _handlerFactory;
+    private readonly ReleaseTrustStore _trustStore;
+    private readonly Func<DateTimeOffset> _utcNowProvider;
 
-    public AppUpdateService() : this(CreateHttpHandler) { }
-    internal AppUpdateService(Func<IWebProxy?, HttpMessageHandler> handlerFactory) => _handlerFactory = handlerFactory;
+    internal long MinPackageBytes { get; init; } = 1024 * 1024;
+
+    public AppUpdateService() : this(CreateHttpHandler, ReleaseTrustStore.Default, null) { }
+
+    internal AppUpdateService(
+        Func<IWebProxy?, HttpMessageHandler> handlerFactory,
+        ReleaseTrustStore? trustStore = null,
+        Func<DateTimeOffset>? utcNowProvider = null)
+    {
+        _handlerFactory = handlerFactory;
+        _trustStore = trustStore ?? ReleaseTrustStore.Default;
+        _utcNowProvider = utcNowProvider ?? (() => DateTimeOffset.UtcNow);
+    }
 
     public static string GetCurrentVersion(Assembly? assembly = null)
     {
@@ -95,7 +108,7 @@ public sealed class AppUpdateService
             return $"{asmVer.Major}.{asmVer.Minor}.{Math.Max(0, asmVer.Build)}";
         }
 
-        return "2.0.0";
+        return "2.1.0";
     }
 
     public static string NormalizeVersionString(string? raw)
@@ -384,6 +397,10 @@ public sealed class AppUpdateService
         }
 
         GitHubReleaseAsset? selected = SelectBestAsset(assets, installMode);
+        GitHubReleaseAsset? manifestAsset = assets.FirstOrDefault(a =>
+            string.Equals(a.Name, ReleaseManifestVerifier.ManifestFileName, StringComparison.Ordinal));
+        GitHubReleaseAsset? signatureAsset = assets.FirstOrDefault(a =>
+            string.Equals(a.Name, ReleaseManifestVerifier.SignatureFileName, StringComparison.Ordinal));
         bool isNewer = IsNewerVersion(currentVersion, latestVersion);
         string? sha256 = ExtractSha256Hex(selected?.Digest);
         string? assetKind = selected is null
@@ -403,6 +420,8 @@ public sealed class AppUpdateService
             AssetKind = assetKind,
             DownloadUrl = selected?.DownloadUrl,
             ExpectedSha256 = sha256,
+            ManifestUrl = manifestAsset?.DownloadUrl,
+            SignatureUrl = signatureAsset?.DownloadUrl,
             ReleaseUrl = releaseUrl,
             ReleaseNotes = releaseNotes,
             PublishedAt = publishedAt,
@@ -438,8 +457,23 @@ public sealed class AppUpdateService
                     limited = response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests;
                     response.EnsureSuccessStatusCode();
                     var info = ParseReleaseJson(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false),
-                        currentVersion, mode);
-                    if (info.Error == null && (!info.UpdateAvailable || info.ExpectedSha256 != null)) return info;
+                        currentVersion, mode, _utcNowProvider());
+                    if (info.Error is not null)
+                    {
+                        return info;
+                    }
+
+                    if (!info.UpdateAvailable)
+                    {
+                        return info;
+                    }
+
+                    return await VerifyAndBindSignedReleaseAsync(info, currentVersion, mode, localProxyPort, ct)
+                        .ConfigureAwait(false);
+                }
+                catch (ReleaseVerificationException)
+                {
+                    throw;
                 }
                 catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or InvalidDataException)
                 {
@@ -452,7 +486,18 @@ public sealed class AppUpdateService
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(12));
-                return await CheckReleasePageAsync(client, currentVersion, mode, timeout.Token).ConfigureAwait(false);
+                var pageInfo = await CheckReleasePageAsync(client, currentVersion, mode, timeout.Token).ConfigureAwait(false);
+                if (!pageInfo.UpdateAvailable)
+                {
+                    return pageInfo;
+                }
+
+                return await VerifyAndBindSignedReleaseAsync(pageInfo, currentVersion, mode, localProxyPort, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (ReleaseVerificationException)
+            {
+                throw;
             }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or InvalidDataException)
             {
@@ -461,6 +506,123 @@ public sealed class AppUpdateService
             }
         }
         throw new InvalidOperationException(AppLocalization.T("update.checkFailed"), lastError);
+    }
+
+    private async Task<AppUpdateInfo> VerifyAndBindSignedReleaseAsync(
+        AppUpdateInfo candidate,
+        string currentVersion,
+        string installMode,
+        int? localProxyPort,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(candidate.LatestVersion))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.VersionMismatch,
+                AppLocalization.T("update.invalidVersion"));
+        }
+
+        string normalizedCurrent = NormalizeVersionString(currentVersion);
+        if (!IsNewerVersion(normalizedCurrent, candidate.LatestVersion))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.DowngradeBlocked,
+                AppLocalization.F("update.downgradeBlocked", normalizedCurrent, candidate.LatestVersion));
+        }
+
+        if (string.IsNullOrWhiteSpace(candidate.ManifestUrl))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingManifest,
+                AppLocalization.T("update.manifestMissing"));
+        }
+
+        if (string.IsNullOrWhiteSpace(candidate.SignatureUrl))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingSignature,
+                AppLocalization.T("update.signatureMissing"));
+        }
+
+        byte[] manifestBytes = await DownloadBytesWithFallbackAsync(
+            candidate.ManifestUrl,
+            currentVersion,
+            ReleaseManifestVerifier.MaxManifestBytes,
+            localProxyPort,
+            ReleaseVerificationError.MissingManifest,
+            ct).ConfigureAwait(false);
+
+        byte[] signatureBytes = await DownloadBytesWithFallbackAsync(
+            candidate.SignatureUrl,
+            currentVersion,
+            ReleaseManifestVerifier.MaxSignatureBytes,
+            localProxyPort,
+            ReleaseVerificationError.MissingSignature,
+            ct).ConfigureAwait(false);
+
+        string expectedTag = "v" + NormalizeVersionString(candidate.LatestVersion);
+        VerifiedReleaseManifest verified = ReleaseManifestVerifier.Verify(
+            manifestBytes,
+            signatureBytes,
+            _trustStore,
+            _utcNowProvider(),
+            currentVersion: normalizedCurrent,
+            expectedReleaseTag: expectedTag,
+            requiredInstallMode: installMode);
+
+        string expectedKind = string.Equals(installMode, "installer", StringComparison.OrdinalIgnoreCase)
+            ? "installer"
+            : "portable";
+        ReleaseManifestFile targetFile = verified.GetFileByKind(expectedKind)
+            ?? throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingTargetAsset,
+                AppLocalization.F("update.noWinX64Asset", verified.Version));
+
+        if (!string.Equals(candidate.AssetName, targetFile.Name, StringComparison.Ordinal))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingTargetAsset,
+                AppLocalization.T("update.manifestMismatch"));
+        }
+
+        Uri downloadUri = ValidateTrustedDownloadUrl(candidate.DownloadUrl);
+        if (!downloadUri.AbsolutePath.EndsWith("/" + targetFile.Name, StringComparison.Ordinal))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingTargetAsset,
+                AppLocalization.T("update.manifestMismatch"));
+        }
+
+        if (candidate.TotalBytes > 0 && candidate.TotalBytes != targetFile.Size)
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.AssetSizeMismatch,
+                AppLocalization.F("update.sizeMismatch", candidate.TotalBytes, targetFile.Size));
+        }
+
+        string? githubDigest = ExtractSha256Hex(candidate.ExpectedSha256);
+        if (githubDigest is not null &&
+            !string.Equals(githubDigest, targetFile.Sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.AssetHashMismatch,
+                AppLocalization.T("update.sha256Mismatch"));
+        }
+
+        // Authoritative size, filename, kind, and SHA-256 ALWAYS come from the signed manifest.
+        candidate.LatestVersion = verified.Version;
+        candidate.AssetKind = targetFile.Kind;
+        candidate.AssetName = targetFile.Name;
+        candidate.TotalBytes = targetFile.Size;
+        candidate.ExpectedSha256 = targetFile.Sha256;
+        candidate.VerifiedKeyId = verified.VerifiedKeyId;
+        candidate.ManifestExpiresAt = verified.ExpiresAtUtc;
+        candidate.ManifestBytes = manifestBytes;
+        candidate.SignatureBytes = signatureBytes;
+        candidate.UpdateAvailable = true;
+        candidate.Status = "available";
+        candidate.Error = null;
+        return candidate;
     }
 
     public async Task<PreparedAppUpdate> DownloadAndPrepareUpdateAsync(
@@ -478,24 +640,62 @@ public sealed class AppUpdateService
             throw new InvalidOperationException(AppLocalization.T("update.noneToInstall"));
         }
 
-        ValidateTrustedDownloadUrl(update.DownloadUrl);
-
-        string? expectedSha256 = ExtractSha256Hex(update.ExpectedSha256);
-        if (expectedSha256 is null)
+        if (update.ManifestBytes is not { Length: > 0 })
         {
-            throw new InvalidOperationException(AppLocalization.T("update.missingSha256"));
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingManifest,
+                AppLocalization.T("update.manifestMissing"));
         }
 
-        string safeVersion = update.LatestVersion ?? "latest";
-        string safeAssetName = Path.GetFileName(update.AssetName);
-        if (string.IsNullOrWhiteSpace(safeAssetName))
+        if (update.SignatureBytes is not { Length: > 0 })
         {
-            throw new InvalidOperationException(AppLocalization.T("update.invalidAssetName"));
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingSignature,
+                AppLocalization.T("update.signatureMissing"));
         }
 
         string installDir = Path.GetFullPath(appBaseDir).TrimEnd('\\', '/');
-        bool isInstaller = string.Equals(update.AssetKind, "installer", StringComparison.OrdinalIgnoreCase) ||
-                           safeAssetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        string installMode = DetectInstallMode(installDir);
+        string expectedKind = string.Equals(update.AssetKind, "installer", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(installMode, "installer", StringComparison.OrdinalIgnoreCase) ||
+                              update.AssetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            ? "installer"
+            : "portable";
+
+        string normalizedCurrent = NormalizeVersionString(update.CurrentVersion);
+        string? expectedTag = string.IsNullOrWhiteSpace(update.LatestVersion)
+            ? null
+            : "v" + NormalizeVersionString(update.LatestVersion);
+
+        // Independently re-verify the detached signature, expiration, and anti-downgrade before downloading.
+        VerifiedReleaseManifest verified = ReleaseManifestVerifier.Verify(
+            update.ManifestBytes,
+            update.SignatureBytes,
+            _trustStore,
+            _utcNowProvider(),
+            currentVersion: normalizedCurrent,
+            expectedReleaseTag: expectedTag,
+            requiredInstallMode: expectedKind);
+
+        ReleaseManifestFile targetFile = verified.GetFileByKind(expectedKind)
+            ?? throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingTargetAsset,
+                AppLocalization.F("update.noWinX64Asset", verified.Version));
+
+        Uri downloadUri = ValidateTrustedDownloadUrl(update.DownloadUrl);
+        if (!downloadUri.AbsolutePath.EndsWith("/" + targetFile.Name, StringComparison.Ordinal))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingTargetAsset,
+                AppLocalization.T("update.manifestMismatch"));
+        }
+
+        string safeVersion = verified.Version;
+        string safeAssetName = targetFile.Name;
+        string expectedSha256 = targetFile.Sha256;
+        long expectedSize = targetFile.Size;
+
+        bool isInstaller = string.Equals(targetFile.Kind, "installer", StringComparison.Ordinal);
         bool isElevated = IsCurrentProcessElevated();
         bool requiresElevation = !isElevated && (isInstaller || !CanWriteToDirectory(installDir));
 
@@ -513,39 +713,27 @@ public sealed class AppUpdateService
             await DownloadFileWithFallbackAsync(
                 update.DownloadUrl,
                 downloadedPath,
-                update.CurrentVersion,
-                update.TotalBytes,
+                normalizedCurrent,
+                expectedSize,
                 localProxyPort,
                 onProgress,
                 ct).ConfigureAwait(false);
 
-            FileInfo downloadedInfo = new(downloadedPath);
-            if (!downloadedInfo.Exists || downloadedInfo.Length < 1024 * 1024)
-            {
-                throw new InvalidOperationException(AppLocalization.T("update.fileCorruptedOrSmall"));
-            }
-
-            if (update.TotalBytes > 0 && downloadedInfo.Length != update.TotalBytes)
-            {
-                throw new InvalidOperationException(
-                    AppLocalization.F("update.sizeMismatch", downloadedInfo.Length, update.TotalBytes));
-            }
-
-            string actualHash = await ComputeSha256HexAsync(downloadedPath, ct).ConfigureAwait(false);
-            if (!string.Equals(actualHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException(AppLocalization.T("update.sha256Mismatch"));
-            }
+            await ReleaseManifestVerifier.VerifyFileAgainstManifestAsync(
+                downloadedPath,
+                targetFile,
+                minReasonableBytes: MinPackageBytes,
+                ct).ConfigureAwait(false);
 
             // When elevation is required, NEVER write apply-update.ps1 into a user-writable directory
             // and NEVER elevate PowerShell over user-writable files. Instead, hand off to the trusted
-            // Program Files CarbonVPN.exe --apply-update binary, which re-verifies the release independently
-            // and stages everything inside an Admins/SYSTEM-only directory.
+            // Program Files CarbonVPN.exe --apply-update binary, which re-verifies the detached signature
+            // and release package independently inside an Admins/SYSTEM-only directory.
             if (requiresElevation)
             {
                 return new PreparedAppUpdate(
                     Version: safeVersion,
-                    AssetKind: isInstaller ? "installer" : "portable",
+                    AssetKind: targetFile.Kind,
                     HelperScriptPath: null,
                     WorkingDirectory: workDir,
                     RequiresElevation: true,
@@ -556,6 +744,29 @@ public sealed class AppUpdateService
                     LocalProxyPort: localProxyPort);
             }
 
+            string stagedManifestPath = Path.Combine(workDir, ReleaseManifestVerifier.ManifestFileName);
+            string stagedSignaturePath = Path.Combine(workDir, ReleaseManifestVerifier.SignatureFileName);
+            await File.WriteAllBytesAsync(stagedManifestPath, update.ManifestBytes, ct).ConfigureAwait(false);
+            await File.WriteAllBytesAsync(stagedSignaturePath, update.SignatureBytes, ct).ConfigureAwait(false);
+
+            // Re-verify directly from staged files right before generating apply-update.ps1.
+            byte[] stagedManifestBytes = await File.ReadAllBytesAsync(stagedManifestPath, ct).ConfigureAwait(false);
+            byte[] stagedSignatureBytes = await File.ReadAllBytesAsync(stagedSignaturePath, ct).ConfigureAwait(false);
+            VerifiedReleaseManifest finalManifest = ReleaseManifestVerifier.Verify(
+                stagedManifestBytes,
+                stagedSignatureBytes,
+                _trustStore,
+                _utcNowProvider(),
+                currentVersion: normalizedCurrent,
+                expectedReleaseTag: verified.Tag,
+                requiredInstallMode: expectedKind);
+            ReleaseManifestFile finalTarget = finalManifest.GetFileByKind(expectedKind)!;
+            await ReleaseManifestVerifier.VerifyFileAgainstManifestAsync(
+                downloadedPath,
+                finalTarget,
+                minReasonableBytes: MinPackageBytes,
+                ct).ConfigureAwait(false);
+
             string helperPs1Path = await WriteVerifiedHelperScriptAsync(
                 isInstaller: isInstaller,
                 verifiedAssetPath: downloadedPath,
@@ -564,13 +775,14 @@ public sealed class AppUpdateService
                 helperPid: null,
                 relaunchWithStartOnLaunch: coreWasRunning,
                 workDir: workDir,
-                expectedSha256: expectedSha256,
+                expectedSha256: finalTarget.Sha256,
+                expectedSize: finalTarget.Size,
                 isElevated: isElevated,
                 ct: ct).ConfigureAwait(false);
 
             return new PreparedAppUpdate(
-                Version: safeVersion,
-                AssetKind: isInstaller ? "installer" : "portable",
+                Version: finalManifest.Version,
+                AssetKind: finalTarget.Kind,
                 HelperScriptPath: helperPs1Path,
                 WorkingDirectory: workDir,
                 RequiresElevation: false,
@@ -585,36 +797,101 @@ public sealed class AppUpdateService
         }
     }
 
+    internal sealed record ElevatedStagerContext(
+        Func<bool> IsElevated,
+        Func<string?> GetSelfPath,
+        Func<string, bool> ValidateElevatedPath,
+        Func<string> GetCurrentVersion,
+        Func<string> CreateProtectedStagingDir,
+        Action<string, string> LaunchHelperScript);
+
+    internal static int MapVerificationErrorToExitCode(ReleaseVerificationError error) => error switch
+    {
+        ReleaseVerificationError.NoTrustedKeysConfigured => 20,
+        ReleaseVerificationError.MissingManifest or ReleaseVerificationError.MissingSignature => 21,
+        ReleaseVerificationError.InvalidSignature
+            or ReleaseVerificationError.InvalidSignatureFormat
+            or ReleaseVerificationError.UntrustedKey
+            or ReleaseVerificationError.RevokedKey
+            or ReleaseVerificationError.ForbiddenFieldInPayload => 22,
+        ReleaseVerificationError.ExpiredManifest or ReleaseVerificationError.NotYetValidManifest => 23,
+        ReleaseVerificationError.DowngradeBlocked
+            or ReleaseVerificationError.VersionMismatch
+            or ReleaseVerificationError.ProjectMismatch
+            or ReleaseVerificationError.ArchitectureMismatch
+            or ReleaseVerificationError.InvalidManifestFormat => 24,
+        ReleaseVerificationError.MissingTargetAsset
+            or ReleaseVerificationError.AssetSizeMismatch
+            or ReleaseVerificationError.AssetHashMismatch => 25,
+        _ => 29
+    };
+
     /// <summary>
     /// Runs inside the elevated trusted CarbonVPN.exe (--apply-update) process.
-    /// Independently queries GitHub Releases over trusted HTTPS domains, copies/downloads the release
-    /// into an Admins/SYSTEM-only staging directory, verifies SHA-256 inside that protected directory,
-    /// spawns the elevated PowerShell runner from that protected directory, and exits immediately
-    /// so no files in Program Files remain locked during installation.
+    /// Independently queries GitHub Releases over trusted HTTPS domains, cryptographically verifies
+    /// release.json + release.json.sig using compiled-in public keys, copies/downloads the release
+    /// into an Admins/SYSTEM-only staging directory, repeats full signature + size + SHA-256 verification
+    /// inside that protected directory immediately before install, spawns the elevated PowerShell runner
+    /// from that protected directory, and exits immediately so no files in Program Files remain locked.
     /// </summary>
-    public async Task<int> RunElevatedUpdateStagerAsync(
+    public Task<int> RunElevatedUpdateStagerAsync(
         int parentPid,
         string? candidateStagedFile,
         bool relaunchWithStartOnLaunch,
         int? localProxyPort,
         CancellationToken ct = default)
     {
-        if (!IsCurrentProcessElevated())
+        var context = new ElevatedStagerContext(
+            IsElevated: IsCurrentProcessElevated,
+            GetSelfPath: () => Environment.ProcessPath,
+            ValidateElevatedPath: path => AutostartService.ValidateElevatedExecutablePath(path, out _),
+            GetCurrentVersion: () => GetCurrentVersion(),
+            CreateProtectedStagingDir: () => CreateUpdateStagingDirectory(isElevated: true),
+            LaunchHelperScript: (ps1, workDir) => { using Process _ = StartUnattendedHelperScript(ps1, workDir); });
+
+        return RunElevatedUpdateStagerCoreAsync(
+            parentPid,
+            candidateStagedFile,
+            relaunchWithStartOnLaunch,
+            localProxyPort,
+            context,
+            ct);
+    }
+
+    internal async Task<int> RunElevatedUpdateStagerCoreAsync(
+        int parentPid,
+        string? candidateStagedFile,
+        bool relaunchWithStartOnLaunch,
+        int? localProxyPort,
+        ElevatedStagerContext context,
+        CancellationToken ct = default)
+    {
+        if (!context.IsElevated())
         {
             return 740;
         }
 
-        string? selfPath = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(selfPath) || !AutostartService.ValidateElevatedExecutablePath(selfPath, out _))
+        string? selfPath = context.GetSelfPath();
+        if (string.IsNullOrWhiteSpace(selfPath) || !context.ValidateElevatedPath(selfPath))
         {
             return 5;
         }
 
         string installDir = Path.GetDirectoryName(Path.GetFullPath(selfPath))!;
-        string currentVersion = GetCurrentVersion();
+        string installMode = DetectInstallMode(installDir);
+        string currentVersion = NormalizeVersionString(context.GetCurrentVersion());
 
-        AppUpdateInfo authoritative = await CheckForUpdatesAsync(currentVersion, installDir, localProxyPort, ct)
-            .ConfigureAwait(false);
+        AppUpdateInfo authoritative;
+        try
+        {
+            authoritative = await CheckForUpdatesAsync(currentVersion, installDir, localProxyPort, ct)
+                .ConfigureAwait(false);
+        }
+        catch (ReleaseVerificationException ex)
+        {
+            return MapVerificationErrorToExitCode(ex.ErrorCode);
+        }
+
         if (!authoritative.UpdateAvailable ||
             string.IsNullOrWhiteSpace(authoritative.DownloadUrl) ||
             string.IsNullOrWhiteSpace(authoritative.AssetName))
@@ -622,9 +899,15 @@ public sealed class AppUpdateService
             return 2;
         }
 
+        if (authoritative.ManifestBytes is not { Length: > 0 } ||
+            authoritative.SignatureBytes is not { Length: > 0 })
+        {
+            return 21;
+        }
+
         ValidateTrustedDownloadUrl(authoritative.DownloadUrl);
         string? expectedSha256 = ExtractSha256Hex(authoritative.ExpectedSha256);
-        if (expectedSha256 is null)
+        if (expectedSha256 is null || authoritative.TotalBytes <= 0)
         {
             return 13;
         }
@@ -638,18 +921,24 @@ public sealed class AppUpdateService
         bool isInstaller = string.Equals(authoritative.AssetKind, "installer", StringComparison.OrdinalIgnoreCase) ||
                            safeAssetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
 
-        string adminWorkDir = CreateUpdateStagingDirectory(isElevated: true);
+        string adminWorkDir = context.CreateProtectedStagingDir();
         try
         {
+            string protectedManifestPath = Path.Combine(adminWorkDir, ReleaseManifestVerifier.ManifestFileName);
+            string protectedSignaturePath = Path.Combine(adminWorkDir, ReleaseManifestVerifier.SignatureFileName);
+            await File.WriteAllBytesAsync(protectedManifestPath, authoritative.ManifestBytes, ct).ConfigureAwait(false);
+            await File.WriteAllBytesAsync(protectedSignaturePath, authoritative.SignatureBytes, ct).ConfigureAwait(false);
+
             string protectedAssetPath = Path.Combine(adminWorkDir, safeAssetName);
-            bool verified = await TryCopyAndVerifyStagedAssetAsync(
+            bool verifiedCandidate = await TryCopyAndVerifyStagedAssetAsync(
                 candidateStagedFile,
                 protectedAssetPath,
                 authoritative.TotalBytes,
                 expectedSha256,
+                MinPackageBytes,
                 ct).ConfigureAwait(false);
 
-            if (!verified)
+            if (!verifiedCandidate)
             {
                 await DownloadFileWithFallbackAsync(
                     authoritative.DownloadUrl,
@@ -659,20 +948,34 @@ public sealed class AppUpdateService
                     localProxyPort,
                     onProgress: null,
                     ct).ConfigureAwait(false);
-
-                FileInfo downloadedInfo = new(protectedAssetPath);
-                if (!downloadedInfo.Exists || downloadedInfo.Length < 1024 * 1024 ||
-                    (authoritative.TotalBytes > 0 && downloadedInfo.Length != authoritative.TotalBytes))
-                {
-                    throw new InvalidOperationException(AppLocalization.T("update.fileCorruptedOrSmall"));
-                }
-
-                string actualHash = await ComputeSha256HexAsync(protectedAssetPath, ct).ConfigureAwait(false);
-                if (!string.Equals(actualHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException(AppLocalization.T("update.sha256Mismatch"));
-                }
             }
+
+            // Final independent cryptographic verification inside the protected Admins/SYSTEM-only directory
+            // immediately before generating and launching the install runner.
+            byte[] protectedManifestBytes = await File.ReadAllBytesAsync(protectedManifestPath, ct).ConfigureAwait(false);
+            byte[] protectedSignatureBytes = await File.ReadAllBytesAsync(protectedSignaturePath, ct).ConfigureAwait(false);
+            VerifiedReleaseManifest finalVerified = ReleaseManifestVerifier.Verify(
+                protectedManifestBytes,
+                protectedSignatureBytes,
+                _trustStore,
+                _utcNowProvider(),
+                currentVersion: currentVersion,
+                expectedReleaseTag: "v" + NormalizeVersionString(authoritative.LatestVersion),
+                requiredInstallMode: installMode);
+
+            string expectedKind = string.Equals(installMode, "installer", StringComparison.OrdinalIgnoreCase)
+                ? "installer"
+                : "portable";
+            ReleaseManifestFile finalTarget = finalVerified.GetFileByKind(expectedKind)
+                ?? throw new ReleaseVerificationException(
+                    ReleaseVerificationError.MissingTargetAsset,
+                    AppLocalization.F("update.noWinX64Asset", finalVerified.Version));
+
+            await ReleaseManifestVerifier.VerifyFileAgainstManifestAsync(
+                protectedAssetPath,
+                finalTarget,
+                minReasonableBytes: MinPackageBytes,
+                ct).ConfigureAwait(false);
 
             string helperPs1Path = await WriteVerifiedHelperScriptAsync(
                 isInstaller: isInstaller,
@@ -682,12 +985,18 @@ public sealed class AppUpdateService
                 helperPid: Environment.ProcessId,
                 relaunchWithStartOnLaunch: relaunchWithStartOnLaunch,
                 workDir: adminWorkDir,
-                expectedSha256: expectedSha256,
+                expectedSha256: finalTarget.Sha256,
+                expectedSize: finalTarget.Size,
                 isElevated: true,
                 ct: ct).ConfigureAwait(false);
 
-            StartUnattendedHelperScript(helperPs1Path, adminWorkDir);
+            context.LaunchHelperScript(helperPs1Path, adminWorkDir);
             return 0;
+        }
+        catch (ReleaseVerificationException ex)
+        {
+            try { Directory.Delete(adminWorkDir, recursive: true); } catch { }
+            return MapVerificationErrorToExitCode(ex.ErrorCode);
         }
         catch
         {
@@ -696,11 +1005,20 @@ public sealed class AppUpdateService
         }
     }
 
+    internal static Task<bool> TryCopyAndVerifyStagedAssetAsync(
+        string? candidatePath,
+        string protectedDestinationPath,
+        long expectedSize,
+        string expectedSha256,
+        CancellationToken ct) =>
+        TryCopyAndVerifyStagedAssetAsync(candidatePath, protectedDestinationPath, expectedSize, expectedSha256, 1024 * 1024, ct);
+
     internal static async Task<bool> TryCopyAndVerifyStagedAssetAsync(
         string? candidatePath,
         string protectedDestinationPath,
         long expectedSize,
         string expectedSha256,
+        long minPackageBytes,
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(candidatePath))
@@ -718,7 +1036,7 @@ public sealed class AppUpdateService
 
             FileInfo info = new(fullCandidate);
             if ((info.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                info.Length < 1024 * 1024 ||
+                info.Length < minPackageBytes ||
                 info.Length > MaxStagedAssetBytes ||
                 (expectedSize > 0 && info.Length != expectedSize))
             {
@@ -735,7 +1053,7 @@ public sealed class AppUpdateService
             }
 
             FileInfo copied = new(protectedDestinationPath);
-            if (copied.Length < 1024 * 1024 ||
+            if (copied.Length < minPackageBytes ||
                 copied.Length > MaxStagedAssetBytes ||
                 (expectedSize > 0 && copied.Length != expectedSize))
             {
@@ -772,6 +1090,7 @@ public sealed class AppUpdateService
         bool relaunchWithStartOnLaunch,
         string workDir,
         string expectedSha256,
+        long expectedSize,
         bool isElevated,
         CancellationToken ct)
     {
@@ -786,7 +1105,8 @@ public sealed class AppUpdateService
                 workDir: workDir,
                 expectedSha256: expectedSha256,
                 helperPid: helperPid,
-                isElevated: isElevated);
+                isElevated: isElevated,
+                expectedSize: expectedSize);
             await File.WriteAllTextAsync(helperPs1Path, ps1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
                 .ConfigureAwait(false);
             return helperPs1Path;
@@ -810,10 +1130,11 @@ public sealed class AppUpdateService
             parentPid: parentPid,
             relaunchWithStartOnLaunch: relaunchWithStartOnLaunch,
             workDir: workDir,
-            archivePath: isElevated ? verifiedAssetPath : null,
-            expectedSha256: isElevated ? expectedSha256 : null,
+            archivePath: verifiedAssetPath,
+            expectedSha256: expectedSha256,
             helperPid: helperPid,
-            isElevated: isElevated);
+            isElevated: isElevated,
+            expectedSize: expectedSize);
         await File.WriteAllTextAsync(helperPs1Path, portablePs1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
             .ConfigureAwait(false);
         return helperPs1Path;
@@ -997,7 +1318,8 @@ public sealed class AppUpdateService
         string workDir,
         string? expectedSha256 = null,
         int? helperPid = null,
-        bool isElevated = true)
+        bool isElevated = true,
+        long expectedSize = 0)
     {
         string escInstaller = EscapePsSingleQuoted(installerPath);
         string escInstallDir = EscapePsSingleQuoted(installDir);
@@ -1008,6 +1330,7 @@ public sealed class AppUpdateService
             ? $"@({parentPid}, {helperPid.Value})"
             : $"@({parentPid})";
         string elevatedFlag = isElevated ? "$true" : "$false";
+        string expectedSizeLiteral = expectedSize.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
         return $$"""
             $ErrorActionPreference = 'Stop'
@@ -1016,6 +1339,7 @@ public sealed class AppUpdateService
             $installDir = '{{escInstallDir}}'
             $workDir = '{{escWorkDir}}'
             $expectedSha256 = '{{escHash}}'
+            $expectedSize = [int64]{{expectedSizeLiteral}}
             $waitPids = {{waitPidsLiteral}}
             $isElevated = {{elevatedFlag}}
 
@@ -1075,6 +1399,13 @@ public sealed class AppUpdateService
                     Start-Sleep -Milliseconds 200
                 }
 
+                if ($expectedSize -gt 0) {
+                    $actualSize = (Get-Item -LiteralPath $installerPath).Length
+                    if ($actualSize -ne $expectedSize) {
+                        throw "Installer size verification failed before launch ($actualSize != $expectedSize)."
+                    }
+                }
+
                 if ($expectedSha256) {
                     $actualHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash
                     if ($actualHash -ine $expectedSha256) {
@@ -1118,7 +1449,8 @@ public sealed class AppUpdateService
         string? archivePath = null,
         string? expectedSha256 = null,
         int? helperPid = null,
-        bool isElevated = false)
+        bool isElevated = false,
+        long expectedSize = 0)
     {
         string escSource = EscapePsSingleQuoted(sourceDir);
         string escInstallDir = EscapePsSingleQuoted(installDir);
@@ -1130,6 +1462,7 @@ public sealed class AppUpdateService
             ? $"@({parentPid}, {helperPid.Value})"
             : $"@({parentPid})";
         string elevatedFlag = isElevated ? "$true" : "$false";
+        string expectedSizeLiteral = expectedSize.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
         return $$"""
             $ErrorActionPreference = 'Stop'
@@ -1137,14 +1470,17 @@ public sealed class AppUpdateService
             $sourceDir = '{{escSource}}'
             $installDir = '{{escInstallDir}}'
             $workDir = '{{escWorkDir}}'
+            $backupDir = Join-Path $workDir 'rollback-backup'
             $archivePath = '{{escArchive}}'
             $expectedSha256 = '{{escHash}}'
+            $expectedSize = [int64]{{expectedSizeLiteral}}
             $waitPids = {{waitPidsLiteral}}
             $isElevated = {{elevatedFlag}}
             $exePath = Join-Path $installDir 'CarbonVPN.exe'
             $corePath = Join-Path $installDir 'runtime\mihomo.exe'
             $guardPath = Join-Path $installDir 'guard\CarbonVPN.Guard.exe'
             $resumeGuard = $false
+            $didMirror = $false
             function Invoke-GuardMaintenance([string]$mode) {
                 $proc = Start-Process -FilePath $guardPath -ArgumentList $mode -WorkingDirectory $installDir -Wait -PassThru -WindowStyle Hidden
                 if ($proc.ExitCode -ne 0) { throw 'CarbonVPN Guard maintenance failed.' }
@@ -1210,10 +1546,23 @@ public sealed class AppUpdateService
                     Start-Sleep -Milliseconds 200
                 }
 
+                if ($archivePath -and $expectedSize -gt 0) {
+                    $actualSize = (Get-Item -LiteralPath $archivePath).Length
+                    if ($actualSize -ne $expectedSize) {
+                        throw "Archive size verification failed before extraction ($actualSize != $expectedSize)."
+                    }
+                }
+
                 if ($archivePath -and $expectedSha256) {
                     $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
                     if ($actualHash -ine $expectedSha256) {
                         throw 'Archive SHA-256 verification failed before extraction.'
+                    }
+                }
+
+                foreach ($rel in $requiredFiles) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $sourceDir $rel) -PathType Leaf)) {
+                        throw "Staged update is missing required file: $rel"
                     }
                 }
 
@@ -1255,11 +1604,26 @@ public sealed class AppUpdateService
                     throw "File remains locked: $locked"
                 }
 
+                if (Test-Path -LiteralPath $installDir -PathType Container) {
+                    Write-Log "Backing up existing installation to $backupDir"
+                    & "$env:SystemRoot\System32\robocopy.exe" $installDir $backupDir /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview /XF config.json subscription.dat subscription.txt | Out-Null
+                    if ($LASTEXITCODE -ge 8) {
+                        throw "Backup of existing installation failed with code $LASTEXITCODE"
+                    }
+                }
+
+                $didMirror = $true
                 Write-Log "Mirroring files from $sourceDir to $installDir"
                 & "$env:SystemRoot\System32\robocopy.exe" $sourceDir $installDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview /XF config.json subscription.dat subscription.txt |
                     ForEach-Object { if ($_ -and $_.Trim().Length -gt 0) { Write-Log $_ } }
                 if ($LASTEXITCODE -ge 8) {
                     throw "Robocopy failed with code $LASTEXITCODE"
+                }
+
+                foreach ($rel in $requiredFiles) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $installDir $rel) -PathType Leaf)) {
+                        throw "Post-update verification failed: missing $rel"
+                    }
                 }
 
                 if ($resumeGuard) {
@@ -1273,6 +1637,15 @@ public sealed class AppUpdateService
             }
             catch {
                 Write-Log "[ERROR] $($_.Exception.Message)"
+                if ($didMirror -and (Test-Path -LiteralPath $backupDir -PathType Container)) {
+                    try {
+                        Write-Log "Restoring previous working installation from $backupDir"
+                        & "$env:SystemRoot\System32\robocopy.exe" $backupDir $installDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview /XF config.json subscription.dat subscription.txt | Out-Null
+                        Write-Log "Rollback completed (robocopy exit code $LASTEXITCODE)."
+                    } catch {
+                        Write-Log "[ROLLBACK ERROR] $($_.Exception.Message)"
+                    }
+                }
                 exit 1
             }
             finally {
@@ -1340,21 +1713,127 @@ public sealed class AppUpdateService
         string html = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         string name = mode == "installer" ? $"CarbonVPN-Setup-{version}-win-x64.exe" : $"CarbonVPN-{tag}-win-x64.zip";
         var download = new Uri($"{Releases}/download/{tag}/{name}");
-        // Associate the digest with its exact asset, never with the first hash in the HTML.
+        var manifestUri = new Uri($"{Releases}/download/{tag}/{ReleaseManifestVerifier.ManifestFileName}");
+        var signatureUri = new Uri($"{Releases}/download/{tag}/{ReleaseManifestVerifier.SignatureFileName}");
+        // Associate any optional GitHub HTML digest with its exact asset and reject ambiguous duplicates.
         var hashes = Regex.Matches(html, """<clipboard-copy\s[^>]*>""", RegexOptions.NonBacktracking)
             .Select(m => m.Value)
             .Where(el => el.Contains($" aria-label=\"Copy to clipboard digest for {name}\"", StringComparison.Ordinal))
             .Select(el => Regex.Match(el, "\\svalue=\"sha256:([a-fA-F0-9]{64})\"").Groups[1].Value)
             .ToArray();
         if (!html.Contains($"href=\"{download.AbsolutePath}\"", StringComparison.Ordinal) ||
-            hashes.Length != 1 || hashes[0].Length != 64)
+            hashes.Length > 1 ||
+            (hashes.Length == 1 && hashes[0].Length != 64))
             throw new InvalidDataException(AppLocalization.T("update.githubFileVerifyFailed"));
+
+        if (!html.Contains($"href=\"{manifestUri.AbsolutePath}\"", StringComparison.Ordinal))
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingManifest,
+                AppLocalization.T("update.manifestMissing"));
+
+        if (!html.Contains($"href=\"{signatureUri.AbsolutePath}\"", StringComparison.Ordinal))
+            throw new ReleaseVerificationException(
+                ReleaseVerificationError.MissingSignature,
+                AppLocalization.T("update.signatureMissing"));
 
         result.AssetKind = mode;
         result.AssetName = name;
         result.DownloadUrl = download.AbsoluteUri;
-        result.ExpectedSha256 = hashes[0];
+        result.ManifestUrl = manifestUri.AbsoluteUri;
+        result.SignatureUrl = signatureUri.AbsoluteUri;
+        result.ExpectedSha256 = hashes.Length == 1 ? hashes[0] : null;
         return result;
+    }
+
+    private async Task<byte[]> DownloadBytesWithFallbackAsync(
+        string url,
+        string currentVersion,
+        int maxBytes,
+        int? localProxyPort,
+        ReleaseVerificationError missingError,
+        CancellationToken ct)
+    {
+        ValidateTrustedDownloadUrl(url);
+
+        var proxies = BuildProxyAttempts(localProxyPort);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromSeconds(25));
+        Exception? lastError = null;
+
+        for (int attempt = 0; attempt < Math.Max(2, proxies.Count); attempt++)
+        {
+            try
+            {
+                if (attempt > 0) await Task.Delay(250 * attempt, budget.Token).ConfigureAwait(false);
+                using var client = CreateClient(proxies[attempt % proxies.Count], currentVersion, allowAssetCdnHosts: true);
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+                idle.CancelAfter(TimeSpan.FromSeconds(12));
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token)
+                    .ConfigureAwait(false);
+
+                if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+                {
+                    throw new ReleaseVerificationException(
+                        missingError,
+                        AppLocalization.T(missingError == ReleaseVerificationError.MissingSignature
+                            ? "update.signatureMissing"
+                            : "update.manifestMissing"));
+                }
+
+                response.EnsureSuccessStatusCode();
+                if (response.Content.Headers.ContentLength is long declared && declared > maxBytes)
+                {
+                    throw new ReleaseVerificationException(
+                        missingError == ReleaseVerificationError.MissingSignature
+                            ? ReleaseVerificationError.InvalidSignatureFormat
+                            : ReleaseVerificationError.InvalidManifestFormat,
+                        AppLocalization.T(missingError == ReleaseVerificationError.MissingSignature
+                            ? "update.signatureInvalid"
+                            : "update.manifestInvalid"));
+                }
+
+                await using Stream stream = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
+                using MemoryStream ms = new();
+                byte[] buffer = new byte[8192];
+                int totalRead = 0;
+                while (true)
+                {
+                    int read = await stream.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
+                    if (read == 0) break;
+                    totalRead += read;
+                    if (totalRead > maxBytes)
+                    {
+                        throw new ReleaseVerificationException(
+                            missingError == ReleaseVerificationError.MissingSignature
+                                ? ReleaseVerificationError.InvalidSignatureFormat
+                                : ReleaseVerificationError.InvalidManifestFormat,
+                            AppLocalization.T(missingError == ReleaseVerificationError.MissingSignature
+                                ? "update.signatureInvalid"
+                                : "update.manifestInvalid"));
+                    }
+                    ms.Write(buffer, 0, read);
+                }
+
+                return ms.ToArray();
+            }
+            catch (ReleaseVerificationException)
+            {
+                throw;
+            }
+            catch (InvalidDataException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+            {
+                ct.ThrowIfCancellationRequested();
+                lastError = ex;
+                if (budget.IsCancellationRequested) break;
+            }
+        }
+
+        throw new InvalidOperationException(AppLocalization.T("update.checkFailed"), lastError);
     }
 
     internal async Task DownloadFileWithFallbackAsync(

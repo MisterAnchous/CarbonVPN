@@ -6,12 +6,70 @@ using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
 
-internal sealed record SourcePayload(string Url, string Body);
+/// <summary>
+/// Metadata and content digest of a subscription source. Raw payload text is kept only transiently
+/// between fetch/import and encrypted staging to disk so large YAML/base64 bodies are never retained in RAM.
+/// </summary>
+internal sealed class SourcePayload : IEquatable<SourcePayload>
+{
+    internal SourcePayload(string url, string body, string? routingHeader = null)
+    {
+        Url = url ?? string.Empty;
+        string normalizedBody = body ?? string.Empty;
+        string? normalizedRouting = string.IsNullOrWhiteSpace(routingHeader) ? null : routingHeader.Trim();
+        BodyHash = ComputeBodyHash(normalizedBody, normalizedRouting);
+        PendingBody = normalizedBody;
+        RoutingHeader = normalizedRouting;
+    }
+
+    private SourcePayload(string url, string bodyHash, string? pendingBody, string? routingHeader)
+    {
+        Url = url ?? string.Empty;
+        BodyHash = bodyHash ?? string.Empty;
+        PendingBody = pendingBody;
+        RoutingHeader = string.IsNullOrWhiteSpace(routingHeader) ? null : routingHeader.Trim();
+    }
+
+    public string Url { get; }
+    public string BodyHash { get; }
+    internal string? PendingBody { get; }
+    internal string? RoutingHeader { get; }
+
+    internal static SourcePayload FromPersistedHash(string url, string bodyHash, string? routingHeader = null) =>
+        new(url, bodyHash, pendingBody: null, routingHeader: routingHeader);
+
+    internal static string ComputeBodyHash(string body, string? routingHeader = null) =>
+        string.IsNullOrEmpty(routingHeader)
+            ? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(body ?? string.Empty)))
+            : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes((body ?? string.Empty) + "\0" + routingHeader)));
+
+    internal SourcePayload WithoutPendingBody() =>
+        PendingBody is null ? this : new(Url, BodyHash, pendingBody: null, routingHeader: RoutingHeader);
+
+    public bool Equals(SourcePayload? other) =>
+        other is not null &&
+        string.Equals(Url, other.Url, StringComparison.Ordinal) &&
+        string.Equals(BodyHash, other.BodyHash, StringComparison.Ordinal);
+
+    public override bool Equals(object? obj) => obj is SourcePayload other && Equals(other);
+
+    public override int GetHashCode() => HashCode.Combine(
+        StringComparer.Ordinal.GetHashCode(Url),
+        StringComparer.Ordinal.GetHashCode(BodyHash));
+
+    public static bool operator ==(SourcePayload? left, SourcePayload? right) =>
+        ReferenceEquals(left, right) || (left is not null && left.Equals(right));
+
+    public static bool operator !=(SourcePayload? left, SourcePayload? right) => !(left == right);
+}
+
+internal sealed record PersistedSourcePayload(string Url, string Body, string? RoutingHeader = null);
 
 internal sealed record CatalogEntry(SubscriptionProfile Profile, SourcePayload? Source, List<ServerNode> Nodes)
 {
     internal SubscriptionView View => new(Profile.Id, Profile.Title, Profile.Enabled, Profile.AutoUpdate,
-        Profile.IntervalHours, Source == null, Source?.Url == "", Profile.Meta);
+        Profile.IntervalHours, Source == null, Source?.Url == "", Profile.Meta,
+        SubscriptionHwidModes.Normalize(Profile.HwidMode), Profile.HwidOrigin, Profile.AllowPartialNodes);
     internal bool Scheduled => Profile is { Enabled: true, AutoUpdate: true } && Source?.Url.Length > 0;
     internal bool IsDue(DateTimeOffset now) => Scheduled && (Profile.Meta.UpdatedAt is null ||
         now - Profile.Meta.UpdatedAt >= TimeSpan.FromHours(Profile.IntervalHours));
@@ -30,44 +88,111 @@ internal sealed class SubscriptionCatalog(string dataDir)
 
     public static (string Source, bool Local, string Description) Inspect(string source)
     {
-        string text = source.Trim();
-        if (text.Length is 0 or > 32768 || text.Any(char.IsControl))
+        if (string.IsNullOrWhiteSpace(source))
             throw new InvalidDataException(AppLocalization.T("sub.invalidLinkSingle"));
-        if (DeepLinkParser.IsDeepLink(text))
+
+        string text = source.TrimStart('\uFEFF').Trim();
+        if (text.Length == 0)
+            throw new InvalidDataException(AppLocalization.T("sub.invalidLinkSingle"));
+
+        bool isSingleLine = text.Length <= 32768 && !text.Any(char.IsControl);
+        if (isSingleLine && DeepLinkParser.IsDeepLink(text))
         {
             ParsedDeepLink parsed = DeepLinkParser.Parse(text);
             return (parsed.Source, parsed.IsLocal, parsed.Description);
         }
+
         return InspectDirectSource(text);
     }
 
     internal static (string Source, bool Local, string Description) InspectDirectSource(string source)
     {
-        string text = source.Trim();
-        if (text.Length is 0 or > 32768 || text.Any(char.IsControl))
+        string text = source.TrimStart('\uFEFF').Trim();
+        if (text.Length == 0)
             throw new InvalidDataException(AppLocalization.T("sub.invalidLinkSingle"));
-        if (Uri.TryCreate(text, UriKind.Absolute, out var url) && url.Scheme is "http" or "https" &&
+
+        if (Encoding.UTF8.GetByteCount(text) > SubscriptionImportLimits.Default.MaxDownloadBytes)
+            throw new SubscriptionSizeLimitException("local", AppLocalization.T("sub.payloadTooLarge"));
+
+        if (text.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t')))
+            throw new InvalidDataException(AppLocalization.T("sub.invalidLinkSingle"));
+
+        bool isSingleLine = text.Length <= 32768 && !text.Any(char.IsControl);
+        if (isSingleLine && Uri.TryCreate(text, UriKind.Absolute, out var url) && url.Scheme is "http" or "https" &&
             !string.IsNullOrWhiteSpace(url.Host) && url.UserInfo.Length == 0)
             return (text, false, url.Scheme + "://" + url.Authority + "/••••");
 
-        int separator = text.IndexOf("://", StringComparison.Ordinal);
-        if (separator > 0)
+        if (isSingleLine)
         {
-            string scheme = text[..separator];
-            if (ServerSchemes.Contains(scheme, StringComparer.OrdinalIgnoreCase))
+            int separator = text.IndexOf("://", StringComparison.Ordinal);
+            if (separator > 0)
             {
-                try
+                string scheme = text[..separator];
+                if (ServerSchemes.Contains(scheme, StringComparer.OrdinalIgnoreCase))
                 {
-                    var nodes = SubscriptionService.ParseSubscriptionYaml(text).Nodes;
-                    if (nodes.Count == 1) return (text, true, AppLocalization.F("sub.singleServerPreview", nodes[0].Protocol.ToUpperInvariant()));
-                    if (nodes.Count > 1 && scheme.Equals("mierus", StringComparison.OrdinalIgnoreCase))
-                        return (text, true, AppLocalization.F("sub.mieruServersPreview", nodes.Count));
+                    try
+                    {
+                        var nodes = SubscriptionPipeline.Default.Parse(text).Nodes;
+                        if (nodes.Count == 1) return (text, true, AppLocalization.F("sub.singleServerPreview", nodes[0].Protocol.ToUpperInvariant()));
+                        if (nodes.Count > 1 && scheme.Equals("mierus", StringComparison.OrdinalIgnoreCase))
+                            return (text, true, AppLocalization.F("sub.mieruServersPreview", nodes.Count));
+                    }
+                    catch { /* Do not forward parser output containing an imported secret. */ }
                 }
-                catch { /* Do not forward parser output containing an imported secret. */ }
             }
         }
+
+        // Local pasted/file configuration text: Xray JSON, sing-box JSON, Clash YAML, multi-line URI list, or Base64 payload.
+        try
+        {
+            NormalizedSubscription parsed = SubscriptionPipeline.Default.Parse(text, includePartial: false);
+            int usableCount = parsed.Nodes.Count + parsed.EffectivePartialCandidates.Count;
+            if (usableCount > 0)
+            {
+                string formatLabel = parsed.Nodes switch
+                {
+                    [{ Protocol: "masque" }] => "MASQUE",
+                    [{ Protocol: "wireguard" }] => "WireGuard",
+                    _ => FormatDisplayName(parsed.Format.Kind)
+                };
+                return (text, true, AppLocalization.F("sub.localConfigPreview", formatLabel, usableCount));
+            }
+
+            if (parsed.Format.Kind == SubscriptionFormatKind.WireGuardConf)
+                throw new InvalidDataException(AppLocalization.T("sub.invalidWireGuard"));
+
+            if (parsed.Format.Kind is SubscriptionFormatKind.XrayJson or SubscriptionFormatKind.Base64XrayJson
+                    or SubscriptionFormatKind.SingBoxJson or SubscriptionFormatKind.Base64SingBoxJson &&
+                parsed.ValidationReport.IncompatibleNodes > 0)
+            {
+                throw new InvalidDataException(
+                    AppLocalization.F("sub.allNodesIncompatible", parsed.ValidationReport.IncompatibleNodes));
+            }
+        }
+        catch (SubscriptionSizeLimitException)
+        {
+            throw;
+        }
+        catch (InvalidDataException)
+        {
+            throw;
+        }
+        catch
+        {
+            /* Do not forward parser output containing an imported secret. */
+        }
+
         throw new InvalidDataException(AppLocalization.T("sub.unrecognizedSource"));
     }
+
+    private static string FormatDisplayName(SubscriptionFormatKind kind) => kind switch
+    {
+        SubscriptionFormatKind.XrayJson or SubscriptionFormatKind.Base64XrayJson => "Xray JSON",
+        SubscriptionFormatKind.SingBoxJson or SubscriptionFormatKind.Base64SingBoxJson => "sing-box JSON",
+        SubscriptionFormatKind.ClashYaml or SubscriptionFormatKind.Base64ClashYaml => "Clash YAML",
+        SubscriptionFormatKind.WireGuardConf => "WireGuard",
+        _ => "URI"
+    };
 
     public static string Key(string providerId, string name)
     {
@@ -77,12 +202,25 @@ internal sealed class SubscriptionCatalog(string dataDir)
 
     public static void BindReferences(AppConfig cfg, Func<string, string> key)
     {
+        cfg.UserChains = [.. cfg.UserChains.Select(c => new UserChain(key(c.Id), key(c.FirstId), key(c.ExitId)))];
         if (!string.IsNullOrWhiteSpace(cfg.MainPinnedServer)) cfg.MainPinnedServer = key(cfg.MainPinnedServer);
         if (!string.IsNullOrWhiteSpace(cfg.GeminiCalibrationActiveNode)) cfg.GeminiCalibrationActiveNode = key(cfg.GeminiCalibrationActiveNode);
         if (!string.IsNullOrWhiteSpace(cfg.FaceitMoscowServer) && cfg.FaceitMoscowServer != "DIRECT")
             cfg.FaceitMoscowServer = key(cfg.FaceitMoscowServer);
         if (!string.IsNullOrWhiteSpace(cfg.FaceitFarServer)) cfg.FaceitFarServer = key(cfg.FaceitFarServer);
         cfg.FavoriteServers = [.. cfg.FavoriteServers.Select(key).Distinct(StringComparer.Ordinal)];
+        if (cfg.NodeCompatibilityOverrides is { Count: > 0 })
+        {
+            Dictionary<string, NodeCompatibilityOverride> rebound = new(StringComparer.Ordinal);
+            foreach ((string k, NodeCompatibilityOverride v) in cfg.NodeCompatibilityOverrides)
+            {
+                if (!string.IsNullOrWhiteSpace(k) && v is { HasAnyEffect: true })
+                {
+                    rebound[key(k)] = v;
+                }
+            }
+            cfg.NodeCompatibilityOverrides = rebound;
+        }
         foreach (var t in cfg.Tunnels.Where(t => t.RouteMode == TunnelRouteMode.PinnedServer && t.TargetKey.Length > 0))
             t.TargetKey = key(t.TargetKey);
     }
@@ -100,13 +238,35 @@ internal sealed class SubscriptionCatalog(string dataDir)
             node.RawProxy["name"] = node.Name;
         }
         nodes.FirstOrDefault()?.Routing?.Bind(nodes, profile.Id);
+
+        ProviderRoutingOffer? routingOffer = null;
+        if (!string.IsNullOrWhiteSpace(source.RoutingHeader) &&
+            HappRoutingParser.TryParse(source.RoutingHeader) is { } parsedRouting)
+        {
+            bool approved = !string.IsNullOrWhiteSpace(profile.ApprovedRoutingFingerprint) &&
+                string.Equals(profile.ApprovedRoutingFingerprint, parsedRouting.Fingerprint, StringComparison.Ordinal);
+            if (nodes.Count > 0)
+            {
+                ClashRouting routing = nodes[0].Routing ?? new ClashRouting();
+                if (nodes[0].Routing is null)
+                {
+                    routing.Bind(nodes, profile.Id);
+                }
+
+                routing.AttachRoutingHeader(parsedRouting, approved);
+            }
+
+            routingOffer = parsedRouting.ToSafeOffer(approved);
+        }
+
         var masked = Uri.TryCreate(source.Url, UriKind.Absolute, out var uri)
             ? $"{uri.Scheme}://{uri.Authority}/••••" : "";
         var cleanMeta = meta with
         {
             Title = string.IsNullOrWhiteSpace(meta.Title) ? AppLocalization.T("sub.defaultTitle") : meta.Title,
             HasSourceUrl = source.Url.Length > 0, MaskedSourceUrl = masked,
-            NodeCount = nodes.Count, LastError = null
+            NodeCount = nodes.Count, LastError = null,
+            RoutingOffer = routingOffer
         };
         return new CatalogEntry(profile with { Meta = cleanMeta, AutoUpdate = profile.AutoUpdate && source.Url.Length > 0 },
             source, nodes);
@@ -119,12 +279,24 @@ internal sealed class SubscriptionCatalog(string dataDir)
         {
             byte[] data = File.ReadAllBytes(PayloadPath(profile.Revision));
             byte[] json = ProtectedData.Unprotect(data, null, DataProtectionScope.CurrentUser);
-            SourcePayload source;
-            try { source = JsonSerializer.Deserialize<SourcePayload>(json) ?? throw new InvalidDataException(); }
+            PersistedSourcePayload persisted;
+            try { persisted = JsonSerializer.Deserialize<PersistedSourcePayload>(json) ?? throw new InvalidDataException(); }
             finally { CryptographicOperations.ZeroMemory(json); }
-            var nodes = SubscriptionService.ParseSubscriptionYaml(source.Body).Nodes;
-            if (nodes.Count == 0 && source.Url.Length == 0) throw new InvalidDataException();
-            return Create(profile, source, nodes, profile.Meta);
+            NormalizedSubscription normalized = SubscriptionPipeline.Default.Parse(
+                persisted.Body,
+                includePartial: profile.AllowPartialNodes);
+            List<ServerNode> nodes = normalized.Nodes;
+            if (nodes.Count == 0 && persisted.Url.Length == 0) throw new InvalidDataException();
+            string? effectiveRoutingHeader = persisted.RoutingHeader ?? normalized.DocumentMeta.InlineRoutingHeader;
+            SourcePayload compactSource = SourcePayload.FromPersistedHash(
+                persisted.Url,
+                SourcePayload.ComputeBodyHash(persisted.Body, effectiveRoutingHeader),
+                effectiveRoutingHeader);
+            SubscriptionMeta loadedMeta = profile.Meta with
+            {
+                ImportReport = profile.Meta.ImportReport ?? normalized.ToSafeReport()
+            };
+            return Create(profile, compactSource, nodes, loadedMeta);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -136,9 +308,12 @@ internal sealed class SubscriptionCatalog(string dataDir)
     public CatalogEntry Stage(CatalogEntry entry)
     {
         ArgumentNullException.ThrowIfNull(entry.Source);
+        string bodyToPersist = entry.Source.PendingBody
+            ?? throw new InvalidOperationException("Cannot stage a subscription payload whose raw body was already released.");
         string revision = Guid.NewGuid().ToString("N");
         Directory.CreateDirectory(_directory);
-        byte[] json = JsonSerializer.SerializeToUtf8Bytes(entry.Source);
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(
+            new PersistedSourcePayload(entry.Source.Url, bodyToPersist, entry.Source.RoutingHeader));
         try
         {
             byte[] data = ProtectedData.Protect(json, null, DataProtectionScope.CurrentUser);
@@ -147,7 +322,11 @@ internal sealed class SubscriptionCatalog(string dataDir)
             file.Flush(true);
         }
         finally { CryptographicOperations.ZeroMemory(json); }
-        return entry with { Profile = entry.Profile with { Revision = revision } };
+        return entry with
+        {
+            Profile = entry.Profile with { Revision = revision },
+            Source = entry.Source.WithoutPendingBody()
+        };
     }
 
     public void Retire(IEnumerable<CatalogEntry> old, IEnumerable<CatalogEntry> current)

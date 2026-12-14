@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -8,10 +7,12 @@ using CarbonVPN.Core.Models;
 namespace CarbonVPN.Core.Services;
 
 /// <summary>
-/// Scans running desktop applications and extracts 32x32 PNG base64 icons with in-memory caching.
+/// Scans running desktop applications and extracts 32x32 PNG base64 icons with bounded LRU caching.
 /// </summary>
 public static class RunningAppsScanner
 {
+    internal const int MaxIconCacheEntries = 64;
+
     private static readonly HashSet<string> SystemNoiseProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
         "svchost", "conhost", "csrss", "smss", "wininit", "winlogon", "services", "lsass",
@@ -32,7 +33,32 @@ public static class RunningAppsScanner
         "obs64", "Code", "spotify", "vlc", "qbittorrent"
     };
 
-    private static readonly ConcurrentDictionary<string, string?> IconCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object IconCacheGate = new();
+    private static readonly Dictionary<string, LinkedListNode<(string Key, string? Value)>> IconCacheMap = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly LinkedList<(string Key, string? Value)> IconCacheOrder = new();
+
+    internal static int IconCacheCount
+    {
+        get
+        {
+            lock (IconCacheGate)
+            {
+                return IconCacheMap.Count;
+            }
+        }
+    }
+
+    internal static void ClearIconCacheForTests()
+    {
+        lock (IconCacheGate)
+        {
+            IconCacheMap.Clear();
+            IconCacheOrder.Clear();
+        }
+    }
+
+    internal static void PutIconCacheEntryForTests(string key, string? value) =>
+        StoreIconCacheEntry(key, value);
 
     public static List<RunningAppInfo> Scan()
     {
@@ -69,12 +95,13 @@ public static class RunningAppsScanner
                 int priority = (isKnown ? 2 : 0) + (hasWindow ? 1 : 0);
                 string title = hasWindow ? proc.MainWindowTitle.Trim() : rawName;
 
-                if (byExe.TryGetValue(exeName, out var existing) && existing.Priority >= priority)
+                string identity = string.IsNullOrEmpty(exePath) ? exeName : exePath;
+                if (byExe.TryGetValue(identity, out var existing) && existing.Priority >= priority)
                 {
                     continue;
                 }
 
-                byExe[exeName] = (new RunningAppInfo
+                byExe[identity] = (new RunningAppInfo
                 {
                     ProcessName = exeName,
                     DisplayTitle = title,
@@ -108,40 +135,85 @@ public static class RunningAppsScanner
             return null;
         }
 
-        return IconCache.GetOrAdd(executablePath, static path =>
+        string normalized = executablePath.Trim();
+        lock (IconCacheGate)
         {
-            try
+            if (IconCacheMap.TryGetValue(normalized, out var node))
             {
-                if (!File.Exists(path))
+                if (!ReferenceEquals(node, IconCacheOrder.First))
                 {
-                    return null;
+                    IconCacheOrder.Remove(node);
+                    IconCacheOrder.AddFirst(node);
                 }
 
-                using Icon? icon = Icon.ExtractAssociatedIcon(path);
-                if (icon is null)
-                {
-                    return null;
-                }
-
-                using Bitmap src = icon.ToBitmap();
-                using Bitmap resized = new(32, 32, PixelFormat.Format32bppArgb);
-                using (Graphics g = Graphics.FromImage(resized))
-                {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.SmoothingMode = SmoothingMode.HighQuality;
-                    g.Clear(Color.Transparent);
-                    g.DrawImage(src, 0, 0, 32, 32);
-                }
-
-                using MemoryStream ms = new();
-                resized.Save(ms, ImageFormat.Png);
-                return Convert.ToBase64String(ms.ToArray());
+                return node.Value.Value;
             }
-            catch
+        }
+
+        if (!File.Exists(normalized))
+        {
+            return null;
+        }
+
+        string? extracted = ExtractIconBase64(normalized);
+        StoreIconCacheEntry(normalized, extracted);
+        return extracted;
+    }
+
+    private static void StoreIconCacheEntry(string key, string? value)
+    {
+        lock (IconCacheGate)
+        {
+            if (IconCacheMap.TryGetValue(key, out var existing))
+            {
+                existing.Value = (key, value);
+                if (!ReferenceEquals(existing, IconCacheOrder.First))
+                {
+                    IconCacheOrder.Remove(existing);
+                    IconCacheOrder.AddFirst(existing);
+                }
+                return;
+            }
+
+            while (IconCacheOrder.Count >= MaxIconCacheEntries && IconCacheOrder.Last is { } lru)
+            {
+                IconCacheOrder.RemoveLast();
+                IconCacheMap.Remove(lru.Value.Key);
+            }
+
+            var inserted = IconCacheOrder.AddFirst((key, value));
+            IconCacheMap[key] = inserted;
+        }
+    }
+
+    private static string? ExtractIconBase64(string path)
+    {
+        try
+        {
+            using Icon? icon = Icon.ExtractAssociatedIcon(path);
+            if (icon is null)
             {
                 return null;
             }
-        });
+
+            using Bitmap src = icon.ToBitmap();
+            using Bitmap resized = new(32, 32, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(resized))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.Clear(Color.Transparent);
+                g.DrawImage(src, 0, 0, 32, 32);
+            }
+
+            using MemoryStream ms = new();
+            resized.Save(ms, ImageFormat.Png);
+            return Convert.ToBase64String(ms.ToArray());
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string? TryGetExecutablePath(Process proc)

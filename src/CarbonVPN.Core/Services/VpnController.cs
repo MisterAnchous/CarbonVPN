@@ -32,19 +32,51 @@ public sealed partial class VpnController : IDisposable
     private readonly GeminiCalibrationCoordinator _gemini;
     private readonly AppUpdateCoordinator _updates;
     private readonly SemaphoreSlim _opLock = new(1, 1);
+    private readonly object _snapshotLock = new();
+    private readonly CancellationTokenSource _lifecycleCts = new();
+    private readonly object _unexpectedExitLock = new();
+    private Task? _pendingUnexpectedExitTask;
 
     private AppConfig _config = new();
     private List<AdapterCandidate> _adapters = [];
     private ForeignVpnWarning _foreignVpn = new();
     private string? _lastError;
     private string? _lastToast;
-    private bool _disposed;
+    private long _snapshotBuildCount;
+    private volatile bool _disposed;
 
     public event Action<object>? TelemetryUpdated;
     public event Action<AppStateSnapshot>? StateChanged;
+    public event Action<TrayState>? TrayStateChanged;
     public event Action<List<RadarItem>>? RadarUpdated;
     public event Action<string, string>? ToastEmitted;
     public event Action<PingProgress>? PingUpdated;
+
+    public long SnapshotBuildCount => Interlocked.Read(ref _snapshotBuildCount);
+    public long RadarBackgroundLoopWakeCount => _radar.BackgroundLoopWakeCountForTests;
+    internal long SnapshotBuildCountForTests => SnapshotBuildCount;
+    internal TimeSpan RadarHiddenBackgroundInterval
+    {
+        get => _radar.HiddenBackgroundInterval;
+        set => _radar.HiddenBackgroundInterval = value;
+    }
+    internal TimeSpan RadarActiveUiPollInterval
+    {
+        get => _radar.ActiveUiPollInterval;
+        set => _radar.ActiveUiPollInterval = value;
+    }
+    internal long RadarBackgroundLoopWakeCountForTests => RadarBackgroundLoopWakeCount;
+    internal TimeSpan RemoteCoreFallbackPollInterval
+    {
+        get => _core.RemoteFallbackPollInterval;
+        set => _core.RemoteFallbackPollInterval = value;
+    }
+    internal TimeSpan RemoteCoreErrorRetryInterval
+    {
+        get => _core.RemoteErrorRetryInterval;
+        set => _core.RemoteErrorRetryInterval = value;
+    }
+    internal int RemoteCoreStatusPollCountForTests => _core.RemoteStatusPollCountForTests;
 
     public bool IsSelfTestMode
     {
@@ -140,9 +172,12 @@ public sealed partial class VpnController : IDisposable
     }
 
     internal IReadOnlyList<int> ActiveProbePorts => _core.ActiveProbePorts;
-    internal int? CoreProcessId => _core.ProcessId;
+    public int? CoreProcessId => _core.ProcessId;
     internal int? ActiveApiPort => _core.ActiveApiPortOverride;
     internal string? ActiveApiSecret => _core.ActiveApiSecretOverride;
+
+    public static int GetFreeLoopbackPort(bool requireUdp = false) =>
+        CoreSessionService.GetFreeLoopbackPort(requireUdp);
 
     private bool IsSystemProxyMode => CoreSessionService.IsSystemProxyMode(_config);
     private bool EffectiveEnableTun => _core.EffectiveEnableTun(_config);
@@ -157,6 +192,8 @@ public sealed partial class VpnController : IDisposable
             ? ConfigStore.ResolveDefaultDataDirectory()
             : baseDataDir;
         _configStore = new ConfigStore(_baseDataDir);
+        _uiStore = new UiPreferencesStore(_baseDataDir);
+        _cardOrder = _uiStore.Read().TunnelOrder ?? [];
         _ruDirect = new(_baseDataDir, direct: true);
         _adBlock = new(_baseDataDir, direct: false);
         _core = new CoreSessionService(_baseDataDir, runtimeDir);
@@ -170,17 +207,20 @@ public sealed partial class VpnController : IDisposable
             GetRunningMixedPort = GetRunningMixedPortOrNull,
             GetMihomoExePath = () => _core.MihomoExePath,
             GetConfig = () => _config,
-            SetConfig = cfg => _config = cfg,
+            SetConfig = cfg => RunInStateLock(() => _config = cfg),
             SaveConfig = cfg => _configStore.Save(cfg),
             AcquireOpLockAsync = ct => _opLock.WaitAsync(ct),
             ReleaseOpLock = () => _opLock.Release(),
             OnBeforeReloadAsync = OnBeforeCatalogReloadAsync,
             OnReloadCommittedAsync = OnCatalogReloadCommittedAsync,
             OnRollbackReloadAsync = OnCatalogRollbackReloadAsync,
-            GetLastError = () => _lastError,
-            SetLastError = err => _lastError = err,
+            GetLastError = () => RunInStateLock(() => _lastError),
+            SetLastError = err => RunInStateLock(() => _lastError = err),
             GetSnapshot = GetSnapshot,
-            EmitState = EmitState
+            EmitState = EmitState,
+            NotifyStateChanged = NotifyStateChanged,
+            OnScheduleChanged = RescheduleBackgroundMaintenance,
+            RunInStateLock = RunInStateLock
         });
 
         _backup = new SettingsBackupCoordinator(_baseDataDir, _subscriptions, new SettingsBackupCoordinatorHost
@@ -220,7 +260,7 @@ public sealed partial class VpnController : IDisposable
             GetCountries = () => _subscriptions.Countries,
             GetActiveMainNode = () => _routing.ActiveMainNode,
             IsPreferredHotspotInterfaceUp = IsPreferredHotspotInterfaceUp,
-            UpdateAdapters = adapters => _adapters = adapters,
+            UpdateAdapters = adapters => RunInStateLock(() => _adapters = adapters),
             TryAcquireOpLockZeroAsync = ct => _opLock.WaitAsync(0, ct),
             ReleaseOpLock = () => _opLock.Release(),
             OnPingsCommitted = OnPingsCommitted,
@@ -249,7 +289,7 @@ public sealed partial class VpnController : IDisposable
             ReleaseOpLock = () => _opLock.Release(),
             RefreshActiveNodeTickAsync = ct =>
                 _routing.RefreshActiveNodeFromApiAsync(_core, _config, _subscriptions.Nodes, _subscriptions.Countries, ct),
-            EmitState = () => EmitState(),
+            EmitState = NotifyStateChanged,
             BuildTelemetryPayload = BuildTelemetryPayload
         });
 
@@ -272,7 +312,8 @@ public sealed partial class VpnController : IDisposable
             RestartCoreAfterGuardChangeAsync = RestartCoreAfterGuardChangeAsync,
             HotReloadCoreAsync = ct => RegenerateAndHotReloadIfRunningAsync(ct),
             GetSnapshot = GetSnapshot,
-            EmitState = EmitState
+            EmitState = EmitState,
+            NotifyStateChanged = NotifyStateChanged
         });
 
         _gemini = new GeminiCalibrationCoordinator(new GeminiCalibrationCoordinatorHost
@@ -282,7 +323,8 @@ public sealed partial class VpnController : IDisposable
             IsSelfTestMode = () => IsSelfTestMode,
             GetConfig = () => _config,
             SaveConfig = () => _configStore.Save(_config),
-            GetNodes = () => _subscriptions.Nodes,
+            GetNodes = () => _config.UserChains.Count == 0 ? _subscriptions.Nodes :
+                _subscriptions.Nodes.FindAll(node => node.Chain == null),
             NodeLabel = NodeLabel,
             IsCoreRunning = () => _core.IsRunning,
             GetLiveApiClient = () => _core.ApiClient,
@@ -290,7 +332,7 @@ public sealed partial class VpnController : IDisposable
             GetActivePrimaryProbePort = () => _core.ActivePrimaryProbePort,
             AcquireOpLockAsync = ct => _opLock.WaitAsync(ct),
             ReleaseOpLock = () => _opLock.Release(),
-            GenerateConfigForCurrentRuntime = GenerateConfigForCurrentRuntime,
+            GenerateConfigForCurrentRuntime = () => GenerateConfigForCurrentRuntime(),
             UpdatePreviewStatus = UpdatePreviewGeneratedStatus,
             RegenerateAndHotReloadAsync = (ct, generated) => RegenerateAndHotReloadIfRunningAsync(ct, generated),
             SwitchSmartGoogleAiSelectorAsync = (node, ct) =>
@@ -300,6 +342,7 @@ public sealed partial class VpnController : IDisposable
                 _routing.CloseSmartGoogleAiConnectionsBestEffortAsync(
                     _core.ApiClient, _core.IsRunning, includeMatchingSelectors, ct),
             EmitState = EmitState,
+            NotifyStateChanged = NotifyStateChanged,
             EmitToast = EmitToast
         });
 
@@ -323,49 +366,53 @@ public sealed partial class VpnController : IDisposable
         {
             _core.ConfigureStartupBackends();
 
+            _firstRun = !File.Exists(_configStore.ConfigPath);
             _config = _configStore.Load();
             if (AppLanguages.IsSupported(_config.Language))
             {
                 AppLocalization.SetDefaultLanguage(_config.Language);
             }
             _cloudBackup.LoadStatus();
-            _ruDirect.Set(_config, _ruDirect.Load());
-            _adBlock.Set(_config, _adBlock.Load());
-            _guard.ReadState();
-            if (_config.GuardEnabled && IsSystemProxyMode)
+            RunInStateLock(() =>
             {
-                // WFP Guard requires TUN; never leave conflicting persisted mode.
-                _config.ConnectionMode = ConnectionModes.Tun;
-                _configStore.Save(_config);
-            }
+                _ruDirect.Set(_config, _ruDirect.Load());
+                _adBlock.Set(_config, _adBlock.Load());
+                _guard.ReadState();
+                if (_config.GuardEnabled && IsSystemProxyMode)
+                {
+                    // WFP Guard requires TUN; never leave conflicting persisted mode.
+                    _config.ConnectionMode = ConnectionModes.Tun;
+                    _configStore.Save(_config);
+                }
 
-            (bool autoEnabled, bool startMin) = AutostartService.GetStatus();
-            _config.AutostartEnabled = autoEnabled;
-            if (autoEnabled)
+                (bool autoEnabled, bool startMin) = AutostartService.GetStatus();
+                _config.AutostartEnabled = autoEnabled;
+                if (autoEnabled)
+                {
+                    _config.StartMinimizedToTray = startMin;
+                }
+
+                _subscriptions.LoadCatalog(_configStore);
+                _gemini.RestorePersistedActiveNodeOnStartup(_config, _subscriptions.Nodes, _configStore);
+            });
+
+            List<AdapterCandidate> probedAdapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
+            ForeignVpnWarning detectedForeign = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
+            RunInStateLock(() =>
             {
-                _config.StartMinimizedToTray = startMin;
-            }
-
-            _subscriptions.LoadCatalog(_configStore);
-            _gemini.RestorePersistedActiveNodeOnStartup(_config, _subscriptions.Nodes, _configStore);
-
-            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
-            _foreignVpn = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
+                _adapters = probedAdapters;
+                _foreignVpn = detectedForeign;
+            });
 
             UpdatePreviewGeneratedStatus();
-            if (!IsPreviewMode && !IsSelfTestMode)
-                _smartTimer = new Timer(_ => QueueSmartUpdates(), null, TimeSpan.Zero, TimeSpan.FromMinutes(15));
-            if (!IsPreviewMode && _config.AutoUpdateSubscriptionEnabled)
-            {
-                _subscriptions.StartAutoUpdateLoop();
-            }
+            RescheduleBackgroundMaintenance();
         }
         finally
         {
             _opLock.Release();
         }
 
-        EmitState();
+        NotifyStateChanged();
     }
 
     public async Task<AppStateSnapshot> RecheckEnvironmentAsync(CancellationToken ct = default)
@@ -373,12 +420,17 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
-            _foreignVpn = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
-            if (!_foreignVpn.HasConflict && !_core.IsRunning)
+            List<AdapterCandidate> adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
+            ForeignVpnWarning foreignVpn = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
+            RunInStateLock(() =>
             {
-                _lastError = null;
-            }
+                _adapters = adapters;
+                _foreignVpn = foreignVpn;
+                if (!_foreignVpn.HasConflict && !_core.IsRunning)
+                {
+                    _lastError = null;
+                }
+            });
 
             if (!_core.IsRunning)
             {
@@ -393,101 +445,242 @@ public sealed partial class VpnController : IDisposable
         }
     }
 
-    public AppStateSnapshot GetSnapshot()
+    public TrayState GetTrayState()
     {
-        bool coreRunning = IsCoreEffectivelyRunning;
-        var titles = _subscriptions.ProviderTitles();
-        return new AppStateSnapshot
+        lock (_snapshotLock)
         {
-            CoreRunning = coreRunning,
-            ConnectedSinceUtc = coreRunning && _config.MainVpnEnabled ? _core.ConnectedSinceUtc : null,
-            ConnectionMode = ConnectionModes.Normalize(_config.ConnectionMode),
-            ActiveConnectionMode = coreRunning
-                ? (_core.ActiveConnectionMode ?? ConnectionModes.Normalize(_config.ConnectionMode))
-                : null,
-            SystemProxyActive = coreRunning && (IsPreviewMode ? IsSystemProxyMode : _core.IsSystemProxyApplied),
-            SystemProxyPort = coreRunning && IsSystemProxyMode
-                ? (IsPreviewMode ? _config.MixedPort : _core.AppliedSystemProxyPort)
-                : null,
-            SuggestSystemProxyFallback = !coreRunning && !IsSystemProxyMode && !_config.GuardEnabled && _core.SuggestSystemProxyFallback,
-            IsElevated = CoreSessionService.IsProcessElevated(),
-            ServiceModeAvailable = _core.IsServiceModeAvailable(),
-            IsSelfTestMode = IsSelfTestMode,
-            IsPreviewMode = IsPreviewMode,
-            Language = Language,
-            MainVpnEnabled = _config.MainVpnEnabled,
-            MainSelectionMode = _config.MainSelectionMode,
-            MainCountryCode = _config.MainCountryCode,
-            MainPinnedServer = _config.MainPinnedServer,
-            ActiveMainNode = _routing.ActiveMainNode,
-            MainBlocked = _routing.MainBlocked,
-            MainConfirmed = IsPreviewMode || _routing.MainConfirmed,
-            MainDirect = _routing.MainDirect,
-            SpecialRoutes = _routing.BuildSpecialRoutes(_config, _subscriptions.Countries),
-            HotspotLteMode = _config.HotspotLteMode,
-            PreferredHotspotInterface = _config.PreferredHotspotInterface,
-            NetworkAdapters = [.. _adapters],
-            AutostartEnabled = _config.AutostartEnabled,
-            GuardEnabled = _config.GuardEnabled,
-            GuardState = _guard.State,
-            StartMinimizedToTray = _config.StartMinimizedToTray,
-            ChromeCompatibilityEnabled = _config.ChromeCompatibilityEnabled,
-            ProviderRulesEnabled = _config.ProviderRulesEnabled,
-            RuDirect = _ruDirect.Status(_config, coreRunning && _routing.RuDirectApplied),
-            AdBlock = _adBlock.Status(_config, coreRunning && _routing.AdBlockApplied),
-            DnsPreset = DnsSettings.NormalizePresetId(_config.DnsPreset),
-            CustomDnsServers = [.. DnsSettings.SanitizeStoredCustomServers(_config.CustomDnsServers)],
-            RegionalDnsPreset = PresetCatalog.Dns.NormalizeRegionalPresetId(_config.RegionalDnsPreset),
-            DnsFakeIpEnabled = _config.DnsFakeIpEnabled,
-            Ipv6Enabled = _config.Ipv6Enabled,
-            AllowLanEnabled = _config.AllowLanEnabled,
-            HideDeviceHwid = _config.HideDeviceHwid,
-            TlsFragmentEnabled = _config.TlsFragmentEnabled,
-            TlsFragmentPreset = AntiDpiSettings.NormalizeTlsFragmentPreset(_config.TlsFragmentPreset),
-            TlsFragmentLength = _config.TlsFragmentLength,
-            TlsFragmentInterval = _config.TlsFragmentInterval,
-            EchEnabled = _config.EchEnabled,
-            EchQueryServerName = _config.EchQueryServerName,
-            EchConfig = _config.EchConfig,
-            SmuxEnabled = _config.SmuxEnabled,
-            SmuxProtocol = AntiDpiSettings.NormalizeSmuxProtocol(_config.SmuxProtocol),
-            SmuxMaxConnections = AntiDpiSettings.NormalizeSmuxMaxConnections(_config.SmuxMaxConnections),
-            SmuxPadding = _config.SmuxPadding,
-            SmuxOnlyTcp = _config.SmuxOnlyTcp,
-            MixedPort = _core.IsRunning ? _core.EffectiveRunningMixedPort(_config) : _config.MixedPort,
-            AutoPingEnabled = _config.AutoPingEnabled,
-            LastAutoPingAt = _ping.LastAutoPingAt,
-            LastAutoPingCount = _ping.LastAutoPingCount,
-            AutoUpdateSubscriptionEnabled = _config.AutoUpdateSubscriptionEnabled,
-            AutoUpdateSubscriptionIntervalHours = NormalizeAutoUpdateSubscriptionIntervalHours(_config.AutoUpdateSubscriptionIntervalHours),
-            FaceitMoscowWhitelistEnabled = _config.FaceitMoscowWhitelistEnabled,
-            FaceitMoscowServer = _config.FaceitMoscowServer,
-            FaceitFarServer = _config.FaceitFarServer,
-            HasMoscowServers = _routing.HasMoscowServers,
-            FaceitWebBlocked = _routing.FaceitWebBlocked,
-            FaceitHasAutoFarUdpNodes = MihomoConfigGenerator.SelectFaceitFarUdpNodeNames(_subscriptions.Nodes).Count > 0,
-            Subscription = _subscriptions.CurrentSubscription(_routing.ActiveMainNode, titles),
-            Subscriptions = _subscriptions.BuildSubscriptionViews(titles),
-            Countries = [.. _subscriptions.Countries],
-            Servers = _subscriptions.CatalogServers(titles),
-            FavoriteServers = [.. _config.FavoriteServers],
-            Tunnels = [.. _config.Tunnels.Select(t => t.Clone())],
-            TunnelStatuses = _routing.CloneTunnelStatuses(),
-            ForeignVpn = IsPreviewMode ? new ForeignVpnWarning() : _foreignVpn,
-            ConfigWarnings = [.. _routing.ConfigWarnings],
-            TotalUploadBytes = _radar.TotalUploadBytes,
-            TotalDownloadBytes = _radar.TotalDownloadBytes,
-            UploadSpeedBps = _radar.UploadSpeedBps,
-            DownloadSpeedBps = _radar.DownloadSpeedBps,
-            AppUpdate = _updates.GetSnapshot(),
-            GeminiCalibration = _gemini.BuildStatusSnapshot(_config.GeminiCalibrationEnabled),
-            CloudBackup = _cloudBackup.GetStatus(),
-            LastError = _lastError,
-            LastToast = _lastToast
-        };
+            bool coreRunning = IsCoreEffectivelyRunning;
+            string? activeMainNode = _routing.ActiveMainNode;
+            ServerNode? activeNode = string.IsNullOrWhiteSpace(activeMainNode)
+                ? null
+                : _subscriptions.Nodes.FirstOrDefault(n => string.Equals(n.Name, activeMainNode, StringComparison.Ordinal));
+            string countryCode = activeNode?.CountryCode ?? _config.MainCountryCode;
+            string countryNameRu = activeNode?.CountryNameRu
+                ?? _subscriptions.Countries.FirstOrDefault(c => string.Equals(c.CountryCode, countryCode, StringComparison.OrdinalIgnoreCase))?.CountryNameRu
+                ?? countryCode;
+
+            return new TrayState(
+                CoreRunning: coreRunning,
+                MainVpnEnabled: _config.MainVpnEnabled,
+                MainBlocked: _routing.MainBlocked,
+                MainConfirmed: IsPreviewMode || _routing.MainConfirmed,
+                MainDirect: _routing.MainDirect,
+                GuardEnabled: _config.GuardEnabled,
+                GuardState: _guard.State,
+                ConnectionMode: ConnectionModes.Normalize(_config.ConnectionMode),
+                Language: Language,
+                MainSelectionMode: _config.MainSelectionMode,
+                MainCountryCode: _config.MainCountryCode,
+                MainPinnedServer: _config.MainPinnedServer,
+                ActiveMainNode: activeMainNode,
+                ActiveCountryCode: countryCode,
+                ActiveCountryNameRu: countryNameRu,
+                LastError: _lastError);
+        }
     }
 
-    public async Task<AppStateSnapshot> StartCoreAsync(bool bypassForeignCheck = false, CancellationToken ct = default)
+    public TrayQuickSelectData GetTrayQuickSelectData()
+    {
+        lock (_snapshotLock)
+        {
+            var nodes = _subscriptions.Nodes;
+            var countries = _subscriptions.Countries;
+            var titles = _subscriptions.Profiles.Length > 1 ? _subscriptions.ProviderTitles() : null;
+            Dictionary<string, ServerNode> byName = new(nodes.Count, StringComparer.Ordinal);
+            foreach (ServerNode node in nodes)
+            {
+                byName.TryAdd(node.Name, node);
+            }
+
+            bool isPinnedMode = string.Equals(_config.MainSelectionMode, "PinnedServer", StringComparison.OrdinalIgnoreCase) &&
+                                !string.IsNullOrWhiteSpace(_config.MainPinnedServer);
+
+            List<TrayFavoriteServerItem> favorites = [];
+            foreach (string favKey in _config.FavoriteServers)
+            {
+                if (favorites.Count >= 24)
+                {
+                    break;
+                }
+
+                if (!byName.TryGetValue(favKey, out ServerNode? node))
+                {
+                    continue;
+                }
+
+                string? providerTitle = titles is not null && titles.TryGetValue(node.ProviderId, out string? pt)
+                    ? pt
+                    : null;
+                favorites.Add(new TrayFavoriteServerItem(
+                    ServerKey: node.Name,
+                    DisplayName: node.DisplayName,
+                    CountryCode: node.CountryCode,
+                    ProviderTitle: providerTitle,
+                    PingMs: node.PingMs,
+                    IsSelected: isPinnedMode && string.Equals(_config.MainPinnedServer, node.Name, StringComparison.Ordinal)));
+            }
+
+            List<TrayCountryItem> countryItems = new(Math.Min(countries.Count, 32));
+            foreach (CountrySummary c in countries)
+            {
+                if (countryItems.Count >= 32)
+                {
+                    break;
+                }
+
+                countryItems.Add(new TrayCountryItem(
+                    CountryCode: c.CountryCode,
+                    CountryNameRu: c.CountryNameRu,
+                    ServerCount: c.NodeCount,
+                    BestPingMs: c.BestPingMs,
+                    IsSelected: !isPinnedMode && string.Equals(_config.MainCountryCode, c.CountryCode, StringComparison.OrdinalIgnoreCase)));
+            }
+
+            ServerNode? activeNode = string.IsNullOrWhiteSpace(_routing.ActiveMainNode)
+                ? null
+                : byName.GetValueOrDefault(_routing.ActiveMainNode);
+            string activeCc = activeNode?.CountryCode ?? _config.MainCountryCode;
+            string activeNameRu = activeNode?.CountryNameRu
+                ?? countries.FirstOrDefault(c => string.Equals(c.CountryCode, activeCc, StringComparison.OrdinalIgnoreCase))?.CountryNameRu
+                ?? activeCc;
+
+            return new TrayQuickSelectData(
+                MainSelectionMode: _config.MainSelectionMode,
+                MainCountryCode: _config.MainCountryCode,
+                MainPinnedServer: _config.MainPinnedServer,
+                ActiveCountryCode: activeCc,
+                ActiveCountryNameRu: activeNameRu,
+                HasNodes: nodes.Count > 0,
+                FavoriteServers: favorites,
+                Countries: countryItems);
+        }
+    }
+
+    public AppStateSnapshot GetSnapshot()
+    {
+        Interlocked.Increment(ref _snapshotBuildCount);
+        bool isElevated = CoreSessionService.IsProcessElevated();
+        bool serviceModeAvailable = _core.IsServiceModeAvailable();
+
+        lock (_snapshotLock)
+        {
+            bool coreRunning = IsCoreEffectivelyRunning;
+            var titles = _subscriptions.ProviderTitles();
+            return new AppStateSnapshot
+            {
+                FirstRun = _firstRun && !IsSelfTestMode && !IsPreviewMode && !coreRunning &&
+                    !_config.GuardEnabled && _subscriptions.Profiles.Length == 0 && _subscriptions.Nodes.Count == 0,
+                CoreRunning = coreRunning,
+                ConnectedSinceUtc = coreRunning && _config.MainVpnEnabled ? _core.ConnectedSinceUtc : null,
+                ConnectionMode = ConnectionModes.Normalize(_config.ConnectionMode),
+                ActiveConnectionMode = coreRunning
+                    ? (_core.ActiveConnectionMode ?? ConnectionModes.Normalize(_config.ConnectionMode))
+                    : null,
+                SystemProxyActive = coreRunning && (IsPreviewMode ? IsSystemProxyMode : _core.IsSystemProxyApplied),
+                SystemProxyPort = coreRunning && IsSystemProxyMode
+                    ? (IsPreviewMode ? _config.MixedPort : _core.AppliedSystemProxyPort)
+                    : null,
+                SuggestSystemProxyFallback = !coreRunning && !IsSystemProxyMode && !_config.GuardEnabled && _core.SuggestSystemProxyFallback,
+                IsElevated = isElevated,
+                ServiceModeAvailable = serviceModeAvailable,
+                IsSelfTestMode = IsSelfTestMode,
+                IsPreviewMode = IsPreviewMode,
+                Language = Language,
+                MainVpnEnabled = _config.MainVpnEnabled,
+                MainSelectionMode = _config.MainSelectionMode,
+                MainCountryCode = _config.MainCountryCode,
+                MainPinnedServer = _config.MainPinnedServer,
+                ActiveMainNode = _routing.ActiveMainNode,
+                MainBlocked = _routing.MainBlocked,
+                MainConfirmed = IsPreviewMode || _routing.MainConfirmed,
+                MainDirect = _routing.MainDirect,
+                SpecialRoutes = _routing.BuildSpecialRoutes(_config, _subscriptions.Countries),
+                HotspotLteMode = _config.HotspotLteMode,
+                PreferredHotspotInterface = _config.PreferredHotspotInterface,
+                NetworkAdapters = [.. _adapters],
+                AutostartEnabled = _config.AutostartEnabled,
+                GuardEnabled = _config.GuardEnabled,
+                GuardState = _guard.State,
+                StartMinimizedToTray = _config.StartMinimizedToTray,
+                ChromeCompatibilityEnabled = _config.ChromeCompatibilityEnabled,
+                ProviderRulesEnabled = _config.ProviderRulesEnabled,
+                RuDirect = _ruDirect.Status(_config, coreRunning && _routing.RuDirectApplied),
+                AdBlock = _adBlock.Status(_config, coreRunning && _routing.AdBlockApplied),
+                DnsPreset = DnsSettings.NormalizePresetId(_config.DnsPreset),
+                CustomDnsServers = [.. DnsSettings.SanitizeStoredCustomServers(_config.CustomDnsServers)],
+                RegionalDnsPreset = PresetCatalog.Dns.NormalizeRegionalPresetId(_config.RegionalDnsPreset),
+                DnsFakeIpEnabled = _config.DnsFakeIpEnabled,
+                Ipv6Enabled = _config.Ipv6Enabled,
+                AllowLanEnabled = _config.AllowLanEnabled,
+                HideDeviceHwid = _config.HideDeviceHwid,
+                TlsFragmentEnabled = _config.TlsFragmentEnabled,
+                TlsFragmentPreset = AntiDpiSettings.NormalizeTlsFragmentPreset(_config.TlsFragmentPreset),
+                TlsFragmentLength = _config.TlsFragmentLength,
+                TlsFragmentInterval = _config.TlsFragmentInterval,
+                EchEnabled = _config.EchEnabled,
+                EchQueryServerName = _config.EchQueryServerName,
+                EchConfig = _config.EchConfig,
+                SmuxEnabled = _config.SmuxEnabled,
+                SmuxProtocol = AntiDpiSettings.NormalizeSmuxProtocol(_config.SmuxProtocol),
+                SmuxMaxConnections = AntiDpiSettings.NormalizeSmuxMaxConnections(_config.SmuxMaxConnections),
+                SmuxPadding = _config.SmuxPadding,
+                SmuxOnlyTcp = _config.SmuxOnlyTcp,
+                MixedPort = _core.IsRunning ? _core.EffectiveRunningMixedPort(_config) : _config.MixedPort,
+                AutoPingEnabled = _config.AutoPingEnabled,
+                LastAutoPingAt = _ping.LastAutoPingAt,
+                LastAutoPingCount = _ping.LastAutoPingCount,
+                AutoUpdateSubscriptionEnabled = _config.AutoUpdateSubscriptionEnabled,
+                AutoUpdateSubscriptionIntervalHours = NormalizeAutoUpdateSubscriptionIntervalHours(_config.AutoUpdateSubscriptionIntervalHours),
+                FaceitMoscowWhitelistEnabled = _config.FaceitMoscowWhitelistEnabled,
+                FaceitMoscowServer = _config.FaceitMoscowServer,
+                FaceitFarServer = _config.FaceitFarServer,
+                HasMoscowServers = _routing.HasMoscowServers,
+                FaceitWebBlocked = _routing.FaceitWebBlocked,
+                FaceitHasAutoFarUdpNodes = MihomoConfigGenerator.SelectFaceitFarUdpNodeNames(_subscriptions.Nodes).Count > 0,
+                Subscription = _subscriptions.CurrentSubscription(_routing.ActiveMainNode, titles),
+                Subscriptions = _subscriptions.BuildSubscriptionViews(titles),
+                Countries = [.. _subscriptions.Countries],
+                UserChains = [.. _config.UserChains],
+                Servers = _subscriptions.CatalogServers(titles),
+                FavoriteServers = [.. _config.FavoriteServers],
+                Tunnels = [.. Cards(_cardOrder).Select(t => t.Clone())],
+                GeminiConflicts = _routing.GeminiConflicts,
+                CanUndoRoute = CanUndoRoute,
+                TunnelPriority = [.. _config.Tunnels.Select(t => t.Id)],
+                TunnelStatuses = _routing.CloneTunnelStatuses(),
+                ForeignVpn = IsPreviewMode ? new ForeignVpnWarning() : _foreignVpn,
+                ConfigWarnings = [.. _routing.ConfigWarnings],
+                TotalUploadBytes = _radar.TotalUploadBytes,
+                TotalDownloadBytes = _radar.TotalDownloadBytes,
+                UploadSpeedBps = _radar.UploadSpeedBps,
+                DownloadSpeedBps = _radar.DownloadSpeedBps,
+                AppUpdate = _updates.GetSnapshot(),
+                GeminiCalibration = _gemini.BuildStatusSnapshot(_config.GeminiCalibrationEnabled),
+                CloudBackup = _cloudBackup.GetStatus(),
+                LastError = _lastError,
+                LastToast = _lastToast
+            };
+        }
+    }
+
+    public Task<AppStateSnapshot> StartCoreAsync(bool bypassForeignCheck = false, CancellationToken ct = default) =>
+        StartCoreCoreAsync(bypassForeignCheck, ct).ContinueWith(
+            t =>
+            {
+                t.GetAwaiter().GetResult();
+                return GetSnapshot();
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+    public async Task<TrayState> StartCoreForTrayAsync(bool bypassForeignCheck = false, CancellationToken ct = default)
+    {
+        await StartCoreCoreAsync(bypassForeignCheck, ct).ConfigureAwait(false);
+        return GetTrayState();
+    }
+
+    private async Task StartCoreCoreAsync(bool bypassForeignCheck, CancellationToken ct)
     {
         bool shouldTriggerInitialGeminiCalibration = false;
         bool shouldScheduleStartupReserveCheck = false;
@@ -500,25 +693,33 @@ public sealed partial class VpnController : IDisposable
                 _core.StartPreview(_config);
                 _lastError = null;
                 EmitToast("info", AppLocalization.T("controller.previewStarted"));
-                return EmitState();
+                NotifyStateChanged();
+                return;
             }
 
             if (_core.IsRunning)
             {
-                return EmitState();
+                NotifyStateChanged();
+                return;
             }
 
             _core.EnsureSelfTestBackendIfNeeded();
-            _lastError = null;
+            RunInStateLock(() => _lastError = null);
             _core.ClearFallbackSuggestion();
-            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
-            _foreignVpn = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
+            List<AdapterCandidate> adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
+            ForeignVpnWarning foreignVpn = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
+            RunInStateLock(() =>
+            {
+                _adapters = adapters;
+                _foreignVpn = foreignVpn;
+            });
 
             if (_foreignVpn.BlocksStart(bypassForeignCheck, enableTun: EffectiveEnableTun))
             {
-                _lastError = _foreignVpn.Summary;
+                RunInStateLock(() => _lastError = _foreignVpn.Summary);
                 EmitToast("warning", _foreignVpn.Summary);
-                return EmitState();
+                NotifyStateChanged();
+                return;
             }
 
             await _ping.EndPingAsync(AppLocalization.T("ping.reason.coreStarting")).ConfigureAwait(false);
@@ -550,14 +751,15 @@ public sealed partial class VpnController : IDisposable
                 : useSystemProxy
                     ? AppLocalization.T("controller.startedSystemProxy")
                     : AppLocalization.T("controller.startedTun"));
-            return EmitState();
+            NotifyStateChanged();
         }
         catch (Exception ex)
         {
-            _lastError = ex.Message;
+            string safeErr = CoreErrorSanitizer.SanitizeUiError(ex.Message);
+            RunInStateLock(() => _lastError = safeErr);
             _core.RecordStartFailure(_config, ex);
-            EmitToast("error", AppLocalization.F("controller.startFailed", ex.Message));
-            EmitState();
+            EmitToast("error", AppLocalization.F("controller.startFailed", safeErr));
+            NotifyStateChanged();
             throw;
         }
         finally
@@ -569,6 +771,18 @@ public sealed partial class VpnController : IDisposable
 
     public async Task<AppStateSnapshot> StopCoreAsync(CancellationToken ct = default)
     {
+        await StopCoreCoreAsync(ct).ConfigureAwait(false);
+        return GetSnapshot();
+    }
+
+    public async Task<TrayState> StopCoreForTrayAsync(CancellationToken ct = default)
+    {
+        await StopCoreCoreAsync(ct).ConfigureAwait(false);
+        return GetTrayState();
+    }
+
+    private async Task StopCoreCoreAsync(CancellationToken ct)
+    {
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -578,7 +792,8 @@ public sealed partial class VpnController : IDisposable
                 _radar.ResetSpeeds();
                 _lastError = null;
                 EmitToast("info", AppLocalization.T("controller.previewStopped"));
-                return EmitState();
+                NotifyStateChanged();
+                return;
             }
 
             // Restore Windows System Proxy BEFORE stopping mihomo so apps never hit a dead loopback port.
@@ -593,7 +808,7 @@ public sealed partial class VpnController : IDisposable
             _radar.ResetSpeeds();
             _lastError = null;
             EmitToast("info", AppLocalization.T("controller.stopped"));
-            return EmitState();
+            NotifyStateChanged();
         }
         finally
         {
@@ -602,6 +817,18 @@ public sealed partial class VpnController : IDisposable
     }
 
     public async Task<AppStateSnapshot> ToggleMainVpnAsync(bool enabled, CancellationToken ct = default)
+    {
+        await ToggleMainVpnCoreAsync(enabled, ct).ConfigureAwait(false);
+        return GetSnapshot();
+    }
+
+    public async Task<TrayState> ToggleMainVpnForTrayAsync(bool enabled, CancellationToken ct = default)
+    {
+        await ToggleMainVpnCoreAsync(enabled, ct).ConfigureAwait(false);
+        return GetTrayState();
+    }
+
+    private async Task ToggleMainVpnCoreAsync(bool enabled, CancellationToken ct)
     {
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -614,7 +841,7 @@ public sealed partial class VpnController : IDisposable
             EmitToast("info", enabled ? AppLocalization.T("controller.mainVpnOn") : _config.GuardEnabled
                 ? AppLocalization.T("controller.mainVpnOffGuard")
                 : AppLocalization.T("controller.mainVpnOffDirect"));
-            return EmitState();
+            NotifyStateChanged();
         }
         finally
         {
@@ -626,6 +853,30 @@ public sealed partial class VpnController : IDisposable
         string countryCode,
         string? pinnedServer = null,
         CancellationToken ct = default)
+    {
+        await SelectMainCountryCoreAsync(countryCode, pinnedServer, ct).ConfigureAwait(false);
+        return GetSnapshot();
+    }
+
+    public async Task<TrayState> SelectMainCountryForTrayAsync(
+        string countryCode,
+        string? pinnedServer = null,
+        CancellationToken ct = default)
+    {
+        await SelectMainCountryCoreAsync(countryCode, pinnedServer, ct).ConfigureAwait(false);
+        return GetTrayState();
+    }
+
+    public async Task<TrayState> RefreshSubscriptionForTrayAsync(CancellationToken ct = default)
+    {
+        await _subscriptions.RefreshFromTrayAsync(ct).ConfigureAwait(false);
+        return GetTrayState();
+    }
+
+    private async Task SelectMainCountryCoreAsync(
+        string countryCode,
+        string? pinnedServer,
+        CancellationToken ct)
     {
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -666,7 +917,7 @@ public sealed partial class VpnController : IDisposable
                 EmitToast("info", AppLocalization.F("controller.mainCountry", countryName));
             }
 
-            return EmitState();
+            NotifyStateChanged();
         }
         finally
         {
@@ -683,8 +934,12 @@ public sealed partial class VpnController : IDisposable
         try
         {
             await _ping.EndPingAsync(AppLocalization.T("ping.reason.adapterChanged")).ConfigureAwait(false);
-            _adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
-            bool needsReload = RoutingEngine.ApplyHotspotLte(_config, _adapters, enabled, interfaceName);
+            List<AdapterCandidate> adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
+            bool needsReload = RunInStateLock(() =>
+            {
+                _adapters = adapters;
+                return RoutingEngine.ApplyHotspotLte(_config, _adapters, enabled, interfaceName);
+            });
             _configStore.Save(_config);
 
             if (!needsReload)
@@ -710,63 +965,6 @@ public sealed partial class VpnController : IDisposable
         }
     }
 
-    public async Task<AppStateSnapshot> SaveTunnelAsync(TunnelRule rule, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(rule);
-
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            SaveTunnelMutation mutation = _routing.ApplySaveTunnel(_config, rule, _subscriptions.ResolveServerKey);
-            _configStore.Save(_config);
-            if (mutation.VisualFavoriteOnly)
-            {
-                return EmitState();
-            }
-
-            GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-            generated.InitialTunnelStatuses.TryGetValue(mutation.SavedRule.Id, out TunnelRuntimeStatus? updatedStatus);
-            await _routing.CloseTunnelConnectionsBestEffortAsync(
-                _core.ApiClient,
-                _core.IsRunning,
-                _config,
-                mutation.PreviousRule,
-                mutation.PreviousStatus,
-                mutation.SavedRule,
-                updatedStatus,
-                ct).ConfigureAwait(false);
-            EmitToast("success", AppLocalization.F("controller.tunnelSaved", mutation.SavedRule.Name));
-            return EmitState();
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-    }
-
-    public async Task<AppStateSnapshot> SetTunnelFavoriteAsync(string id, bool isFavorite, CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(id))
-        {
-            throw new ArgumentException(AppLocalization.T("controller.tunnelIdMissing"), nameof(id));
-        }
-
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (RoutingEngine.ApplySetTunnelFavorite(_config, id, isFavorite))
-            {
-                _configStore.Save(_config);
-            }
-
-            return EmitState();
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-    }
-
     public async Task<AppStateSnapshot> SetFavoriteServersAsync(IReadOnlyList<string> serverNames, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(serverNames);
@@ -774,159 +972,8 @@ public sealed partial class VpnController : IDisposable
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            RoutingEngine.ApplySetFavoriteServers(_config, serverNames, _subscriptions.ResolveServerKey);
+            RunInStateLock(() => RoutingEngine.ApplySetFavoriteServers(_config, serverNames, _subscriptions.ResolveServerKey));
             _configStore.Save(_config);
-            return EmitState();
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-    }
-
-    public async Task<AppStateSnapshot> ReorderTunnelsAsync(IReadOnlyList<string> orderedTunnelIds, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(orderedTunnelIds);
-
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (RoutingEngine.ApplyReorderTunnels(_config, orderedTunnelIds))
-            {
-                _configStore.Save(_config);
-            }
-
-            return EmitState();
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-    }
-
-    public async Task<AppStateSnapshot> SetTunnelHiddenAsync(string id, bool isHidden, CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(id))
-        {
-            throw new ArgumentException(AppLocalization.T("controller.tunnelIdMissing"), nameof(id));
-        }
-
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            HideTunnelMutation mutation = _routing.ApplySetTunnelHidden(_config, id, isHidden);
-            if (!mutation.Changed || mutation.Target is null)
-            {
-                return EmitState();
-            }
-
-            _configStore.Save(_config);
-            if (isHidden)
-            {
-                if (mutation.NeedsReload)
-                {
-                    GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-                    generated.InitialTunnelStatuses.TryGetValue(mutation.Target.Id, out TunnelRuntimeStatus? updatedStatus);
-                    await _routing.CloseTunnelConnectionsBestEffortAsync(
-                        _core.ApiClient,
-                        _core.IsRunning,
-                        _config,
-                        mutation.PreviousRule,
-                        mutation.PreviousStatus,
-                        mutation.Target,
-                        updatedStatus,
-                        ct).ConfigureAwait(false);
-                }
-
-                EmitToast("info", AppLocalization.F("controller.tunnelHidden", mutation.Target.Name));
-            }
-            else
-            {
-                EmitToast("success", AppLocalization.F("controller.tunnelRestored", mutation.Target.Name));
-            }
-
-            return EmitState();
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-    }
-
-    public async Task<AppStateSnapshot> DeleteTunnelAsync(string id, CancellationToken ct = default)
-    {
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            DeleteTunnelMutation mutation = _routing.ApplyDeleteTunnel(_config, id);
-            if (mutation.RemovedRule is null)
-            {
-                return EmitState();
-            }
-
-            _configStore.Save(_config);
-            await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-            await _routing.CloseTunnelConnectionsBestEffortAsync(
-                _core.ApiClient,
-                _core.IsRunning,
-                _config,
-                mutation.RemovedRule,
-                mutation.PreviousStatus,
-                updatedRule: null,
-                updatedStatus: null,
-                ct).ConfigureAwait(false);
-            EmitToast("info", AppLocalization.F("controller.tunnelDeleted", mutation.RemovedRule.Name));
-            return EmitState();
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-    }
-
-    public async Task<AppStateSnapshot> ReassignRadarItemAsync(
-        string processName,
-        string host,
-        string targetTunnelId,
-        TunnelRouteMode? routeMode = null,
-        string? targetKey = null,
-        string? newTunnelName = null,
-        CancellationToken ct = default)
-    {
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            RadarReassignMutation mutation = _routing.ApplyReassignRadarItem(
-                _config,
-                processName,
-                host,
-                targetTunnelId,
-                routeMode,
-                targetKey,
-                newTunnelName);
-
-            _configStore.Save(_config);
-            GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-            generated.InitialTunnelStatuses.TryGetValue(mutation.Target.Id, out TunnelRuntimeStatus? updatedStatus);
-            await _routing.CloseTunnelConnectionsBestEffortAsync(
-                _core.ApiClient,
-                _core.IsRunning,
-                _config,
-                mutation.PreviousRule,
-                mutation.PreviousStatus,
-                mutation.Target,
-                updatedStatus,
-                ct).ConfigureAwait(false);
-
-            // Close existing connections for this process/host so new routing applies immediately.
-            await _routing.CloseRadarItemConnectionsBestEffortAsync(
-                _core.ApiClient,
-                _core.IsRunning,
-                mutation.NormalizedProcess,
-                mutation.NormalizedHost,
-                ct).ConfigureAwait(false);
-
-            EmitToast("success", AppLocalization.F("controller.trafficReassigned", mutation.Target.Name));
             return EmitState();
         }
         finally
@@ -1090,14 +1137,17 @@ public sealed partial class VpnController : IDisposable
         try
         {
             bool changed = !string.Equals(_config.Language, normalized, StringComparison.Ordinal);
-            _config.Language = normalized;
-            AppLocalization.SetDefaultLanguage(normalized);
+            RunInStateLock(() =>
+            {
+                _config.Language = normalized;
+                AppLocalization.SetDefaultLanguage(normalized);
+                _foreignVpn = ForeignVpnDetector.RebuildSummary(_foreignVpn);
+            });
             if (changed)
             {
                 _configStore.Save(_config);
             }
 
-            _foreignVpn = ForeignVpnDetector.RebuildSummary(_foreignVpn);
             // Re-localize warnings, tunnel targets, special routes, and active main node
             // purely in memory without touching the running core or dropping any connection.
             GeneratedMihomoConfig preview = GenerateConfigForCurrentRuntime();
@@ -1138,7 +1188,7 @@ public sealed partial class VpnController : IDisposable
                 return EmitState();
             }
 
-            mutation.Apply(_config);
+            RunInStateLock(() => mutation.Apply(_config));
             try
             {
                 await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
@@ -1146,10 +1196,10 @@ public sealed partial class VpnController : IDisposable
             }
             catch
             {
-                mutation.Revert(_config);
+                RunInStateLock(() => mutation.Revert(_config));
                 try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false); }
-                catch { _lastError = AppLocalization.T("controller.rollbackDnsFailed"); }
-                throw new InvalidOperationException(_lastError ?? AppLocalization.T("controller.applyDnsFailed"));
+                catch { RunInStateLock(() => _lastError = AppLocalization.T("controller.rollbackDnsFailed")); }
+                throw new InvalidOperationException(RunInStateLock(() => _lastError) ?? AppLocalization.T("controller.applyDnsFailed"));
             }
 
             return EmitState();
@@ -1242,7 +1292,7 @@ public sealed partial class VpnController : IDisposable
                 return EmitState();
             }
 
-            mutation.Apply(_config);
+            RunInStateLock(() => mutation.Apply(_config));
             try
             {
                 await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
@@ -1250,10 +1300,10 @@ public sealed partial class VpnController : IDisposable
             }
             catch
             {
-                mutation.Revert(_config);
+                RunInStateLock(() => mutation.Revert(_config));
                 try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false); }
-                catch { _lastError = AppLocalization.T("controller.rollbackAntiDpiFailed"); }
-                throw new InvalidOperationException(_lastError ?? AppLocalization.T("controller.applyAntiDpiFailed"));
+                catch { RunInStateLock(() => _lastError = AppLocalization.T("controller.rollbackAntiDpiFailed")); }
+                throw new InvalidOperationException(RunInStateLock(() => _lastError) ?? AppLocalization.T("controller.applyAntiDpiFailed"));
             }
 
             return EmitState();
@@ -1261,6 +1311,170 @@ public sealed partial class VpnController : IDisposable
         finally
         {
             _opLock.Release();
+        }
+    }
+
+    public async Task<NodeCompatibilityReport> DiagnoseNodeCompatibilityAsync(
+        string serverId,
+        string? probeExitUrl = null,
+        CancellationToken ct = default,
+        string? probeDnsServer = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        (ServerNode? node, List<ServerNode> catalog, AppConfig cfgCopy) = CaptureNodeForCompatibility(serverId);
+        if (node is null)
+        {
+            throw new InvalidOperationException(AppLocalization.T("compat.error.nodeNotFound"));
+        }
+
+        return await NodeCompatibilityService.DiagnoseNodeAsync(
+            node,
+            catalog,
+            cfgCopy,
+            _core.MihomoExePath,
+            _core.ProbeWorkDir,
+            isPreviewMode: IsPreviewMode,
+            probeExitUrl: probeExitUrl,
+            probeDnsServer: probeDnsServer,
+            ct: ct).ConfigureAwait(false);
+    }
+
+    public async Task<NodeCompatibilityReport> AutoTuneNodeCompatibilityAsync(
+        string serverId,
+        string? probeExitUrl = null,
+        CancellationToken ct = default,
+        string? probeDnsServer = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        (ServerNode? node, List<ServerNode> catalog, AppConfig cfgCopy) = CaptureNodeForCompatibility(serverId);
+        if (node is null)
+        {
+            throw new InvalidOperationException(AppLocalization.T("compat.error.nodeNotFound"));
+        }
+
+        (NodeCompatibilityReport report, NodeCompatibilityOverride? winningOverride) =
+            await NodeCompatibilityService.AutoTuneNodeAsync(
+                node,
+                catalog,
+                cfgCopy,
+                _core.MihomoExePath,
+                _core.ProbeWorkDir,
+                isPreviewMode: IsPreviewMode,
+                probeExitUrl: probeExitUrl,
+                probeDnsServer: probeDnsServer,
+                ct: ct).ConfigureAwait(false);
+
+        if (winningOverride is { HasAnyEffect: true })
+        {
+            await _opLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                NodeCompatibilityOverride? previous = null;
+                bool hadPrevious = false;
+                RunInStateLock(() =>
+                {
+                    _config.NodeCompatibilityOverrides ??= new(StringComparer.Ordinal);
+                    hadPrevious = _config.NodeCompatibilityOverrides.TryGetValue(node.Name, out previous);
+                    _config.NodeCompatibilityOverrides[node.Name] = winningOverride;
+                });
+
+                try
+                {
+                    await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
+                    _configStore.Save(_config);
+                }
+                catch
+                {
+                    RunInStateLock(() =>
+                    {
+                        if (hadPrevious && previous is not null)
+                        {
+                            _config.NodeCompatibilityOverrides[node.Name] = previous;
+                        }
+                        else
+                        {
+                            _config.NodeCompatibilityOverrides.Remove(node.Name);
+                        }
+                    });
+                    try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false); }
+                    catch { }
+                    throw;
+                }
+            }
+            finally
+            {
+                _opLock.Release();
+            }
+
+            NotifyStateChanged();
+        }
+
+        return report;
+    }
+
+    public async Task<AppStateSnapshot> ClearNodeCompatibilityOverrideAsync(
+        string serverId,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            string? resolved = _subscriptions.ResolveServerKey(serverId);
+            string targetKey = string.IsNullOrWhiteSpace(resolved) ? (serverId?.Trim() ?? string.Empty) : resolved;
+            NodeCompatibilityOverride? previous = null;
+            bool removed = false;
+            RunInStateLock(() =>
+            {
+                if (_config.NodeCompatibilityOverrides is not null &&
+                    _config.NodeCompatibilityOverrides.TryGetValue(targetKey, out previous))
+                {
+                    removed = _config.NodeCompatibilityOverrides.Remove(targetKey);
+                }
+            });
+
+            if (!removed)
+            {
+                return EmitState();
+            }
+
+            try
+            {
+                await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
+                _configStore.Save(_config);
+            }
+            catch
+            {
+                RunInStateLock(() =>
+                {
+                    if (previous is not null)
+                    {
+                        _config.NodeCompatibilityOverrides[targetKey] = previous;
+                    }
+                });
+                try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false); }
+                catch { }
+                throw;
+            }
+
+            return EmitState();
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    private (ServerNode? Node, List<ServerNode> Catalog, AppConfig ConfigCopy) CaptureNodeForCompatibility(string serverId)
+    {
+        lock (_snapshotLock)
+        {
+            string? resolved = _subscriptions.ResolveServerKey(serverId);
+            string lookup = string.IsNullOrWhiteSpace(resolved) ? (serverId?.Trim() ?? string.Empty) : resolved;
+            List<ServerNode> catalog = [.. _subscriptions.Nodes];
+            ServerNode? match = catalog.FirstOrDefault(n => string.Equals(n.Name, lookup, StringComparison.Ordinal));
+            AppConfig cfgCopy = _config.CopyForRoutes();
+            return (match, catalog, cfgCopy);
         }
     }
 
@@ -1513,19 +1727,30 @@ public sealed partial class VpnController : IDisposable
         }
 
         _disposed = true;
-        _smartTimer?.Dispose();
-        _smartStop.Cancel();
+        _core.UnexpectedExit -= OnSupervisorUnexpectedExit;
+        try { _lifecycleCts.Cancel(); } catch { }
+        DisposeSmartRules();
+
+        Task? pendingExit;
+        lock (_unexpectedExitLock)
+        {
+            pendingExit = _pendingUnexpectedExitTask;
+            _pendingUnexpectedExitTask = null;
+        }
+        try { pendingExit?.Wait(TimeSpan.FromSeconds(1.5)); } catch { }
+
         _core.RestoreSystemProxyBestEffort();
         _guard.StopAsync().GetAwaiter().GetResult();
-        _core.UnexpectedExit -= OnSupervisorUnexpectedExit;
         _gemini.Dispose();
         _subscriptions.StopAutoUpdateLoop();
         _ping.Dispose();
         _radar.Dispose();
+        _insights.Dispose();
         _updates.Dispose();
         _cloudBackup.Dispose();
         _subscriptions.Dispose();
         _core.Dispose();
+        _lifecycleCts.Dispose();
         _opLock.Dispose();
     }
 
@@ -1542,7 +1767,7 @@ public sealed partial class VpnController : IDisposable
         try
         {
             if (!isChanged()) return EmitState();
-            apply();
+            RunInStateLock(apply);
             try
             {
                 await RegenerateAndHotReloadIfRunningAsync(ct, force: force).ConfigureAwait(false);
@@ -1550,10 +1775,10 @@ public sealed partial class VpnController : IDisposable
             }
             catch
             {
-                revert();
+                RunInStateLock(revert);
                 try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None, force: force).ConfigureAwait(false); }
-                catch { _lastError = rollbackError; }
-                throw new InvalidOperationException(_lastError ?? applyError);
+                catch { RunInStateLock(() => _lastError = rollbackError); }
+                throw new InvalidOperationException(RunInStateLock(() => _lastError) ?? applyError);
             }
 
             return EmitState();
@@ -1604,6 +1829,7 @@ public sealed partial class VpnController : IDisposable
         _guard.Start();
         await _routing.CloseMainConnectionsBestEffortAsync(_core.ApiClient, _core.IsRunning, _config, targets, ct)
             .ConfigureAwait(false);
+        _radar.NotifyRouteChanged();
     }
 
     private async Task<GeneratedMihomoConfig> RegenerateAndHotReloadIfRunningAsync(
@@ -1639,12 +1865,13 @@ public sealed partial class VpnController : IDisposable
         await _routing.SyncSelectorsAfterReloadAsync(_core, generated, _config, ct).ConfigureAwait(false);
         await UpdateGeneratedAndRefreshActiveAsync(generated, ct).ConfigureAwait(false);
         _guard.Start();
+        _radar.NotifyRouteChanged();
         return generated;
     }
 
-    private GeneratedMihomoConfig GenerateConfigForCurrentRuntime() =>
+    private GeneratedMihomoConfig GenerateConfigForCurrentRuntime(AppConfig? config = null) =>
         MihomoConfigGenerator.Generate(
-            _config,
+            config ?? _config,
             _subscriptions.Nodes,
             enableTun: EffectiveEnableTun,
             preferredInterfaceIsUp: GetEffectivePreferredHotspotInterfaceIsUp(reprobeTunInterface: false),
@@ -1720,16 +1947,19 @@ public sealed partial class VpnController : IDisposable
         _foreignVpn = ForeignVpnDetector.RebuildSummary(_foreignVpn);
         _routing.RefreshLocalizedMetadata(GenerateConfigForCurrentRuntime(), _config, _subscriptions.Nodes, _subscriptions.Countries);
         _ping.StartAutoPingLoop();
-        _subscriptions.StartAutoUpdateLoop();
+        RescheduleBackgroundMaintenance();
         _gemini.SyncAfterBackupRestore();
         QueueSmartUpdates();
     }
 
     private void OnPingsCommitted(IReadOnlyList<ServerNode> catalog)
     {
-        _subscriptions.RebuildCountries(catalog);
-        _routing.RefreshTunnelStatusMetadata(_config, _subscriptions.Nodes, _subscriptions.Countries);
-        EmitState();
+        RunInStateLock(() =>
+        {
+            _subscriptions.RebuildCountries(catalog);
+            _routing.RefreshTunnelStatusMetadata(_config, _subscriptions.Nodes, _subscriptions.Countries);
+        });
+        NotifyStateChanged();
     }
 
     private object BuildTelemetryPayload(
@@ -1770,24 +2000,115 @@ public sealed partial class VpnController : IDisposable
             return;
         }
 
-        _core.ResetAfterUnexpectedExit();
+        long exitedGeneration = _core.SessionGeneration;
+
+        // Perform immediate, non-blocking safety teardown off _opLock so we never block the Process.Exited thread
+        // or leave Windows System Proxy pointing at a dead loopback port, then serialize full controller state
+        // transition and event publication through _opLock.
+        _core.RestoreSystemProxyBestEffort();
         _ping.CancelActiveRunNonBlocking(AppLocalization.T("ping.reason.coreStopped"));
-        _guard.HandleUnexpectedCoreExit();
-        _gemini.OnCoreStoppedOrCrashed();
-        _ping.StopAutoPingLoop();
-        _radar.StopPolling();
-        _radar.ResetSpeeds();
 
-        // The core log may contain hosts or a proxy URI. Keep it out of IPC.
-        string msg = AppLocalization.F("controller.coreUnexpectedExit", exitCode);
+        Task handler = HandleUnexpectedExitSerializedAsync(exitCode, exitedGeneration);
+        lock (_unexpectedExitLock)
+        {
+            _pendingUnexpectedExitTask = handler;
+        }
+    }
 
-        _lastError = msg;
-        EmitToast("error", msg);
-        EmitState();
+    internal Task WaitForPendingUnexpectedExitForTestsAsync()
+    {
+        lock (_unexpectedExitLock)
+        {
+            return _pendingUnexpectedExitTask ?? Task.CompletedTask;
+        }
+    }
+
+    internal void SimulateUnexpectedExitForTests(int exitCode) =>
+        OnSupervisorUnexpectedExit(exitCode, string.Empty);
+
+    internal void SetGuardEnabledForTests(bool enabled) =>
+        RunInStateLock(() => _config.GuardEnabled = enabled);
+
+    private async Task HandleUnexpectedExitSerializedAsync(int exitCode, long exitedGeneration)
+    {
+        CancellationToken ct;
+        try
+        {
+            ct = _lifecycleCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_disposed || _core.SessionGeneration != exitedGeneration || _core.IsRunning)
+            {
+                return;
+            }
+
+            _core.ResetAfterUnexpectedExit();
+            await _guard.HandleUnexpectedCoreExitAsync().ConfigureAwait(false);
+            _gemini.OnCoreStoppedOrCrashed();
+            _ping.StopAutoPingLoop();
+            _radar.StopPolling();
+            _radar.ResetSpeeds();
+
+            // The core log may contain hosts or a proxy URI. Keep it out of IPC.
+            string msg = AppLocalization.F("controller.coreUnexpectedExit", exitCode);
+
+            RunInStateLock(() => _lastError = msg);
+            EmitToast("error", msg);
+            NotifyStateChanged();
+        }
+        catch (Exception ex) when (_disposed && ex is OperationCanceledException or ObjectDisposedException)
+        {
+            // Ignore shutdown races during disposal.
+        }
+        finally
+        {
+            try { _opLock.Release(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private void RunInStateLock(Action action)
+    {
+        lock (_snapshotLock)
+        {
+            action();
+        }
+    }
+
+    private T RunInStateLock<T>(Func<T> func)
+    {
+        lock (_snapshotLock)
+        {
+            return func();
+        }
+    }
+
+    private void NotifyStateChanged()
+    {
+        TrayStateChanged?.Invoke(GetTrayState());
+        if (StateChanged is { } handler)
+        {
+            handler.Invoke(GetSnapshot());
+        }
     }
 
     private AppStateSnapshot EmitState()
     {
+        TrayStateChanged?.Invoke(GetTrayState());
         AppStateSnapshot snap = GetSnapshot();
         StateChanged?.Invoke(snap);
         return snap;
@@ -1795,7 +2116,7 @@ public sealed partial class VpnController : IDisposable
 
     private void EmitToast(string level, string message)
     {
-        _lastToast = message;
+        RunInStateLock(() => _lastToast = message);
         ToastEmitted?.Invoke(level, message);
     }
 }

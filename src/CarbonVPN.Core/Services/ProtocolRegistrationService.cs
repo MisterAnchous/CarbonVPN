@@ -46,8 +46,8 @@ public static class ProtocolRegistrationService
     }
 
     /// <summary>
-    /// Ensures carbonvpn:// always points to the current executable, and claims clash://
-    /// automatically when unclaimed or pointing to a missing/CarbonVPN executable.
+    /// Ensures carbonvpn:// points to the current executable.
+    /// Never automatically claims third-party schemes (such as clash://) without explicit user choice.
     /// </summary>
     public static ProtocolRegistrationStatus EnsureDefaultRegistrations(string? exePath, string? classesSubKey = null)
     {
@@ -60,13 +60,6 @@ public static class ProtocolRegistrationService
         string root = NormalizeClassesRoot(classesSubKey);
 
         WriteScheme(root, CarbonVpnScheme, "URL:CarbonVPN Protocol", normalizedExe);
-
-        bool clashPointsToUs = IsSchemePointingToExe(root, ClashScheme, normalizedExe, out string? otherExe, out bool claimedByOther);
-        if (!clashPointsToUs && (!claimedByOther || string.IsNullOrWhiteSpace(otherExe) || !File.Exists(otherExe)))
-        {
-            WriteScheme(root, ClashScheme, "URL:Clash Protocol", normalizedExe);
-        }
-
         return GetStatus(normalizedExe, classesSubKey);
     }
 

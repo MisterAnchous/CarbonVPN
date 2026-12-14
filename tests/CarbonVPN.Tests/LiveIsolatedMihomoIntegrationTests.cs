@@ -27,12 +27,7 @@ public sealed class LiveIsolatedMihomoIntegrationTests
         return dir;
     }
 
-    private static int GetFreeLoopbackPort()
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
+    private static int GetFreeLoopbackPort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
     private static string InjectBypassInterfaceForTest(string yaml, string? adapterName)
     {

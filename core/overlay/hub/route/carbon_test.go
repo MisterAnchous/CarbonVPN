@@ -71,13 +71,17 @@ func TestCarbonHardenedRouter_BlocksDangerousEndpointsAndHostOriginBypass(t *tes
 		t.Fatalf("expected 401 for query-string token auth, got %d", w.code)
 	}
 
-	// 4. Cross-origin / DNS-rebinding Host and Origin headers are rejected with 403.
-	for _, badHost := range []string{"", "evil.example:28756", "127.0.0.1.evil.example:28756", "127.0.0.1:9999"} {
+	// 4. Cross-origin / DNS-rebinding Host and Origin headers (including portless loopback on non-80 port) are rejected with 403.
+	for _, badHost := range []string{"", "evil.example:28756", "127.0.0.1.evil.example:28756", "127.0.0.1:9999", "127.0.0.1", "localhost", "[::1]"} {
 		w = newFakeResponseWriter()
 		h.ServeHTTP(w, newHardenedRequest(http.MethodGet, "http://"+listen+"/version", badHost, secret, ""))
 		if w.code != http.StatusForbidden {
 			t.Fatalf("expected 403 for Host=%q, got %d", badHost, w.code)
 		}
+	}
+	// Portless loopback Host is still permitted when the listener explicitly runs on default port 80.
+	if !isAllowedLoopbackHost("127.0.0.1", "80") || !isAllowedLoopbackHost("localhost", "80") {
+		t.Fatalf("expected portless loopback Host to match port 80")
 	}
 
 	w = newFakeResponseWriter()

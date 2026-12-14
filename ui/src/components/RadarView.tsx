@@ -1,3 +1,6 @@
+import { RouteDebugger, ConnectionTools } from './RouteTools';
+import type { Assignment } from '../bridge';
+import type { RunningAppInfo } from '../types';
 import { RefreshGlyph } from '../motion';
 import { menuKeys } from './Controls';
 import { Disclosure } from '../motion';
@@ -26,14 +29,9 @@ interface RadarViewProps {
   state: AppStateSnapshot;
   items?: RadarItem[];
   onRefreshRadar: () => Promise<void> | void;
-  onReassignRadarItem: (params: {
-    processName: string;
-    host: string;
-    targetTunnelId: string;
-    routeMode?: TunnelRouteMode;
-    targetKey?: string;
-    newTunnelName?: string;
-  }) => Promise<boolean>;
+  onReassignRadarItem: (params: Assignment) => Promise<boolean>;
+  onUndo: () => Promise<boolean>;
+  onLoadRunningApps: () => Promise<RunningAppInfo[]>;
 }
 
 function getRouteLabel(key: string, lang: Language): string | null {
@@ -64,7 +62,7 @@ function ruleLabel(rule: string, lang: Language) {
 }
 
 function describeRoute(item: RadarItem, tunnelNames: Map<string, string>, lang: Language) {
-  const chain = item.currentChain.split(' -> ');
+  const chain = (item.currentChain || translate('route.unknown', undefined, lang)).split(' -> ');
   const first = chain[0];
   const last = chain[chain.length - 1];
   const tunnel = first.startsWith('TUNNEL_');
@@ -132,6 +130,8 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
   items: itemsProp,
   onRefreshRadar,
   onReassignRadarItem,
+  onUndo,
+  onLoadRunningApps,
 }) => {
   const storeItems = useRadarItems();
   const items = itemsProp ?? storeItems;
@@ -280,6 +280,7 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
     return displayedItems.filter(
       (it) =>
         it.processName.toLowerCase().includes(q) ||
+        it.processPath?.toLowerCase().includes(q) ||
         it.host.toLowerCase().includes(q) ||
         it.destinationIp.toLowerCase().includes(q) ||
         it.currentChain.toLowerCase().includes(q) ||
@@ -409,8 +410,8 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
         </div>
       </div>
 
-      {/* Search Bar */}
-      <div className="relative">
+      <RouteDebugger state={state} undo={onUndo} load={onLoadRunningApps}>
+      <div className="relative min-w-0 flex-1">
         <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
         <input
           type="text"
@@ -423,6 +424,8 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
           className="w-full pl-10 pr-4 py-2.5 rounded-2xl bg-[#121215] border border-zinc-800/90 focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
         />
       </div>
+
+      </RouteDebugger>
 
       {/* Hint when core stopped */}
       {!state.coreRunning && (
@@ -525,7 +528,13 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
                         )}
                       </div>
                       <div className="radar-exit truncate text-xs leading-4 mt-1 text-zinc-300">
-                        {route.exit || ruleLabel(item.matchedRule, language) || '—'}
+                        {route.exit.includes(' → ') ? (
+                          <span className="flex items-center gap-1" title={route.exit}>
+                            <span className="min-w-0 max-w-[46%] truncate">{route.exit.split(' → ')[0]}</span>
+                            <span className="text-zinc-500">→</span>
+                            <span className="min-w-0 truncate">{route.exit.split(' → ').slice(1).join(' → ')}</span>
+                          </span>
+                        ) : route.exit || ruleLabel(item.matchedRule, language) || '—'}
                       </div>
                     </div>
 
@@ -552,8 +561,8 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
                       </button>
                       <button
                         type="button"
-                        title={expanded ? t('common.collapse') : t('radar.showDetails')}
-                        aria-label={t('radar.detailsAria', { app })}
+                        title={expanded ? t('common.collapse') : t('route.why')}
+                        aria-label={t('route.why') + ' ' + app}
                         aria-expanded={expanded}
                         onClick={() => setExpandedKey(expanded ? null : item.key)}
                         className="grid place-items-center w-7 h-8 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
@@ -662,16 +671,26 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
                     </div>
                   </div>
                   <Disclosure open={expanded}>
+                    {expanded && <ConnectionTools item={item} state={state} assign={onReassignRadarItem}
+                      current={route.label} exit={route.exit}>
+                    <p className="px-4 mt-2 muted">{t(state.isPreviewMode ? 'route.sample' : 'route.facts')}</p>
                     <dl className="radar-details">
                       <dt>{t('radar.detailApp')}</dt>
                       <Detail value={app} />
+                      <dt>{t('route.path')}</dt>
+                      <Detail value={item.processPath || '—'} />
+                      <dt>{t('route.network')}</dt>
+                      <Detail value={[item.network, item.destinationPort].filter(Boolean).join(' · ') || '—'} />
+                      <dt>DNS</dt>
+                      <Detail value={item.dnsMode || '—'} />
                       <dt>{t('radar.detailAddress')}</dt>
                       <Detail value={address + (hasIp ? ' · ' + item.destinationIp : '')} />
                       <dt>{t('radar.detailRoute')}</dt>
-                      <Detail value={item.currentChain} />
+                      <Detail value={item.currentChain || '—'} />
                       <dt>{t('radar.detailRule')}</dt>
                       <Detail value={item.matchedRule || '—'} />
                     </dl>
+                    </ConnectionTools>}
                   </Disclosure>
                 </div>
               );

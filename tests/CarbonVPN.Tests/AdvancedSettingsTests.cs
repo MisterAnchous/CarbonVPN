@@ -39,12 +39,7 @@ public sealed class AdvancedSettingsTests
         catch { }
     }
 
-    private static int GetFreePort()
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
+    private static int GetFreePort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
     [Theory]
     [InlineData("https://1.1.1.1/dns-query", "https://1.1.1.1/dns-query")]
@@ -389,25 +384,37 @@ public sealed class AdvancedSettingsTests
             await controller.InitializeAsync();
             Assert.False(controller.GetSnapshot().HideDeviceHwid);
 
-            // 1. Default (HideDeviceHwid = false): x-hwid and device headers are sent for panel compatibility.
+            // 1. Stage 12 default: new subscriptions are private by default and do NOT send HWID without consent.
             string subUrl = $"http://127.0.0.1:{port}/sub";
-            await controller.ManageSubscriptionAsync(new("add", Source: subUrl));
+            AppStateSnapshot added = await controller.ManageSubscriptionAsync(new("add", Source: subUrl));
             Assert.Single(capturedHeaders);
-            Assert.True(capturedHeaders[0].ContainsKey("x-hwid"));
-            Assert.True(capturedHeaders[0].ContainsKey("x-device-os"));
+            Assert.False(capturedHeaders[0].ContainsKey("x-hwid"));
+            Assert.False(capturedHeaders[0].ContainsKey("x-device-os"));
+            Assert.False(capturedHeaders[0].ContainsKey("x-ver-os"));
+            Assert.False(capturedHeaders[0].ContainsKey("x-device-model"));
             Assert.True(capturedHeaders[0].ContainsKey("User-Agent"));
+            Assert.StartsWith("CarbonVPN/", capturedHeaders[0]["User-Agent"], StringComparison.Ordinal);
 
-            // 2. Privacy ON (HideDeviceHwid = true): x-hwid, x-device-os, x-ver-os, x-device-model are omitted.
+            // 2. Explicit one-time consent for this profile sends a per-provider pseudonym when global hide is OFF.
+            string profileId = Assert.Single(added.Subscriptions).Id;
+            await controller.ManageSubscriptionAsync(new("refresh", Id: profileId, HwidConsent: true));
+            Assert.Equal(2, capturedHeaders.Count);
+            Assert.True(capturedHeaders[1].ContainsKey("x-hwid"));
+            Assert.Equal(32, capturedHeaders[1]["x-hwid"].Length);
+            Assert.Equal("Windows", capturedHeaders[1]["x-device-os"]);
+            Assert.Equal("CarbonVPN Desktop", capturedHeaders[1]["x-device-model"]);
+
+            // 3. Global privacy ON (HideDeviceHwid = true): x-hwid and device headers are omitted even for consented profiles.
             AppStateSnapshot hiddenSnap = await controller.SetHideDeviceHwidAsync(true);
             Assert.True(hiddenSnap.HideDeviceHwid);
             await controller.RefreshSubscriptionAsync();
 
-            Assert.Equal(2, capturedHeaders.Count);
-            Assert.False(capturedHeaders[1].ContainsKey("x-hwid"));
-            Assert.False(capturedHeaders[1].ContainsKey("x-device-os"));
-            Assert.False(capturedHeaders[1].ContainsKey("x-ver-os"));
-            Assert.False(capturedHeaders[1].ContainsKey("x-device-model"));
-            Assert.True(capturedHeaders[1].ContainsKey("User-Agent"));
+            Assert.Equal(3, capturedHeaders.Count);
+            Assert.False(capturedHeaders[2].ContainsKey("x-hwid"));
+            Assert.False(capturedHeaders[2].ContainsKey("x-device-os"));
+            Assert.False(capturedHeaders[2].ContainsKey("x-ver-os"));
+            Assert.False(capturedHeaders[2].ContainsKey("x-device-model"));
+            Assert.True(capturedHeaders[2].ContainsKey("User-Agent"));
         }
         finally
         {

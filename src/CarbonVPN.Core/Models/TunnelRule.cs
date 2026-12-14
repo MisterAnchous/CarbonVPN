@@ -24,6 +24,7 @@ public sealed class TunnelRule
     public TunnelRouteMode RouteMode { get; set; } = TunnelRouteMode.MainVpn;
     public string TargetKey { get; set; } = string.Empty;
     public List<string> Processes { get; set; } = [];
+    public List<string> ProcessPaths { get; set; } = [];
     public List<string> Domains { get; set; } = [];
     public List<string> IpCidrs { get; set; } = [];
     public bool IsBuiltInPreset { get; set; }
@@ -41,6 +42,7 @@ public sealed class TunnelRule
         RouteMode = RouteMode,
         TargetKey = TargetKey,
         Processes = [.. Processes],
+        ProcessPaths = [.. ProcessPaths],
         Domains = [.. Domains],
         IpCidrs = [.. IpCidrs],
         IsBuiltInPreset = IsBuiltInPreset,

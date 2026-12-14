@@ -22,12 +22,7 @@ public sealed class CatalogAndInsightsTests : IDisposable
     [Fact]
     public async Task SameCountrySameLabelKeepsExactMainAndTunnelAcrossReloadWithoutTun()
     {
-        static int FreePort()
-        {
-            using var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            return ((IPEndPoint)listener.LocalEndpoint).Port;
-        }
+        static int FreePort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
         var store = new ConfigStore(_root);
         var cfg = store.Load();
         cfg.ApiPort = FreePort();

@@ -3,6 +3,25 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import { useI18n } from '../i18n';
 import { accents, accentSubtitle, usePresentationState, type Accent } from '../motion';
 
+// A drag from a child can generate a click on its common ancestor.
+export function useBackdropClick(close: () => void) {
+  const start = useRef<number | null>(null);
+  return {
+    onPointerDownCapture(e: React.PointerEvent) {
+      start.current = e.button === 0 && e.target === e.currentTarget ? e.pointerId : null;
+    },
+    onPointerUpCapture(e: React.PointerEvent) {
+      if (e.target !== e.currentTarget || e.pointerId !== start.current) start.current = null;
+    },
+    onPointerCancelCapture() { start.current = null; },
+    onClick(e: React.MouseEvent) {
+      const dismiss = start.current !== null && e.target === e.currentTarget;
+      start.current = null;
+      if (dismiss) close();
+    },
+  };
+}
+
 export function Dialog({
   title,
   children,
@@ -28,9 +47,7 @@ export function Dialog({
         e.preventDefault();
         close();
       }}
-      onClick={(e) => {
-        if (e.target === ref.current) close();
-      }}
+      {...useBackdropClick(close)}
     >
       <section>
         <div className="flex items-center justify-between mb-4">

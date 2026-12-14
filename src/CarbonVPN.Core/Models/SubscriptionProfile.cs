@@ -10,16 +10,27 @@ public sealed record SubscriptionProfile
     public bool Enabled { get; init; } = true;
     public bool AutoUpdate { get; init; }
     public int IntervalHours { get; init; } = 12;
+    // Per-profile HWID consent state: "private" | "pseudonym" | "denied" | "legacy" (null on pre-Stage-12 profiles).
+    public string? HwidMode { get; init; }
+    // Normalized origin (scheme://host[:port]) approved for pseudonymous HWID.
+    public string? HwidOrigin { get; init; }
+    // SHA-256 fingerprint of a user-approved routing header / Happ routing profile subset.
+    public string? ApprovedRoutingFingerprint { get; init; }
+    // User explicitly confirmed importing partially compatible nodes (e.g. from Xray/sing-box JSON).
+    public bool AllowPartialNodes { get; init; }
     public SubscriptionMeta Meta { get; init; } = new();
     public string Title => string.IsNullOrWhiteSpace(Alias) ? Meta.Title : Alias;
 }
 
 public sealed record SubscriptionView(string Id, string Title, bool Enabled, bool AutoUpdate,
-    int IntervalHours, bool NeedsSource, bool IsLocal, SubscriptionMeta Meta);
+    int IntervalHours, bool NeedsSource, bool IsLocal, SubscriptionMeta Meta,
+    string HwidMode = "private", string? HwidOrigin = null, bool AllowPartialNodes = false);
 
 public sealed record SubscriptionChange(string Action, string? Id = null, string? Source = null,
     string? Title = null, bool? Enabled = null, bool? AutoUpdate = null, int? IntervalHours = null,
-    string? ImportToken = null, string? MatchId = null);
+    string? ImportToken = null, string? MatchId = null,
+    bool? HwidConsent = null, string? HwidMode = null, string? ApproveRoutingFingerprint = null,
+    string? PartialMode = null);
 
 public sealed record ImportPreview(
     string Token,

@@ -10,20 +10,26 @@ In **Settings → Subscriptions**, import a subscription URL, a server URI or a 
 
 **Statistics** counts proxied TCP and UDP traffic by app or service, excluding direct connections and internal probes. **DNS Queries** shows lookups handled by the core. Apps with their own encrypted DNS may bypass this view. The in-memory log holds up to 2,000 entries and clears when you leave the tab or minimize the window.
 
+## WireGuard, WARP and two servers
+
+In **Settings → Subscriptions**, use **From file** to import a WireGuard `.conf` with one `[Peer]` or a ready-to-use WARP profile in mihomo YAML (`wireguard` or `masque`). Select it on Home as a standalone exit. CarbonVPN does not register WARP devices. Keep the original file safe. It may contain a private key.
+
+Open **My Tunnels → Chains**, choose the server your PC contacts first, then the internet exit. Save and select the chain on Home or pin it to an app tunnel. An app tunnel pinned to a chain stays protected even with the main route off. Monitor shows the exit on the right. If a server disappears, restore its profile or select a different route.
+
 ## Which route wins?
 
 With the main VPN connected, the first matching rule wins. Protection and your tunnels come first, then smart rules, then enabled subscription rules in list order. Everything else uses the main VPN. If a pinned main server disappears from its source, that route stays blocked until it returns or you select another server.
 
-- **Settings → Routes → Smart Rules** offers ad blocking and direct access to listed Russian sites. Both start off. Ad blocking wins if both match. Ads served from a site's own domain can still appear. Direct access reveals your regular IP.
+- **Settings → Routes** contains ad blocking. **Additional scenarios** contains direct access to listed Russian sites and regional DNS. Both start off. Ad blocking wins if both match. Ads served from a site's own domain can still appear. Direct access reveals your regular IP.
 - Enabled lists come from [MetaCubeX](https://github.com/MetaCubeX/meta-rules-dat) and refresh daily. If a refresh fails, the last verified list remains active. Without a cached list, ordinary routing applies until the next successful download.
 - Enable **Subscription routing rules** only for trusted sources. They can select a direct connection. They are skipped when the main route is off or blocked. Enhanced Guard suspends the direct smart list and skips imported routes that can go direct.
 - Clash `dialer-proxy` chains work automatically within a subscription. Cycles and missing dependencies disqualify the affected node. Static `select`, `url-test`, `fallback` and `load-balance` groups can nest. Supported rules include `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `PROCESS-NAME`, `IP-CIDR` and `IP-CIDR6`. Subnet rules use known IPs. Remote rule sets, geodatabases, scripts, regexes and catch-all subscription rules are ignored.
 
 ## Everyday settings
 
-- **Home** offers an LTE hotspot mode for compatible nodes. Under **Settings → Routes**, automatic Google Gemini selection can use a separate server while keeping the main route intact.
+- **Home** offers an LTE hotspot mode for compatible nodes. Under **Settings → Routes → Additional scenarios**, automatic Google Gemini selection can use a separate server while keeping the main route intact.
 - **Advanced** includes custom DNS (DoH or DoT), Chrome compatibility and a switch to withhold device information such as `x-hwid` when refreshing subscriptions. Device limits may require that header.
-- **Updates** checks GitHub releases and verifies the download against its SHA-256 digest before applying it. If you installed via a package manager, keep using that channel for updates.
+- **Updates** checks GitHub releases and verifies the signed release manifest and SHA-256 digest before applying it. If you installed via a package manager, keep using that channel for updates.
 
 ## Local data and backups
 
@@ -40,3 +46,46 @@ Setup installs a service in the default Program Files location to run the TUN co
 Once enabled, Guard blocks normal internet and LAN access without a confirmed main VPN, including direct routes and Tunnels-only mode. It persists across exit and reboot. Local and recovery traffic has limited exceptions. Failure detection can take several seconds. Explicit direct tunnels still expose your ordinary IP while the VPN is connected.
 
 Reconnect or disable Guard in **Settings → General**. If the UI is unavailable, run `Unlock-CarbonVPN.bat` from the installation directory and approve elevation. This removes CarbonVPN's filters and service. Starting installed TUN again can prompt to restore the service. See the [isolated Windows VM test plan](guard-validation.md) for system-level verification.
+
+## Card order and rule priority
+
+Dragging a star or using the card menu changes local presentation only. Favorites stay
+together. A v2.0.0 profile keeps its saved tunnel order as network priority, including
+disabled entries. Backups preserve this priority. Card positions stay on this PC.
+
+Open **My Tunnels → Rule priority** to move a tunnel with the arrow buttons. The
+preview shows old and proposed positions, the actual rule numbers, destination and
+explicit DNS policy. The first matching rule wins. System exceptions and enabled
+presets stay ahead of tunnels. LAN and client rules, Smart Rules, permitted subscription
+rules and the main fallback follow. Guard still excludes direct subscription routes.
+**Apply** checks the draft with the bundled core even while offline.
+
+A live edit reloads the core and verifies rule order and selectors before replacing the profile.
+If the write fails, CarbonVPN reapplies the previous configuration. If recovery
+also fails, the client reports the error and stops the unconfirmed session. Check
+the connection and Guard status before reconnecting.
+
+## Inspect a route
+
+In **Monitor → Connections**, use the arrow button for quick reassignment.
+Expand a row for **Why this route?** to compare the current exit with the local
+prediction. **Technical details** separates the chain and matching rule reported
+by the core from the predicted priority, DNS policy and fallback. An existing
+connection can still use an older rule. A DNS policy does not prove which resolver
+answered a particular lookup.
+
+Use **Test route** to try an app, domain or IP locally. The simulator makes no DNS
+requests and leaves the connection alone. If a rule depends on missing information,
+enter the full path or open **More options** to supply the IP, transport or port.
+Open **Rule conflicts** to see which rule wins and which one it overrides.
+
+**Change route** previews the new exit and the connections that would reconnect.
+A site includes its subdomains. For two apps with the same filename, select **Full
+EXE path** to match just one copy. Use an absolute path on a local drive. Check
+exported profiles for personal folder names before sharing them.
+
+The preview is a snapshot. On Apply, CarbonVPN checks open connections again
+before reloading and only requests closure of affected connection IDs after a
+successful save. **Test route → Undo last route change** previews and reverses the
+latest change. Undo lives in memory for the current profile and clears when the
+catalog is replaced or the app exits.

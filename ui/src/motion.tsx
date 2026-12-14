@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Save } from 'lucide-react';
-import { bridge, type Presentation } from './bridge';
+import { bridge, type Presentation, type UiSessionState } from './bridge';
 import {
   LANGUAGE_META,
   detectBrowserLanguage,
@@ -52,6 +52,8 @@ export function usePresentation(
     visible: !bridge.isNativeHost,
   }));
   const [ready, setReady] = useState(!bridge.isNativeHost);
+  const [initialSession, setInitialSession] = useState<UiSessionState | null>(null);
+  const [supportsSessionSync, setSupportsSessionSync] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingLanguage, setSavingLanguage] = useState(false);
   const [hidden, setHidden] = useState(document.hidden);
@@ -78,6 +80,10 @@ export function usePresentation(
         .then((value) => {
           if (active) {
             mergePrefs(value);
+            if (value.session && typeof value.session === 'object') {
+              setInitialSession(value.session);
+              setSupportsSessionSync(true);
+            }
             setReady(true);
           }
         })
@@ -174,6 +180,8 @@ export function usePresentation(
   return useMemo(
     () => ({
       ready,
+      initialSession,
+      supportsSessionSync,
       enabled,
       allowed,
       visible,
@@ -185,12 +193,23 @@ export function usePresentation(
       savingLanguage,
       syncLanguage,
     }),
-    [ready, enabled, allowed, visible, accent, setAccent, saving, language, setLanguage, savingLanguage, syncLanguage],
+    [ready, initialSession, supportsSessionSync, enabled, allowed, visible, accent, setAccent, saving, language, setLanguage, savingLanguage, syncLanguage],
   );
 }
 
 export const PresentationContext = createContext<ReturnType<typeof usePresentation> | null>(null);
 export const usePresentationState = () => useContext(PresentationContext)!;
+
+export const DeepSleepBlockerContext = createContext<((delta: number) => void) | null>(null);
+
+export function useDeepSleepBlocker(active: boolean) {
+  const register = useContext(DeepSleepBlockerContext);
+  useEffect(() => {
+    if (!active || !register) return;
+    register(1);
+    return () => register(-1);
+  }, [active, register]);
+}
 
 export function Digits({ text }: { text: string }) {
   const { enabled } = usePresentationState();

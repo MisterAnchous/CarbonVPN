@@ -36,6 +36,7 @@ internal sealed class CoreSessionService : IDisposable
     private bool _suggestSystemProxyFallback;
     private ISystemProxyBackend? _systemProxyBackendOverride;
     private bool _previewSimulatedRunning;
+    private long _sessionGeneration;
     private bool _disposed;
 
     public CoreSessionService(string baseDataDir, string? runtimeDir = null)
@@ -77,7 +78,19 @@ internal sealed class CoreSessionService : IDisposable
     public bool IsRunning => _supervisor.IsRunning;
     public bool IsServiceManaged => _supervisor.IsServiceManaged;
     public int? ProcessId => _supervisor.ProcessId;
+    public long SessionGeneration => Volatile.Read(ref _sessionGeneration);
     public MihomoApiClient? ApiClient => _supervisor.ApiClient;
+    internal TimeSpan RemoteFallbackPollInterval
+    {
+        get => _supervisor.RemoteFallbackPollInterval;
+        set => _supervisor.RemoteFallbackPollInterval = value;
+    }
+    internal TimeSpan RemoteErrorRetryInterval
+    {
+        get => _supervisor.RemoteErrorRetryInterval;
+        set => _supervisor.RemoteErrorRetryInterval = value;
+    }
+    internal int RemoteStatusPollCountForTests => _supervisor.RemoteStatusPollCountForTests;
     public bool IsEffectivelyRunning => IsPreviewMode ? _previewSimulatedRunning : _supervisor.IsRunning;
     public bool PreviewSimulatedRunning => _previewSimulatedRunning;
 
@@ -117,6 +130,13 @@ internal sealed class CoreSessionService : IDisposable
             // Guaranteed crash recovery: if a previous session terminated abnormally
             // while Windows System Proxy was enabled, restore user's original settings now.
             _systemProxy.RecoverStaleOnStartup();
+
+            // Clean up any stale plaintext runtime configs left behind after a hard client/core crash.
+            if (!_supervisor.IsRunning)
+            {
+                MihomoProcessSupervisor.CleanupLocalConfigFiles(_workDir);
+                MihomoProcessSupervisor.CleanupLocalConfigFiles(_probeWorkDir);
+            }
         }
     }
 
@@ -216,6 +236,8 @@ internal sealed class CoreSessionService : IDisposable
             effectiveApiSecret,
             ct).ConfigureAwait(false);
 
+        Interlocked.Increment(ref _sessionGeneration);
+
         if (useSystemProxy)
         {
             try
@@ -274,6 +296,8 @@ internal sealed class CoreSessionService : IDisposable
             effectiveApiSecret,
             CancellationToken.None).ConfigureAwait(false);
 
+        Interlocked.Increment(ref _sessionGeneration);
+
         _activeApiPort = effectiveApiPort;
         _activeApiSecret = effectiveApiSecret;
         _activeMixedPort = effectiveMixedPort;
@@ -314,6 +338,7 @@ internal sealed class CoreSessionService : IDisposable
 
     public async Task StopCoreProcessAsync()
     {
+        Interlocked.Increment(ref _sessionGeneration);
         await _supervisor.StopAsync().ConfigureAwait(false);
         ResetActiveRuntimeState();
     }
@@ -366,43 +391,47 @@ internal sealed class CoreSessionService : IDisposable
         {
             using ManagementObjectSearcher searcher = new(
                 "SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = 'mihomo.exe'");
-            foreach (ManagementBaseObject obj in searcher.Get())
+            using ManagementObjectCollection results = searcher.Get();
+            foreach (ManagementBaseObject obj in results)
             {
-                if (obj["ProcessId"] is not uint rawPid)
+                using (obj)
                 {
-                    continue;
-                }
-
-                int pid = (int)rawPid;
-                if ((activePid.HasValue && pid == activePid.Value) ||
-                    (probePid.HasValue && pid == probePid.Value))
-                {
-                    continue;
-                }
-
-                if (!string.Equals(obj["ExecutablePath"] as string, ownExe, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                string cmd = obj["CommandLine"] as string ?? string.Empty;
-                if (!HasCoreWorkArguments(cmd, _workDir) && !HasCoreWorkArguments(cmd, _probeWorkDir))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    using Process p = Process.GetProcessById(pid);
-                    if (!p.HasExited && string.Equals(p.MainModule?.FileName, ownExe, StringComparison.OrdinalIgnoreCase))
+                    if (obj["ProcessId"] is not uint rawPid)
                     {
-                        p.Kill(entireProcessTree: true);
-                        p.WaitForExit(1500);
+                        continue;
                     }
-                }
-                catch
-                {
-                    // Ignore race or access denied on orphaned child exit.
+
+                    int pid = (int)rawPid;
+                    if ((activePid.HasValue && pid == activePid.Value) ||
+                        (probePid.HasValue && pid == probePid.Value))
+                    {
+                        continue;
+                    }
+
+                    if (!string.Equals(obj["ExecutablePath"] as string, ownExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string cmd = obj["CommandLine"] as string ?? string.Empty;
+                    if (!HasCoreWorkArguments(cmd, _workDir) && !HasCoreWorkArguments(cmd, _probeWorkDir))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        using Process p = Process.GetProcessById(pid);
+                        if (!p.HasExited && string.Equals(p.MainModule?.FileName, ownExe, StringComparison.OrdinalIgnoreCase))
+                        {
+                            p.Kill(entireProcessTree: true);
+                            p.WaitForExit(1500);
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore race or access denied on orphaned child exit.
+                    }
                 }
             }
         }
@@ -594,7 +623,11 @@ internal sealed class CoreSessionService : IDisposable
         return false;
     }
 
-    public static bool IsProcessElevated()
+    private static readonly Lazy<bool> CachedIsProcessElevated = new(ComputeIsProcessElevated);
+
+    public static bool IsProcessElevated() => CachedIsProcessElevated.Value;
+
+    private static bool ComputeIsProcessElevated()
     {
         try
         {

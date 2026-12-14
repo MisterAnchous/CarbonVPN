@@ -25,6 +25,7 @@ internal sealed class GeminiCalibrationCoordinatorHost
     public required Func<GeneratedMihomoConfig, CancellationToken, Task> UpdateGeneratedAndRefreshActiveAsync { get; init; }
     public required Func<bool, CancellationToken, Task> CloseSmartGoogleAiConnectionsAsync { get; init; }
     public required Func<AppStateSnapshot> EmitState { get; init; }
+    public Action? NotifyStateChanged { get; init; }
     public required Action<string, string> EmitToast { get; init; }
 }
 
@@ -37,6 +38,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
 {
     private readonly GeminiCalibrationService _geminiCalibration = new();
     private readonly GeminiCalibrationCoordinatorHost _host;
+    private readonly CancellationTokenSource _disposeCts = new();
     private readonly object _watchdogLoopLock = new();
     private readonly object _runLock = new();
     private readonly object _reserveLock = new();
@@ -45,11 +47,25 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
     private Task? _watchdogTask;
     private CancellationTokenSource? _runCts;
     private CancellationTokenSource? _reserveCts;
-    private bool _disposed;
+    private Task? _reserveTask;
+    private Task? _backgroundCalibrationTask;
+    private volatile bool _disposed;
 
     public GeminiCalibrationCoordinator(GeminiCalibrationCoordinatorHost host)
     {
         _host = host;
+    }
+
+    private void NotifyState()
+    {
+        if (_host.NotifyStateChanged is { } notify)
+        {
+            notify();
+        }
+        else
+        {
+            _host.EmitState();
+        }
     }
 
     public TimeSpan WatchdogInterval { get; set; } = GeminiCalibrationService.DefaultWatchdogInterval;
@@ -259,53 +275,63 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
 
     public async Task<AppStateSnapshot> RunCalibrationNowAsync(CancellationToken ct = default)
     {
+        if (_disposed || _host.IsDisposed())
+        {
+            throw new OperationCanceledException(ct);
+        }
+
         if (_host.IsPreviewMode())
         {
             return await RunPreviewCalibrationAsync(ct).ConfigureAwait(false);
         }
 
+        CancelReserveRefill();
+        using CancellationTokenSource runCts = CreateRunCts(ct);
+
         List<ServerNode> nodesSnapshot;
         bool hotspotLteMode;
         MihomoApiClient? api;
         List<int> probePorts;
-
-        await _host.AcquireOpLockAsync(ct).ConfigureAwait(false);
-        try
-        {
-            AppConfig config = _host.GetConfig();
-            if (!config.GeminiCalibrationEnabled)
-            {
-                throw new InvalidOperationException(AppLocalization.T("gemini.enableFirst"));
-            }
-
-            if (!_host.IsCoreRunning() || _host.GetLiveApiClient() is null || _host.GetActivePrimaryProbePort() <= 0)
-            {
-                throw new InvalidOperationException(AppLocalization.T("gemini.startCoreFirst"));
-            }
-
-            List<ServerNode> nodes = _host.GetNodes();
-            if (nodes.Count == 0)
-            {
-                throw new InvalidOperationException(AppLocalization.T("gemini.emptyServerList"));
-            }
-
-            nodesSnapshot = [.. nodes];
-            hotspotLteMode = config.HotspotLteMode;
-            api = _host.GetLiveApiClient();
-            probePorts = [.. _host.GetActiveProbePorts()];
-        }
-        finally
-        {
-            _host.ReleaseOpLock();
-        }
-
-        CancelReserveRefill();
-        using CancellationTokenSource runCts = CreateRunCts(ct);
-        (IGeminiNodeProber prober, bool ownsProber) = CreateProber(api!, probePorts);
         bool fastReturn = !_host.IsSelfTestMode() || EnableFastCalibrationReturnInSelfTest;
         bool shouldRefillReserveInBackground = false;
+        IGeminiNodeProber? prober = null;
+        bool ownsProber = false;
+
         try
         {
+            await _host.AcquireOpLockAsync(runCts.Token).ConfigureAwait(false);
+            try
+            {
+                runCts.Token.ThrowIfCancellationRequested();
+                AppConfig config = _host.GetConfig();
+                if (!config.GeminiCalibrationEnabled)
+                {
+                    throw new InvalidOperationException(AppLocalization.T("gemini.enableFirst"));
+                }
+
+                if (!_host.IsCoreRunning() || _host.GetLiveApiClient() is null || _host.GetActivePrimaryProbePort() <= 0)
+                {
+                    throw new InvalidOperationException(AppLocalization.T("gemini.startCoreFirst"));
+                }
+
+                List<ServerNode> nodes = _host.GetNodes();
+                if (nodes.Count == 0)
+                {
+                    throw new InvalidOperationException(AppLocalization.T("gemini.emptyServerList"));
+                }
+
+                nodesSnapshot = [.. nodes];
+                hotspotLteMode = config.HotspotLteMode;
+                api = _host.GetLiveApiClient();
+                probePorts = [.. _host.GetActiveProbePorts()];
+            }
+            finally
+            {
+                _host.ReleaseOpLock();
+            }
+
+            (prober, ownsProber) = CreateProber(api!, probePorts);
+
             List<ServerNode> candidateNodes = await PreFilterCandidatesByPingAsync(
                 nodesSnapshot,
                 hotspotLteMode,
@@ -317,7 +343,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                 prober,
                 ApplyCalibratedNodeToSmartGoogleAiAsync,
                 hotspotLteMode,
-                onProgress: () => _host.EmitState(),
+                onProgress: NotifyState,
                 fastReturnOnFirstClean: fastReturn,
                 ct: runCts.Token).ConfigureAwait(false);
 
@@ -408,7 +434,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                 prober,
                 ApplyCalibratedNodeToSmartGoogleAiAsync,
                 hotspotLteMode,
-                onProgress: () => _host.EmitState(),
+                onProgress: NotifyState,
                 measureDelayAsync: delayMeasurer,
                 fastReturnOnFirstClean: fastReturn,
                 ct: ct).ConfigureAwait(false);
@@ -428,7 +454,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                 shouldRefillReserve = true;
             }
 
-            _host.EmitState();
+            NotifyState();
             return outcome;
         }
         finally
@@ -522,12 +548,12 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                 candidateNodes,
                 prober,
                 hotspotLteMode,
-                onProgress: () => _host.EmitState(),
+                onProgress: NotifyState,
                 ct: ct).ConfigureAwait(false);
 
             if (added > 0)
             {
-                _host.EmitState();
+                NotifyState();
             }
 
             return added;
@@ -549,8 +575,19 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         }
 
         _disposed = true;
+        try { _disposeCts.Cancel(); } catch { }
         OnCoreStoppedOrCrashed();
+
+        Task? bgTask;
+        lock (_runLock) { bgTask = _backgroundCalibrationTask; }
+        Task? reserveTask;
+        lock (_reserveLock) { reserveTask = _reserveTask; }
+
+        try { bgTask?.Wait(TimeSpan.FromSeconds(1.5)); } catch { }
+        try { reserveTask?.Wait(TimeSpan.FromSeconds(1.5)); } catch { }
+
         _geminiCalibration.Dispose();
+        _disposeCts.Dispose();
     }
 
     private async Task<AppStateSnapshot> RunPreviewCalibrationAsync(CancellationToken ct)
@@ -581,7 +618,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                     return Task.CompletedTask;
                 },
                 config.HotspotLteMode,
-                onProgress: () => _host.EmitState(),
+                onProgress: NotifyState,
                 confirmFirstCandidateOnWeb: false,
                 ct: ct).ConfigureAwait(false);
 
@@ -616,7 +653,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             if (!_host.IsCoreRunning())
             {
                 await _host.UpdateGeneratedAndRefreshActiveAsync(generated, ct).ConfigureAwait(false);
-                _host.EmitState();
+                NotifyState();
                 return;
             }
 
@@ -644,7 +681,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             }
 
             await _host.CloseSmartGoogleAiConnectionsAsync(!hadValidNode, ct).ConfigureAwait(false);
-            _host.EmitState();
+            NotifyState();
         }
         finally
         {
@@ -665,17 +702,30 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
 
     private void TriggerBackgroundCalibration()
     {
-        _ = Task.Run(async () =>
+        if (_disposed || _host.IsDisposed())
+        {
+            return;
+        }
+
+        CancellationToken disposeToken;
+        try { disposeToken = _disposeCts.Token; }
+        catch (ObjectDisposedException) { return; }
+
+        Task task = Task.Run(async () =>
         {
             try
             {
-                await RunCalibrationNowAsync(CancellationToken.None).ConfigureAwait(false);
+                await RunCalibrationNowAsync(disposeToken).ConfigureAwait(false);
             }
             catch
             {
                 // Background initial calibration errors are recorded in GeminiCalibration.LastError.
             }
         });
+        lock (_runLock)
+        {
+            _backgroundCalibrationTask = task;
+        }
     }
 
     private void SyncWatchdogForCurrentConfig()
@@ -787,10 +837,18 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
 
     private CancellationTokenSource CreateRunCts(CancellationToken callerCt)
     {
-        CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(callerCt);
+        CancellationTokenSource linked;
         CancellationTokenSource? previous;
         lock (_runLock)
         {
+            if (_disposed)
+            {
+                linked = new CancellationTokenSource();
+                linked.Cancel();
+                return linked;
+            }
+
+            linked = CancellationTokenSource.CreateLinkedTokenSource(callerCt, _disposeCts.Token);
             previous = _runCts;
             _runCts = linked;
         }
@@ -922,12 +980,18 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         return alive.Count > 0 ? alive : nodesSnapshot;
     }
 
-    private CancellationTokenSource ReplaceReserveCts()
+    private CancellationTokenSource? TryReplaceReserveCts()
     {
-        CancellationTokenSource next = new();
+        CancellationTokenSource next;
         CancellationTokenSource? previous;
         lock (_reserveLock)
         {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            next = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
             previous = _reserveCts;
             _reserveCts = next;
         }
@@ -967,13 +1031,18 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             return;
         }
 
-        CancellationTokenSource cts = ReplaceReserveCts();
+        CancellationTokenSource? cts = TryReplaceReserveCts();
+        if (cts is null)
+        {
+            return;
+        }
+
         CancellationToken token = cts.Token;
         TimeSpan delay = StartupReserveDelay > TimeSpan.Zero
             ? StartupReserveDelay
             : TimeSpan.FromSeconds(25);
 
-        _ = Task.Run(async () =>
+        Task task = Task.Run(async () =>
         {
             try
             {
@@ -1004,7 +1073,8 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                 ClearReserveCts(cts);
                 cts.Dispose();
             }
-        }, token);
+        });
+        lock (_reserveLock) { _reserveTask = task; }
     }
 
     private void TriggerBackgroundReserveRefill()
@@ -1015,10 +1085,15 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             return;
         }
 
-        CancellationTokenSource cts = ReplaceReserveCts();
+        CancellationTokenSource? cts = TryReplaceReserveCts();
+        if (cts is null)
+        {
+            return;
+        }
+
         CancellationToken token = cts.Token;
 
-        _ = Task.Run(async () =>
+        Task task = Task.Run(async () =>
         {
             try
             {
@@ -1037,7 +1112,8 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                 ClearReserveCts(cts);
                 cts.Dispose();
             }
-        }, token);
+        });
+        lock (_reserveLock) { _reserveTask = task; }
     }
 
     private sealed class PreviewStaticProber : IGeminiNodeProber

@@ -12,11 +12,6 @@ namespace CarbonVPN.App;
 
 public partial class MainWindow
 {
-    private readonly QrImport _qrImport = new();
-    private SettingsBackup? _pendingRestore;
-    private string? _pendingRestoreSource;
-    private ImportPreview? _pendingDeepLinkPreview;
-    private string? _pendingDeepLinkError;
     private DateTimeOffset _cameraPermitUntil;
     private static string BackupFilter => AppLocalization.T("app.backup.fileFilter");
 
@@ -27,41 +22,32 @@ public partial class MainWindow
             return;
         }
 
-        try
+        _importSession.StageDeepLink(rawUri);
+        if (UiReadyReceived)
         {
-            ImportPreview preview = _qrImport.StageDeepLink(rawUri);
-            _pendingDeepLinkError = null;
-            if (UiReadyReceived)
-            {
-                _pendingDeepLinkPreview = null;
-                PostIpcEvent("deepLinkImport", preview);
-            }
-            else
-            {
-                _pendingDeepLinkPreview = preview;
-            }
-        }
-        catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException)
-        {
-            _pendingDeepLinkPreview = null;
-            if (UiReadyReceived)
-            {
-                _pendingDeepLinkError = null;
-                PostIpcEvent("toast", new { kind = "error", message = ex.Message });
-            }
-            else
-            {
-                _pendingDeepLinkError = ex.Message;
-            }
+            var (preview, error) = _importSession.ConsumePendingImport();
+            DeliverPendingImport(preview, error);
         }
     }
 
-    private object ConsumePendingDeepLink()
+    internal void DeliverPendingImport(ImportPreview? preview, string? error)
     {
-        ImportPreview? preview = Interlocked.Exchange(ref _pendingDeepLinkPreview, null);
-        string? error = Interlocked.Exchange(ref _pendingDeepLinkError, null);
-        return new { preview, error };
+        if (_closingDisposed || !UiReadyReceived)
+        {
+            return;
+        }
+
+        if (preview is not null)
+        {
+            PostIpcEvent("deepLinkImport", preview);
+        }
+        else if (!string.IsNullOrWhiteSpace(error))
+        {
+            PostIpcEvent("toast", new { kind = "error", message = error });
+        }
     }
+
+    private object ConsumePendingDeepLink() => _importSession.ConsumePendingImportDto();
 
     private object OpenSubscriptionExternalUrl(JsonElement payload)
     {
@@ -128,7 +114,7 @@ public partial class MainWindow
         if (e.PermissionKind == CoreWebView2PermissionKind.Camera) _cameraPermitUntil = default;
     }
 
-    private static (byte[] Pixels, int Width, int Height) ReadPixels(BitmapSource source)
+    internal static (byte[] Pixels, int Width, int Height) ReadPixels(BitmapSource source)
     {
         int width = source.PixelWidth, height = source.PixelHeight;
         if ((long)width * height > 24_000_000) throw new InvalidDataException(AppLocalization.T("app.qr.maxMegapixels"));
@@ -155,6 +141,7 @@ public partial class MainWindow
     {
         var mode = GetRequiredString(payload, "mode");
         (byte[] Pixels, int Width, int Height) data;
+        using var modalScope = mode is "file" or "screen" ? EnterNativeModalScope() : null;
         switch (mode)
         {
             case "file":
@@ -176,7 +163,14 @@ public partial class MainWindow
                     if (selection == null) return null;
                     data = selection.Value;
                 }
-                finally { Show(); Activate(); }
+                finally
+                {
+                    if (!_closingDisposed)
+                    {
+                        Show();
+                        Activate();
+                    }
+                }
                 break;
             case "camera":
                 var frame = GetRequiredString(payload, "frame");
@@ -185,14 +179,72 @@ public partial class MainWindow
                 break;
             default: throw new InvalidOperationException(AppLocalization.T("app.qr.selectSource"));
         }
-        var preview = await Task.Run(() => _qrImport.Decode(data.Pixels, data.Width, data.Height));
+        var preview = await Task.Run(() => _importSession.DecodeQrPixels(data.Pixels, data.Width, data.Height));
         if (preview == null && mode != "camera")
             throw new InvalidDataException(AppLocalization.T("app.qr.notFound"));
         return preview;
     }
 
+    private async Task<ImportPreview?> ImportConfigFileAsync()
+    {
+        using var modalScope = EnterNativeModalScope();
+        var open = new Microsoft.Win32.OpenFileDialog
+        {
+            Filter = AppLocalization.T("app.import.openFilter"),
+            Title = AppLocalization.T("app.import.openTitle")
+        };
+        if (open.ShowDialog(this) != true)
+        {
+            return null;
+        }
+
+        string filePath = open.FileName;
+        string suggestedTitle = Path.GetFileNameWithoutExtension(filePath);
+        return await Task.Run(() =>
+        {
+            FileInfo info = new(filePath);
+            if (!info.Exists || info.Length == 0)
+            {
+                throw new InvalidDataException(AppLocalization.T("app.import.readFileFailed"));
+            }
+
+            if (info.Length > QrImport.MaxLocalConfigBytes)
+            {
+                throw new SubscriptionSizeLimitException("local", AppLocalization.T("sub.payloadTooLarge"));
+            }
+
+            string text;
+            try
+            {
+                text = File.ReadAllText(filePath, System.Text.Encoding.UTF8);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new InvalidDataException(AppLocalization.T("app.import.readFileFailed"));
+            }
+
+            return _importSession.StageLocalConfig(text, suggestedTitle);
+        });
+    }
+
+    private async Task<bool> SaveDiagnosticsAsync()
+    {
+        if (_diagnostics is not { } report) return false;
+        using var modalScope = EnterNativeModalScope();
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Filter = "JSON (*.json)|*.json", DefaultExt = ".json",
+            FileName = "CarbonVPN-diagnostics.json", OverwritePrompt = true
+        };
+        if (dialog.ShowDialog(this) != true) return false;
+        await System.IO.File.WriteAllTextAsync(dialog.FileName, report);
+        _diagnostics = null;
+        return true;
+    }
+
     private async Task<bool> ExportBackupAsync()
     {
+        using var modalScope = EnterNativeModalScope();
         var dialog = new Microsoft.Win32.SaveFileDialog
         {
             Filter = BackupFilter, DefaultExt = ".carbonbackup", AddExtension = true,
@@ -205,36 +257,35 @@ public partial class MainWindow
 
     private BackupSummary? PreviewBackup(bool undo)
     {
-        _pendingRestore = null;
-        _pendingRestoreSource = null;
+        _importSession.ClearPendingRestore();
         string? path = null;
         if (!undo)
         {
+            using var modalScope = EnterNativeModalScope();
             var dialog = new Microsoft.Win32.OpenFileDialog { Filter = BackupFilter, Title = AppLocalization.T("app.backup.openTitle") };
             if (dialog.ShowDialog(this) != true) return null;
             path = dialog.FileName;
         }
         var (backup, summary) = _controller.InspectBackup(path);
-        _pendingRestore = backup;
-        _pendingRestoreSource = undo ? "undo" : "file";
+        _importSession.SetPendingRestore(backup, undo ? "undo" : "file");
         return summary;
     }
 
     private async Task<BackupSummary> PreviewCloudBackupAsync()
     {
-        _pendingRestore = null;
-        _pendingRestoreSource = null;
+        _importSession.ClearPendingRestore();
         var (backup, summary) = await _controller.InspectCloudBackupAsync();
-        _pendingRestore = backup;
-        _pendingRestoreSource = "cloud";
+        _importSession.SetPendingRestore(backup, "cloud");
         return summary;
     }
 
     private async Task<AppStateSnapshot> ApplyBackupAsync()
     {
-        var backup = Interlocked.Exchange(ref _pendingRestore, null)
-            ?? throw new InvalidOperationException(AppLocalization.T("app.backup.selectFirst"));
-        var source = Interlocked.Exchange(ref _pendingRestoreSource, null);
+        var (backup, source) = _importSession.TakePendingRestore();
+        if (backup is null)
+        {
+            throw new InvalidOperationException(AppLocalization.T("app.backup.selectFirst"));
+        }
         var snapshot = string.Equals(source, "cloud", StringComparison.Ordinal)
             ? await _controller.RestoreCloudBackupAsync(backup)
             : await _controller.RestoreBackupAsync(backup);

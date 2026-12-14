@@ -17,6 +17,10 @@ public sealed class MihomoProcessSupervisor : IDisposable
 {
     private const uint JobObjectLimitKillOnJobClose = 0x00002000;
     private const int JobObjectExtendedLimitInformationClass = 9;
+    private const uint ProcessAccessSynchronize = 0x00100000;
+
+    internal static readonly TimeSpan DefaultRemoteFallbackPollInterval = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan DefaultRemoteErrorRetryInterval = TimeSpan.FromMilliseconds(1500);
 
     private readonly object _gate = new();
     private readonly List<string> _recentOutput = [];
@@ -34,9 +38,15 @@ public sealed class MihomoProcessSupervisor : IDisposable
     private PortableCoreHelperSession? _portableHelper;
     private CancellationTokenSource? _remoteMonitorCts;
     private Task? _remoteMonitorTask;
+    private int _remoteStatusPollCount;
     private volatile bool _intentionalStop;
     private volatile bool _startupCompleted;
     private bool _disposed;
+
+    internal TimeSpan RemoteFallbackPollInterval { get; set; } = DefaultRemoteFallbackPollInterval;
+    internal TimeSpan RemoteErrorRetryInterval { get; set; } = DefaultRemoteErrorRetryInterval;
+    internal bool ForceSkipProcessHandleWatchForTests { get; set; }
+    internal int RemoteStatusPollCountForTests => Volatile.Read(ref _remoteStatusPollCount);
 
     public event Action<int, string>? UnexpectedExit;
 
@@ -187,6 +197,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
                 }
                 api?.Dispose();
                 CloseHandle(job);
+                CleanupLocalConfigFiles(workDir, configPath);
             }
 
             throw;
@@ -295,7 +306,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
 
             await WaitForRemoteApiReadyAsync(api, pipeName, verifyServer, ct).ConfigureAwait(false);
             _startupCompleted = true;
-            StartRemoteMonitor(pipeName, verifyServer, startResp.CorePid);
+            StartRemoteMonitor(pipeName, verifyServer, startResp.CorePid, api);
         }
         catch
         {
@@ -409,17 +420,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
 
         if (!string.IsNullOrWhiteSpace(localConfigPath))
         {
-            try
-            {
-                if (File.Exists(localConfigPath))
-                {
-                    File.Delete(localConfigPath);
-                }
-            }
-            catch
-            {
-                // Best-effort cleanup of local runtime config containing ephemeral credentials.
-            }
+            CleanupLocalConfigFiles(Path.GetDirectoryName(localConfigPath), localConfigPath);
         }
     }
 
@@ -508,8 +509,9 @@ public sealed class MihomoProcessSupervisor : IDisposable
             if (proc.HasExited)
             {
                 string log = GetRecentLogs();
-                throw new InvalidOperationException(
-                    $"Mihomo exited prematurely with code {proc.ExitCode}. Output: {log}");
+                throw new InvalidOperationException(string.IsNullOrEmpty(log)
+                    ? $"Mihomo exited prematurely with code {proc.ExitCode}."
+                    : $"Mihomo exited prematurely with code {proc.ExitCode}. Output: {log}");
             }
 
             try
@@ -533,7 +535,9 @@ public sealed class MihomoProcessSupervisor : IDisposable
         }
 
         string recent = GetRecentLogs();
-        throw new TimeoutException($"Timed out waiting for Mihomo API to become ready. Output: {recent}");
+        throw new TimeoutException(string.IsNullOrEmpty(recent)
+            ? "Timed out waiting for Mihomo API to become ready."
+            : $"Timed out waiting for Mihomo API to become ready. Output: {recent}");
     }
 
     private static async Task WaitForRemoteApiReadyAsync(
@@ -576,8 +580,10 @@ public sealed class MihomoProcessSupervisor : IDisposable
                         .ConfigureAwait(false);
                     if (status.Ok && (!status.CoreRunning || !status.OwnedByCaller))
                     {
-                        throw new InvalidOperationException(
-                            $"Mihomo exited prematurely with code {status.LastExitCode ?? -1}. Output: {status.RecentLogs ?? string.Empty}");
+                        string safeLogs = CoreErrorSanitizer.SanitizeCoreDiagnostic(status.RecentLogs, maxLength: 280);
+                        throw new InvalidOperationException(string.IsNullOrEmpty(safeLogs)
+                            ? $"Mihomo exited prematurely with code {status.LastExitCode ?? -1}."
+                            : $"Mihomo exited prematurely with code {status.LastExitCode ?? -1}. Output: {safeLogs}");
                     }
                 }
                 catch (InvalidOperationException)
@@ -610,10 +616,17 @@ public sealed class MihomoProcessSupervisor : IDisposable
             // Ignore diagnostic fetch failure.
         }
 
-        throw new TimeoutException($"Timed out waiting for Mihomo API to become ready in service mode. Output: {recent}");
+        string safeRecent = CoreErrorSanitizer.SanitizeCoreDiagnostic(recent, maxLength: 280);
+        throw new TimeoutException(string.IsNullOrEmpty(safeRecent)
+            ? "Timed out waiting for Mihomo API to become ready in service mode."
+            : $"Timed out waiting for Mihomo API to become ready in service mode. Output: {safeRecent}");
     }
 
-    private void StartRemoteMonitor(string pipeName, Func<NamedPipeClientStream, bool> verifyServer, int expectedCorePid)
+    private void StartRemoteMonitor(
+        string pipeName,
+        Func<NamedPipeClientStream, bool> verifyServer,
+        int expectedCorePid,
+        MihomoApiClient api)
     {
         CancellationTokenSource cts = new();
         CancellationToken token = cts.Token;
@@ -621,18 +634,104 @@ public sealed class MihomoProcessSupervisor : IDisposable
         Task monitor = Task.Run(async () =>
         {
             int consecutiveErrors = 0;
+            int rapidLogDisconnects = 0;
+            bool allowPassiveLogWatch = true;
+
+            // Strategy A: zero-wakeup kernel wait on the remote mihomo process handle when SYNCHRONIZE is permitted.
+            IntPtr watchedProcessHandle = ForceSkipProcessHandleWatchForTests
+                ? IntPtr.Zero
+                : OpenProcess(ProcessAccessSynchronize, bInheritHandle: false, expectedCorePid);
+            using var waitHandle = watchedProcessHandle != IntPtr.Zero
+                ? new ProcessWaitHandle(watchedProcessHandle)
+                : null;
+            Task<bool>? processExitTask = waitHandle is not null
+                ? WaitForKernelHandleAsync(waitHandle, token)
+                : null;
+
             try
             {
                 while (!token.IsCancellationRequested)
                 {
-                    await Task.Delay(1500, token).ConfigureAwait(false);
-                    if (_intentionalStop || _disposed)
+                    TimeSpan waitDelay = consecutiveErrors > 0
+                        ? RemoteErrorRetryInterval
+                        : RemoteFallbackPollInterval;
+                    if (waitDelay < TimeSpan.FromMilliseconds(50))
+                    {
+                        waitDelay = TimeSpan.FromMilliseconds(50);
+                    }
+
+                    bool wokenByExitSignal = false;
+                    if (processExitTask is not null)
+                    {
+                        Task delayTask = Task.Delay(waitDelay, token);
+                        Task completed = await Task.WhenAny(processExitTask, delayTask).ConfigureAwait(false);
+                        if (ReferenceEquals(completed, processExitTask) && await processExitTask.ConfigureAwait(false))
+                        {
+                            wokenByExitSignal = true;
+                        }
+                    }
+                    else if (allowPassiveLogWatch && consecutiveErrors == 0)
+                    {
+                        // Strategy B: non-elevated client cannot open LocalSystem mihomo with SYNCHRONIZE;
+                        // hold a silent authenticated loopback /logs?level=silent stream (0 bytes/s idle,
+                        // instant FIN/RST on core crash) capped by the low-frequency fallback IPC interval.
+                        long startedAtMs = Environment.TickCount64;
+                        using var sliceCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        sliceCts.CancelAfter(waitDelay);
+                        try
+                        {
+                            bool streamEnded = await api.WatchQuietLogStreamAsync(sliceCts.Token).ConfigureAwait(false);
+                            if (!streamEnded)
+                            {
+                                // Endpoint returned non-200 (e.g. test stub without /logs); fall back to Strategy C.
+                                allowPassiveLogWatch = false;
+                                await Task.Delay(waitDelay, token).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                wokenByExitSignal = true;
+                                if (Environment.TickCount64 - startedAtMs < 1000)
+                                {
+                                    rapidLogDisconnects++;
+                                }
+                                else
+                                {
+                                    rapidLogDisconnects = 0;
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException) when (!token.IsCancellationRequested && sliceCts.IsCancellationRequested)
+                        {
+                            // Normal low-frequency fallback IPC check interval elapsed with core quiet and healthy.
+                            rapidLogDisconnects = 0;
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        catch
+                        {
+                            // TCP reset / socket closure: verify immediately via IPC.
+                            wokenByExitSignal = true;
+                            if (Environment.TickCount64 - startedAtMs < 1000)
+                            {
+                                rapidLogDisconnects++;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        await Task.Delay(waitDelay, token).ConfigureAwait(false);
+                    }
+
+                    if (_intentionalStop || _disposed || token.IsCancellationRequested)
                     {
                         return;
                     }
 
                     try
                     {
+                        Interlocked.Increment(ref _remoteStatusPollCount);
                         CoreIpcResponse status = await CoreServiceClient
                             .SendAsync(pipeName, new CoreIpcRequest(CoreProtocol.Version, CoreCommand.Status, Language: AppLocalization.CurrentLanguage), verifyServer, token)
                             .ConfigureAwait(false);
@@ -642,6 +741,25 @@ public sealed class MihomoProcessSupervisor : IDisposable
                         {
                             HandleRemoteCoreExited(pipeName, expectedCorePid, status.LastExitCode ?? -1, status.RecentLogs ?? string.Empty);
                             return;
+                        }
+
+                        if (wokenByExitSignal)
+                        {
+                            // Process handle exited or log stream reset during hot-reload while core is still alive;
+                            // avoid hot-looping passive reconnects.
+                            if (processExitTask is { IsCompleted: true })
+                            {
+                                processExitTask = null;
+                            }
+
+                            if (rapidLogDisconnects >= 3)
+                            {
+                                allowPassiveLogWatch = false;
+                            }
+                            else
+                            {
+                                await Task.Delay(TimeSpan.FromMilliseconds(500), token).ConfigureAwait(false);
+                            }
                         }
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -676,6 +794,38 @@ public sealed class MihomoProcessSupervisor : IDisposable
 
         cts.Cancel();
         cts.Dispose();
+    }
+
+    private static async Task<bool> WaitForKernelHandleAsync(WaitHandle handle, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        RegisteredWaitHandle? reg = null;
+        CancellationTokenRegistration ctr = default;
+        try
+        {
+            reg = ThreadPool.RegisterWaitForSingleObject(
+                handle,
+                static (state, timedOut) => ((TaskCompletionSource<bool>)state!).TrySetResult(!timedOut),
+                tcs,
+                Timeout.Infinite,
+                executeOnlyOnce: true);
+
+            ctr = ct.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(false), tcs);
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            ctr.Dispose();
+            try { reg?.Unregister(null); } catch { }
+        }
+    }
+
+    private sealed class ProcessWaitHandle : WaitHandle
+    {
+        public ProcessWaitHandle(IntPtr nativeHandle)
+        {
+            SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(nativeHandle, ownsHandle: true);
+        }
     }
 
     private void HandleRemoteCoreExited(string pipeName, int expectedCorePid, int exitCode, string recentLog)
@@ -720,12 +870,27 @@ public sealed class MihomoProcessSupervisor : IDisposable
             return;
         }
 
+        MihomoApiClient? api;
+        IntPtr job;
+        string? localConfigPath;
+        string? localWorkDir;
         lock (_gate)
         {
             if (!ReferenceEquals(_process, exitedProc))
             {
                 return;
             }
+
+            _startupCompleted = false;
+            _process = null;
+            api = _apiClient;
+            _apiClient = null;
+            job = _jobHandle;
+            _jobHandle = IntPtr.Zero;
+            localConfigPath = _activeConfigPath;
+            _activeConfigPath = null;
+            localWorkDir = _activeWorkDir;
+            _activeWorkDir = null;
         }
 
         int exitCode = -1;
@@ -738,7 +903,23 @@ public sealed class MihomoProcessSupervisor : IDisposable
             // Ignore exit code read race.
         }
 
-        UnexpectedExit?.Invoke(exitCode, GetRecentLogs());
+        string recentLogs = GetRecentLogs();
+        api?.Dispose();
+        if (job != IntPtr.Zero)
+        {
+            CloseHandle(job);
+        }
+
+        // Remove runtime config containing ephemeral API secret and proxy credentials immediately on crash.
+        CleanupLocalConfigFiles(localWorkDir, localConfigPath);
+
+        // Dispose Process off the Exited callback thread so Dispose never blocks on itself.
+        _ = Task.Run(() =>
+        {
+            try { exitedProc.Dispose(); } catch { }
+        });
+
+        UnexpectedExit?.Invoke(exitCode, recentLogs);
     }
 
     private void CaptureLine(string? line)
@@ -758,11 +939,35 @@ public sealed class MihomoProcessSupervisor : IDisposable
         }
     }
 
-    private string GetRecentLogs()
+    internal string GetRecentLogs()
     {
         lock (_recentOutput)
         {
-            return string.Join(Environment.NewLine, _recentOutput);
+            return CoreErrorSanitizer.SanitizeCoreDiagnostic(string.Join(Environment.NewLine, _recentOutput), maxLength: 280);
+        }
+    }
+
+    internal string GetRecentLogTail(int maxLines = 12)
+    {
+        lock (_recentOutput)
+        {
+            if (_recentOutput.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            int start = Math.Max(0, _recentOutput.Count - Math.Max(1, maxLines));
+            List<string> lines = new(_recentOutput.Count - start);
+            for (int i = start; i < _recentOutput.Count; i++)
+            {
+                string safe = CoreErrorSanitizer.SanitizeCoreDiagnostic(_recentOutput[i], maxLength: 280);
+                if (!string.IsNullOrEmpty(safe))
+                {
+                    lines.Add(safe);
+                }
+            }
+
+            return string.Join('\n', lines);
         }
     }
 
@@ -771,8 +976,57 @@ public sealed class MihomoProcessSupervisor : IDisposable
         string dir = Path.GetDirectoryName(configPath)!;
         Directory.CreateDirectory(dir);
         string tempPath = Path.Combine(dir, $"config.yaml.tmp.{Guid.NewGuid():N}");
-        File.WriteAllText(tempPath, yaml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tempPath, configPath, overwrite: true);
+        try
+        {
+            File.WriteAllText(tempPath, yaml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tempPath, configPath, overwrite: true);
+        }
+        catch
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
+    }
+
+    internal static void CleanupLocalConfigFiles(string? workDir, string? configPath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(configPath))
+        {
+            TryDeleteFile(configPath);
+        }
+
+        if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir))
+        {
+            return;
+        }
+
+        TryDeleteFile(Path.Combine(workDir, "config.yaml"));
+        try
+        {
+            foreach (string tmp in Directory.GetFiles(workDir, "config.yaml.tmp.*"))
+            {
+                TryDeleteFile(tmp);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of temp runtime configs.
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of runtime config containing ephemeral credentials.
+        }
     }
 
     private static IntPtr CreateKillOnCloseJob()
@@ -843,6 +1097,9 @@ public sealed class MihomoProcessSupervisor : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, int dwProcessId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -173,6 +173,9 @@ def test(root):
             assert ex.code == 401
         assert not call("carbon/traffic")["rows"]
 
+        upstream_manifest = json.loads((root / "core/upstream.json").read_text(encoding="utf-8"))
+        expected_version = upstream_manifest["version"]
+
         # Verify REST controller hardening against live mihomo.exe
         expect_status("upgrade?force=true", (404, 405), method="POST")
         expect_status("upgrade/ui", (404, 405), method="POST")
@@ -184,10 +187,11 @@ def test(root):
         expect_status("configs", (403,), method="PUT", body={"path": str(path / "other.yaml")})
         expect_status("version", (403,), headers={"Origin": "https://evil.invalid"})
         expect_status("version", (403,), headers={"Host": f"evil.invalid:{api}"})
+        expect_status("version", (403,), headers={"Host": LOCAL})
         expect_status("configs", (403,), method="OPTIONS")
         # Reloading the active validated config path still succeeds
         call("configs?force=false", method="PUT", body={"path": str(cfg)})
-        print("Controller hardening (upgrade/restart/storage/PATCH/payload/path/Host/Origin) OK.")
+        print("Controller hardening (upgrade/restart/storage/PATCH/payload/path/Host/portless/Origin) OK.")
 
         assert call("carbon/main") == {"id": WIRE, "addresses": []}
         assert call("carbon/main?resolve=1") == {"id": WIRE, "addresses": [LOCAL]}
@@ -299,7 +303,8 @@ def test(root):
                 req = urllib.request.Request(f"http://{LOCAL}:{api2}/version")
                 req.add_header("Authorization", "Bearer " + secret)
                 with opener.open(req, timeout=4) as resp:
-                    assert "carbon.5" in json.loads(resp.read())["version"]
+                    ver = json.loads(resp.read())["version"]
+                    assert expected_version in ver, f"Expected {expected_version}, got {ver}"
                     break
             except urllib.error.URLError:
                 if core2.poll() is not None:
@@ -321,6 +326,46 @@ def test(root):
         assert all((r[3] << 8 | r[4]) <= 20 for r in captured), captured
         assert all(b"fragmented-sni.example.invalid" not in r for r in captured), "SNI leaked in single TLS record"
         print(f"TLS ClientHello fragmentation OK ({len(captured)} records, <=20B each, SNI split).")
+
+        # Verify /carbon/main chain detection (exit node vs physical first hop via dialer-proxy)
+        hop1_id = "cvpn-" + ("11" * 16) + "-hop1"
+        exit_id = "cvpn-" + ("22" * 16) + "-exit"
+        with socket.socket() as a3:
+            a3.bind((LOCAL, 0))
+            api3 = a3.getsockname()[1]
+        mixed3 = free_tcp_udp_port()
+        chain_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="CarbonVPN-Chain-Test-")))
+        chain_cfg = {
+            "mixed-port": mixed3, "external-controller": f"{LOCAL}:{api3}", "secret": secret,
+            "allow-lan": False, "tun": {"enable": False}, "log-level": "error",
+            "proxies": [
+                {"name": hop1_id, "type": "socks5", "server": LOCAL, "port": socks.server_address[1]},
+                {"name": exit_id, "type": "socks5", "server": "198.51.100.10", "port": 1080, "dialer-proxy": hop1_id},
+            ],
+            "proxy-groups": [{"name": "MAIN-VPN", "type": "select", "proxies": [exit_id]}],
+            "rules": ["MATCH,MAIN-VPN"],
+        }
+        chain_cfg_path = chain_path / "config.yaml"
+        chain_cfg_path.write_text(json.dumps(chain_cfg), encoding="utf-8")
+        core3 = subprocess.Popen([str(root / "artifacts/core/mihomo.exe"), "-d", str(chain_path), "-f", str(chain_cfg_path)],
+                                 cwd=chain_path, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        stack.callback(core3.wait, timeout=6)
+        stack.callback(core3.terminate)
+        for _ in range(120):
+            try:
+                req = urllib.request.Request(f"http://{LOCAL}:{api3}/carbon/main?resolve=1")
+                req.add_header("Authorization", "Bearer " + secret)
+                with opener.open(req, timeout=4) as resp:
+                    main_chain = json.loads(resp.read())
+                    assert main_chain == {"id": exit_id, "firstHop": hop1_id, "addresses": [LOCAL]}, main_chain
+                    break
+            except urllib.error.URLError:
+                if core3.poll() is not None:
+                    raise RuntimeError("Chain core did not start")
+                time.sleep(.025)
+        else:
+            raise TimeoutError("Chain controller is not ready")
+        print("Chain route detection (/carbon/main id vs firstHop + resolve=1) OK.")
 
 
 if __name__ == "__main__":

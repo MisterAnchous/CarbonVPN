@@ -43,7 +43,9 @@ function statusKey(state: AppStateSnapshot, key: SmartRuleKey): TranslationKey {
   return item.updateFailed ? 'smartRules.statusCached' : 'common.enabled';
 }
 
-export function SmartRulesCard({ state, onSnapshot, busy, onSetProviderRules }: {
+export function SmartRulesCard({ regional = false, children, state, onSnapshot, busy, onSetProviderRules }: {
+  regional?: boolean;
+  children?: React.ReactNode;
   onSetProviderRules: (enabled: boolean) => void;
   state: AppStateSnapshot;
   onSnapshot: (state: AppStateSnapshot) => void;
@@ -69,11 +71,11 @@ export function SmartRulesCard({ state, onSnapshot, busy, onSetProviderRules }: 
   }
 
   return (
-    <section data-testid="smart-rules" className="route-rules material">
-      <h2 className="text-sm font-bold text-zinc-100">{t('smartRules.title')}</h2>
-      <p className="mt-1 mb-3 text-xs text-zinc-400">{t('smartRules.subtitle')}</p>
+    <section data-testid={regional ? 'regional-rules' : 'smart-rules'} className="route-rules material">
+      {!regional && <><h2 className="text-sm font-bold text-zinc-100">{t('smartRules.title')}</h2>
+      <p className="mt-1 mb-3 text-xs text-zinc-400">{t('smartRules.subtitle')}</p></>}
       <div className="rule-list">
-        {rules.map(({ key, titleKey, descriptionKey, icon: Icon }) => {
+        {rules.filter(rule => (rule.key === 'ruDirect') === regional).map(({ key, titleKey, descriptionKey, icon: Icon }) => {
           const item = state[key];
           const title = t(titleKey);
           const description = t(descriptionKey);
@@ -103,7 +105,7 @@ export function SmartRulesCard({ state, onSnapshot, busy, onSetProviderRules }: 
             </label>
           );
         })}
-        <label className="rule-line">
+        {!regional && <label className="rule-line">
           <ListFilter size={18} aria-hidden className={state.providerRulesEnabled ? 'text-[var(--accent)]' : 'muted'} />
           <span className="flex-1 min-w-0">
             <span className="block text-xs font-semibold">{t('advanced.providerRulesTitle')}</span>
@@ -114,8 +116,9 @@ export function SmartRulesCard({ state, onSnapshot, busy, onSetProviderRules }: 
             onClick={() => onSetProviderRules(!state.providerRulesEnabled)}>
             <SwitchThumb checked={state.providerRulesEnabled} />
           </button>
-        </label>
+        </label>}
       </div>
+      {children}
       {error && <p role="alert" className="mt-2 text-xs text-red-300">{error}</p>}
     </section>
   );

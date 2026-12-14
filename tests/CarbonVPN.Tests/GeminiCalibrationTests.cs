@@ -521,10 +521,7 @@ public sealed class GeminiCalibrationTests
     [Fact]
     public async Task VpnController_SelfTestMode_SmartGoogleAiOverridesManualTunnel_FailsOverAndHotReloadsCleanly()
     {
-        if (!File.Exists(MihomoExe))
-        {
-            return;
-        }
+        Assert.True(File.Exists(MihomoExe), $"Expected mihomo.exe at '{MihomoExe}'.");
 
         string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_SmartE2E_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
@@ -1004,10 +1001,7 @@ public sealed class GeminiCalibrationTests
     [Fact]
     public async Task VpnController_SelfTestMode_StartupReserveRefillKeepsHealthyConnectionAlive_AndUsesFourProbePorts()
     {
-        if (!File.Exists(MihomoExe))
-        {
-            return;
-        }
+        Assert.True(File.Exists(MihomoExe), $"Expected mihomo.exe at '{MihomoExe}'.");
 
         string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_SmartReserve_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
@@ -1128,10 +1122,7 @@ public sealed class GeminiCalibrationTests
     [Fact]
     public async Task VpnController_SelfTestMode_FastCalibrationPrefiltersDeadNodesAndRefillsReserveInBackground()
     {
-        if (!File.Exists(MihomoExe))
-        {
-            return;
-        }
+        Assert.True(File.Exists(MihomoExe), $"Expected mihomo.exe at '{MihomoExe}'.");
 
         string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_SmartFast_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);

@@ -280,13 +280,15 @@ public static class AntiDpiSettings
         AppConfig config,
         IReadOnlyList<ServerNode> nodes)
     {
-        bool anyOverride = config.TlsFragmentEnabled || config.EchEnabled || config.SmuxEnabled;
-        if (!anyOverride)
+        Dictionary<string, NodeCompatibilityOverride>? overrides = config.NodeCompatibilityOverrides;
+        bool hasOverrides = overrides is { Count: > 0 };
+        bool anyGlobal = config.TlsFragmentEnabled || config.EchEnabled || config.SmuxEnabled;
+        if (!anyGlobal && !hasOverrides)
         {
             return [.. nodes.Select(n => n.RawProxy)];
         }
 
-        ResolveEffectiveTlsFragment(config, out string fragLen, out string fragInterval);
+        ResolveEffectiveTlsFragment(config, out string globalFragLen, out string globalFragInterval);
         string echQuery = TryNormalizeEchQueryServerName(config.EchQueryServerName, out string normQuery, out _)
             ? normQuery
             : string.Empty;
@@ -299,22 +301,65 @@ public static class AntiDpiSettings
         List<Dictionary<string, object?>> result = new(nodes.Count);
         foreach (ServerNode node in nodes)
         {
-            Dictionary<string, object?> clone = new(node.RawProxy, StringComparer.Ordinal);
-
-            if (config.TlsFragmentEnabled &&
-                !clone.ContainsKey("tls-fragment") &&
-                SupportsTlsFragment(node.Protocol, clone))
+            NodeCompatibilityOverride? nodeOverride = null;
+            if (hasOverrides && overrides!.TryGetValue(node.Name, out NodeCompatibilityOverride? found) &&
+                found is { HasAnyEffect: true })
             {
-                clone["tls-fragment"] = new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["enabled"] = true,
-                    ["length"] = fragLen,
-                    ["interval"] = fragInterval
-                };
+                nodeOverride = found;
             }
 
-            if (config.EchEnabled && SupportsEch(node.Protocol, clone, out bool insidePluginOpts))
+            if (!anyGlobal && nodeOverride is null)
             {
+                result.Add(node.RawProxy);
+                continue;
+            }
+
+            ProtocolCapabilities caps = ProtocolCapabilities.Inspect(node);
+            Dictionary<string, object?> clone = new(node.RawProxy, StringComparer.Ordinal);
+
+            // 1. TLS ClientHello fragmentation (per-node compatibility override takes precedence over global setting).
+            if (nodeOverride?.TlsFragmentEnabled == false)
+            {
+                clone.Remove("tls-fragment");
+            }
+            else if ((nodeOverride?.TlsFragmentEnabled ?? config.TlsFragmentEnabled) && caps.SupportsTlsFragment)
+            {
+                bool forcePerNode = nodeOverride?.TlsFragmentEnabled == true;
+                if (forcePerNode || !clone.ContainsKey("tls-fragment"))
+                {
+                    (string fragLen, string fragInterval) = forcePerNode && !string.IsNullOrWhiteSpace(nodeOverride?.TlsFragmentPreset)
+                        ? GetPresetFragmentRanges(nodeOverride.TlsFragmentPreset)
+                        : (globalFragLen, globalFragInterval);
+                    clone["tls-fragment"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["enabled"] = true,
+                        ["length"] = fragLen,
+                        ["interval"] = fragInterval
+                    };
+                }
+            }
+
+            // 2. ECH (never weakens TLS verification or alters REALITY/ShadowTLS/Restls/JLS).
+            if (nodeOverride?.EchEnabled == false)
+            {
+                if (caps.EchInPluginOpts)
+                {
+                    if (clone.GetValueOrDefault("plugin-opts") is Dictionary<string, object?> existingPluginOpts &&
+                        existingPluginOpts.ContainsKey("ech-opts"))
+                    {
+                        Dictionary<string, object?> pluginOptsCopy = new(existingPluginOpts, StringComparer.Ordinal);
+                        pluginOptsCopy.Remove("ech-opts");
+                        clone["plugin-opts"] = pluginOptsCopy;
+                    }
+                }
+                else
+                {
+                    clone.Remove("ech-opts");
+                }
+            }
+            else if ((nodeOverride?.EchEnabled ?? config.EchEnabled) && caps.SupportsEch)
+            {
+                bool forcePerNode = nodeOverride?.EchEnabled == true;
                 Dictionary<string, object?> echOpts = new(StringComparer.Ordinal)
                 {
                     ["enable"] = true
@@ -328,10 +373,10 @@ public static class AntiDpiSettings
                     echOpts["query-server-name"] = echQuery;
                 }
 
-                if (insidePluginOpts)
+                if (caps.EchInPluginOpts)
                 {
                     if (clone.GetValueOrDefault("plugin-opts") is Dictionary<string, object?> existingPluginOpts &&
-                        !existingPluginOpts.ContainsKey("ech-opts"))
+                        (forcePerNode || !existingPluginOpts.ContainsKey("ech-opts")))
                     {
                         Dictionary<string, object?> pluginOptsCopy = new(existingPluginOpts, StringComparer.Ordinal)
                         {
@@ -340,25 +385,32 @@ public static class AntiDpiSettings
                         clone["plugin-opts"] = pluginOptsCopy;
                     }
                 }
-                else if (!clone.ContainsKey("ech-opts"))
+                else if (forcePerNode || !clone.ContainsKey("ech-opts"))
                 {
                     clone["ech-opts"] = echOpts;
                 }
             }
 
-            if (config.SmuxEnabled &&
-                !clone.ContainsKey("smux") &&
-                SupportsSmux(node.Protocol, clone))
+            // 3. smux (allows per-node disabling when global or subscription smux conflicts with server).
+            if (nodeOverride?.SmuxEnabled == false)
             {
-                clone["smux"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                clone.Remove("smux");
+            }
+            else if ((nodeOverride?.SmuxEnabled ?? config.SmuxEnabled) && caps.SupportsSmux)
+            {
+                bool forcePerNode = nodeOverride?.SmuxEnabled == true;
+                if (forcePerNode || !clone.ContainsKey("smux"))
                 {
-                    ["enabled"] = true,
-                    ["protocol"] = smuxProto,
-                    ["max-connections"] = smuxMaxConn,
-                    ["min-streams"] = 4,
-                    ["padding"] = config.SmuxPadding,
-                    ["only-tcp"] = config.SmuxOnlyTcp
-                };
+                    clone["smux"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["enabled"] = true,
+                        ["protocol"] = smuxProto,
+                        ["max-connections"] = smuxMaxConn,
+                        ["min-streams"] = 4,
+                        ["padding"] = config.SmuxPadding,
+                        ["only-tcp"] = config.SmuxOnlyTcp
+                    };
+                }
             }
 
             result.Add(clone);
@@ -367,116 +419,16 @@ public static class AntiDpiSettings
         return result;
     }
 
-    public static bool SupportsTlsFragment(string? protocol, Dictionary<string, object?> proxy)
-    {
-        string proto = (protocol ?? string.Empty).Trim().ToLowerInvariant();
-        string network = TextOf(proxy, "network")?.ToLowerInvariant() ?? string.Empty;
-
-        return proto switch
-        {
-            "vless" or "vmess" => IsTruthy(proxy.GetValueOrDefault("tls")) && network != "quic",
-            "trojan" or "anytls" => true,
-            "trusttunnel" => !IsTruthy(proxy.GetValueOrDefault("quic")),
-            "ss" or "shadowsocks" => IsShadowsocksTlsPlugin(proxy, includeAllTlsPlugins: true),
-            _ => false
-        };
-    }
+    public static bool SupportsTlsFragment(string? protocol, Dictionary<string, object?> proxy) =>
+        ProtocolCapabilities.Inspect(protocol, proxy).SupportsTlsFragment;
 
     public static bool SupportsEch(string? protocol, Dictionary<string, object?> proxy, out bool insidePluginOpts)
     {
-        insidePluginOpts = false;
-        if (proxy.GetValueOrDefault("reality-opts") is not null ||
-            proxy.GetValueOrDefault("shadow-tls-opts") is not null ||
-            proxy.GetValueOrDefault("restls-opts") is not null ||
-            proxy.GetValueOrDefault("jls-opts") is not null)
-        {
-            return false;
-        }
-
-        string proto = (protocol ?? string.Empty).Trim().ToLowerInvariant();
-        switch (proto)
-        {
-            case "vless":
-            case "vmess":
-                return IsTruthy(proxy.GetValueOrDefault("tls"));
-            case "trojan":
-            case "anytls":
-            case "hysteria":
-            case "hysteria2":
-            case "hy2":
-            case "tuic":
-            case "trusttunnel":
-                return true;
-            case "ss":
-            case "shadowsocks":
-                if (IsShadowsocksTlsPlugin(proxy, includeAllTlsPlugins: false))
-                {
-                    insidePluginOpts = true;
-                    return true;
-                }
-                return false;
-            default:
-                return false;
-        }
+        ProtocolCapabilities caps = ProtocolCapabilities.Inspect(protocol, proxy);
+        insidePluginOpts = caps.EchInPluginOpts;
+        return caps.SupportsEch;
     }
 
-    public static bool SupportsSmux(string? protocol, Dictionary<string, object?> proxy)
-    {
-        string proto = (protocol ?? string.Empty).Trim().ToLowerInvariant();
-        string network = TextOf(proxy, "network")?.ToLowerInvariant() ?? string.Empty;
-
-        switch (proto)
-        {
-            case "vless":
-            {
-                string flow = TextOf(proxy, "flow")?.ToLowerInvariant() ?? string.Empty;
-                if (flow.Contains("vision", StringComparison.Ordinal))
-                {
-                    return false;
-                }
-
-                return network is not ("xhttp" or "splithttp" or "grpc" or "quic");
-            }
-            case "vmess":
-            case "trojan":
-                return network is not ("grpc" or "quic");
-            case "ss":
-            case "shadowsocks":
-            {
-                string plugin = TextOf(proxy, "plugin")?.ToLowerInvariant() ?? string.Empty;
-                return plugin != "kcptun";
-            }
-            default:
-                return false;
-        }
-    }
-
-    private static bool IsShadowsocksTlsPlugin(Dictionary<string, object?> proxy, bool includeAllTlsPlugins)
-    {
-        string plugin = TextOf(proxy, "plugin")?.ToLowerInvariant() ?? string.Empty;
-        if (includeAllTlsPlugins && plugin is "shadow-tls" or "restls" or "jls")
-        {
-            return true;
-        }
-
-        if (plugin is "v2ray-plugin" or "gost-plugin" &&
-            proxy.GetValueOrDefault("plugin-opts") is Dictionary<string, object?> pluginOpts)
-        {
-            return IsTruthy(pluginOpts.GetValueOrDefault("tls"));
-        }
-
-        return false;
-    }
-
-    private static string? TextOf(Dictionary<string, object?> dict, string key) =>
-        dict.GetValueOrDefault(key)?.ToString()?.Trim();
-
-    private static bool IsTruthy(object? value) => value switch
-    {
-        bool b => b,
-        int i => i != 0,
-        long l => l != 0,
-        string s => s.Equals("true", StringComparison.OrdinalIgnoreCase) || s == "1",
-        _ => false
-    };
+    public static bool SupportsSmux(string? protocol, Dictionary<string, object?> proxy) =>
+        ProtocolCapabilities.Inspect(protocol, proxy).SupportsSmux;
 }

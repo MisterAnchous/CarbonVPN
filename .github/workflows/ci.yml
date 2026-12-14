@@ -13,6 +13,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  INNO_SETUP_VERSION: '6.7.3'
+
 defaults:
   run:
     shell: pwsh
@@ -39,7 +42,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~\go\pkg\mod
-          key: ${{ runner.os }}-gomod-${{ hashFiles('core/hooks.patch', 'scripts/Build-CarbonCore.ps1') }}
+          key: ${{ runner.os }}-gomod-${{ hashFiles('core/upstream.json', 'core/hooks.patch', 'scripts/Build-CarbonCore.ps1') }}
           restore-keys: |
             ${{ runner.os }}-gomod-
 
@@ -55,23 +58,76 @@ jobs:
         with:
           dotnet-version: '10.0.405'
 
+      - name: Ensure Inno Setup 6.7.3 (exact pinned version)
+        run: |
+          function Get-IsccVersion([string]$path) {
+            $out = "" | & $path - 2>&1
+            foreach ($line in $out) {
+              if ("$line" -match 'Compiler engine version:\s+Inno Setup\s+([0-9]+\.[0-9]+\.[0-9]+)') { return $Matches[1] }
+            }
+            return $null
+          }
+          function Find-PinnedIscc([string]$expected) {
+            $cands = @(
+              (Get-Command iscc -ErrorAction SilentlyContinue)?.Source,
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe',
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique
+            foreach ($c in $cands) {
+              if ((Get-IsccVersion $c) -eq $expected) { return $c }
+            }
+            return $null
+          }
+          $pinned = Find-PinnedIscc $env:INNO_SETUP_VERSION
+          if (-not $pinned) {
+            Write-Host "Installing exact Inno Setup $($env:INNO_SETUP_VERSION) via Chocolatey..."
+            choco install innosetup --version=$env:INNO_SETUP_VERSION --force -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup $($env:INNO_SETUP_VERSION) via Chocolatey." }
+            $pinned = Find-PinnedIscc $env:INNO_SETUP_VERSION
+          }
+          if (-not $pinned) { throw "Exact Inno Setup $($env:INNO_SETUP_VERSION) not found after installation." }
+          (Split-Path -Parent $pinned) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "Verified pinned Inno Setup $($env:INNO_SETUP_VERSION) at $pinned"
+
       - name: Build & test modified Go core (mihomo)
         run: |
-          .\scripts\Build-CarbonCore.ps1 -SourcePackage:$false
+          .\scripts\Build-CarbonCore.ps1 -SourcePackage
 
-      - name: Run isolated Go core loopback tests
+      - name: Run managed fork update gate & isolated Go core loopback tests
         run: |
-          python scripts/Test-CarbonCore.py
+          .\scripts\Test-CarbonForkUpdate.ps1
 
-      - name: Build React UI
+      - name: Build React UI (3-language i18n check, TypeScript, Vite)
         run: |
           npm --prefix ui ci
           if ($LASTEXITCODE) { throw "npm ci failed" }
           npm --prefix ui run build
+          if ($LASTEXITCODE) { throw "UI build failed" }
 
-      - name: Build .NET solution (Release x64)
+      - name: Cache Playwright Chromium
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\ms-playwright
+          key: ${{ runner.os }}-playwright-1.60.0-chromium
+
+      - name: Run Playwright UI feature & motion suites
         run: |
-          dotnet build CarbonVPN.sln -c Release -p:Platform=x64
+          python -m pip install --disable-pip-version-check playwright==1.60.0
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install playwright" }
+          python -m playwright install chromium
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install Chromium for Playwright" }
+          python scripts/Test-UiFeatures.py
+          if ($LASTEXITCODE -ne 0) { throw "Test-UiFeatures.py failed ($LASTEXITCODE)" }
+          python scripts/Capture-Readme.py --test-only
+          if ($LASTEXITCODE -ne 0) { throw "First-run and distribution UI tests failed ($LASTEXITCODE)" }
+          python scripts/Test-UiMotion.py
+          if ($LASTEXITCODE -ne 0) { throw "Test-UiMotion.py failed ($LASTEXITCODE)" }
+
+      - name: Build .NET solution (Release x64, warnings as errors)
+        run: |
+          dotnet build CarbonVPN.sln -c Release -p:Platform=x64 -warnaserror
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
 
       - name: Verify clean runtime and shared Guard layout
         run: |
@@ -102,14 +158,47 @@ jobs:
           if (-not $proc.WaitForExit(15000)) { throw "Guard apphost check timed out" }
           if ($proc.ExitCode -ne 87) { throw "Guard apphost failed (exit $($proc.ExitCode)): $stderr" }
 
-      - name: Run isolated .NET tests
+      - name: Run isolated .NET tests (Core, Guard, App, IPC, 3 languages)
         run: |
           $env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path 'src\CarbonVPN.App\bin\x64\Release\net10.0-windows\runtime').Path
-          dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated"
+          dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated" --results-directory artifacts/test-results --logger "trx;LogFileName=isolated-tests.trx"
+          if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
 
       - name: Run updater rollback isolation test
         run: |
           .\scripts\Test-UpdateIsolation.ps1
 
+      - name: Run release signing and portable rollback isolation test
+        run: |
+          .\scripts\Test-ReleaseSigningIsolation.ps1
+
       - name: Simulate the disposable VM Guard checks
         run: .\scripts\Test-GuardVmIsolation.ps1
+
+      - name: Run performance benchmark isolation test
+        run: .\scripts\Test-PerfBenchIsolation.ps1
+
+      - name: Verify installer, portable packaging & unsigned release manifest
+        run: |
+          [xml]$csproj = Get-Content -LiteralPath 'src\CarbonVPN.App\CarbonVPN.App.csproj' -Raw
+          $version = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
+          $outDir = Join-Path (Get-Location).Path 'out\ci-package'
+          .\scripts\Build-Installer.ps1 -Version $version -OutputDir $outDir -SkipUiBuild -ExpectedInnoSetupVersion $env:INNO_SETUP_VERSION
+          $manifestPath = Join-Path $outDir 'release.json'
+          if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Missing generated release.json" }
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($manifest.version -cne $version -or $manifest.architecture -cne 'win-x64' -or $manifest.files.Count -ne 4) {
+            throw "Generated release.json failed CI structural validation."
+          }
+
+      - name: Generate & enforce mandatory skipped-checks report
+        run: |
+          .\scripts\Write-CiSkipReport.ps1 -TrxPath 'artifacts\test-results\isolated-tests.trx' -OutputPath 'artifacts\ci-skipped-checks.md'
+
+      - name: Upload mandatory skipped-checks report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-skipped-checks-report
+          path: artifacts/ci-skipped-checks.md
+          retention-days: 14
+          if-no-files-found: error

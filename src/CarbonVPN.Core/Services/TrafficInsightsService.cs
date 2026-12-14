@@ -5,7 +5,7 @@ namespace CarbonVPN.Core.Services;
 /// <summary>
 /// Manages persistent SQLite traffic history collection/reporting and on-demand core DNS query watch leases.
 /// </summary>
-internal sealed class TrafficInsightsService
+internal sealed class TrafficInsightsService : IDisposable
 {
     private readonly TrafficHistory _history;
     private readonly Func<bool> _isPreviewMode;
@@ -17,6 +17,7 @@ internal sealed class TrafficInsightsService
     private DateTimeOffset _lastCollection;
     private string? _trafficSession;
     private long _trafficCursor;
+    private volatile bool _disposed;
 
     public TrafficInsightsService(
         string baseDataDir,
@@ -32,7 +33,7 @@ internal sealed class TrafficInsightsService
 
     public async Task CollectTrafficAsync(CancellationToken ct, bool final = false)
     {
-        if (_isPreviewMode() || !_isCoreRunning()) return;
+        if (_disposed || _isPreviewMode() || !_isCoreRunning()) return;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromMilliseconds(final ? 1800 : 1100));
         try
@@ -40,7 +41,7 @@ internal sealed class TrafficInsightsService
             await _historyGate.WaitAsync(limit.Token).ConfigureAwait(false);
             try
             {
-                if (_getApiClient() is not { } api ||
+                if (_disposed || _getApiClient() is not { } api ||
                     (!final && DateTimeOffset.UtcNow - _lastCollection < TimeSpan.FromSeconds(1))) return;
                 var snapshot = await api.ReadTrafficAsync(limit.Token, _trafficSession, _trafficCursor).ConfigureAwait(false);
                 _history.Record(snapshot, DateTime.Today);
@@ -49,9 +50,13 @@ internal sealed class TrafficInsightsService
                 _lastCollection = DateTimeOffset.UtcNow;
                 _trafficWarning = null;
             }
-            finally { _historyGate.Release(); }
+            finally
+            {
+                try { _historyGate.Release(); } catch (ObjectDisposedException) { }
+            }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (_disposed) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposed) { }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
             _trafficWarning = AppLocalization.T("insights.coreNoTrafficSupport");
@@ -108,8 +113,19 @@ internal sealed class TrafficInsightsService
 
     public async Task StopDnsAsync(Guid watch)
     {
-        if (_getApiClient() is not { } api) return;
+        if (_disposed || _getApiClient() is not { } api) return;
         try { await api.EndDnsWatchAsync(watch).ConfigureAwait(false); }
         catch { /* The core drops an abandoned journal after five seconds. */ }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _historyGate.Dispose();
     }
 }

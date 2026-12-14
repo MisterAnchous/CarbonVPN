@@ -37,15 +37,20 @@ public sealed class ConfigStore
         _detectSystemLanguage = detectSystemLanguage ?? (() => AppLanguages.DetectSystemLanguage());
     }
 
-    public static string ResolveDefaultDataDirectory()
+    public static string ResolveDefaultDataDirectory() =>
+        ResolveDefaultDataDirectory(Environment.GetEnvironmentVariable);
+
+    internal static string ResolveDefaultDataDirectory(Func<string, string?> getEnvironmentVariable)
     {
-        string? explicitDataDir = Environment.GetEnvironmentVariable("CARBONVPN_DATA_DIR");
+        ArgumentNullException.ThrowIfNull(getEnvironmentVariable);
+
+        string? explicitDataDir = getEnvironmentVariable("CARBONVPN_DATA_DIR");
         if (!string.IsNullOrWhiteSpace(explicitDataDir))
         {
             return explicitDataDir.Trim();
         }
 
-        string? envLocalAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        string? envLocalAppData = getEnvironmentVariable("LOCALAPPDATA");
         string localAppData = !string.IsNullOrWhiteSpace(envLocalAppData)
             ? envLocalAppData.Trim()
             : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -118,8 +123,33 @@ public sealed class ConfigStore
                 migratedRegionalPreset = true;
             }
 
+            bool migratedHwidModes = false;
+            if (config.Profiles is { Count: > 0 })
+            {
+                for (int i = 0; i < config.Profiles.Count; i++)
+                {
+                    SubscriptionProfile profile = config.Profiles[i];
+                    if (profile.HwidMode is null)
+                    {
+                        // Seamless upgrade: keep legacy machine HWID compatibility for existing
+                        // pre-Stage-12 configured profiles (unless global HideDeviceHwid was ON)
+                        // so panels do not see a duplicate device; new profiles default to Private.
+                        string migratedMode = existed && !config.HideDeviceHwid && profile.Revision is not null
+                            ? SubscriptionHwidModes.Legacy
+                            : SubscriptionHwidModes.Private;
+                        config.Profiles[i] = profile with { HwidMode = migratedMode };
+                        migratedHwidModes = true;
+                    }
+                    else if (!SubscriptionHwidModes.IsValid(profile.HwidMode))
+                    {
+                        config.Profiles[i] = profile with { HwidMode = SubscriptionHwidModes.Private, HwidOrigin = null };
+                        migratedHwidModes = true;
+                    }
+                }
+            }
+
             bool changed = Normalize(config, existed, _detectSystemLanguage);
-            if (!existed || changed || migratedLegacyUrl || hasLegacySubscriptionField || hasLegacyApiSecretField || migratedRegionalPreset)
+            if (!existed || changed || migratedLegacyUrl || hasLegacySubscriptionField || hasLegacyApiSecretField || migratedRegionalPreset || migratedHwidModes)
             {
                 SaveConfigJsonInternal(config);
             }
@@ -269,6 +299,8 @@ public sealed class ConfigStore
             changed = true;
         }
 
+        config.UserChains ??= [];
+        if (config.UserChains.RemoveAll(c => c == null || !UserChains.ValidReferences(c)) > 0) changed = true;
         string normalizedDnsPreset = DnsSettings.NormalizePresetId(config.DnsPreset);
         if (!string.Equals(config.DnsPreset, normalizedDnsPreset, StringComparison.Ordinal))
         {
@@ -370,6 +402,48 @@ public sealed class ConfigStore
             changed = true;
         }
 
+        if (config.NodeCompatibilityOverrides is null)
+        {
+            config.NodeCompatibilityOverrides = new(StringComparer.Ordinal);
+            changed = true;
+        }
+        else if (config.NodeCompatibilityOverrides.Count > 0)
+        {
+            Dictionary<string, NodeCompatibilityOverride> sanitizedOverrides = new(StringComparer.Ordinal);
+            bool overrideChanged = false;
+            foreach ((string rawKey, NodeCompatibilityOverride? rawOv) in config.NodeCompatibilityOverrides)
+            {
+                string key = rawKey?.Trim() ?? string.Empty;
+                if (key.Length == 0 || key.Length > 256 || rawOv is null || !rawOv.HasAnyEffect)
+                {
+                    overrideChanged = true;
+                    continue;
+                }
+
+                string? preset = rawOv.TlsFragmentEnabled == true
+                    ? AntiDpiSettings.NormalizeTlsFragmentPreset(rawOv.TlsFragmentPreset)
+                    : null;
+                string modeId = string.IsNullOrWhiteSpace(rawOv.ModeId) ? "custom" : rawOv.ModeId.Trim();
+                if (modeId.Length > 64) modeId = modeId[..64];
+                NodeCompatibilityOverride cleanOv = rawOv with
+                {
+                    ModeId = modeId,
+                    TlsFragmentPreset = preset
+                };
+                if (!string.Equals(rawKey, key, StringComparison.Ordinal) || cleanOv != rawOv)
+                {
+                    overrideChanged = true;
+                }
+                sanitizedOverrides[key] = cleanOv;
+            }
+
+            if (overrideChanged)
+            {
+                config.NodeCompatibilityOverrides = sanitizedOverrides;
+                changed = true;
+            }
+        }
+
         if (config.MixedPort <= 0)
         {
             config.MixedPort = 28757;
@@ -451,6 +525,33 @@ public sealed class ConfigStore
         config.Tunnels ??= [];
         config.FavoriteServers ??= [];
 
+        if (config.Profiles is { Count: > 0 })
+        {
+            for (int i = 0; i < config.Profiles.Count; i++)
+            {
+                SubscriptionProfile profile = config.Profiles[i];
+                string normalizedHwidMode = SubscriptionHwidModes.Normalize(profile.HwidMode);
+                string? normalizedHwidOrigin = normalizedHwidMode == SubscriptionHwidModes.Pseudonym
+                    ? HwidPrivacyStore.NormalizeOrigin(profile.HwidOrigin)
+                    : null;
+                if (normalizedHwidMode == SubscriptionHwidModes.Pseudonym && normalizedHwidOrigin is null)
+                {
+                    normalizedHwidMode = SubscriptionHwidModes.Private;
+                }
+
+                if (!string.Equals(profile.HwidMode, normalizedHwidMode, StringComparison.Ordinal) ||
+                    !string.Equals(profile.HwidOrigin, normalizedHwidOrigin, StringComparison.Ordinal))
+                {
+                    config.Profiles[i] = profile with
+                    {
+                        HwidMode = normalizedHwidMode,
+                        HwidOrigin = normalizedHwidOrigin
+                    };
+                    changed = true;
+                }
+            }
+        }
+
         if (config.CachedMeta is not null && config.Profiles is null)
         {
             config.CachedMeta.HasSourceUrl = !string.IsNullOrWhiteSpace(config.SubscriptionUrl);
@@ -514,6 +615,12 @@ public sealed class ConfigStore
         }
     }
 
+    // Route edits leave the separately encrypted subscription untouched.
+    internal void SaveRoutes(AppConfig config)
+    {
+        lock (_gate) SaveConfigJsonInternal(config);
+    }
+
     private void SaveConfigJsonInternal(AppConfig config)
     {
         Directory.CreateDirectory(_dataDir);
@@ -524,7 +631,15 @@ public sealed class ConfigStore
 
         string json = JsonSerializer.Serialize(jsonObject, JsonOptions);
         string tempPath = Path.Combine(_dataDir, $"config.json.tmp.{Guid.NewGuid():N}");
-        File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tempPath, _configPath, overwrite: true);
+        try
+        {
+            File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tempPath, _configPath, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(tempPath); } catch (IOException) { }
+            throw;
+        }
     }
 }

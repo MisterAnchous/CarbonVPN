@@ -26,12 +26,52 @@ mock = r"""
     supportUrl: 'https://t.me/example_support',
     renewLabel: 'Продлить',
   };
-  s.subscriptions = ids.map((id,i)=>({id,title:title[i],meta,enabled:true,
-    intervalHours:12,autoUpdate:false,needsSource:false,isLocal:false}));
+  const importReport = {
+    format: 'base64-yaml',
+    importedNodes: 1,
+    skippedNodes: 2,
+    brokenChains: 1,
+    unsupportedNodes: 1,
+    invalidNodes: 0,
+    duplicateNodes: 0,
+    truncatedNodes: 0,
+    skippedParameters: 1,
+    skippedRules: 0,
+    providerRulesCount: 0,
+    usedFallbackUserAgent: true,
+    fallbackUserAgentId: 'clash-verge',
+    fallbackReason: 'html_response',
+    issues: [
+      { code: 'broken_chain', count: 1 },
+      { code: 'unsupported_protocol', count: 1, detail: 'juicity' },
+      { code: 'incompatible_parameters', count: 1 },
+    ],
+  };
+  const routingOffer = {
+    name: 'Provider Split',
+    fingerprint: 'fp-demo-1234',
+    directCount: 2,
+    proxyCount: 3,
+    blockCount: 1,
+    totalRules: 6,
+    ignoredCount: 2,
+    ignoredSystemSettings: true,
+    approved: false,
+    sampleRules: ['BLOCK · ads.example', 'VPN · api.service.example', 'DIRECT · bank.example'],
+  };
+  s.subscriptions = ids.map((id,i)=>({
+    id, title:title[i],
+    meta: i===0 ? {...meta, importReport, routingOffer} : meta,
+    enabled:true, intervalHours:12, autoUpdate:false, needsSource:false, isLocal:false,
+    hwidMode: i===0 ? 'pseudonym' : 'private',
+    hwidOrigin: i===0 ? 'https://sub.provider.example' : null,
+  }));
   s.servers = [
-    {...s.servers[0],name:"Berlin",providerId:ids[0],providerTitle:title[0],id:'cvpn-'+ids[0]+'-'+'e'.repeat(24)},
+    {...s.servers[0],name:"Berlin",pingMs:null,providerId:ids[0],providerTitle:title[0],id:'cvpn-'+ids[0]+'-'+'e'.repeat(24)},
     {...s.servers[0],name:"Berlin | AnyTLS",protocol:"anytls",transport:"TCP",security:"TLS",sourceFormat:"URI",providerId:ids[1],providerTitle:title[1],id:'cvpn-'+ids[1]+'-'+'e'.repeat(24)},
   ];
+  s.servers.forEach(n=>{n.canChain=true;n.carriesUdp=true;});
+  s.userChains=[];
   s.activeMainNode=s.servers[0].id;
   s.mainPinnedServer=s.activeMainNode;
   s.mainSelectionMode='PinnedServer';
@@ -39,9 +79,26 @@ mock = r"""
   s.guardEnabled=false; s.guardState='off'; s.isPreviewMode=false; s.language='ru';
   window.s=s;
   let handle;
-  const prefs={accent:"amethyst",language:"ru",systemAllowed:true,visible:true};
+  const sessionState = (window.__hostSession ??= {
+    activeTab: 'dashboard',
+    monitorTab: 'connections',
+    settingsCategory: 0,
+    dashboardSearch: '',
+    dashboardProvider: '',
+    dashboardLimit: 80,
+    dashboardScrollTop: 0,
+    tunnelDraft: null,
+    hasActiveModalBlocker: false,
+  });
+  const prefs={accent:"amethyst",language:"ru",systemAllowed:true,visible:true,session:sessionState};
   let protoStatus={carbonVpnRegistered:true,clashRegistered:false,clashClaimedByOther:true,clashCurrentHandler:'OtherClash'};
   const calls=window.calls=[];
+  window.sampleRoute=()=>handle({data:{type:'event',event:'radar',data:[{
+    key:'work',processName:'chrome.exe',processPath:'C:\\Apps\\chrome.exe',host:'work.example',
+    destinationIp:'203.0.113.8',network:'tcp',destinationPort:'443',dnsMode:'fake-ip',
+    currentChain:'MAIN-VPN -> Berlin → WARP',matchedRule:'Match',matchedTunnelId:'',
+    uploadBytes:10,downloadBytes:20,downloadSpeedBps:0,connectionCount:1
+  }]}});
   window.present=visible=>handle({data:{type:'event',event:'presentation',data:{...prefs,visible}}});
   window.emitDeepLink=preview=>handle({data:{type:'event',event:'deepLinkImport',data:preview}});
   window.emitToast=(kind,message)=>handle({data:{type:'event',event:'toast',data:{kind,message}}});
@@ -73,7 +130,12 @@ mock = r"""
       calls.push({action,payload});
       const send=data=>handle({data:{type:'response',id,ok:true,data:structuredClone(data)}});
       switch(action){
-        case 'getUiPreferences': return send(prefs);
+        case 'getUiPreferences': return send({...prefs, session: structuredClone(sessionState)});
+        case 'getUiSessionState': return send(structuredClone(sessionState));
+        case 'syncUiSessionState':
+          Object.assign(sessionState, payload || {});
+          window.__savedSessionJson = JSON.stringify(sessionState);
+          return send({ok:true});
         case 'setLanguage':
           s.language=payload.language;
           prefs.language=payload.language;
@@ -81,8 +143,31 @@ mock = r"""
           return send(s);
         case 'getPingRunStatus': return send(null);
         case 'getState':return send(s);
+        case 'previewPriority':return send(payload.ids.map((id,i)=>({id,first:i+5,count:1,target:'DIRECT',dns:'direct'})));
+        case 'createChain': {
+          const last=s.servers.find(n=>n.id===payload.exitId);
+          const id='cvpn-'+last.providerId+'-chain-'+'f'.repeat(32);
+          s.userChains.push({...payload,id});
+          s.servers.push({...last,id,canChain:false,name:'Berlin → WARP'});
+          return send(s);
+        }
+        case 'deleteChain':
+          s.userChains=s.userChains.filter(c=>c.id!==payload.id);
+          s.servers=s.servers.filter(n=>n.id!==payload.id);
+          return send(s);
+        case 'applyPriority':s.tunnelPriority=payload.ids;return send(s);
         case 'getRadar':return send([]);
-        case 'getRunningApps':return send([{processName:'chrome.exe',displayTitle:'Google Chrome'}]);
+        case 'getRunningApps':return send(['Apps','Tools'].map(dir=>({
+          processName:'chrome.exe',displayTitle:'Google Chrome',executablePath:'C:\\'+dir+'\\chrome.exe'
+        })));
+        case 'analyzeRoute':return send({
+          prediction:payload.query?{priority:6,source:'Tunnel',kind:'DOMAIN-SUFFIX',value:'work.example',
+            tunnelId:s.tunnels[0].id,target:'REJECT',fallback:'REJECT',dns:'default',missing:payload.query.network?null:'NETWORK'}:null,
+          conflicts:[{earlier:4,later:6,reason:'shadow',source:'Tunnel',condition:'work.example'}],
+          affected:payload.assignment?[{process:'chrome.exe',host:'work.example',from:'Berlin',to:'DIRECT'}]:[]
+        });
+        case 'reassignRadarItem':s.canUndoRoute=true;return send(s);
+        case 'undoRoute':s.canUndoRoute=false;return send(s);
         case 'uiReady':window.ready=true;return send({});
         case 'getTraffic':return send(data);
         case 'clearTraffic':data.rows=[];return send(true);
@@ -154,6 +239,51 @@ mock = r"""
         case 'scanQr':return send(payload.mode==='camera'?null:
           {token:'opaque-local-token',description:'https://demo.invalid/••••',isLocal:false,
             ...(window.qrSuggestedTitle?{suggestedTitle:window.qrSuggestedTitle}:{})});
+        case 'importConfigFile':return send(
+          {token:'file-local-token',description:'Xray JSON · узлов: 3',isLocal:true,suggestedTitle:'ImportedXray',scheme:'file'});
+        case 'diagnoseNodeCompatibility':{
+          const srv=s.servers.find(x=>(x.id||x.name)===payload.serverId)||s.servers[0];
+          const tuned=Boolean(srv&&srv.compatibilityModeId);
+          return send({
+            nodeId:payload.serverId,nodeName:srv?srv.name:payload.serverId,protocol:srv?srv.protocol:'vless',
+            transport:'TCP',security:'TLS',compatible:tuned,failureKind:tuned?'ok':'tls_error',
+            summary:tuned?'Узел совместим и подтвердил выход (39 мс).':'Ошибка TLS-соединения или проверки сертификата.',
+            recommendation:tuned?'Режим сохранён только для этого узла.':'Попробуйте подобрать рабочий режим с TLS-фрагментацией или ECH.',
+            latencyMs:tuned?39:null,canAutoTune:!tuned,autoTuned:false,
+            appliedModeId:tuned?srv.compatibilityModeId:null,
+            appliedModeLabel:tuned?'TLS-фрагментация (сбалансированная)':null,
+            hasActiveOverride:tuned,usesChain:false,firstHopName:null,
+            capabilities:{tlsFragment:true,ech:true,smux:true,vision:true,reality:true,xhttp:true,http3:false,udp:true,chains:true},
+            steps:[
+              {id:'dns',status:'ok',label:'Разрешение DNS',detail:'Resolved 1 address(es)',elapsedMs:4},
+              {id:'tls',status:tuned?'ok':'failed',label:'Проверка TLS-соединения',detail:tuned?'Strict TLS handshake OK':'Connection reset during ClientHello',elapsedMs:19},
+            ],
+            testedModes:[],checkedAtUtc:'2026-12-14T18:00:00Z'
+          });
+        }
+        case 'autoTuneNodeCompatibility':{
+          const srv=s.servers.find(x=>(x.id||x.name)===payload.serverId);
+          if(srv) srv.compatibilityModeId='tls_fragment_balanced';
+          return send({
+            nodeId:payload.serverId,nodeName:srv?srv.name:payload.serverId,protocol:srv?srv.protocol:'vless',
+            transport:'TCP',security:'TLS',compatible:true,failureKind:'ok',
+            summary:'Найден рабочий режим для узла: TLS-фрагментация (сбалансированная) (41 мс).',
+            recommendation:'Режим сохранён только для этого узла. Исходная подписка не изменена, проверка сертификатов сохранена.',
+            latencyMs:41,canAutoTune:false,autoTuned:true,
+            appliedModeId:'tls_fragment_balanced',appliedModeLabel:'TLS-фрагментация (сбалансированная)',
+            hasActiveOverride:true,usesChain:false,firstHopName:null,
+            capabilities:{tlsFragment:true,ech:true,smux:true,vision:true,reality:true,xhttp:true,http3:false,udp:true,chains:true},
+            steps:[
+              {id:'auto_tune',status:'ok',label:'Подбор совместимого режима',detail:'TLS-фрагментация (сбалансированная) — HTTP 204 OK (41 ms)',elapsedMs:41},
+            ],
+            testedModes:['TLS-фрагментация (сбалансированная)'],checkedAtUtc:'2026-12-14T18:00:01Z'
+          });
+        }
+        case 'clearNodeCompatibilityOverride':{
+          const srv=s.servers.find(x=>(x.id||x.name)===payload.serverId);
+          if(srv) srv.compatibilityModeId=null;
+          return send(s);
+        }
         case 'setGuard':s.guardEnabled=payload.enabled;s.guardState=payload.enabled?'connected':'off';return send(s);
         case 'setSmartRule':
           s[payload.rule]={enabled:payload.enabled,applied:payload.enabled,
@@ -189,9 +319,39 @@ mock = r"""
         case 'setFavoriteServers':s.favoriteServers=payload.serverNames;return send(s);
         case 'manageSubscription':{
           const entry=s.subscriptions.find(p=>p.id===payload.id);
-          if(payload.action==='add')s.subscriptions.push({...s.subscriptions[0],title:payload.title,id:'c'.repeat(32)});
+          if(payload.action==='add'&&window.requirePartialConfirm&&payload.partialMode===undefined){
+            handle({data:{type:'response',id,ok:false,error:'Partial compatibility confirmation required',code:'PARTIAL_COMPATIBILITY_CONFIRM',
+              details:{
+                format:'xray-json',importedNodes:1,compatibleNodes:2,partialNodes:1,incompatibleNodes:1,
+                partialNodesIncluded:false,ignoredClientSections:3,skippedNodes:2,brokenChains:0,
+                unsupportedNodes:1,invalidNodes:0,duplicateNodes:0,truncatedNodes:0,skippedParameters:0,
+                skippedRules:0,providerRulesCount:0,issues:[{code:'partial_compatibility',count:1}],
+                nodeDetails:[
+                  {name:'DE Mux Node',protocol:'vless',status:'partial',differences:['xray_mux_disabled']},
+                  {name:'US Legacy QUIC',protocol:'vmess',status:'incompatible',differences:['unsupported_transport:quic']},
+                ],
+              }}});
+            return;
+          }
+          if(payload.action==='add'&&window.requireHwidConsent&&payload.hwidConsent===undefined){
+            handle({data:{type:'response',id,ok:false,error:'Provider requires HWID',code:'HWID_CONSENT_REQUIRED',
+              details:{origin:'https://panel.provider.example',profileId:null,deviceLimit:3}}});
+            return;
+          }
+          if(payload.action==='add')s.subscriptions.push({...s.subscriptions[0],title:payload.title||'New',id:'c'.repeat(32),
+            hwidMode:payload.hwidConsent?'pseudonym':'private',hwidOrigin:payload.hwidConsent?'https://panel.provider.example':null});
           if(payload.action==='remove')s.subscriptions=s.subscriptions.filter(p=>p!==entry);
-          if(payload.action==='edit')Object.assign(entry,payload);
+          if(payload.action==='edit'&&entry){
+            if(payload.approveRoutingFingerprint!==undefined&&entry.meta.routingOffer){
+              entry.meta={...entry.meta,routingOffer:{...entry.meta.routingOffer,approved:payload.approveRoutingFingerprint===entry.meta.routingOffer.fingerprint}};
+            }
+            if(payload.hwidMode!==undefined){
+              entry.hwidMode=payload.hwidMode;
+              entry.hwidOrigin=null;
+            }
+            const {approveRoutingFingerprint:_a,hwidMode:_h,...rest}=payload;
+            Object.assign(entry,rest);
+          }
           return send(s);
         }
         default:throw Error('Missing fixture for '+action)
@@ -238,6 +398,78 @@ def run(pw):
 
     try:
         layout('dashboard')
+        # Check the shipped files in Chromium, including flags outside our demo providers.
+        icons = repo/'ui/node_modules/flag-icons'
+        countries = json.loads((icons/'country.json').read_text(encoding='utf-8'))
+        assert sum(bool(c['iso']) for c in countries) == 249
+        assets_dir = dist/'assets'
+        urls = []
+        for country in countries:
+            code = country['code']
+            files = [p for p in assets_dir.glob(code+'-*.svg') if len(p.stem[len(code)+1:]) == 8]
+            assert len(files) == 1, code
+            urls.append('assets/'+files[0].name)
+        ev("""async urls => {
+          for (const url of urls) {
+            const image = new Image();
+            image.src = url;
+            await image.decode();
+          }
+        }""", urls)
+        for width, height in [(1220, 780), (800, 600), (980, 640)]:
+            page.set_viewport_size(dict(width=width, height=height))
+            layout(f'server-actions-{width}')
+            rows = loc('[data-server-row]')
+            assert rows.count() >= 2
+            ping = rows.first.locator('.ping-cell')
+            assert ping.inner_text() == 'Пинг'
+            assert ping.bounding_box()['width'] <= 55
+            for row in rows.all()[:2]:
+                bounds = row.bounding_box()
+                for selector in ('.ping-cell', '.compat-row-btn', 'button[aria-pressed]'):
+                    button = row.locator(selector).bounding_box()
+                    offset = button['y'] + button['height']/2 - bounds['y'] - bounds['height']/2
+                    assert abs(offset) <= 1, (width, selector, offset)
+        # Two-hop builder on the production bundle, including stale/invalid selections.
+        ev("""() => { window.savedServers=structuredClone(s.servers); s.servers[1]={...s.servers[1],name:'WARP',protocol:'wireguard',requiresUdp:true};
+          s.servers[0].carriesUdp=false; emitState({}); }""")
+        nav('tunnels')
+        loc('[data-chain-toggle]').click()
+        loc('[data-hop=first]').click()
+        loc('[data-chain-option]').nth(0).click()
+        loc('[data-hop=exit]').click()
+        loc('[data-chain-option]').nth(0).click()
+        assert loc('[data-save-chain]').is_disabled()
+        loc('[data-hop=exit]').click()
+        loc('[data-chain-option]').nth(1).click()
+        assert loc('[data-save-chain]').is_disabled() and 'UDP' in loc('.chain-actions').inner_text()
+        page.keyboard.press('Escape')
+        ev("() => { s.servers[0].carriesUdp=true; emitState({}); }")
+        nav('dashboard')
+        nav('tunnels')
+        loc('[data-chain-toggle]').click()
+        loc('[data-hop=first]').click()
+        loc('[data-chain-option]').nth(0).click()
+        loc('[data-hop=exit]').click()
+        loc('[data-chain-option]').nth(1).click()
+        for w,h in [(1120,760),(800,520)]:
+            page.set_viewport_size(dict(width=w,height=h))
+            layout(f'chains-{w}')
+            assert loc('[data-save-chain]').is_enabled()
+            if (repo/'artifacts').exists():
+                page.screenshot(path=repo/'artifacts'/f'chains-{w}.png')
+        loc('[data-save-chain]').click()
+        loc('.chain-saved').wait_for()
+        assert 'WARP' in loc('.chain-saved').inner_text()
+        loc('.chain-saved button').click()
+        loc('dialog button.danger').click()
+        loc('.chain-saved').wait_for(state='detached')
+        page.keyboard.press('Escape')
+        page.set_viewport_size(dict(width=980,height=640))
+
+        ev("() => emitState({servers:window.savedServers})")
+        nav('dashboard')
+        layout('restored-dashboard')
         assert loc('.node-provider').all_inner_texts()==['North','South']
         assert 'AnyTLS' in loc('.server-type').nth(1).inner_text()
         assert '| AnyTLS' not in loc('[data-server-row]').nth(1).inner_text()
@@ -253,6 +485,75 @@ def run(pw):
         click('Подписки')
         layout('profiles')
         assert 'Устройства: 2 из 5' in loc('[data-testid="profile-device-limit"]').first.inner_text()
+        report = loc('[data-testid="profile-import-report"]').first
+        assert report.is_visible() and 'Отчёт импорта · пропущено 2' in report.inner_text()
+        report.locator('summary').click()
+        assert 'juicity' in report.inner_text() and 'Base64 YAML' in report.inner_text()
+        assert 'clash-verge' in loc('[data-testid="profile-fallback-ua"]').first.inner_text()
+        layout('profiles-import-report-open')
+        report.locator('summary').click()
+
+        # Stage 12: Safe provider routing header preview & consent dialog
+        assert loc('[data-testid="profile-routing-row"]').first.is_visible()
+        loc('[data-testid="profile-routing-open"]').first.click()
+        loc('[data-testid="provider-routing-dialog"]').wait_for()
+        assert 'Provider Split' in loc('[data-testid="provider-routing-dialog"]').inner_text()
+        assert 'DNS' in loc('[data-testid="provider-routing-ignored"]').inner_text()
+        layout('provider-routing-dialog')
+        loc('[data-testid="provider-routing-approve"]').click()
+        loc('[data-testid="provider-routing-dialog"]').wait_for(state='detached')
+        assert calls('manageSubscription')[-1]['approveRoutingFingerprint'] == 'fp-demo-1234'
+        assert 'применены' in loc('[data-testid="profile-routing-row"]').first.inner_text()
+        loc('[data-testid="profile-routing-open"]').first.click()
+        loc('[data-testid="provider-routing-revoke"]').click()
+        loc('[data-testid="provider-routing-dialog"]').wait_for(state='detached')
+        assert calls('manageSubscription')[-1]['approveRoutingFingerprint'] == ''
+
+        # Stage 12: HWID revocation in profile menu & one-time consent prompt in SourceDialog
+        loc('[aria-label="Действия · North"]').click()
+        loc('[data-testid="profile-hwid-revoke"]').click()
+        assert calls('manageSubscription')[-1]['hwidMode'] == 'denied'
+        ev("() => { window.requireHwidConsent = true; }")
+        click('Добавить подписку')
+        loc('dialog[open]').wait_for()
+        loc('dialog input[type="password"]').fill('https://panel.provider.example/sub')
+        loc('dialog .primary').click()
+        loc('[data-testid="hwid-consent-box"]').wait_for()
+        assert 'https://panel.provider.example' in loc('[data-testid="hwid-consent-box"]').inner_text()
+        layout('hwid-consent-dialog')
+        loc('[data-testid="hwid-consent-allow"]').click()
+        loc('dialog[open]').wait_for(state='detached')
+        assert calls('manageSubscription')[-1]['hwidConsent'] is True
+        ev("() => { window.requireHwidConsent = false; }")
+        loc('[aria-label="Действия · New"]').click()
+        click('Удалить')
+        loc('dialog .danger').click()
+        assert loc('.profile-card').count()==2
+
+        # Stage 13: Local Xray/sing-box JSON file/text import + calm partial-compatibility confirmation
+        ev("() => { window.requirePartialConfirm = true; }")
+        click('Добавить подписку')
+        loc('dialog[open]').wait_for()
+        loc('[data-testid="import-config-file-btn"]').click()
+        loc('[data-testid="import-preview"]').wait_for()
+        assert 'Xray JSON' in loc('[data-testid="import-preview"]').inner_text()
+        loc('[aria-label="Сбросить ссылку"]').click()
+        loc('[data-testid="source-paste-text-toggle"]').click()
+        loc('[data-testid="source-config-textarea"]').fill('{"outbounds":[{"tag":"proxy","protocol":"vless"}]}')
+        loc('dialog .primary').click()
+        loc('[data-testid="partial-compat-box"]').wait_for()
+        assert 'DE Mux Node' in loc('[data-testid="partial-compat-nodes"]').inner_text()
+        assert 'Xray Mux' in loc('[data-testid="partial-compat-nodes"]').inner_text()
+        assert loc('[data-testid="partial-compat-only"]').is_visible()
+        layout('partial-compat-dialog')
+        loc('[data-testid="partial-compat-include"]').click()
+        loc('dialog[open]').wait_for(state='detached')
+        assert calls('manageSubscription')[-1]['partialMode'] == 'include'
+        ev("() => { window.requirePartialConfirm = false; }")
+        loc('[aria-label="Действия · ImportedXray"]').click()
+        click('Удалить')
+        loc('dialog .danger').click()
+        assert loc('.profile-card').count()==2
         loc('[data-testid="profile-renew-btn"]').first.click()
         assert calls('openSubscriptionUrl')[-1]=={'id':'a'*32,'kind':'renew'}
         assert loc('[data-testid="protocol-registration-strip"]').is_visible()
@@ -319,14 +620,20 @@ def run(pw):
         assert len(calls('setAutostart'))==4
         click('Маршруты')
         smart = loc('[data-testid="smart-rules"]')
-        ru = smart.get_by_role('switch', name='Сайты РФ напрямую')
+        assert not loc('[data-testid="regional-rules"]').count()
+        loc('[data-testid="scenarios"]').click()
+        regional = loc('[data-testid="regional-rules"]')
+        assert loc('[data-testid="regional-dns-select"]').input_value()=='none'
+        loc('[data-testid="regional-dns-select"]').select_option('ru')
+        assert calls('setDnsSettings')[-1]=={'regionalDnsPreset':'ru'}
+        ru = regional.get_by_role('switch', name='Сайты РФ напрямую')
         ads = smart.get_by_role('switch', name='Блокировка рекламы')
         assert ru.get_attribute('aria-checked') == ads.get_attribute('aria-checked') == 'false'
         assert not calls('setSmartRule')
-        smart.get_by_text('Сайты РФ напрямую', exact=True).click()
+        regional.get_by_text('Сайты РФ напрямую', exact=True).click()
         ads.click()
         assert ru.get_attribute('aria-checked') == ads.get_attribute('aria-checked') == 'true'
-        assert 'Список обновлён' in smart.inner_text() and 'сохранённому списку' in smart.inner_text()
+        assert 'Список обновлён' in regional.inner_text() + smart.inner_text() and 'сохранённому списку' in regional.inner_text() + smart.inner_text()
         assert ru.bounding_box()['width'] < 60
         layout('smart-rules')
         ru.click()
@@ -350,15 +657,12 @@ def run(pw):
         assert not rules.is_visible()
         loc('[data-testid="dns-toggle"]').press('Enter')
         assert loc('[data-testid="dns-preset-select"]').input_value()=='auto'
-        assert loc('[data-testid="regional-dns-select"]').input_value()=='none'
         loc('[data-testid="dns-preset-select"]').select_option('quad9')
         assert calls('setDnsSettings')[-1]=={'dnsPreset':'quad9'}
         loc('[data-testid="dns-preset-select"]').select_option('custom')
         loc('[data-testid="custom-dns-input"]').fill('https://1.1.1.1/dns-query\ntls://dns.quad9.net:853')
         loc('[data-testid="custom-dns-save"]').click()
         assert calls('setDnsSettings')[-1]=={'dnsPreset':'custom','customDnsServers':['https://1.1.1.1/dns-query','tls://dns.quad9.net:853']}
-        loc('[data-testid="regional-dns-select"]').select_option('ru')
-        assert calls('setDnsSettings')[-1]=={'regionalDnsPreset':'ru'}
         assert fake_ip.get_attribute('aria-checked')=='false'
         fake_ip.click()
         loc('[aria-label="Режим Fake-IP"][aria-checked="true"]').wait_for()
@@ -633,6 +937,7 @@ def run(pw):
             page.keyboard.press('Escape')
 
             loc('[data-settings-cat="3"]').click()
+            loc('[data-testid="scenarios"]').click()
             loc('[data-testid="smart-calibration-toggle"]').click()
             loc('[data-testid="faceit-routing-toggle"]').click()
             layout(f'{lang_code}-settings-routes')
@@ -659,6 +964,16 @@ def run(pw):
             nav('tunnels')
             layout(f'{lang_code}-tunnels')
             assert_no_cyrillic(f'{lang_code}-tunnels')
+            loc('[data-priority-toggle]').press('Enter')
+            editor = loc('[data-priority]')
+            editor.locator('button').nth(1).press('Space')
+            editor.locator('button.primary:enabled').wait_for()
+            layout(f'{lang_code}-priority')
+            assert_no_cyrillic(f'{lang_code}-priority')
+            assert calls('previewPriority')[-1]['ids'][0] != calls('previewPriority')[-2]['ids'][0]
+            editor.locator('button.primary').press('Enter')
+            editor.wait_for(state='detached')
+            assert calls('applyPriority')[-1] == calls('previewPriority')[-1]
             loc('main button.primary').first.click()
             loc('dialog.drawer-shell').wait_for()
             layout(f'{lang_code}-tunnel-modal')
@@ -670,6 +985,40 @@ def run(pw):
             assert checks['monitor_h1'] in loc('h1').first.inner_text()
             for tab_id in ['connections', 'statistics', 'dns']:
                 loc(f'[data-monitor-tab="{tab_id}"]').click()
+                if tab_id == 'connections':
+                    ev('sampleRoute()')
+                    loc('.radar-exit [title="Berlin → WARP"]').first.wait_for()
+                    if lang_code == 'en' and (repo/'artifacts').exists():
+                        layout('chain-monitor')
+                        page.screenshot(path=repo/'artifacts'/'chains-monitor.png')
+                    loc('[data-debug-toggle]').press('Enter')
+                    sim = loc('[data-simulator]')
+                    sim.locator('select').first.select_option(index=2)
+                    sim.locator('input').nth(1).fill('work.example')
+                    sim.locator('[data-prediction]').wait_for()
+                    assert calls('analyzeRoute')[-1]['query']['processPath'] == r'C:\Tools\chrome.exe'
+                    assert 'work.example' in sim.inner_text()
+                    row = loc('[data-radar-row]').first
+                    row.locator('button').nth(1).press('Space')
+                    row.locator('[data-prediction]').wait_for()
+                    assert not row.locator('dl').first.is_visible()
+                    assert 'DOMAIN-SUFFIX' not in row.inner_text()
+                    row.locator('.route-fold summary').last.press('Enter')
+                    assert 'fake-ip' in row.locator('dl').first.inner_text() and 'Berlin' in row.locator('dl').first.inner_text()
+                    row.locator('.route-fold summary').last.press('Enter')
+                    row.locator('.route-tools button').first.press('Enter')
+                    row.locator('select').first.select_option('path')
+                    row.locator('[data-impact]').wait_for()
+                    row.locator('[data-impact] summary').press('Enter')
+                    assert 'work.example' in row.locator('[data-impact]').inner_text()
+                    row.locator('button.primary').press('Enter')
+                    sim.locator('[data-undo] summary').first.wait_for()
+                    assert calls('reassignRadarItem')[-1]['processPath'] == r'C:\Apps\chrome.exe'
+                    assert not calls('reassignRadarItem')[-1]['host']
+                    sim.locator('[data-undo] summary').first.press('Space')
+                    sim.locator('[data-undo] button').press('Enter')
+                    sim.locator('[data-undo] summary').first.wait_for(state='detached')
+                    assert calls('undoRoute')
                 layout(f'{lang_code}-monitor-{tab_id}')
                 assert_no_cyrillic(f'{lang_code}-monitor-{tab_id}')
 
@@ -704,6 +1053,26 @@ def run(pw):
         loc('[data-slot]').nth(0).click()
         page.wait_for_function(f"() => window.calls.filter(c=>c.action==='startCore').length === {start_calls_0 + 1}")
 
+        # Stage 14: Check Compatibility command, collapsed technical details, safe auto-tune & reset
+        loc('[data-testid="compat-check-btn"]').first.click()
+        loc('[data-testid="compat-dialog"]').wait_for()
+        loc('[data-testid="compat-verdict"]').wait_for()
+        assert loc('[data-testid="compat-verdict"]').get_attribute('data-failure') == 'tls_error'
+        assert not loc('[data-testid="compat-details"]').evaluate('el => el.open'), 'Technical details must stay collapsed by default'
+        layout('compat-dialog-tls-error')
+        loc('[data-testid="compat-details"] summary').click()
+        assert loc('[data-testid="compat-details"]').evaluate('el => el.open')
+        assert 'TLS-фрагментация' in loc('[data-testid="compat-details"]').inner_text()
+        loc('[data-testid="compat-autotune-btn"]').click()
+        page.wait_for_function("() => document.querySelector('[data-testid=\"compat-verdict\"]')?.getAttribute('data-ok') === 'true'")
+        loc('[data-testid="compat-active-mode"]').wait_for()
+        layout('compat-dialog-tuned')
+        assert len(calls('autoTuneNodeCompatibility')) >= 1
+        loc('[data-testid="compat-reset-mode-btn"]').click()
+        page.wait_for_function("() => window.calls.filter(c=>c.action==='clearNodeCompatibilityOverride').length >= 1")
+        page.keyboard.press('Escape')
+        loc('[data-testid="compat-dialog"]').wait_for(state='detached')
+
         # Verify SourceDialog QR scan does not overwrite a user-entered profile title (stale closure fix)
         nav('settings')
         loc('[data-settings-cat="2"]').click()
@@ -720,10 +1089,60 @@ def run(pw):
         loc('.qr-success').wait_for()
         assert loc('dialog input').first.input_value() == 'QR Suggested Name', 'QR scan failed to fill empty title'
         ev("() => { window.qrSuggestedTitle = ''; }")
+        # Verify SourceDialog sets hasActiveModalBlocker=true while open, and clears on close
+        page.wait_for_function("() => JSON.parse(window.__savedSessionJson || '{}').hasActiveModalBlocker === true")
         page.keyboard.press('Escape')
+        page.wait_for_function("() => JSON.parse(window.__savedSessionJson || '{}').hasActiveModalBlocker === false")
+
+        # Stage 05: Verify deep-sleep reload restores active tab + unfinished TunnelModal draft
+        nav('tunnels')
+        loc('main button.primary').first.click()
+        loc('dialog.drawer-shell').wait_for()
+        name_input = loc('dialog.drawer-shell input[required]')
+        name_input.fill('Sample')
+        wait(450)
+        box = name_input.bounding_box()
+        y = box['y'] + box['height']/2
+        page.mouse.move(box['x'] + box['width'] - 20, y)
+        page.mouse.down()
+        page.mouse.move(30, y, steps=12)
+        page.mouse.up()
+        wait(300)
+        assert loc('dialog[open]').count() == 1 and name_input.is_visible()
+        assert name_input.evaluate('e => e.selectionStart === 0 && e.selectionEnd === e.value.length')
+        page.keyboard.press('Backspace')
+        assert name_input.input_value() == ''
+        page.mouse.click(30, y)
+        loc('dialog.drawer-shell').wait_for(state='detached')
+        loc('main button.primary').first.click()
+        loc('dialog.drawer-shell input[required]').fill('Draft Deep Sleep Tunnel')
+        loc('dialog.drawer-shell button:has-text("Сайты")').click()
+        loc('dialog.drawer-shell input[placeholder*="example"], dialog.drawer-shell input[placeholder*="youtube"], dialog.drawer-shell form input[type="text"]').last.fill('work.example.org')
+        page.wait_for_function("() => { const st = JSON.parse(window.__savedSessionJson || '{}'); return st.activeTab === 'tunnels' && st.tunnelDraft && st.tunnelDraft.name === 'Draft Deep Sleep Tunnel' && st.tunnelDraft.domainInput === 'work.example.org'; }")
+        saved_session = ev("() => window.__savedSessionJson")
+        # Recreate page (simulates WebView2 teardown in DeepSleep -> fresh page on wake)
+        page2 = browser.new_page(viewport={"width": 980, "height": 640})
+        page2.set_default_timeout(4500)
+        page2.on('pageerror', lambda e: errors.append(str(e)))
+        page2.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)
+        page2.route('**/*', lambda r: r.fulfill(path=assets[r.request.url]) if r.request.url in assets else r.abort())
+        page2.add_init_script(f"window.__hostSession = {saved_session};")
+        page2.add_init_script(mock)
+        page2.goto(origin + 'index.html')
+        page2.wait_for_function('() => window.ready')
+        page2.locator('dialog.drawer-shell').wait_for()
+        assert page2.locator('dialog.drawer-shell input[required]').input_value() == 'Draft Deep Sleep Tunnel'
+        assert page2.locator('dialog.drawer-shell form input[type="text"]').last.input_value() == 'work.example.org'
+        # Pressing Escape must detect unsaved edits compared to original rule baseline
+        page2.keyboard.press('Escape')
+        page2.locator('dialog.dialog').wait_for()
+        page2.locator('dialog.dialog button.danger, dialog.dialog button:has-text("Не сохранять"), dialog.dialog button:has-text("Закрыть без")').first.click()
+        page2.locator('dialog.drawer-shell').wait_for(state='detached')
+        page2.wait_for_function("() => JSON.parse(window.__savedSessionJson || '{}').tunnelDraft === null")
+        page2.close()
 
         assert not errors, errors
-        print('Multi-language RU/EN/ZH-CN switching, CSP, non-error toasts, server select race fix, SourceDialog QR title preservation, and responsive layouts OK')
+        print('Multi-language RU/EN/ZH-CN switching, CSP, non-error toasts, server select race fix, SourceDialog QR title preservation, Stage 05 deep-sleep draft restore, and responsive layouts OK')
     finally:
         if errors:
             print(errors)

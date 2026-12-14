@@ -40,6 +40,7 @@ internal sealed class GuardCoordinatorHost
     public required Func<CancellationToken, Task> HotReloadCoreAsync { get; init; }
     public required Func<AppStateSnapshot> GetSnapshot { get; init; }
     public required Func<AppStateSnapshot> EmitState { get; init; }
+    public Action? NotifyStateChanged { get; init; }
 }
 
 /// <summary>
@@ -59,6 +60,18 @@ internal sealed class GuardCoordinator
     {
         _host = host;
         _backend = backend ?? SystemGuardBackend.Instance;
+    }
+
+    private void NotifyState()
+    {
+        if (_host.NotifyStateChanged is { } notify)
+        {
+            notify();
+        }
+        else
+        {
+            _host.EmitState();
+        }
     }
 
     public string State => _guardState;
@@ -100,7 +113,7 @@ internal sealed class GuardCoordinator
             try { await _backend.ConfigureAsync(enabled).ConfigureAwait(false); }
             catch
             {
-                if (_backend.Installed() != config.GuardEnabled) { ReadState(); _host.EmitState(); }
+                if (_backend.Installed() != config.GuardEnabled) { ReadState(); NotifyState(); }
                 if (restartServiceManagedCore)
                 {
                     await RestartCoreAfterGuardChangeBestEffortAsync().ConfigureAwait(false);
@@ -127,7 +140,7 @@ internal sealed class GuardCoordinator
             catch
             {
                 if (enabled) _guardState = "error";
-                _host.EmitState();
+                NotifyState();
                 throw new InvalidOperationException(enabled
                     ? AppLocalization.T("guard.dnsReloadFailedOnEnable")
                     : AppLocalization.T("guard.disabledDnsNextConnect"));
@@ -150,9 +163,11 @@ internal sealed class GuardCoordinator
             _host.GetNodes().ToDictionary(n => n.Name, StringComparer.Ordinal),
             api.ReadMainAsync,
             async (id, ct) =>
-                await api.MeasureDelayAsync(id, "https://www.gstatic.com/generate_204", 1850, ct).ConfigureAwait(false) != null ||
-                await api.MeasureDelayAsync(id, "https://cp.cloudflare.com/generate_204", 1500, ct).ConfigureAwait(false) != null,
-            _backend.SendAsync);
+                (await api.MeasureDelayDetailedAsync(id, "https://www.gstatic.com/generate_204", 1850, "204", ct).ConfigureAwait(false)).DelayMs != null ||
+                (await api.MeasureDelayDetailedAsync(id, "https://cp.cloudflare.com/generate_204", 1500, "204", ct).ConfigureAwait(false)).DelayMs != null,
+            _backend.SendAsync,
+            string.Equals(config.MainSelectionMode, "PinnedServer", StringComparison.OrdinalIgnoreCase) && UserChains.IsChain(config.MainPinnedServer)
+                ? config.MainPinnedServer : null);
         _guardCts = new();
         var token = _guardCts.Token;
         _guardState = "checking";
@@ -173,7 +188,7 @@ internal sealed class GuardCoordinator
                             if (!token.IsCancellationRequested)
                             {
                                 _guardState = state;
-                                _host.EmitState();
+                                NotifyState();
                             }
                         }
                         finally { _host.ReleaseOpLock(); }
@@ -204,20 +219,23 @@ internal sealed class GuardCoordinator
             _guardState = "error";
             if (required)
             {
-                _host.EmitState();
+                NotifyState();
                 throw new InvalidOperationException(AppLocalization.T("guard.serviceNoReply"));
             }
         }
     }
 
-    public void HandleUnexpectedCoreExit()
+    public async Task HandleUnexpectedCoreExitAsync()
     {
+        await StopAsync(revoke: false).ConfigureAwait(false);
         if (_host.GetConfig().GuardEnabled)
         {
             _guardState = "locked";
-            _ = StopAsync(revoke: false);
         }
     }
+
+    public void HandleUnexpectedCoreExit() =>
+        _ = HandleUnexpectedCoreExitAsync();
 
     private async Task RestartCoreAfterGuardChangeBestEffortAsync()
     {

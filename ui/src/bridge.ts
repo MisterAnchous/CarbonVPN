@@ -6,6 +6,8 @@ import type {
   CloudBackupSaveRequest,
   CloudBackupTestResult,
   ConnectionMode,
+  NavTabId,
+  NodeCompatibilityReport,
   ProtocolRegistrationStatus,
   SubscriptionChange, ImportPreview, BackupSummary, TrafficReport, DnsQuery,
   PingProgress,
@@ -23,6 +25,40 @@ interface IpcResponse<T = unknown> {
   ok: boolean;
   data?: T;
   error?: string;
+  code?: string;
+  details?: unknown;
+}
+
+export interface TunnelDraftState {
+  mode: 'create' | 'edit';
+  initialRule: TunnelRule | null;
+  name: string;
+  icon: string;
+  enabled: boolean;
+  alwaysOn: boolean;
+  killSwitch: boolean;
+  routeMode: TunnelRouteMode;
+  targetKey: string;
+  processes: string[];
+  domains: string[];
+  byPath?: boolean;
+  targetTab: 'apps' | 'domains';
+  manualExe: string;
+  domainInput: string;
+  serverSearch: string;
+  appSearch: string;
+}
+
+export interface UiSessionState {
+  activeTab: NavTabId;
+  monitorTab: 'connections' | 'statistics' | 'dns';
+  settingsCategory: number;
+  dashboardSearch: string;
+  dashboardProvider: string;
+  dashboardLimit: number;
+  dashboardScrollTop: number;
+  tunnelDraft: TunnelDraftState | null;
+  hasActiveModalBlocker: boolean;
 }
 
 export interface Presentation {
@@ -30,6 +66,7 @@ export interface Presentation {
   language?: Language | string;
   systemAllowed: boolean;
   visible: boolean;
+  session?: UiSessionState | null;
 }
 
 interface IpcEvent {
@@ -122,7 +159,13 @@ class HostBridge {
         if (msg.ok) {
           call.resolve(msg.data);
         } else {
-          call.reject(new Error(msg.error || translate('bridge.unknownHostError')));
+          const err = new Error(msg.error || translate('bridge.unknownHostError')) as Error & {
+            code?: string;
+            details?: unknown;
+          };
+          if (msg.code) err.code = msg.code;
+          if (msg.details !== undefined) err.details = msg.details;
+          call.reject(err);
         }
       } else if (msg.type === 'event') {
         if (msg.event === 'pingRunProgress' || msg.event === 'pingRunFinished')
@@ -189,6 +232,9 @@ class HostBridge {
   }
 
   getUiPreferences = () => this.invoke<Presentation>('getUiPreferences');
+  getUiSessionState = () => this.invoke<UiSessionState>('getUiSessionState', {}, 5000);
+  syncUiSessionState = (session: Partial<UiSessionState>) =>
+    this.invoke<{ ok: boolean }>('syncUiSessionState', session, 5000);
   setAccent = (accent: string) => this.invoke<Presentation>('setAccent', { accent });
   setLanguage = (language: Language) => this.invoke<AppStateSnapshot>('setLanguage', { language });
   startPingRun = (runId: string, names: string[]) =>
@@ -197,11 +243,21 @@ class HostBridge {
   getPingRunStatus = () => this.invoke<PingProgress | null>('getPingRunStatus');
 
   // Typed API methods
+  dismissWelcome = () => this.invoke<boolean>('dismissWelcome');
+  inspectSource = (source: string) => this.invoke<ImportPreview>('inspectSource', { source });
+  reviewImport = (change: SubscriptionChange) =>
+    this.invoke<{ token: string; count: number; skipped: number; redirected: boolean }>('reviewImport', change, 180000);
+  acceptImport = (token: string) => this.invoke<AppStateSnapshot>('acceptImport', { token }, 180000);
+  verifyFirstConnection = (id: string) => this.invoke<boolean>('verifyFirstConnection', { id });
+  previewDiagnostics = () => this.invoke<string>('previewDiagnostics');
+  saveDiagnostics = () => this.invoke<boolean>('saveDiagnostics', {}, 180000);
   manageSubscription = (change: SubscriptionChange) =>
     this.invoke<AppStateSnapshot>('manageSubscription', change, 180000);
   beginCamera = () => this.invoke<boolean>('beginCamera');
   scanQr = (mode: 'file' | 'clipboard' | 'screen' | 'camera', frame?: string) =>
     this.invoke<ImportPreview | null>('scanQr', { mode, frame }, 180000);
+  importConfigFile = () =>
+    this.invoke<ImportPreview | null>('importConfigFile', {}, 180000);
   forgetQr = () => this.invoke<boolean>('forgetQr');
   getPendingDeepLink = () =>
     this.invoke<{ preview: ImportPreview | null; error: string | null }>('getPendingDeepLink');
@@ -255,11 +311,17 @@ class HostBridge {
       },
       60000,
     );
+  createChain = (firstId: string, exitId: string) => this.invoke<AppStateSnapshot>('createChain', { firstId, exitId });
+  deleteChain = (id: string) => this.invoke<AppStateSnapshot>('deleteChain', { id });
   saveTunnel = (tunnel: TunnelRule) => this.invoke<AppStateSnapshot>('saveTunnel', tunnel);
   setTunnelFavorite = (id: string, isFavorite: boolean) =>
     this.invoke<AppStateSnapshot>('setTunnelFavorite', { id, isFavorite });
   setFavoriteServers = (serverNames: string[]) =>
     this.invoke<AppStateSnapshot>('setFavoriteServers', { serverNames });
+  previewPriority = (ids: string[]) =>
+    this.invoke<PriorityRow[]>('previewPriority', { ids });
+  applyPriority = (ids: string[]) =>
+    this.invoke<AppStateSnapshot>('applyPriority', { ids });
   reorderTunnels = (tunnelIds: string[]) =>
     this.invoke<AppStateSnapshot>('reorderTunnels', { tunnelIds });
   setTunnelHidden = (id: string, isHidden: boolean) =>
@@ -277,14 +339,9 @@ class HostBridge {
     );
   getRunningApps = () => this.invoke<RunningAppInfo[]>('getRunningApps');
   getRadar = () => this.invoke<RadarItem[]>('getRadar');
-  reassignRadarItem = (params: {
-    processName: string;
-    host: string;
-    targetTunnelId: string;
-    routeMode?: TunnelRouteMode;
-    targetKey?: string;
-    newTunnelName?: string;
-  }) => this.invoke<AppStateSnapshot>('reassignRadarItem', params);
+  analyzeRoute = (request: RouteRequest) => this.invoke<RouteReport>('analyzeRoute', request);
+  undoRoute = () => this.invoke<AppStateSnapshot>('undoRoute');
+  reassignRadarItem = (params: Assignment) => this.invoke<AppStateSnapshot>('reassignRadarItem', params);
   setAutostart = (enabled: boolean, startMinimized: boolean) =>
     this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
   setGuard = (enabled: boolean) => this.invoke<AppStateSnapshot>('setGuard', { enabled }, 120000);
@@ -313,6 +370,12 @@ class HostBridge {
     this.invoke<AppStateSnapshot>('setHideDeviceHwid', { enabled });
   setAntiDpiSettings = (params: AntiDpiSettingsPayload) =>
     this.invoke<AppStateSnapshot>('setAntiDpiSettings', params);
+  diagnoseNodeCompatibility = (serverId: string) =>
+    this.invoke<NodeCompatibilityReport>('diagnoseNodeCompatibility', { serverId }, 30000);
+  autoTuneNodeCompatibility = (serverId: string) =>
+    this.invoke<NodeCompatibilityReport>('autoTuneNodeCompatibility', { serverId }, 45000);
+  clearNodeCompatibilityOverride = (serverId: string) =>
+    this.invoke<AppStateSnapshot>('clearNodeCompatibilityOverride', { serverId }, 15000);
   setAutoPing = (enabled: boolean) => this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
   setAutoUpdateSubscription = (enabled: boolean, intervalHours?: number) =>
     this.invoke<AppStateSnapshot>('setAutoUpdateSubscription', {
@@ -346,6 +409,39 @@ class HostBridge {
       // Safe to ignore outside WebView2 or if host does not support uiReady
     }
   };
+}
+
+export interface Assignment {
+  processName: string;
+  processPath?: string;
+  host: string;
+  targetTunnelId: string;
+  routeMode?: TunnelRouteMode;
+  targetKey?: string;
+  newTunnelName?: string;
+}
+
+export type RouteQuery = Partial<Pick<RadarItem, 'host' | 'processName' | 'processPath' |
+  'destinationIp' | 'network' | 'destinationPort'>>;
+export type RouteRequest = { query?: RouteQuery; tunnel?: TunnelRule; ids?: string[]; assignment?: Assignment; undo?: boolean };
+type Source = 'System' | 'Faceit' | 'Gemini' | 'Tunnel' | 'Local' | 'Smart' | 'Subscription' | 'Default';
+export interface RouteReport {
+  prediction?: {
+    priority: number; source: Source; kind: string; value: string; tunnelId?: string;
+    target: string; fallback: string; dns: string; missing?: string; reason?: 'mainOff' | 'reasonBlock' | 'reasonUnavailable';
+  };
+  conflicts: { earlier: number; later: number; condition: string; reason: 'duplicate' | 'shadow' | 'overlap' | 'preset' | 'competing';
+    source: Source; winner?: string; loser?: string }[];
+  affected: { process: string; host: string; from: string; to: string }[];
+  unavailable: boolean;
+}
+
+export interface PriorityRow {
+  id: string;
+  first?: number;
+  count: number;
+  target?: string;
+  dns?: string;
 }
 
 export const bridge = new HostBridge();

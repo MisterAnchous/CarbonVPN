@@ -6,6 +6,8 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using CarbonVPN.Core.Localization;
 using YamlDotNet.Core;
 using YamlDotNet.Core.Events;
@@ -43,6 +45,13 @@ internal sealed record CoreIpcResponse(
     int? LastExitCode = null,
     string? RecentLogs = null);
 
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(CoreIpcRequest))]
+[JsonSerializable(typeof(CoreIpcResponse))]
+internal sealed partial class CoreIpcJsonContext : JsonSerializerContext;
+
 internal static class CoreProtocol
 {
     internal const int Version = 1;
@@ -53,15 +62,17 @@ internal static class CoreProtocol
     internal const int MinSecretLength = 16;
     internal const int MaxSecretLength = 256;
 
-    internal static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true
-    };
+    internal static JsonSerializerOptions JsonOptions => CoreIpcJsonContext.Default.Options;
 
-    internal static async Task WriteMessageAsync<T>(Stream stream, T value, int maxBytes, CancellationToken ct)
+    internal static Task WriteMessageAsync(Stream stream, CoreIpcRequest value, int maxBytes, CancellationToken ct) =>
+        WriteMessageAsync(stream, value, CoreIpcJsonContext.Default.CoreIpcRequest, maxBytes, ct);
+
+    internal static Task WriteMessageAsync(Stream stream, CoreIpcResponse value, int maxBytes, CancellationToken ct) =>
+        WriteMessageAsync(stream, value, CoreIpcJsonContext.Default.CoreIpcResponse, maxBytes, ct);
+
+    internal static async Task WriteMessageAsync<T>(Stream stream, T value, JsonTypeInfo<T> typeInfo, int maxBytes, CancellationToken ct)
     {
-        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions);
+        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(value, typeInfo);
         if (payload.Length == 0 || payload.Length > maxBytes)
         {
             throw new InvalidDataException("IPC payload exceeds size limit.");
@@ -73,7 +84,16 @@ internal static class CoreProtocol
         await stream.WriteAsync(payload, ct).ConfigureAwait(false);
     }
 
-    internal static async Task<T> ReadMessageAsync<T>(Stream stream, int maxBytes, CancellationToken ct)
+    internal static Task<CoreIpcRequest> ReadRequestAsync(Stream stream, int maxBytes, CancellationToken ct) =>
+        ReadMessageAsync(stream, CoreIpcJsonContext.Default.CoreIpcRequest, maxBytes, ct);
+
+    internal static Task<CoreIpcResponse> ReadResponseAsync(Stream stream, int maxBytes, CancellationToken ct) =>
+        ReadMessageAsync(stream, CoreIpcJsonContext.Default.CoreIpcResponse, maxBytes, ct);
+
+    internal static Task<T> ReadMessageAsync<T>(Stream stream, int maxBytes, CancellationToken ct) =>
+        ReadMessageAsync(stream, ResolveTypeInfo<T>(), maxBytes, ct);
+
+    internal static async Task<T> ReadMessageAsync<T>(Stream stream, JsonTypeInfo<T> typeInfo, int maxBytes, CancellationToken ct)
     {
         byte[] header = new byte[4];
         await stream.ReadExactlyAsync(header, ct).ConfigureAwait(false);
@@ -85,8 +105,23 @@ internal static class CoreProtocol
 
         byte[] payload = new byte[length];
         await stream.ReadExactlyAsync(payload, ct).ConfigureAwait(false);
-        return JsonSerializer.Deserialize<T>(payload, JsonOptions)
+        return JsonSerializer.Deserialize(payload, typeInfo)
             ?? throw new InvalidDataException("Empty IPC payload.");
+    }
+
+    private static JsonTypeInfo<T> ResolveTypeInfo<T>()
+    {
+        if (typeof(T) == typeof(CoreIpcRequest))
+        {
+            return (JsonTypeInfo<T>)(object)CoreIpcJsonContext.Default.CoreIpcRequest;
+        }
+
+        if (typeof(T) == typeof(CoreIpcResponse))
+        {
+            return (JsonTypeInfo<T>)(object)CoreIpcJsonContext.Default.CoreIpcResponse;
+        }
+
+        throw new NotSupportedException($"Unsupported Core IPC message type: {typeof(T).Name}");
     }
 
     internal static bool IsValidHelperPipeName(string? pipeName)
@@ -554,7 +589,7 @@ internal static class CoreYamlValidator
         {
             if (!AllowedTopLevelKeys.Contains(key))
             {
-                error = AppLocalization.F("core.yaml.forbiddenKey", key);
+                error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier(key));
                 return false;
             }
         }
@@ -622,13 +657,13 @@ internal static class CoreYamlValidator
                 !string.Equals(bindAddress, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(bindAddress, "localhost", StringComparison.OrdinalIgnoreCase))
             {
-                error = AppLocalization.F("core.yaml.invalidBindLanOff", bindAddress);
+                error = AppLocalization.F("core.yaml.invalidBindLanOff", CoreErrorSanitizer.SanitizeIdentifier(bindAddress, 32));
                 return false;
             }
 
             if (allowLan && !string.IsNullOrEmpty(bindAddress) && !IsAllowedLanBindAddress(bindAddress))
             {
-                error = AppLocalization.F("core.yaml.invalidBindLanOn", bindAddress);
+                error = AppLocalization.F("core.yaml.invalidBindLanOn", CoreErrorSanitizer.SanitizeIdentifier(bindAddress, 32));
                 return false;
             }
         }
@@ -674,7 +709,10 @@ internal static class CoreYamlValidator
         }
 
         if (root.Entries.TryGetValue("interface-name", out StrictYamlNode? ifaceNode) &&
-            (ifaceNode is not StrictScalar ifaceScalar || string.IsNullOrWhiteSpace(ifaceScalar.Value)))
+            (ifaceNode is not StrictScalar ifaceScalar ||
+             string.IsNullOrWhiteSpace(ifaceScalar.Value) ||
+             ifaceScalar.Value.Length > 256 ||
+             ifaceScalar.Value.Any(char.IsControl)))
         {
             error = AppLocalization.F("core.yaml.forbiddenKey", "interface-name");
             return false;
@@ -710,28 +748,53 @@ internal static class CoreYamlValidator
             return false;
         }
 
+        HashSet<string> definedRuleProviders = new(StringComparer.Ordinal);
         if (root.Entries.TryGetValue("rule-providers", out StrictYamlNode? providersNode) &&
-            !ValidateSmartProviders(providersNode, out error))
+            !ValidateSmartProviders(providersNode, definedRuleProviders, out error))
         {
             return false;
         }
 
+        HashSet<string> definedProxyNames = new(StringComparer.Ordinal);
+        List<string> dialerProxyRefs = [];
         if (root.Entries.TryGetValue("proxies", out StrictYamlNode? proxiesNode) &&
-            !ValidateProxies(proxiesNode, out error))
+            !ValidateProxies(proxiesNode, definedProxyNames, dialerProxyRefs, out error))
         {
             return false;
         }
 
+        HashSet<string> definedGroupNames = new(StringComparer.Ordinal);
+        List<string> groupMemberRefs = [];
         if (root.Entries.TryGetValue("proxy-groups", out StrictYamlNode? groupsNode) &&
-            !ValidateProxyGroups(groupsNode, out error))
+            !ValidateProxyGroups(groupsNode, definedProxyNames, definedGroupNames, groupMemberRefs, out error))
         {
             return false;
+        }
+
+        HashSet<string> allTargets = new(definedProxyNames, StringComparer.Ordinal);
+        allTargets.UnionWith(definedGroupNames);
+
+        foreach (string dialerRef in dialerProxyRefs)
+        {
+            if (dialerRef is not ("DIRECT" or "REJECT") && !allTargets.Contains(dialerRef))
+            {
+                error = AppLocalization.F("core.yaml.invalidProxyField", "proxies.dialer-proxy");
+                return false;
+            }
+        }
+
+        foreach (string memberRef in groupMemberRefs)
+        {
+            if (memberRef is not ("DIRECT" or "REJECT") && !allTargets.Contains(memberRef))
+            {
+                error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.proxies");
+                return false;
+            }
         }
 
         if (root.Entries.TryGetValue("rules", out StrictYamlNode? rulesNode) &&
-            !ValidateScalarSequence(rulesNode))
+            !ValidateRules(rulesNode, allTargets, definedRuleProviders, out error))
         {
-            error = AppLocalization.F("core.yaml.forbiddenKey", "rules");
             return false;
         }
 
@@ -819,13 +882,13 @@ internal static class CoreYamlValidator
 
         if (depth > MaxAstDepth)
         {
-            error = AppLocalization.T("core.yaml.forbiddenDirective");
+            error = AppLocalization.T("core.yaml.complexityExceeded");
             return false;
         }
 
         if (++nodeCount > MaxAstNodes)
         {
-            error = AppLocalization.T("core.yaml.tooLarge");
+            error = AppLocalization.T("core.yaml.complexityExceeded");
             return false;
         }
 
@@ -839,6 +902,12 @@ internal static class CoreYamlValidator
                 if (!scalar.Anchor.IsEmpty || !scalar.Tag.IsEmpty)
                 {
                     error = AppLocalization.T("core.yaml.forbiddenDirective");
+                    return false;
+                }
+
+                if (scalar.Value.Length > CoreConfigSchema.MaxScalarLength)
+                {
+                    error = AppLocalization.T("core.yaml.complexityExceeded");
                     return false;
                 }
 
@@ -906,6 +975,18 @@ internal static class CoreYamlValidator
                     }
 
                     string key = keyScalar.Value;
+                    if (key.Length > CoreConfigSchema.MaxDomainKeyLength || key.Any(char.IsControl))
+                    {
+                        error = AppLocalization.T("core.yaml.forbiddenDirective");
+                        return false;
+                    }
+
+                    if (entries.Count >= CoreConfigSchema.MaxNameserverPolicyEntries)
+                    {
+                        error = AppLocalization.T("core.yaml.complexityExceeded");
+                        return false;
+                    }
+
                     if (key == "<<")
                     {
                         error = AppLocalization.T("core.yaml.forbiddenDirective");
@@ -914,7 +995,7 @@ internal static class CoreYamlValidator
 
                     if (!seenCaseInsensitive.Add(key))
                     {
-                        error = AppLocalization.F("core.yaml.duplicateKey", key);
+                        error = AppLocalization.F("core.yaml.duplicateKey", CoreErrorSanitizer.SanitizeIdentifier(key));
                         return false;
                     }
 
@@ -960,7 +1041,7 @@ internal static class CoreYamlValidator
         {
             if (!AllowedCorsKeys.Contains(key))
             {
-                error = AppLocalization.F("core.yaml.forbiddenKey", $"external-controller-cors.{key}");
+                error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"external-controller-cors.{key}"));
                 return false;
             }
 
@@ -998,7 +1079,7 @@ internal static class CoreYamlValidator
         {
             if (!AllowedProfileKeys.Contains(key))
             {
-                error = AppLocalization.F("core.yaml.forbiddenKey", $"profile.{key}");
+                error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"profile.{key}"));
                 return false;
             }
 
@@ -1039,7 +1120,7 @@ internal static class CoreYamlValidator
         {
             if (!AllowedTunKeys.Contains(key))
             {
-                error = AppLocalization.F("core.yaml.forbiddenKey", $"tun.{key}");
+                error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"tun.{key}"));
                 return false;
             }
 
@@ -1078,7 +1159,7 @@ internal static class CoreYamlValidator
                     tunDevice = deviceScalar.Value;
                     if (!string.Equals(tunDevice, GuardProtocol.Adapter, StringComparison.Ordinal))
                     {
-                        error = AppLocalization.F("core.yaml.invalidTunDevice", tunDevice);
+                        error = AppLocalization.F("core.yaml.invalidTunDevice", CoreErrorSanitizer.SanitizeIdentifier(tunDevice, 32));
                         return false;
                     }
                     break;
@@ -1090,7 +1171,7 @@ internal static class CoreYamlValidator
                     }
                     break;
                 case "dns-hijack":
-                    if (!ValidateScalarSequence(val))
+                    if (!ValidateDnsHijackSequence(val))
                     {
                         error = AppLocalization.F("core.yaml.forbiddenKey", "tun.dns-hijack");
                         return false;
@@ -1101,7 +1182,7 @@ internal static class CoreYamlValidator
 
         if (tunEnabled && !string.Equals(tunDevice, GuardProtocol.Adapter, StringComparison.Ordinal))
         {
-            error = AppLocalization.F("core.yaml.invalidTunDevice", tunDevice ?? string.Empty);
+            error = AppLocalization.F("core.yaml.invalidTunDevice", CoreErrorSanitizer.SanitizeIdentifier(tunDevice, 32));
             return false;
         }
 
@@ -1121,7 +1202,7 @@ internal static class CoreYamlValidator
         {
             if (!AllowedDnsKeys.Contains(key))
             {
-                error = AppLocalization.F("core.yaml.forbiddenKey", $"dns.{key}");
+                error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"dns.{key}"));
                 return false;
             }
 
@@ -1151,30 +1232,51 @@ internal static class CoreYamlValidator
                 case "direct-nameserver":
                 case "nameserver":
                 case "fake-ip-filter":
-                    if (!ValidateScalarSequence(val))
+                    if (!ValidateSingleLineScalarSequence(val, maxItems: 512, maxLength: 512))
                     {
                         error = AppLocalization.F("core.yaml.forbiddenKey", $"dns.{key}");
                         return false;
                     }
                     break;
                 case "fake-ip-range":
-                case "fake-ip-range6":
-                    if (val is not StrictScalar s || string.IsNullOrWhiteSpace(s.Value))
+                    if (val is not StrictScalar s4 || !IsValidFakeIpRange(s4.Value, expectV6: false))
                     {
-                        error = AppLocalization.F("core.yaml.forbiddenKey", $"dns.{key}");
+                        error = AppLocalization.F("core.yaml.forbiddenKey", "dns.fake-ip-range");
+                        return false;
+                    }
+                    break;
+                case "fake-ip-range6":
+                    if (val is not StrictScalar s6 || !IsValidFakeIpRange(s6.Value, expectV6: true))
+                    {
+                        error = AppLocalization.F("core.yaml.forbiddenKey", "dns.fake-ip-range6");
                         return false;
                     }
                     break;
                 case "nameserver-policy":
-                    if (val is not StrictMapping policyMap)
+                    if (val is not StrictMapping policyMap || policyMap.Entries.Count > CoreConfigSchema.MaxNameserverPolicyEntries)
                     {
                         error = AppLocalization.F("core.yaml.forbiddenKey", "dns.nameserver-policy");
                         return false;
                     }
 
-                    foreach (StrictYamlNode pVal in policyMap.Entries.Values)
+                    foreach (var (pKey, pVal) in policyMap.Entries)
                     {
-                        if (pVal is not StrictScalar && !ValidateScalarSequence(pVal))
+                        if (string.IsNullOrWhiteSpace(pKey) || pKey.Length > CoreConfigSchema.MaxDomainKeyLength ||
+                            pKey.Any(char.IsControl) || pKey.Contains(',', StringComparison.Ordinal))
+                        {
+                            error = AppLocalization.F("core.yaml.forbiddenKey", "dns.nameserver-policy");
+                            return false;
+                        }
+
+                        if (pVal is StrictScalar ps)
+                        {
+                            if (string.IsNullOrWhiteSpace(ps.Value) || ps.Value.Length > 512 || ps.Value.Any(char.IsControl))
+                            {
+                                error = AppLocalization.F("core.yaml.forbiddenKey", "dns.nameserver-policy");
+                                return false;
+                            }
+                        }
+                        else if (!ValidateSingleLineScalarSequence(pVal, maxItems: 32, maxLength: 512))
                         {
                             error = AppLocalization.F("core.yaml.forbiddenKey", "dns.nameserver-policy");
                             return false;
@@ -1190,7 +1292,7 @@ internal static class CoreYamlValidator
     private static bool ValidateListeners(StrictYamlNode node, out string? error)
     {
         error = null;
-        if (node is not StrictSequence seq)
+        if (node is not StrictSequence seq || seq.Items.Count > 32)
         {
             error = AppLocalization.F("core.yaml.forbiddenKey", "listeners");
             return false;
@@ -1208,7 +1310,7 @@ internal static class CoreYamlValidator
             {
                 if (!AllowedListenerKeys.Contains(key))
                 {
-                    error = AppLocalization.F("core.yaml.forbiddenKey", $"listeners.{key}");
+                    error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"listeners.{key}"));
                     return false;
                 }
             }
@@ -1217,7 +1319,7 @@ internal static class CoreYamlValidator
                 (!string.Equals(listenAddr, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
                  !string.Equals(listenAddr, "localhost", StringComparison.OrdinalIgnoreCase)))
             {
-                error = AppLocalization.F("core.yaml.invalidListenerAddr", listenAddr ?? string.Empty);
+                error = AppLocalization.F("core.yaml.invalidListenerAddr", CoreErrorSanitizer.SanitizeIdentifier(listenAddr, 32));
                 return false;
             }
 
@@ -1226,7 +1328,7 @@ internal static class CoreYamlValidator
                  !string.Equals(listenType, "mixed", StringComparison.OrdinalIgnoreCase) &&
                  !string.Equals(listenType, "socks", StringComparison.OrdinalIgnoreCase)))
             {
-                error = AppLocalization.F("core.yaml.invalidListenerType", listenType ?? string.Empty);
+                error = AppLocalization.F("core.yaml.invalidListenerType", CoreErrorSanitizer.SanitizeIdentifier(listenType, 32));
                 return false;
             }
 
@@ -1238,14 +1340,16 @@ internal static class CoreYamlValidator
                 return false;
             }
 
-            if (!TryGetScalar(map, "name", out string? name) || string.IsNullOrWhiteSpace(name))
+            if (!TryGetScalar(map, "name", out string? name) || string.IsNullOrWhiteSpace(name) ||
+                name.Length > 128 || name.Any(char.IsControl))
             {
                 error = AppLocalization.F("core.yaml.forbiddenKey", "listeners.name");
                 return false;
             }
 
             if (map.Entries.TryGetValue("proxy", out StrictYamlNode? proxyNode) &&
-                (proxyNode is not StrictScalar ps || string.IsNullOrWhiteSpace(ps.Value)))
+                (proxyNode is not StrictScalar ps || string.IsNullOrWhiteSpace(ps.Value) ||
+                 ps.Value.Length > 512 || ps.Value.Any(char.IsControl)))
             {
                 error = AppLocalization.F("core.yaml.forbiddenKey", "listeners.proxy");
                 return false;
@@ -1268,7 +1372,7 @@ internal static class CoreYamlValidator
         {
             if (!AllowedSnifferKeys.Contains(key))
             {
-                error = AppLocalization.F("core.yaml.forbiddenKey", $"sniffer.{key}");
+                error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"sniffer.{key}"));
                 return false;
             }
 
@@ -1302,7 +1406,7 @@ internal static class CoreYamlValidator
                     {
                         if (!AllowedSniffProtocols.Contains(proto) || protoNode is not StrictMapping protoMap)
                         {
-                            error = AppLocalization.F("core.yaml.forbiddenKey", $"sniffer.sniff.{proto}");
+                            error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"sniffer.sniff.{proto}"));
                             return false;
                         }
 
@@ -1310,7 +1414,7 @@ internal static class CoreYamlValidator
                         {
                             if (!AllowedSniffProtoKeys.Contains(pk))
                             {
-                                error = AppLocalization.F("core.yaml.forbiddenKey", $"sniffer.sniff.{proto}.{pk}");
+                                error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"sniffer.sniff.{proto}.{pk}"));
                                 return false;
                             }
 
@@ -1334,7 +1438,10 @@ internal static class CoreYamlValidator
         return true;
     }
 
-    private static bool ValidateSmartProviders(StrictYamlNode node, out string? error)
+    private static bool ValidateSmartProviders(
+        StrictYamlNode node,
+        HashSet<string> definedRuleProviders,
+        out string? error)
     {
         error = null;
         if (node is not StrictMapping providers || providers.Entries.Count == 0)
@@ -1371,12 +1478,18 @@ internal static class CoreYamlValidator
                     return false;
                 }
             }
+
+            definedRuleProviders.Add(name);
         }
 
         return true;
     }
 
-    private static bool ValidateProxies(StrictYamlNode node, out string? error)
+    private static bool ValidateProxies(
+        StrictYamlNode node,
+        HashSet<string> definedProxyNames,
+        List<string> dialerProxyRefs,
+        out string? error)
     {
         error = null;
         if (node is not StrictSequence seq)
@@ -1385,13 +1498,303 @@ internal static class CoreYamlValidator
             return false;
         }
 
+        if (seq.Items.Count > CoreConfigSchema.MaxProxies)
+        {
+            error = AppLocalization.T("core.yaml.complexityExceeded");
+            return false;
+        }
+
         foreach (StrictYamlNode item in seq.Items)
         {
-            if (item is not StrictMapping map ||
-                !TryGetScalar(map, "name", out string? name) || string.IsNullOrWhiteSpace(name) ||
-                !TryGetScalar(map, "type", out string? type) || string.IsNullOrWhiteSpace(type))
+            if (item is not StrictMapping map)
             {
                 error = AppLocalization.F("core.yaml.forbiddenKey", "proxies");
+                return false;
+            }
+
+            if (map.Entries.Count > CoreConfigSchema.MaxMappingKeys)
+            {
+                error = AppLocalization.T("core.yaml.complexityExceeded");
+                return false;
+            }
+
+            if (!TryGetScalar(map, "name", out string? name) ||
+                string.IsNullOrWhiteSpace(name) ||
+                name.Length > 512 ||
+                name.Any(char.IsControl) ||
+                name is "DIRECT" or "REJECT")
+            {
+                error = AppLocalization.F("core.yaml.invalidProxyField", "proxies.name");
+                return false;
+            }
+
+            if (!definedProxyNames.Add(name))
+            {
+                error = AppLocalization.F("core.yaml.duplicateKey", "proxies.name");
+                return false;
+            }
+
+            if (!TryGetScalar(map, "type", out string? protocol) ||
+                string.IsNullOrWhiteSpace(protocol) ||
+                !CoreConfigSchema.ProtocolSchemas.TryGetValue(protocol, out Dictionary<string, SchemaFieldSpec>? protoFields))
+            {
+                error = AppLocalization.T("core.yaml.invalidProxyProtocol");
+                return false;
+            }
+
+            HashSet<string> seenNormalized = new(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, val) in map.Entries)
+            {
+                string norm = CoreConfigSchema.NormalizeMihomoKey(key);
+                if (!seenNormalized.Add(norm))
+                {
+                    error = AppLocalization.F("core.yaml.duplicateKey", CoreErrorSanitizer.SanitizeIdentifier($"proxies.{key}"));
+                    return false;
+                }
+
+                if (CoreConfigSchema.GloballyForbiddenProxyKeys.Contains(norm) ||
+                    (norm.Equals("private-key", StringComparison.OrdinalIgnoreCase) && !CoreConfigSchema.IsPrivateKeyAllowedForProtocol(protocol)))
+                {
+                    error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"proxies.{norm}"));
+                    return false;
+                }
+
+                if (!CoreConfigSchema.TryLookupExactField(key, protoFields, CoreConfigSchema.CommonProxyFields, out SchemaFieldSpec? spec))
+                {
+                    error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"proxies.{key}"));
+                    return false;
+                }
+
+                if (!ValidateSchemaAstNode(val, spec!, protocol, key, depth: 0, out string? badPath))
+                {
+                    error = AppLocalization.F("core.yaml.invalidProxyField", CoreErrorSanitizer.SanitizeIdentifier(badPath ?? $"proxies.{key}"));
+                    return false;
+                }
+
+                if (key == "dialer-proxy" && val is StrictScalar dialerScalar && !string.IsNullOrWhiteSpace(dialerScalar.Value))
+                {
+                    dialerProxyRefs.Add(dialerScalar.Value);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ValidateSchemaAstNode(
+        StrictYamlNode node,
+        SchemaFieldSpec spec,
+        string protocol,
+        string fieldPath,
+        int depth,
+        out string? badPath)
+    {
+        badPath = null;
+        if (depth > 8)
+        {
+            badPath = fieldPath;
+            return false;
+        }
+
+        switch (spec.Kind)
+        {
+            case SchemaValueKind.Bool:
+                if (TryParseBool(node, out _)) return true;
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.Int:
+                if (TryParseInt(node, out int iv) && iv >= spec.MinInt && iv <= spec.MaxInt) return true;
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.Port:
+                if (TryParseInt(node, out int pv) && pv is >= 1 and <= 65535) return true;
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.Scalar:
+            case SchemaValueKind.NonEmptyScalar:
+                if (node is not StrictScalar sc) { badPath = fieldPath; return false; }
+                if (spec.Kind == SchemaValueKind.NonEmptyScalar && string.IsNullOrWhiteSpace(sc.Value)) { badPath = fieldPath; return false; }
+                if (sc.Value.Length > spec.MaxLength) { badPath = fieldPath; return false; }
+                if (!spec.AllowMultiline && sc.Value.Any(char.IsControl)) { badPath = fieldPath; return false; }
+                if (spec.AllowMultiline && sc.Value.Any(c => char.IsControl(c) && c is not ('\r' or '\n'))) { badPath = fieldPath; return false; }
+                if (spec.AllowedValues is not null && !spec.AllowedValues.Contains(sc.Value.Trim())) { badPath = fieldPath; return false; }
+                return true;
+
+            case SchemaValueKind.InlinePem:
+                if (node is StrictScalar pemScalar &&
+                    CoreConfigSchema.IsValidInlinePem(pemScalar.Value, requirePrivateKey: protocol == "ssh" && fieldPath == "private-key"))
+                {
+                    return true;
+                }
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.Base64Scalar:
+                if (node is StrictScalar b64Scalar && CoreConfigSchema.IsValidBase64Scalar(b64Scalar.Value, spec.MaxLength))
+                {
+                    return true;
+                }
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.HttpsUrl:
+                if (node is StrictScalar urlScalar && CoreConfigSchema.IsValidHttpsUrl(urlScalar.Value))
+                {
+                    return true;
+                }
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.RangeScalar:
+                if (node is StrictScalar rngScalar && CoreConfigSchema.IsValidRangeScalar(rngScalar.Value, spec.MinInt, spec.MaxInt))
+                {
+                    return true;
+                }
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.ScalarOrSequence:
+                if (node is StrictScalar single)
+                {
+                    if (single.Value.Length <= spec.MaxLength && !single.Value.Any(char.IsControl)) return true;
+                    badPath = fieldPath;
+                    return false;
+                }
+                if (ValidateSingleLineScalarSequence(node, spec.MaxItems, spec.MaxLength)) return true;
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.ScalarSequence:
+                if (ValidateSingleLineScalarSequence(node, spec.MaxItems, spec.MaxLength)) return true;
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.IntSequence:
+                if (node is StrictSequence intSeq && intSeq.Items.Count <= spec.MaxItems)
+                {
+                    foreach (StrictYamlNode elem in intSeq.Items)
+                    {
+                        if (!TryParseInt(elem, out int n) || n < spec.MinInt || n > spec.MaxInt)
+                        {
+                            badPath = fieldPath;
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.StringMap:
+                if (node is StrictMapping strMap && strMap.Entries.Count <= spec.MaxItems)
+                {
+                    foreach (var (k, v) in strMap.Entries)
+                    {
+                        if (string.IsNullOrWhiteSpace(k) || k.Length > CoreConfigSchema.MaxKeyLength || k.Any(char.IsControl) ||
+                            v is not StrictScalar sv || sv.Value.Length > spec.MaxLength || sv.Value.Any(char.IsControl))
+                        {
+                            badPath = fieldPath;
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.StringOrSequenceMap:
+                if (node is StrictMapping mapOrSeq && mapOrSeq.Entries.Count <= spec.MaxItems)
+                {
+                    SchemaFieldSpec itemSpec = new(SchemaValueKind.ScalarOrSequence, MaxLength: spec.MaxLength, MaxItems: 32);
+                    foreach (var (k, v) in mapOrSeq.Entries)
+                    {
+                        if (string.IsNullOrWhiteSpace(k) || k.Length > CoreConfigSchema.MaxKeyLength || k.Any(char.IsControl) ||
+                            !ValidateSchemaAstNode(v, itemSpec, protocol, $"{fieldPath}.{k}", depth + 1, out badPath))
+                        {
+                            badPath ??= fieldPath;
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.NestedMap:
+                if (node is StrictMapping nestedMap &&
+                    !string.IsNullOrEmpty(spec.NestedSchema) &&
+                    CoreConfigSchema.NestedSchemas.TryGetValue(spec.NestedSchema, out Dictionary<string, SchemaFieldSpec>? nestedSchema))
+                {
+                    return ValidateNestedMapAst(nestedMap, nestedSchema, protocol, fieldPath, depth + 1, out badPath);
+                }
+                badPath = fieldPath;
+                return false;
+
+            case SchemaValueKind.NestedMapSequence:
+                if (node is StrictSequence nestedSeq &&
+                    nestedSeq.Items.Count <= spec.MaxItems &&
+                    !string.IsNullOrEmpty(spec.NestedSchema) &&
+                    CoreConfigSchema.NestedSchemas.TryGetValue(spec.NestedSchema, out Dictionary<string, SchemaFieldSpec>? itemSchema))
+                {
+                    foreach (StrictYamlNode elem in nestedSeq.Items)
+                    {
+                        if (elem is not StrictMapping elemMap ||
+                            !ValidateNestedMapAst(elemMap, itemSchema, protocol, fieldPath, depth + 1, out badPath))
+                        {
+                            badPath ??= fieldPath;
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                badPath = fieldPath;
+                return false;
+
+            default:
+                badPath = fieldPath;
+                return false;
+        }
+    }
+
+    private static bool ValidateNestedMapAst(
+        StrictMapping map,
+        Dictionary<string, SchemaFieldSpec> schema,
+        string protocol,
+        string parentPath,
+        int depth,
+        out string? badPath)
+    {
+        badPath = null;
+        if (map.Entries.Count > CoreConfigSchema.MaxMappingKeys)
+        {
+            badPath = parentPath;
+            return false;
+        }
+
+        HashSet<string> seenNorm = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, val) in map.Entries)
+        {
+            string norm = CoreConfigSchema.NormalizeMihomoKey(key);
+            if (!seenNorm.Add(norm) ||
+                CoreConfigSchema.GloballyForbiddenProxyKeys.Contains(norm) ||
+                norm.Equals("private-key", StringComparison.OrdinalIgnoreCase))
+            {
+                badPath = $"{parentPath}.{norm}";
+                return false;
+            }
+
+            if (!CoreConfigSchema.TryLookupExactField(key, schema, null, out SchemaFieldSpec? fieldSpec))
+            {
+                badPath = $"{parentPath}.{key}";
+                return false;
+            }
+
+            if (!ValidateSchemaAstNode(val, fieldSpec!, protocol, $"{parentPath}.{key}", depth + 1, out badPath))
+            {
+                badPath ??= $"{parentPath}.{key}";
                 return false;
             }
         }
@@ -1399,7 +1802,12 @@ internal static class CoreYamlValidator
         return true;
     }
 
-    private static bool ValidateProxyGroups(StrictYamlNode node, out string? error)
+    private static bool ValidateProxyGroups(
+        StrictYamlNode node,
+        HashSet<string> definedProxyNames,
+        HashSet<string> definedGroupNames,
+        List<string> groupMemberRefs,
+        out string? error)
     {
         error = null;
         if (node is not StrictSequence seq)
@@ -1408,24 +1816,266 @@ internal static class CoreYamlValidator
             return false;
         }
 
+        if (seq.Items.Count > CoreConfigSchema.MaxProxyGroups)
+        {
+            error = AppLocalization.T("core.yaml.complexityExceeded");
+            return false;
+        }
+
         foreach (StrictYamlNode item in seq.Items)
         {
-            if (item is not StrictMapping map ||
-                !TryGetScalar(map, "name", out string? name) || string.IsNullOrWhiteSpace(name) ||
-                !TryGetScalar(map, "type", out string? type) || string.IsNullOrWhiteSpace(type))
+            if (item is not StrictMapping map)
             {
                 error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups");
                 return false;
             }
 
-            if (map.Entries.ContainsKey("use"))
+            if (!TryGetScalar(map, "name", out string? name) ||
+                string.IsNullOrWhiteSpace(name) ||
+                name.Length > 512 ||
+                name.Any(char.IsControl) ||
+                name is "DIRECT" or "REJECT")
             {
-                error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.use");
+                error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.name");
+                return false;
+            }
+
+            if (definedProxyNames.Contains(name) || !definedGroupNames.Add(name))
+            {
+                error = AppLocalization.F("core.yaml.duplicateKey", "proxy-groups.name");
+                return false;
+            }
+
+            if (!TryGetScalar(map, "type", out string? type) ||
+                string.IsNullOrWhiteSpace(type) ||
+                !CoreConfigSchema.AllowedGroupTypes.Contains(type))
+            {
+                error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.type");
+                return false;
+            }
+
+            bool isAutoGroup = type is "url-test" or "fallback" or "load-balance";
+            bool hasProxies = false;
+            HashSet<string> seenNorm = new(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var (key, val) in map.Entries)
+            {
+                string norm = CoreConfigSchema.NormalizeMihomoKey(key);
+                if (!seenNorm.Add(norm))
+                {
+                    error = AppLocalization.F("core.yaml.duplicateKey", CoreErrorSanitizer.SanitizeIdentifier($"proxy-groups.{key}"));
+                    return false;
+                }
+
+                switch (key)
+                {
+                    case "name":
+                    case "type":
+                        break;
+
+                    case "hidden":
+                        if (!TryParseBool(val, out _))
+                        {
+                            error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.hidden");
+                            return false;
+                        }
+                        break;
+
+                    case "proxies":
+                        if (val is not StrictSequence proxiesSeq || proxiesSeq.Items.Count == 0 || proxiesSeq.Items.Count > CoreConfigSchema.MaxProxies + 64)
+                        {
+                            error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.proxies");
+                            return false;
+                        }
+
+                        foreach (StrictYamlNode memberNode in proxiesSeq.Items)
+                        {
+                            if (memberNode is not StrictScalar memberScalar || !CoreConfigSchema.IsValidGroupMemberName(memberScalar.Value))
+                            {
+                                error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.proxies");
+                                return false;
+                            }
+                            groupMemberRefs.Add(memberScalar.Value);
+                        }
+                        hasProxies = true;
+                        break;
+
+                    case "url":
+                        if (!isAutoGroup || val is not StrictScalar urlScalar || !CoreConfigSchema.IsValidHttpsUrl(urlScalar.Value))
+                        {
+                            error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.url");
+                            return false;
+                        }
+                        break;
+
+                    case "interval":
+                        if (!isAutoGroup || !TryParseInt(val, out int interval) || interval is < 1 or > 86400)
+                        {
+                            error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.interval");
+                            return false;
+                        }
+                        break;
+
+                    case "tolerance":
+                        if (type != "url-test" || !TryParseInt(val, out int tol) || tol is < 0 or > 60000)
+                        {
+                            error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.tolerance");
+                            return false;
+                        }
+                        break;
+
+                    case "timeout":
+                        if (!isAutoGroup || !TryParseInt(val, out int timeout) || timeout is < 100 or > 60000)
+                        {
+                            error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.timeout");
+                            return false;
+                        }
+                        break;
+
+                    case "lazy":
+                        if (!isAutoGroup || !TryParseBool(val, out _))
+                        {
+                            error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.lazy");
+                            return false;
+                        }
+                        break;
+
+                    default:
+                        error = AppLocalization.F("core.yaml.forbiddenKey", CoreErrorSanitizer.SanitizeIdentifier($"proxy-groups.{key}"));
+                        return false;
+                }
+            }
+
+            if (!hasProxies)
+            {
+                error = AppLocalization.F("core.yaml.forbiddenKey", "proxy-groups.proxies");
                 return false;
             }
         }
 
         return true;
+    }
+
+    private static bool ValidateRules(
+        StrictYamlNode node,
+        HashSet<string> allowedTargets,
+        HashSet<string> definedRuleProviders,
+        out string? error)
+    {
+        error = null;
+        if (node is not StrictSequence seq)
+        {
+            error = AppLocalization.F("core.yaml.forbiddenKey", "rules");
+            return false;
+        }
+
+        if (seq.Items.Count > CoreConfigSchema.MaxRules)
+        {
+            error = AppLocalization.T("core.yaml.complexityExceeded");
+            return false;
+        }
+
+        foreach (StrictYamlNode item in seq.Items)
+        {
+            if (item is not StrictScalar ruleScalar ||
+                !CoreConfigSchema.ValidateRule(ruleScalar.Value, allowedTargets, definedRuleProviders, out error))
+            {
+                error ??= AppLocalization.T("core.yaml.invalidRule");
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ValidateSingleLineScalarSequence(StrictYamlNode node, int maxItems, int maxLength)
+    {
+        if (node is not StrictSequence seq || seq.Items.Count > maxItems)
+        {
+            return false;
+        }
+
+        foreach (StrictYamlNode item in seq.Items)
+        {
+            if (item is not StrictScalar scalar ||
+                scalar.Value.Length > maxLength ||
+                scalar.Value.Any(char.IsControl))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ValidateDnsHijackSequence(StrictYamlNode node)
+    {
+        if (node is not StrictSequence seq || seq.Items.Count > 16)
+        {
+            return false;
+        }
+
+        foreach (StrictYamlNode item in seq.Items)
+        {
+            if (item is not StrictScalar sc || string.IsNullOrWhiteSpace(sc.Value) || sc.Value.Length > 64 || sc.Value.Any(char.IsControl))
+            {
+                return false;
+            }
+
+            string v = sc.Value.Trim();
+            if (v.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase) ||
+                v.StartsWith("udp://", StringComparison.OrdinalIgnoreCase))
+            {
+                v = v[6..];
+            }
+
+            int colon = v.LastIndexOf(':');
+            if (colon <= 0 || !int.TryParse(v[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out int port) || port is < 1 or > 65535)
+            {
+                return false;
+            }
+
+            string host = v[..colon];
+            if (!string.Equals(host, "any", StringComparison.OrdinalIgnoreCase) &&
+                !CoreConfigSchema.TryParseStrictIpAddress(host.Trim('[', ']'), out _))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsValidFakeIpRange(string raw, bool expectV6)
+    {
+        if (string.IsNullOrWhiteSpace(raw) || raw.Length > 64 || raw.Any(char.IsControl))
+        {
+            return false;
+        }
+
+        string s = raw.Trim();
+        int slash = s.IndexOf('/');
+        if (slash <= 0 || s.IndexOf('/', slash + 1) >= 0)
+        {
+            return false;
+        }
+
+        string addr = s[..slash];
+        string prefixStr = s[(slash + 1)..];
+        if (!CoreConfigSchema.TryParseStrictIpAddress(addr, out IPAddress? ip))
+        {
+            return false;
+        }
+
+        bool isV6 = ip!.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+        if (isV6 != expectV6)
+        {
+            return false;
+        }
+
+        int maxPrefix = expectV6 ? 128 : 32;
+        return int.TryParse(prefixStr, NumberStyles.None, CultureInfo.InvariantCulture, out int prefix) &&
+               prefix >= 1 && prefix <= maxPrefix;
     }
 
     private static bool TryGetScalar(StrictMapping map, string key, out string? value)

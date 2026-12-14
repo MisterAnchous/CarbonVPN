@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
+using CarbonVPN.Protection;
 
 namespace CarbonVPN.Core.Services;
 
@@ -25,7 +26,7 @@ public sealed record SettingsBackup(
     bool Ech = false, string? EchQueryServerName = null, string? EchConfig = null,
     bool Smux = false, string? SmuxProtocol = null, int? SmuxMaxConnections = null,
     bool? SmuxPadding = null, bool SmuxOnlyTcp = false, bool RuDirect = false, bool AdBlock = false,
-    string? Language = null)
+    string? Language = null, UserChain[]? UserChains = null)
 {
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {
@@ -66,7 +67,7 @@ public sealed record SettingsBackup(
             AntiDpiSettings.NormalizeSmuxProtocol(config.SmuxProtocol),
             AntiDpiSettings.NormalizeSmuxMaxConnections(config.SmuxMaxConnections),
             config.SmuxPadding,
-            config.SmuxOnlyTcp, config.RuDirectEnabled, config.AdBlockEnabled, language);
+            config.SmuxOnlyTcp, config.RuDirectEnabled, config.AdBlockEnabled, language, [.. config.UserChains]);
     }
 
     private const int SizeLimit = 8 * 1024 * 1024;
@@ -79,12 +80,15 @@ public sealed record SettingsBackup(
         }
         static bool Text(string? s, int max) => s != null && s.Length <= max && !s.Any(char.IsControl)
             && !s.Contains("://", StringComparison.Ordinal);
-        static bool Server(string? key) => key is null or "" || Regex.IsMatch(key, @"^cvpn-[a-f0-9]{32}-[a-f0-9]{24}\z");
+        static bool Server(string? key) => key is null or "" || Services.UserChains.IsChain(key) || Regex.IsMatch(key, @"^cvpn-[a-f0-9]{32}-[a-f0-9]{24}\z");
 
         if (Version != 1) throw new InvalidDataException(AppLocalization.T("backup.unsupportedVersion"));
         Check(UiPreferences.ColorOf(Accent) != null && CreatedAt != default && Text(Country, 12) &&
             Regex.IsMatch(Country, @"^[A-Za-z0-9_-]+$") && SelectionMode is "CountryAuto" or "PinnedServer");
         if (Language is not null) Check(AppLanguages.IsSupported(Language));
+        if (UserChains != null)
+            Check(UserChains.Length <= 128 && UserChains.All(c => c != null && Services.UserChains.ValidReferences(c)) &&
+                UserChains.DistinctBy(c => c.Id).Count() == UserChains.Length);
         Check(Server(Pinned) && (FaceitMoscow == "DIRECT" || Server(FaceitMoscow)) && Server(FaceitFar));
         if (DnsPreset is not null) Check(DnsSettings.IsValidPresetId(DnsPreset));
         if (RegionalDnsPreset is not null) Check(PresetCatalog.Dns.TryGetRegionalPreset(RegionalDnsPreset, out _));
@@ -118,8 +122,14 @@ public sealed record SettingsBackup(
             Check(Text(t.TargetKey, 128) && !t.TargetKey.Contains(','));
             if (t.RouteMode == TunnelRouteMode.PinnedServer) Check(Server(t.TargetKey));
             if (t.RouteMode == TunnelRouteMode.CountryAuto) Check(Regex.IsMatch(t.TargetKey, @"^[A-Za-z0-9_-]{1,12}$"));
-            foreach (var value in t.Processes.Concat(t.Domains).Concat(t.IpCidrs))
-                Check(Text(value, 512) && !value.Contains(','));
+            foreach (var value in t.ProcessPaths)
+                Check(Text(value, 800) && CoreConfigSchema.NormalizeProcessPath(value).Length > 0);
+            foreach (var value in t.Processes)
+                Check(Text(value, 512) && (string.IsNullOrWhiteSpace(value) || !string.IsNullOrEmpty(CoreConfigSchema.NormalizeProcessName(value))));
+            foreach (var value in t.Domains)
+                Check(Text(value, 512) && (string.IsNullOrWhiteSpace(value) || !string.IsNullOrEmpty(CoreConfigSchema.NormalizeDomain(value))));
+            foreach (var value in t.IpCidrs)
+                Check(Text(value, 512) && (string.IsNullOrWhiteSpace(value) || !string.IsNullOrEmpty(CoreConfigSchema.NormalizeIpCidr(value))));
         }
     }
 
@@ -190,6 +200,7 @@ public sealed record SettingsBackup(
         cfg.MainSelectionMode = SelectionMode;
         cfg.MainCountryCode = Country;
         cfg.MainPinnedServer = Pinned;
+        cfg.UserChains = [.. UserChains ?? []];
         cfg.FavoriteServers = [.. Favorites];
         cfg.Tunnels = [.. Tunnels.Select(t => t.Clone())];
         cfg.ProviderRulesEnabled = ProviderRules;

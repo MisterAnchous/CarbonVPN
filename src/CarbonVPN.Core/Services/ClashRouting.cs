@@ -6,6 +6,8 @@ using YamlDotNet.RepresentationModel;
 
 namespace CarbonVPN.Core.Services;
 
+internal sealed record StaticProxyGroupInput(string Name, string Type, IReadOnlyList<string> Members);
+
 // A subscription is a source of local references, never a partial mihomo configuration.
 // Parse once, then bind again when the catalog assigns stable, provider-specific node IDs.
 internal sealed class ClashRouting
@@ -19,17 +21,63 @@ internal sealed class ClashRouting
     private readonly HashSet<string> _required = new(StringComparer.Ordinal);
     private readonly List<Rule> _rules = [];
     private readonly Dictionary<string, string> _keys = new(StringComparer.Ordinal);
+    private List<ProviderRoutingRule> _routingHeaderRules = [];
+    private bool _routingHeaderApproved;
     private int _brokenChains;
     private int _skippedRules;
 
-    internal static void Parse(List<ServerNode> nodes, YamlSequenceNode? groups, YamlSequenceNode? rules)
+    internal static ClashRouting? ParseStatic(
+        List<ServerNode> nodes,
+        IReadOnlyList<StaticProxyGroupInput>? staticGroups,
+        SubscriptionValidationReport? report = null,
+        List<ServerNode>? removedBrokenNodes = null)
     {
-        if (nodes.Count == 0) return;
+        if (nodes.Count == 0) return null;
+        var plan = new ClashRouting();
+        int reservedNamesRemoved = nodes.RemoveAll(n => n.Name is "DIRECT" or "REJECT");
+        if (reservedNamesRemoved > 0) report?.RecordInvalidNode(reservedNamesRemoved);
+        var names = nodes.Select(n => n.Name).ToHashSet(StringComparer.Ordinal);
+        var candidates = ReadStaticGroups(staticGroups, names, out int invalidGroups);
+        if (invalidGroups > 0) report?.RecordInvalidGroups(invalidGroups);
+        ResolveGraph(plan, nodes, candidates, report, removedBrokenNodes);
+        plan.Bind(nodes, "");
+        return plan;
+    }
+
+    internal static ClashRouting? Parse(
+        List<ServerNode> nodes,
+        YamlSequenceNode? groups,
+        YamlSequenceNode? rules,
+        SubscriptionValidationReport? report = null)
+    {
+        if (nodes.Count == 0) return null;
         var plan = new ClashRouting();
         // Built-in actions must never double as provider nodes in the dependency graph.
-        nodes.RemoveAll(n => n.Name is "DIRECT" or "REJECT");
+        int reservedNamesRemoved = nodes.RemoveAll(n => n.Name is "DIRECT" or "REJECT");
+        if (reservedNamesRemoved > 0) report?.RecordInvalidNode(reservedNamesRemoved);
         var names = nodes.Select(n => n.Name).ToHashSet(StringComparer.Ordinal);
-        var candidates = ReadGroups(groups, names);
+        var candidates = ReadGroups(groups, names, out int invalidGroups);
+        if (invalidGroups > 0) report?.RecordInvalidGroups(invalidGroups);
+        HashSet<string> resolved = ResolveGraph(plan, nodes, candidates, report, removedBrokenNodes: null);
+        if (rules != null)
+        {
+            foreach (var item in rules.Children.Take(10_000))
+                if (item is YamlScalarNode scalar && ParseRule(scalar.Value, resolved) is { } rule)
+                    plan._rules.Add(rule);
+            plan._skippedRules = rules.Children.Count - plan._rules.Count;
+            report?.RecordRules(plan._rules.Count, plan._skippedRules);
+        }
+        plan.Bind(nodes, "");
+        return plan;
+    }
+
+    private static HashSet<string> ResolveGraph(
+        ClashRouting plan,
+        List<ServerNode> nodes,
+        List<Group> candidates,
+        SubscriptionValidationReport? report,
+        List<ServerNode>? removedBrokenNodes)
+    {
         var resolved = new HashSet<string>(StringComparer.Ordinal) { "DIRECT", "REJECT" };
         foreach (var node in nodes)
         {
@@ -70,44 +118,119 @@ internal sealed class ClashRouting
         // Groups are topologically ordered, so one reverse pass includes all dependencies.
         foreach (var group in plan._groups.AsEnumerable().Reverse())
             if (plan._required.Contains(group.Name)) plan._required.UnionWith(group.Members);
-        plan._brokenChains = nodes.RemoveAll(n => !resolved.Contains(n.Name));
-        if (rules != null)
+        if (removedBrokenNodes is not null)
         {
-            foreach (var item in rules.Children.Take(10_000))
-                if (item is YamlScalarNode scalar && ParseRule(scalar.Value, resolved) is { } rule)
-                    plan._rules.Add(rule);
-            plan._skippedRules = rules.Children.Count - plan._rules.Count;
+            foreach (var node in nodes)
+            {
+                if (!resolved.Contains(node.Name))
+                {
+                    removedBrokenNodes.Add(node);
+                }
+            }
         }
-        plan.Bind(nodes, "");
+        plan._brokenChains = nodes.RemoveAll(n => !resolved.Contains(n.Name));
+        if (plan._brokenChains > 0) report?.RecordBrokenChains(plan._brokenChains);
+        int unresolvedGroups = candidates.Count - plan._groups.Count;
+        if (unresolvedGroups > 0) report?.RecordInvalidGroups(unresolvedGroups);
+        return resolved;
+    }
+
+    private static List<Group> ReadStaticGroups(
+        IReadOnlyList<StaticProxyGroupInput>? groups,
+        HashSet<string> names,
+        out int invalidCount)
+    {
+        invalidCount = 0;
+        if (groups is null || groups.Count == 0) return [];
+        var result = new Dictionary<string, Group>(StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        int remaining = 16_384;
+        if (groups.Count > 256) invalidCount += groups.Count - 256;
+        foreach (StaticProxyGroupInput item in groups.Take(256))
+        {
+            string name = item.Name?.Trim() ?? string.Empty;
+            if (!ValidName(name) || name is "DIRECT" or "REJECT" || names.Contains(name))
+            {
+                invalidCount++;
+                continue;
+            }
+            if (!seen.Add(name))
+            {
+                if (result.Remove(name)) invalidCount++;
+                invalidCount++;
+                continue;
+            }
+            string type = item.Type?.Trim().ToLowerInvariant() ?? string.Empty;
+            if (type is not ("select" or "url-test" or "fallback" or "load-balance") ||
+                item.Members is null || item.Members.Count == 0 || item.Members.Count > remaining)
+            {
+                invalidCount++;
+                continue;
+            }
+            remaining -= item.Members.Count;
+            string[] members = item.Members.Select(m => m?.Trim() ?? "").ToArray();
+            if (!members.All(ValidName))
+            {
+                invalidCount++;
+                continue;
+            }
+            result.Add(name, new(name, type, [.. members.Distinct(StringComparer.Ordinal)]));
+        }
+        return [.. result.Values];
     }
 
     private static bool ValidName(string name) =>
         name.Length is > 0 and <= 512 && !name.Any(char.IsControl);
 
-    private static List<Group> ReadGroups(YamlSequenceNode? groups, HashSet<string> names)
+    private static List<Group> ReadGroups(YamlSequenceNode? groups, HashSet<string> names, out int invalidCount)
     {
+        invalidCount = 0;
         if (groups == null) return [];
         var result = new Dictionary<string, Group>(StringComparer.Ordinal);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         int remaining = 16_384;
-        foreach (var map in groups.Children.Take(256).OfType<YamlMappingNode>())
+        int totalChildren = groups.Children.Count;
+        if (totalChildren > 256) invalidCount += totalChildren - 256;
+        foreach (var child in groups.Children.Take(256))
         {
+            if (child is not YamlMappingNode map)
+            {
+                invalidCount++;
+                continue;
+            }
             YamlNode? Field(string key) => map.Children.TryGetValue(key, out var value) ? value : null;
             bool Dynamic(string key) => Field(key) is { } field &&
                 !(field is YamlScalarNode scalar && bool.TryParse(scalar.Value, out bool enabled) && !enabled);
             string? name = (Field("name") as YamlScalarNode)?.Value?.Trim();
-            if (name == null || !ValidName(name) || name is "DIRECT" or "REJECT" || names.Contains(name)) continue;
-            if (!seen.Add(name)) { result.Remove(name); continue; }
+            if (name == null || !ValidName(name) || name is "DIRECT" or "REJECT" || names.Contains(name))
+            {
+                invalidCount++;
+                continue;
+            }
+            if (!seen.Add(name))
+            {
+                if (result.Remove(name)) invalidCount++;
+                invalidCount++;
+                continue;
+            }
             string? type = (Field("type") as YamlScalarNode)?.Value?.Trim().ToLowerInvariant();
             if (type is not ("select" or "url-test" or "fallback" or "load-balance") ||
                 Field("use") != null || Field("dialer-proxy") != null ||
                 Dynamic("include-all") || Dynamic("include-all-proxies") || Dynamic("include-all-providers") ||
                 Field("proxies") is not YamlSequenceNode list ||
-                list.Children.Count == 0 || list.Children.Count > remaining) continue;
+                list.Children.Count == 0 || list.Children.Count > remaining)
+            {
+                invalidCount++;
+                continue;
+            }
 
             remaining -= list.Children.Count;
             var members = list.Children.OfType<YamlScalarNode>().Select(s => s.Value?.Trim() ?? "").ToArray();
-            if (members.Length != list.Children.Count || !members.All(ValidName)) continue;
+            if (members.Length != list.Children.Count || !members.All(ValidName))
+            {
+                invalidCount++;
+                continue;
+            }
             result.Add(name, new(name, type, [.. members.Distinct(StringComparer.Ordinal)]));
         }
         return [.. result.Values];
@@ -168,7 +291,22 @@ internal sealed class ClashRouting
         return reachable.Contains(exit.DisplayName);
     }
 
+    internal void AttachRoutingHeader(ParsedHappRouting routing, bool approved)
+    {
+        _routingHeaderRules = [.. routing.Rules];
+        _routingHeaderApproved = approved;
+    }
+
+    internal void SetRoutingHeaderApproved(bool approved)
+    {
+        _routingHeaderApproved = approved;
+    }
+
     internal void Append(bool enabled, bool guard, List<Dictionary<string, object?>> groups,
+        List<string> rules, List<string> warnings) =>
+        Append(enabled, applyApprovedRoutingHeader: true, guard, groups, rules, warnings);
+
+    internal void Append(bool enabled, bool applyApprovedRoutingHeader, bool guard, List<Dictionary<string, object?>> groups,
         List<string> rules, List<string> warnings)
     {
         if (_brokenChains > 0)
@@ -191,19 +329,92 @@ internal sealed class ClashRouting
             }
             groups.Add(entry);
         }
-        if (!enabled) return;
-        int skipped = _skippedRules;
-        foreach (var rule in _rules)
+        int skipped = 0;
+        if (enabled)
         {
-            string target = _keys[rule.Target];
-            if ((guard && _direct.Contains(rule.Target)) || target.Contains(',') || target.Any(char.IsControl))
+            skipped += _skippedRules;
+            foreach (var rule in _rules)
             {
-                skipped++;
-                continue;
+                string target = _keys[rule.Target];
+                if ((guard && _direct.Contains(rule.Target)) || target.Contains(',') || target.Any(char.IsControl))
+                {
+                    skipped++;
+                    continue;
+                }
+                string suffix = rule.Type is "IP-CIDR" or "IP-CIDR6" ? ",no-resolve" : "";
+                rules.Add($"{rule.Type},{rule.Value},{target}{suffix}");
             }
-            string suffix = rule.Type is "IP-CIDR" or "IP-CIDR6" ? ",no-resolve" : "";
-            rules.Add($"{rule.Type},{rule.Value},{target}{suffix}");
+        }
+        if (applyApprovedRoutingHeader && _routingHeaderApproved && _routingHeaderRules.Count > 0)
+        {
+            foreach (ProviderRoutingRule rule in _routingHeaderRules)
+            {
+                if (guard && string.Equals(rule.Target, "DIRECT", StringComparison.Ordinal))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                rules.Add(rule.ToMihomoExpression());
+            }
         }
         if (skipped > 0) warnings.Add(AppLocalization.F("clash.unsupportedRules", skipped));
+    }
+
+    internal List<Dictionary<string, object?>> ExportStaticGroups()
+    {
+        List<Dictionary<string, object?>> result = [];
+        foreach (Group group in _groups)
+        {
+            if (!_keys.TryGetValue(group.Name, out string? boundName)) continue;
+            List<string> boundMembers = [];
+            foreach (string m in group.Members)
+            {
+                if (_keys.TryGetValue(m, out string? bm)) boundMembers.Add(bm);
+            }
+            if (boundMembers.Count == 0) continue;
+
+            Dictionary<string, object?> entry = new(StringComparer.Ordinal)
+            {
+                ["name"] = boundName,
+                ["type"] = group.Type,
+                ["proxies"] = boundMembers,
+                ["hidden"] = true
+            };
+            if (group.Type != "select")
+            {
+                entry["url"] = "https://www.gstatic.com/generate_204";
+                entry["interval"] = 120;
+                entry["timeout"] = 3000;
+                entry["lazy"] = true;
+            }
+            result.Add(entry);
+        }
+        return result;
+    }
+
+    internal bool TryResolveFirstGroupHop(
+        string boundGroupName,
+        Dictionary<string, ServerNode> byName,
+        out ServerNode hop)
+    {
+        hop = null!;
+        foreach (Group group in _groups)
+        {
+            if (_keys.TryGetValue(group.Name, out string? key) &&
+                string.Equals(key, boundGroupName, StringComparison.Ordinal))
+            {
+                foreach (string member in group.Members)
+                {
+                    if (_keys.TryGetValue(member, out string? memberKey) &&
+                        byName.TryGetValue(memberKey, out ServerNode? found))
+                    {
+                        hop = found;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 }

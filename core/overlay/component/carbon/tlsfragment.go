@@ -122,6 +122,12 @@ type tlsFragmentConn struct {
 	minDelay int
 	maxDelay int
 	done     atomic.Bool
+	failed   atomic.Bool
+
+	// deadlineMu serializes underlying SetDeadline/SetWriteDeadline calls with tracked writeDeadline
+	// updates so concurrent callers can never invert socket deadline vs internal timer deadline.
+	// Lock ordering is strictly deadlineMu -> stateMu.
+	deadlineMu sync.Mutex
 
 	// stateMu protects only fast non-blocking state transitions (never held across I/O or timer waits).
 	stateMu         sync.Mutex
@@ -131,6 +137,7 @@ type tlsFragmentConn struct {
 	deadlineChanged chan struct{}
 	writing         bool
 	writeDone       chan struct{}
+	failErr         error
 
 	// buf is owned exclusively by the goroutine holding the active write turn while !done.
 	buf []byte
@@ -160,11 +167,11 @@ func (c *tlsFragmentConn) ReaderReplaceable() bool {
 }
 
 func (c *tlsFragmentConn) WriterReplaceable() bool {
-	return c.done.Load()
+	return c.done.Load() && !c.failed.Load()
 }
 
 func (c *tlsFragmentConn) WriterPossiblyReplaceable() bool {
-	return !c.done.Load()
+	return !c.done.Load() && !c.failed.Load()
 }
 
 func (c *tlsFragmentConn) Close() error {
@@ -178,6 +185,8 @@ func (c *tlsFragmentConn) Close() error {
 }
 
 func (c *tlsFragmentConn) SetDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
 	err := c.Conn.SetDeadline(t)
 	if err == nil {
 		c.updateWriteDeadline(t)
@@ -186,11 +195,32 @@ func (c *tlsFragmentConn) SetDeadline(t time.Time) error {
 }
 
 func (c *tlsFragmentConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
 	err := c.Conn.SetWriteDeadline(t)
 	if err == nil {
 		c.updateWriteDeadline(t)
 	}
 	return err
+}
+
+func (c *tlsFragmentConn) markFailed(err error) {
+	c.stateMu.Lock()
+	if c.failErr == nil {
+		c.failErr = err
+	}
+	c.failed.Store(true)
+	c.stateMu.Unlock()
+}
+
+func (c *tlsFragmentConn) loadFailErr() error {
+	c.stateMu.Lock()
+	err := c.failErr
+	c.stateMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return net.ErrClosed
 }
 
 func (c *tlsFragmentConn) updateWriteDeadline(t time.Time) {
@@ -224,6 +254,14 @@ func (c *tlsFragmentConn) acquireWriteTurn() (bool, error) {
 		if c.closed {
 			c.stateMu.Unlock()
 			return false, net.ErrClosed
+		}
+		if c.failed.Load() {
+			err := c.failErr
+			c.stateMu.Unlock()
+			if err == nil {
+				err = net.ErrClosed
+			}
+			return false, err
 		}
 		if c.done.Load() {
 			c.stateMu.Unlock()
@@ -359,6 +397,9 @@ func (c *tlsFragmentConn) Write(p []byte) (int, error) {
 	if c.done.Load() {
 		return c.Conn.Write(p)
 	}
+	if c.failed.Load() {
+		return 0, c.loadFailErr()
+	}
 	if len(p) == 0 {
 		if err := c.checkWriteAbort(); err != nil {
 			return 0, err
@@ -378,10 +419,14 @@ func (c *tlsFragmentConn) Write(p []byte) (int, error) {
 	if c.done.Load() {
 		return c.Conn.Write(p)
 	}
+	if c.failed.Load() {
+		return 0, c.loadFailErr()
+	}
 
 	// Fast zero-copy path when no partial header was buffered yet.
+	priorLen := len(c.buf)
 	data := p
-	usingBuf := len(c.buf) > 0
+	usingBuf := priorLen > 0
 	if usingBuf {
 		c.buf = append(c.buf, p...)
 		data = c.buf
@@ -396,20 +441,20 @@ func (c *tlsFragmentConn) Write(p []byte) (int, error) {
 		return len(p), nil
 
 	case prefixNotClientHello:
-		c.buf = nil
-		if err := writeFull(c.Conn, data); err != nil {
-			c.done.Store(true)
-			return 0, err
+		logicalWritten, err := writeFull(c.Conn, data)
+		if err != nil {
+			return c.handleInitialWriteError(priorLen, len(p), logicalWritten, err)
 		}
+		c.buf = nil
 		c.done.Store(true)
 		return len(p), nil
 
 	case prefixReady:
-		c.buf = nil
-		if err := c.writeFragmentedClientHello(data, recLen); err != nil {
-			c.done.Store(true)
-			return 0, err
+		logicalWritten, err := c.writeFragmentedClientHello(data, recLen)
+		if err != nil {
+			return c.handleInitialWriteError(priorLen, len(p), logicalWritten, err)
 		}
+		c.buf = nil
 		c.done.Store(true)
 		return len(p), nil
 	}
@@ -417,6 +462,38 @@ func (c *tlsFragmentConn) Write(p []byte) (int, error) {
 	c.buf = nil
 	c.done.Store(true)
 	return c.Conn.Write(data)
+}
+
+func (c *tlsFragmentConn) handleInitialWriteError(priorLen, callLen, logicalWritten int, err error) (int, error) {
+	if logicalWritten <= 0 {
+		// Nothing went on the wire yet. Preserve any previously accepted prefix if still open
+		// so a transient deadline before transmission does not corrupt framing.
+		c.stateMu.Lock()
+		closed := c.closed
+		c.stateMu.Unlock()
+		if closed {
+			c.buf = nil
+			c.markFailed(err)
+		} else if priorLen > 0 {
+			c.buf = c.buf[:priorLen]
+		} else {
+			c.buf = nil
+		}
+		return 0, err
+	}
+
+	// Partial bytes already went on the wire: keep WriterReplaceable() false so the stream
+	// is never unwrapped into zero-copy splice with corrupted framing, and report accurate progress.
+	c.buf = nil
+	c.markFailed(err)
+	writtenFromP := logicalWritten - priorLen
+	if writtenFromP < 0 {
+		writtenFromP = 0
+	}
+	if writtenFromP > callLen {
+		writtenFromP = callLen
+	}
+	return writtenFromP, err
 }
 
 type clientHelloPrefixState int
@@ -465,8 +542,10 @@ func inspectClientHelloPrefix(p []byte) (clientHelloPrefixState, int) {
 	return prefixReady, recLen
 }
 
-func (c *tlsFragmentConn) writeFragmentedClientHello(p []byte, recLen int) error {
-	enableTCPNoDelay(c.Conn)
+func (c *tlsFragmentConn) writeFragmentedClientHello(p []byte, recLen int) (int, error) {
+	// With TCP Fast Open (tfo: true), Upstream() can be nil until the first Write dials the socket.
+	// Track whether SetNoDelay(true) succeeded and retry immediately after the first fragment succeeds.
+	noDelayApplied := enableTCPNoDelay(c.Conn)
 
 	verMajor, verMinor := p[1], p[2]
 	payload := p[5 : 5+recLen]
@@ -477,7 +556,10 @@ func (c *tlsFragmentConn) writeFragmentedClientHello(p []byte, recLen int) error
 	headerBuf := make([]byte, 5+initCap)
 	for off := 0; off < len(payload); {
 		if err := c.checkWriteAbort(); err != nil {
-			return err
+			if off == 0 {
+				return 0, err
+			}
+			return 5 + off, err
 		}
 		remaining := len(payload) - off
 		chunkLen := randBetween(c.minLen, c.maxLen)
@@ -501,15 +583,36 @@ func (c *tlsFragmentConn) writeFragmentedClientHello(p []byte, recLen int) error
 		frame[4] = byte(chunkLen)
 		copy(frame[5:], payload[off:off+chunkLen])
 
-		if err := writeFull(c.Conn, frame); err != nil {
-			return err
+		nw, err := writeFull(c.Conn, frame)
+		if err != nil {
+			if off == 0 {
+				if nw <= 0 {
+					return 0, err
+				}
+				if nw > 5+chunkLen {
+					nw = 5 + chunkLen
+				}
+				return nw, err
+			}
+			extra := nw - 5
+			if extra < 0 {
+				extra = 0
+			}
+			if extra > chunkLen {
+				extra = chunkLen
+			}
+			return 5 + off + extra, err
+		}
+
+		if !noDelayApplied {
+			noDelayApplied = enableTCPNoDelay(c.Conn)
 		}
 
 		off += chunkLen
 		if off < len(payload) {
 			if delayMs := randBetween(c.minDelay, c.maxDelay); delayMs > 0 {
 				if err := c.waitDelay(time.Duration(delayMs) * time.Millisecond); err != nil {
-					return err
+					return 5 + off, err
 				}
 			}
 		}
@@ -517,13 +620,14 @@ func (c *tlsFragmentConn) writeFragmentedClientHello(p []byte, recLen int) error
 
 	if 5+recLen < len(p) {
 		if err := c.checkWriteAbort(); err != nil {
-			return err
+			return 5 + recLen, err
 		}
-		if err := writeFull(c.Conn, p[5+recLen:]); err != nil {
-			return err
+		nw, err := writeFull(c.Conn, p[5+recLen:])
+		if err != nil {
+			return 5 + recLen + nw, err
 		}
 	}
-	return nil
+	return len(p), nil
 }
 
 func randBetween(lo, hi int) int {
@@ -533,18 +637,25 @@ func randBetween(lo, hi int) int {
 	return lo + rand.Intn(hi-lo+1)
 }
 
-func writeFull(conn net.Conn, data []byte) error {
+func writeFull(conn net.Conn, data []byte) (int, error) {
+	total := 0
 	for len(data) > 0 {
 		n, err := conn.Write(data)
+		if n > 0 {
+			if n > len(data) {
+				n = len(data)
+			}
+			total += n
+			data = data[n:]
+		}
 		if err != nil {
-			return err
+			return total, err
 		}
 		if n <= 0 {
-			return net.ErrClosed
+			return total, net.ErrClosed
 		}
-		data = data[n:]
 	}
-	return nil
+	return total, nil
 }
 
 type noDelaySetter interface {
@@ -555,17 +666,19 @@ type upstreamConn interface {
 	Upstream() any
 }
 
-func enableTCPNoDelay(conn net.Conn) {
+func enableTCPNoDelay(conn net.Conn) bool {
 	cur := any(conn)
 	for i := 0; i < 8 && cur != nil; i++ {
 		if nd, ok := cur.(noDelaySetter); ok {
-			_ = nd.SetNoDelay(true)
-			return
+			if err := nd.SetNoDelay(true); err == nil {
+				return true
+			}
 		}
 		u, ok := cur.(upstreamConn)
 		if !ok {
-			return
+			return false
 		}
 		cur = u.Upstream()
 	}
+	return false
 }

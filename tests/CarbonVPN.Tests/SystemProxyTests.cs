@@ -87,12 +87,7 @@ public sealed class SystemProxyTests
         }
     }
 
-    private static int AllocateFreeLoopbackPort()
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
+    private static int AllocateFreeLoopbackPort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
     [Fact]
     public async Task Generate_SystemProxyMode_DisablesTunUsesLoopbackMixedPortAndPassesMihomoValidation()

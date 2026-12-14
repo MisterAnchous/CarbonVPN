@@ -1,7 +1,7 @@
 ; CarbonVPN Windows 10/11 (x64) Installer Script for Inno Setup 6
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.1.0"
 #endif
 
 #ifndef SourceDir
@@ -69,14 +69,14 @@ english.RemoveUserData=Remove saved {#AppName} settings and encrypted subscripti
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "registerclash"; Description: "{cm:RegisterClashProtocol}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "registerclash"; Description: "{cm:RegisterClashProtocol}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Registry]
 Root: HKLM; Subkey: "Software\Classes\carbonvpn"; ValueType: string; ValueName: ""; ValueData: "URL:CarbonVPN Protocol"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\carbonvpn"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKLM; Subkey: "Software\Classes\carbonvpn\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"",0"
 Root: HKLM; Subkey: "Software\Classes\carbonvpn\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
-Root: HKLM; Subkey: "Software\Classes\clash"; ValueType: string; ValueName: ""; ValueData: "URL:Clash Protocol"; Tasks: registerclash; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\clash"; ValueType: string; ValueName: ""; ValueData: "URL:Clash Protocol"; Tasks: registerclash
 Root: HKLM; Subkey: "Software\Classes\clash"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: registerclash
 Root: HKLM; Subkey: "Software\Classes\clash\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"",0"; Tasks: registerclash
 Root: HKLM; Subkey: "Software\Classes\clash\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: registerclash
@@ -167,14 +167,34 @@ begin
   if ResumeService then RunGuard('--resume');
 end;
 
+procedure RemoveOwnedProtocolScheme(RootKey: Integer; Scheme, ExpectedExe: String);
+var
+  Cmd: String;
+  Subkey: String;
+begin
+  Subkey := 'Software\Classes\' + Scheme;
+  if RegQueryStringValue(RootKey, Subkey + '\shell\open\command', '', Cmd) then
+  begin
+    if Pos(Lowercase(ExpectedExe), Lowercase(Cmd)) > 0 then
+    begin
+      RegDeleteKeyIncludingSubkeys(RootKey, Subkey);
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   UserDataDir: String;
+  AppExePath: String;
 begin
   if (CurUninstallStep = usUninstall) and HasService then
     if not RunGuard('--uninstall') then RaiseException('Could not remove CarbonVPN Service. Run Unlock-CarbonVPN.bat and try again.');
   if CurUninstallStep = usPostUninstall then
   begin
+    AppExePath := ExpandConstant('{app}\{#AppExeName}');
+    RemoveOwnedProtocolScheme(HKLM, 'clash', AppExePath);
+    RemoveOwnedProtocolScheme(HKCU, 'clash', AppExePath);
+    RemoveOwnedProtocolScheme(HKCU, 'carbonvpn', AppExePath);
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'CarbonVPN');
     UserDataDir := ExpandConstant('{localappdata}\CarbonVPN');
     if DirExists(UserDataDir) and (not UninstallSilent) then

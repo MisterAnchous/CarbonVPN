@@ -7,28 +7,46 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g. 2.0.0). Leave empty to read from CarbonVPN.App.csproj.'
+        description: 'Release version without leading v (e.g. 2.0.1). Leave empty to read from CarbonVPN.App.csproj.'
         required: false
         default: ''
         type: string
       publish_release:
-        description: 'Create a GitHub Release for v<version> (leave false for dry-run artifact build)'
+        description: 'Publish signed GitHub Release (requires build_run_id and offline-signed release_signature)'
         required: false
         default: false
         type: boolean
+      build_run_id:
+        description: 'Workflow run ID from build-and-attest containing carbonvpn-v<version>-win-x64'
+        required: false
+        default: ''
+        type: string
+      release_signature:
+        description: 'Public contents (JSON or Base64) of locally signed release.json.sig (NEVER paste a private key)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  INNO_SETUP_VERSION: '6.7.3'
 
 defaults:
   run:
     shell: pwsh
 
 jobs:
-  package-and-release:
-    name: Build Reproducible Release Packages (Windows x64)
+  build-and-attest:
+    name: Build Reproducible Release Bundle & Attest (Windows x64)
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout repository
@@ -98,21 +116,37 @@ jobs:
         with:
           dotnet-version: '10.0.405'
 
-      - name: Ensure Inno Setup 6
+      - name: Ensure Inno Setup 6.7.3 (exact pinned version)
         run: |
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            $candidates = @(
+          function Get-IsccVersion([string]$path) {
+            $out = "" | & $path - 2>&1
+            foreach ($line in $out) {
+              if ("$line" -match 'Compiler engine version:\s+Inno Setup\s+([0-9]+\.[0-9]+\.[0-9]+)') { return $Matches[1] }
+            }
+            return $null
+          }
+          function Find-PinnedIscc([string]$expected) {
+            $cands = @(
+              (Get-Command iscc -ErrorAction SilentlyContinue)?.Source,
               'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
               'C:\Program Files\Inno Setup 6\ISCC.exe',
               "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-            )
-            $found = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-            if (-not $found) {
-              choco install innosetup --version=6.7.3 -y --no-progress
-              if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup 6 via Chocolatey." }
+            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique
+            foreach ($c in $cands) {
+              if ((Get-IsccVersion $c) -eq $expected) { return $c }
             }
+            return $null
           }
+          $pinned = Find-PinnedIscc $env:INNO_SETUP_VERSION
+          if (-not $pinned) {
+            Write-Host "Installing exact Inno Setup $($env:INNO_SETUP_VERSION) via Chocolatey..."
+            choco install innosetup --version=$env:INNO_SETUP_VERSION --force -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup $($env:INNO_SETUP_VERSION) via Chocolatey." }
+            $pinned = Find-PinnedIscc $env:INNO_SETUP_VERSION
+          }
+          if (-not $pinned) { throw "Exact Inno Setup $($env:INNO_SETUP_VERSION) not found after installation." }
+          (Split-Path -Parent $pinned) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "Verified pinned Inno Setup $($env:INNO_SETUP_VERSION) at $pinned"
 
       - name: Build modified Go core and GPL-3.0 source archive
         run: |
@@ -127,24 +161,46 @@ jobs:
           npm --prefix ui ci
           if ($LASTEXITCODE) { throw "npm ci failed" }
           npm --prefix ui run build
+          if ($LASTEXITCODE) { throw "UI build failed" }
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\ms-playwright
+          key: ${{ runner.os }}-playwright-1.60.0-chromium
+
+      - name: Run Playwright UI feature & motion suites
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.60.0
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install playwright" }
+          python -m playwright install chromium
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install Chromium for Playwright" }
+          python scripts/Test-UiFeatures.py
+          if ($LASTEXITCODE -ne 0) { throw "Test-UiFeatures.py failed ($LASTEXITCODE)" }
+          python scripts/Test-UiMotion.py
+          if ($LASTEXITCODE -ne 0) { throw "Test-UiMotion.py failed ($LASTEXITCODE)" }
 
       - name: Build .NET solution and run isolated tests
         run: |
           $version = '${{ steps.meta.outputs.version }}'
-          dotnet build CarbonVPN.sln -c Release -p:Platform=x64 -p:Version=$version
+          dotnet build CarbonVPN.sln -c Release -p:Platform=x64 -p:Version=$version -warnaserror
           if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
           $env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path 'src\CarbonVPN.App\bin\x64\Release\net10.0-windows\runtime').Path
-          dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated"
+          dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated" --results-directory artifacts/test-results --logger "trx;LogFileName=isolated-tests.trx"
           if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
           .\scripts\Test-UpdateIsolation.ps1
+          .\scripts\Test-ReleaseSigningIsolation.ps1
+          .\scripts\Test-GuardVmIsolation.ps1
+          .\scripts\Test-PerfBenchIsolation.ps1
+          .\scripts\Write-CiSkipReport.ps1 -TrxPath 'artifacts\test-results\isolated-tests.trx' -OutputPath 'artifacts\ci-skipped-checks.md'
 
-      - name: Build Setup.exe, portable ZIP, GPL-3.0 core source asset, and SHA256SUMS.txt
+      - name: Build Setup.exe, portable ZIP, GPL-3.0 core source archive, SHA256SUMS.txt, and unsigned release.json
         run: |
           $version = '${{ steps.meta.outputs.version }}'
           $outDir = Join-Path (Get-Location).Path "out\$version"
-          .\scripts\Build-Installer.ps1 -Version $version -OutputDir $outDir -SkipUiBuild
+          .\scripts\Build-Installer.ps1 -Version $version -OutputDir $outDir -SkipUiBuild -ExpectedInnoSetupVersion $env:INNO_SETUP_VERSION
 
-      - name: Verify SHA256SUMS.txt and release bundle completeness
+      - name: Verify SHA256SUMS.txt, unsigned release.json, and release bundle completeness
         run: |
           $version = '${{ steps.meta.outputs.version }}'
           $outDir = Join-Path (Get-Location).Path "out\$version"
@@ -183,11 +239,32 @@ jobs:
           if (($seen | Sort-Object) -join ',' -ne ($expectedFiles -join ',')) {
             throw "SHA256SUMS.txt file list mismatch."
           }
-          ./scripts/New-PackageManifests.ps1 -Version $version -ReleaseDir $outDir
+
+          $manifestPath = Join-Path $outDir 'release.json'
+          if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+            throw "Missing unsigned release.json"
+          }
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($manifest.version -cne $version -or $manifest.tag -cne "v$version" -or $manifest.architecture -cne 'win-x64' -or $manifest.files.Count -ne 4) {
+            throw "release.json failed bundle validation."
+          }
+
+          # Catalog manifests are generated only after offline signing below.
           Write-Host "SHA256SUMS.txt verified:"
           Get-Content -LiteralPath $sumsPath | ForEach-Object { Write-Host "  $_" }
 
-      - name: Upload workflow artifacts
+      - name: Attest build provenance for public release artifacts
+        if: ${{ github.event.repository.private == false }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            out/${{ steps.meta.outputs.version }}/CarbonVPN-Setup-${{ steps.meta.outputs.version }}-win-x64.exe
+            out/${{ steps.meta.outputs.version }}/CarbonVPN-v${{ steps.meta.outputs.version }}-win-x64.zip
+            out/${{ steps.meta.outputs.version }}/mihomo-carbon-source.zip
+            out/${{ steps.meta.outputs.version }}/SHA256SUMS.txt
+            out/${{ steps.meta.outputs.version }}/release.json
+
+      - name: Upload unsigned release bundle artifact for offline signing
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: carbonvpn-v${{ steps.meta.outputs.version }}-win-x64
@@ -195,12 +272,128 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: github.ref_type == 'tag' || inputs.publish_release == true
+      - name: Upload mandatory skipped-checks report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-skipped-checks-report
+          path: artifacts/ci-skipped-checks.md
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Write offline signing next steps to job summary
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          $summary = @(
+            "## Offline Signing Required Before Publication ($($env:RELEASE_TAG))",
+            "",
+            "This workflow built and attested the release artifacts and unsigned ``release.json`` without holding any private signing key.",
+            "",
+            "1. Download artifact ``carbonvpn-$($env:RELEASE_TAG)-win-x64`` from run ``$($env:RUN_ID)`` and inspect hashes/attestations.",
+            "2. Sign locally with your offline private key outside Git:",
+            '```powershell',
+            "pwsh .\scripts\Release-Sign.ps1 -Action Sign -ReleaseDir `".\out\$($env:RELEASE_VERSION)`" -PrivateKeyPath `"<OFFLINE_KEY_PATH>`" -KeyId `"carbonvpn-release-primary-2026`"",
+            '```',
+            "3. Dispatch this workflow on tag ``$($env:RELEASE_TAG)`` with ``publish_release=true``, ``version=$($env:RELEASE_VERSION)``, ``build_run_id=$($env:RUN_ID)``, and ``release_signature`` set to the public JSON from ``release.json.sig``."
+          ) -join "`n"
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summary + "`n") -Encoding UTF8
+
+  publish-signed-release:
+    name: Verify Detached Signature & Publish GitHub Release
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate publication inputs and download attested bundle
+        id: prep
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_RUN_ID: ${{ inputs.build_run_id }}
+          INPUT_SIGNATURE: ${{ inputs.release_signature }}
+        run: |
+          $raw = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $env:INPUT_VERSION
+          } else {
+            [xml]$csproj = Get-Content -LiteralPath 'src\CarbonVPN.App\CarbonVPN.App.csproj' -Raw
+            ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
+          }
+          $version = $raw.Trim().TrimStart('v', 'V')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Release version must match X.Y.Z (got '$raw')."
+          }
+          foreach ($project in Get-ChildItem src/*/*.csproj) {
+            [xml]$xml = Get-Content -LiteralPath $project.FullName -Raw
+            if ($xml.SelectSingleNode('/Project/PropertyGroup/Version').InnerText -cne $version) {
+              throw "Checked-out project version mismatch in $project (expected $version)."
+            }
+          }
+
+          $runId = ($env:INPUT_RUN_ID ?? '').Trim()
+          if ($runId -notmatch '^[0-9]+$') {
+            throw "build_run_id must be a numeric GitHub Actions workflow run ID."
+          }
+
+          $sigInput = ($env:INPUT_SIGNATURE ?? '').Trim()
+          if ([string]::IsNullOrWhiteSpace($sigInput)) {
+            throw "Publication blocked: release_signature (public release.json.sig content) is required."
+          }
+          if ($sigInput -match 'PRIVATE KEY') {
+            throw "SECURITY BLOCK: release_signature appears to contain private key material. Never pass private keys to GitHub Actions."
+          }
+
+          $sigText = if ($sigInput.StartsWith('{')) {
+            $sigInput
+          } else {
+            [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($sigInput))
+          }
+          if ($sigText -match 'PRIVATE KEY') {
+            throw "SECURITY BLOCK: decoded release_signature contains private key material."
+          }
+
+          $tag = "v$version"
+          $outDir = Join-Path (Get-Location).Path "out\$version"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          gh run download $runId --name "carbonvpn-$tag-win-x64" --dir $outDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download workflow artifact carbonvpn-$tag-win-x64 from run $runId."
+          }
+
+          $sigPath = Join-Path $outDir 'release.json.sig'
+          [IO.File]::WriteAllText($sigPath, ($sigText -replace "`r`n", "`n").Trim() + "`n", [Text.UTF8Encoding]::new($false))
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Automatic cryptographic signature & artifact verification gate
+        env:
+          RELEASE_VERSION: ${{ steps.prep.outputs.version }}
+        run: |
+          $version = $env:RELEASE_VERSION
+          $outDir = Join-Path (Get-Location).Path "out\$version"
+          .\scripts\Release-Sign.ps1 -Action Verify -ReleaseDir $outDir -ExpectedVersion $version -RequireConfiguredRepoKeys
+          if ($LASTEXITCODE -ne 0) {
+            throw "Signed release verification failed; GitHub Release publication aborted."
+          }
+          .\scripts\New-PackageManifests.ps1 -Version $version -ReleaseDir $outDir
+
+      - name: Publish verified signed GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.prep.outputs.version }}
+          RELEASE_TAG: ${{ steps.prep.outputs.tag }}
           RELEASE_SHA: ${{ github.sha }}
         run: |
           $version = $env:RELEASE_VERSION
@@ -210,7 +403,9 @@ jobs:
             (Join-Path $outDir "CarbonVPN-Setup-$version-win-x64.exe"),
             (Join-Path $outDir "CarbonVPN-v$version-win-x64.zip"),
             (Join-Path $outDir "mihomo-carbon-source.zip"),
-            (Join-Path $outDir "SHA256SUMS.txt")
+            (Join-Path $outDir "SHA256SUMS.txt"),
+            (Join-Path $outDir "release.json"),
+            (Join-Path $outDir "release.json.sig")
           )
 
           $notes = "docs/releases/$tag.md"

@@ -5,9 +5,9 @@ import { recordTraffic, useTrafficSession } from './components/Traffic';
 import { setRadarItemsStore, updateRadarItemsStore } from './radarStore';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { I18nProvider, translate } from './i18n';
-import { PresentationContext, usePresentation, usePressFeedback } from './motion';
+import { DeepSleepBlockerContext, PresentationContext, usePresentation, usePressFeedback } from './motion';
 import { usePowerFeedback } from './power';
-import { bridge } from './bridge';
+import { bridge, type TunnelDraftState } from './bridge';
 import { DashboardView } from './components/DashboardView';
 import { RadarView } from './components/RadarView';
 import { Statistics } from './components/Statistics';
@@ -17,6 +17,7 @@ import { Sidebar } from './components/Sidebar';
 import { ToastStack, type ToastItem } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
 import { GuardNotice } from './components/GuardCard';
+import { FirstConnection } from './components/FirstConnection';
 import { SourceDialog } from './components/SourceDialog';
 import { TunnelsView } from './components/TunnelsView';
 import { MOCK_APP_STATE, MOCK_RADAR_ITEMS, MOCK_RUNNING_APPS } from './mockState';
@@ -57,10 +58,17 @@ function sameRoutingTelemetry(prev: AppStateSnapshot, packet: Partial<Telemetry>
 export const App: React.FC = () => {
   const isNative = bridge.isNativeHost;
   const mainRef = useRef<HTMLElement>(null);
-  const dashboardView = useRef({ search: '', limit: 80 });
+  const dashboardView = useRef<{ search: string; limit: number; provider?: string }>({ search: '', limit: 80, provider: '' });
   const scroll = useRef(0);
   const [category, setCategory] = useState(0);
   const [monitor, setMonitor] = useState<'connections' | 'statistics' | 'dns'>('connections');
+  const [tunnelDraft, setTunnelDraft] = useState<TunnelDraftState | null>(null);
+  const [modalBlockerCount, setModalBlockerCount] = useState(0);
+  const adjustModalBlocker = useCallback((delta: number) => {
+    setModalBlockerCount((prev) => Math.max(0, prev + delta));
+  }, []);
+  const sessionRestoredRef = useRef(!isNative);
+  const [sessionReady, setSessionReady] = useState(!isNative);
   const [powerMessage, setPowerMessage] = useState('');
   const [loaded, setLoaded] = useState(!isNative);
   const uiReadySentRef = useRef(false);
@@ -84,6 +92,7 @@ export const App: React.FC = () => {
   const [powerError, setPowerError] = useState(0);
   const [isBusyCore, setIsBusyCore] = useState(false);
   const coreOpInFlightRef = useRef(false);
+  const [welcome, setWelcome] = useState<'source' | 'connect' | null>(null);
   const [profileBusy, setProfileBusy] = useState<string | null>(null);
   const profileBusyRef = useRef(profileBusy);
   profileBusyRef.current = profileBusy;
@@ -225,7 +234,8 @@ export const App: React.FC = () => {
       .then((snapshot) => {
         if (active) {
           setState(snapshot);
-          if (snapshot.appUpdate && snapshot.appUpdate.status !== 'idle') {
+          if (snapshot.firstRun) setWelcome('source');
+          if (snapshot.appUpdate && snapshot.appUpdate.status !== 'idle' && !presentation.initialSession?.tunnelDraft) {
             setCategory(4);
             setActiveTab('settings');
           }
@@ -261,12 +271,87 @@ export const App: React.FC = () => {
     };
   }, [isNative, pushToast]);
 
-  // Keep the native splash until the first painted frame uses the saved accent.
+  // Restore in-memory UI session (tab, scroll, unfinished tunnel editor draft) after deep sleep.
   useEffect(() => {
-    if (!isNative || isInitialLoading || !presentation.ready || uiReadySentRef.current) return;
+    if (!isNative || !presentation.ready || sessionRestoredRef.current) return;
+    sessionRestoredRef.current = true;
+    const saved = presentation.initialSession;
+    if (saved) {
+      if (saved.activeTab) setActiveTab(saved.activeTab);
+      if (saved.monitorTab) setMonitor(saved.monitorTab);
+      if (typeof saved.settingsCategory === 'number') {
+        setCategory(Math.max(0, Math.min(5, saved.settingsCategory)));
+      }
+      dashboardView.current = {
+        search: saved.dashboardSearch ?? '',
+        provider: saved.dashboardProvider ?? '',
+        limit: typeof saved.dashboardLimit === 'number' && saved.dashboardLimit >= 20 ? saved.dashboardLimit : 80,
+      };
+      if (typeof saved.dashboardScrollTop === 'number' && saved.dashboardScrollTop >= 0) {
+        scroll.current = saved.dashboardScrollTop;
+      }
+      if (saved.tunnelDraft) {
+        setTunnelDraft(saved.tunnelDraft);
+      }
+    }
+    setSessionReady(true);
+  }, [isNative, presentation.ready, presentation.initialSession]);
+
+  const hasActiveModalBlocker = modalBlockerCount > 0 || pendingDeepLink !== null;
+  const tunnelDraftSyncTimerRef = useRef<number | null>(null);
+  const lastSessionSyncJsonRef = useRef('');
+
+  const pushUiSessionState = useCallback(() => {
+    if (!isNative || !presentation.supportsSessionSync || !sessionReady) return;
+    const scrollTop =
+      activeTabRef.current === 'dashboard'
+        ? (mainRef.current?.scrollTop ?? scroll.current)
+        : scroll.current;
+    const payload = {
+      activeTab: activeTabRef.current,
+      monitorTab: monitor,
+      settingsCategory: category,
+      dashboardSearch: dashboardView.current.search ?? '',
+      dashboardProvider: dashboardView.current.provider ?? '',
+      dashboardLimit: dashboardView.current.limit ?? 80,
+      dashboardScrollTop: scrollTop,
+      tunnelDraft,
+      hasActiveModalBlocker,
+    };
+    const serialized = JSON.stringify(payload);
+    if (serialized === lastSessionSyncJsonRef.current) return;
+    lastSessionSyncJsonRef.current = serialized;
+    void bridge.syncUiSessionState(payload).catch(() => {});
+  }, [isNative, presentation.supportsSessionSync, sessionReady, monitor, category, tunnelDraft, hasActiveModalBlocker]);
+
+  useEffect(() => {
+    if (!isNative || !presentation.supportsSessionSync || !sessionReady) return;
+    pushUiSessionState();
+  }, [isNative, presentation.supportsSessionSync, sessionReady, activeTab, monitor, category, hasActiveModalBlocker, presentation.visible, pushUiSessionState]);
+
+  useEffect(() => {
+    if (!isNative || !presentation.supportsSessionSync || !sessionReady) return;
+    if (tunnelDraftSyncTimerRef.current !== null) {
+      window.clearTimeout(tunnelDraftSyncTimerRef.current);
+    }
+    tunnelDraftSyncTimerRef.current = window.setTimeout(() => {
+      tunnelDraftSyncTimerRef.current = null;
+      pushUiSessionState();
+    }, 120);
+    return () => {
+      if (tunnelDraftSyncTimerRef.current !== null) {
+        window.clearTimeout(tunnelDraftSyncTimerRef.current);
+        tunnelDraftSyncTimerRef.current = null;
+      }
+    };
+  }, [isNative, presentation.supportsSessionSync, sessionReady, tunnelDraft, pushUiSessionState]);
+
+  // Keep the native splash until the first painted frame uses the saved accent and restored session.
+  useEffect(() => {
+    if (!isNative || isInitialLoading || !presentation.ready || !sessionReady || uiReadySentRef.current) return;
     uiReadySentRef.current = true;
     requestAnimationFrame(() => requestAnimationFrame(() => void bridge.notifyUiReady()));
-  }, [isNative, isInitialLoading, presentation.ready]);
+  }, [isNative, isInitialLoading, presentation.ready, sessionReady]);
 
   const runAction = useCallback(
     async (fn: () => Promise<AppStateSnapshot>): Promise<boolean> => {
@@ -577,6 +662,10 @@ export const App: React.FC = () => {
   }, [isNative, runAction]);
 
   const handleReorderTunnels = useCallback(async (tunnelIds: string[]) => {
+    if (isNative) {
+      await runAction(() => bridge.reorderTunnels(tunnelIds));
+      return;
+    }
     setState((prev) => {
       const byId = new Map(prev.tunnels.map((t) => [t.id, t]));
       const next: TunnelRule[] = [];
@@ -595,9 +684,6 @@ export const App: React.FC = () => {
       }
       return { ...prev, tunnels: next };
     });
-    if (isNative) {
-      await runAction(() => bridge.reorderTunnels(tunnelIds));
-    }
   }, [isNative, runAction]);
 
   const handleToggleTunnelHidden = useCallback(async (rule: TunnelRule) => {
@@ -954,7 +1040,7 @@ export const App: React.FC = () => {
         ...prev,
         appUpdate: {
           ...(prev.appUpdate ?? {
-            currentVersion: '2.0.0',
+            currentVersion: '2.1.0',
             updateAvailable: false,
             downloadedBytes: 0,
             totalBytes: 0,
@@ -968,8 +1054,8 @@ export const App: React.FC = () => {
       setState((prev) => ({
         ...prev,
         appUpdate: {
-          currentVersion: prev.appUpdate?.currentVersion ?? '2.0.0',
-          latestVersion: '2.0.0',
+          currentVersion: prev.appUpdate?.currentVersion ?? '2.1.0',
+          latestVersion: '2.1.0',
           updateAvailable: false,
           status: 'idle',
           downloadProgress: null,
@@ -1232,6 +1318,7 @@ export const App: React.FC = () => {
       setLanguage={presentation.setLanguage}
     >
       <PresentationContext.Provider value={presentation}>
+      <DeepSleepBlockerContext.Provider value={adjustModalBlocker}>
       <div className="h-screen w-screen flex flex-col shell text-zinc-100 overflow-hidden">
         <TopBar
           state={state}
@@ -1293,16 +1380,22 @@ export const App: React.FC = () => {
                   openProfiles={handleOpenProfiles}
                   onSetSubscriptionUrl={handleSetSubscriptionUrl}
                   onRefreshSubscription={handleRefreshSubscription}
+                  onSyncState={setState}
                 />
               )}
 
               {activeTab === 'tunnels' && (
                 <TunnelsView
                   state={state}
+                  initialDraft={tunnelDraft}
+                  onDraftChange={setTunnelDraft}
                   onSaveTunnel={handleSaveTunnel}
                   onToggleFavorite={handleToggleTunnelFavorite}
                   onToggleHidden={handleToggleTunnelHidden}
                   onReorderTunnels={handleReorderTunnels}
+                  onCreateChain={(first, exit) => runAction(() => bridge.createChain(first, exit))}
+                  onDeleteChain={(id) => runAction(() => bridge.deleteChain(id))}
+                  onApplyPriority={(ids) => runAction(() => bridge.applyPriority(ids))}
                   onDeleteTunnel={handleDeleteTunnel}
                   onLoadRunningApps={handleLoadRunningApps}
                   onPingTunnelTarget={handlePingTunnelTarget}
@@ -1334,6 +1427,8 @@ export const App: React.FC = () => {
                     {monitor === 'connections' && <RadarView
                       state={state}
                       onRefreshRadar={handleRefreshRadar}
+                      onUndo={() => runAction(() => bridge.undoRoute())}
+                      onLoadRunningApps={handleLoadRunningApps}
                       onReassignRadarItem={handleReassignRadarItem}
                     />}
                     {monitor === 'statistics' && <Statistics state={state} />}
@@ -1378,7 +1473,22 @@ export const App: React.FC = () => {
           </main>
         </div>
 
-        {pendingDeepLink && (
+        {welcome === 'source' ? (
+          <SourceDialog initialPreview={pendingDeepLink}
+            edit={editSubscription}
+            welcome={async token => {
+              setState(await bridge.acceptImport(token));
+              setPendingDeepLink(null);
+              setWelcome('connect');
+            }}
+            close={() => {
+              setWelcome(null);
+              setPendingDeepLink(null);
+              void bridge.dismissWelcome().catch(() => showError(translate('app.commandFailed')));
+            }} />
+        ) : welcome === 'connect' ? (
+          <FirstConnection state={state} update={setState} close={() => setWelcome(null)} />
+        ) : pendingDeepLink && (
           <SourceDialog
             initialPreview={pendingDeepLink}
             edit={editSubscription}
@@ -1391,6 +1501,7 @@ export const App: React.FC = () => {
           onDismiss={dismissToast}
         />
       </div>
+      </DeepSleepBlockerContext.Provider>
       </PresentationContext.Provider>
     </I18nProvider>
   );

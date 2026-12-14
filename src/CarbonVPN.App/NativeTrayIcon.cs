@@ -5,7 +5,13 @@ using Forms = System.Windows.Forms;
 
 namespace CarbonVPN.App;
 
-internal sealed class NativeTrayIcon : Forms.NativeWindow, IDisposable
+internal interface ITrayIconSurface : IDisposable
+{
+    void Update(Icon icon, string tooltip);
+    void ShowBalloon(string title, string message, Forms.ToolTipIcon icon);
+}
+
+internal sealed class NativeTrayIcon : Forms.NativeWindow, ITrayIconSurface
 {
     private const int TrayCallback = 0x8001;
     private const int WmContextMenu = 0x007B;
@@ -62,7 +68,7 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, IDisposable
         AddToTaskbar();
     }
 
-    internal void Update(Icon icon, string tooltip)
+    public void Update(Icon icon, string tooltip)
     {
         tooltip = Limit(tooltip, 127);
         if (icon == _icon && tooltip == _tooltip)
@@ -76,7 +82,7 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, IDisposable
         Shell_NotifyIconW(NimModify, ref data);
     }
 
-    internal void ShowBalloon(string title, string message, Forms.ToolTipIcon icon)
+    public void ShowBalloon(string title, string message, Forms.ToolTipIcon icon)
     {
         var data = IconData(NifInfo);
         data.Info = Limit(message, 255);

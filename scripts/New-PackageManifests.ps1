@@ -10,6 +10,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $assets = (Resolve-Path -LiteralPath $ReleaseDir).Path
+# Two configured trust anchors, exact expected version and all four signed file digests.
+# Never read keys from the asset directory.
+& "$PSScriptRoot/Release-Sign.ps1" -Action Verify -ReleaseDir $assets -ExpectedVersion $Version -RequireConfiguredRepoKeys
 $setup = "CarbonVPN-Setup-$Version-win-x64.exe"
 $portable = "CarbonVPN-v$Version-win-x64.zip"
 $source = 'mihomo-carbon-source.zip'

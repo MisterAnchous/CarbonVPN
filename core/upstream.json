@@ -1,0 +1,41 @@
+{
+  "upstreamRepo": "https://github.com/MetaCubeX/mihomo.git",
+  "upstreamTag": "v1.19.34",
+  "upstreamCommit": "0455d0d28c4526937380505153e65a843d8612e8",
+  "carbonRevision": 6,
+  "version": "v1.19.34-carbon.6",
+  "goVersion": "1.26.11",
+  "minClientVersion": "2.0.0",
+  "patchFile": "core/hooks.patch",
+  "overlayDir": "core/overlay",
+  "requiredHooks": [
+    {
+      "file": "adapter/outbound/base.go",
+      "contains": "WrapTLSFragmentDialer"
+    },
+    {
+      "file": "dns/resolver.go",
+      "contains": "carbon.Begin("
+    },
+    {
+      "file": "dns/service.go",
+      "contains": "defer func() { trace.End("
+    },
+    {
+      "file": "hub/route/server.go",
+      "contains": "carbonRouter()"
+    },
+    {
+      "file": "hub/route/server.go",
+      "contains": "carbonControllerGuard("
+    },
+    {
+      "file": "hub/route/configs.go",
+      "contains": "isSameConfigPath("
+    },
+    {
+      "file": "tunnel/statistic/tracker.go",
+      "contains": "carbon.NewMeter("
+    }
+  ]
+}

@@ -368,7 +368,7 @@ internal sealed class CoreHost : IDisposable
             return new CoreIpcResponse(
                 Ok: false,
                 ErrorCode: "START_FAILED",
-                ErrorMessage: ex.Message,
+                ErrorMessage: CoreErrorSanitizer.SanitizeUiError(ex.Message),
                 WfpGuardEnabled: _isWfpGuardEnabled());
         }
     }
@@ -440,7 +440,7 @@ internal sealed class CoreHost : IDisposable
             return new CoreIpcResponse(
                 Ok: false,
                 ErrorCode: "WRITE_FAILED",
-                ErrorMessage: ex.Message,
+                ErrorMessage: CoreErrorSanitizer.SanitizeUiError(ex.Message),
                 CoreRunning: true,
                 OwnedByCaller: true,
                 WfpGuardEnabled: _isWfpGuardEnabled());
@@ -600,6 +600,7 @@ internal sealed class CoreHost : IDisposable
         if (!string.IsNullOrWhiteSpace(detached.ConfigPath))
         {
             TryDeleteFile(detached.ConfigPath);
+            TryCleanupTempConfigs(Path.GetDirectoryName(detached.ConfigPath));
         }
     }
 
@@ -624,7 +625,7 @@ internal sealed class CoreHost : IDisposable
     {
         lock (_recentOutput)
         {
-            return string.Join(Environment.NewLine, _recentOutput);
+            return CoreErrorSanitizer.SanitizeCoreDiagnostic(string.Join(Environment.NewLine, _recentOutput), maxLength: 512);
         }
     }
 
@@ -644,8 +645,36 @@ internal sealed class CoreHost : IDisposable
     {
         string dir = Path.GetDirectoryName(configPath)!;
         string tempPath = Path.Combine(dir, $"config.yaml.tmp.{Guid.NewGuid():N}");
-        File.WriteAllText(tempPath, yaml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tempPath, configPath, overwrite: true);
+        try
+        {
+            File.WriteAllText(tempPath, yaml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tempPath, configPath, overwrite: true);
+        }
+        catch
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
+    }
+
+    private static void TryCleanupTempConfigs(string? dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string tmp in Directory.GetFiles(dir, "config.yaml.tmp.*"))
+            {
+                TryDeleteFile(tmp);
+            }
+        }
+        catch
+        {
+            // Best-effort temp config cleanup.
+        }
     }
 
     private static void TryDeleteFile(string path)

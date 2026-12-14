@@ -25,7 +25,8 @@ public static partial class DeepLinkParser
         "clashmeta",
         "flclash",
         "flclashx",
-        "incy"
+        "incy",
+        "happ"
     ];
 
     private static readonly HashSet<string> KnownQueryKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -111,6 +112,22 @@ public static partial class DeepLinkParser
         int queryIndex = rest.IndexOf('?');
         string head = queryIndex >= 0 ? rest[..queryIndex] : rest;
         string query = queryIndex >= 0 ? rest[(queryIndex + 1)..] : string.Empty;
+
+        if (scheme == "happ")
+        {
+            string trimmedHead = head.TrimStart('/');
+            if (trimmedHead.StartsWith("crypt", StringComparison.OrdinalIgnoreCase))
+            {
+                error = AppLocalization.T("deeplink.happEncryptedHint");
+                return false;
+            }
+
+            if (HappRoutingParser.IsControlCommand(text))
+            {
+                error = AppLocalization.T("deeplink.happControlCommandIgnored");
+                return false;
+            }
+        }
 
         // Path-shorthand forms: carbonvpn://add/<url>, carbonvpn://import/<url>, incy://add/<url>, clash://import/<url>
         if (TryExtractPathPayload(head, query, out string? pathPayload))

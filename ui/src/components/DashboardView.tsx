@@ -1,15 +1,17 @@
 import { serverId, serverLabel, targetLabel } from '../utils/servers';
 import { SourceDialog } from './SourceDialog';
+import { CompatibilityDialog } from './CompatibilityDialog';
 import { profilesOf } from '../subscriptions';
 import { RefreshGlyph } from '../motion';
 import { Dial, Confirm, Dialog } from './Controls';
 import { Traffic } from './Traffic';
 import { PingPanel, PingButton, usePingRow, clearPing } from '../ping';
 import { connection } from '../power';
-import { SwitchThumb, SaveLabel, PingResult, Digits, usePresentationState } from '../motion';
+import { SwitchThumb, SaveLabel, PingResult, Digits, useDeepSleepBlocker, usePresentationState } from '../motion';
 import { Favorite, useMovingRows } from '../rows';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   X,
   LockKeyhole,
@@ -61,6 +63,7 @@ interface DashboardViewProps {
   onSetFavoriteServers: (serverNames: string[]) => Promise<void> | void;
   onSetSubscriptionUrl: (url: string) => Promise<boolean>;
   onRefreshSubscription: () => Promise<void> | void;
+  onSyncState?: (snapshot: AppStateSnapshot) => void;
 }
 
 function PingCell({
@@ -210,6 +213,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   onRefreshSubscription,
   editSubscription,
   openProfiles,
+  onSyncState,
 }) => {
   const { t, language, getCountryName } = useI18n();
   const [importing, setImporting] = useState(false);
@@ -219,6 +223,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   const [isRecheckingEnv, setIsRecheckingEnv] = useState(false);
   const [search, setSearch] = useState(view.search);
   const [modal, setModal] = useState<'stop' | 'routes' | 'lock' | null>(null);
+  const [compatServer, setCompatServer] = useState<ServerNodeDto | null>(null);
   const [compact, setCompact] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const hero = useRef<HTMLElement>(null);
@@ -244,6 +249,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   const suppressStarClickRef = useRef<string | null>(null);
   const suppressRowClickUntilRef = useRef<number>(0);
   const [subUrlInput, setSubUrlInput] = useState('');
+  useDeepSleepBlocker(Boolean(subUrlInput.trim()));
   const [subError, setSubError] = useState(false);
   const [isSavingSub, setIsSavingSub] = useState(false);
 
@@ -682,7 +688,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                 {mode === 'mainOn' ? (
                   <>
                     <h1 title={exit}>
-                      {main && <CountryFlag code={main.countryCode} />}
+                      {main && <CountryFlag code={main.countryCode} serverName={main.name} />}
                       {split[0] || t('dashboard.mainVpnTitle')}
                     </h1>
                     {split[1] && (
@@ -1071,7 +1077,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                         >
                           <span className="row-wave" aria-hidden />
                           <div className="flex items-center gap-3 min-w-0 flex-1">
-                            <CountryFlag code={srv.countryCode} size="md" />
+                            <CountryFlag code={srv.countryCode} serverName={srv.name} size="md" />
                             <div className="min-w-0 server-name">
                               <span
                                 className="block text-xs sm:text-sm font-semibold text-zinc-100 truncate"
@@ -1100,6 +1106,25 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                               pinging={isPinging}
                               onClick={() => void handlePingSingle(serverId(srv))}
                             />
+                            {/* Compatibility check button (isolated probe, never mutates subscription) */}
+                            <button
+                              type="button"
+                              data-testid="compat-check-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setCompatServer(srv);
+                              }}
+                              aria-label={t('compat.checkBtnAria', { name: serverLabel(srv) })}
+                              title={t('compat.checkBtnTitle')}
+                              className={`compat-row-btn w-8 h-8 rounded-xl border flex items-center justify-center transition-colors cursor-pointer ${
+                                srv.compatibilityModeId
+                                  ? 'bg-[#171d24] text-zinc-100 border-zinc-500/70 hover:bg-[#1e2630]'
+                                  : 'bg-[#18181c] hover:bg-[#232329] text-zinc-400 hover:text-zinc-100 border-zinc-700/80 hover:border-zinc-500/70'
+                              }`}
+                            >
+                              <Activity className="w-3.5 h-3.5" />
+                              {srv.compatibilityModeId && <span className="compat-row-dot" aria-hidden />}
+                            </button>
                             {/* Favorite star (click to pin/unpin, drag when active) */}
                             <button
                               type="button"
@@ -1164,6 +1189,13 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
               )}
             </div>
           </section>
+          {compatServer && (
+            <CompatibilityDialog
+              server={compatServer}
+              close={() => setCompatServer(null)}
+              onStateUpdated={onSyncState}
+            />
+          )}
         </>
       )}
     </div>

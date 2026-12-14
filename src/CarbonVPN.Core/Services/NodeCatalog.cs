@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using CarbonVPN.Core.Models;
+using CarbonVPN.Protection;
 
 namespace CarbonVPN.Core.Services;
 
@@ -49,7 +50,15 @@ public static partial class NodeCatalog
     public static List<ServerNode> ParseNodes(
         IEnumerable<Dictionary<string, object?>> rawProxies,
         string? sourceFormat = null,
-        ProviderHeuristicsProfile? heuristics = null)
+        ProviderHeuristicsProfile? heuristics = null) =>
+        ParseNodes(rawProxies, sourceFormat, heuristics, report: null, maxNodes: SubscriptionImportLimits.Default.MaxNodeCount);
+
+    internal static List<ServerNode> ParseNodes(
+        IEnumerable<Dictionary<string, object?>> rawProxies,
+        string? sourceFormat,
+        ProviderHeuristicsProfile? heuristics,
+        SubscriptionValidationReport? report,
+        int maxNodes = 2_000)
     {
         ProviderHeuristicsCatalog catalog = PresetCatalog.ProviderHeuristics;
         ProviderHeuristicsProfile profile = heuristics ?? catalog.EffectiveDefault;
@@ -64,6 +73,7 @@ public static partial class NodeCatalog
         {
             if (source is null)
             {
+                report?.RecordInvalidNode();
                 continue;
             }
 
@@ -84,11 +94,17 @@ public static partial class NodeCatalog
 
             if (IsPlaceholderOrInvalid(name, protocol, server, port, profile))
             {
-                continue;
-            }
-
-            if (!seenNames.Add(name))
-            {
+                if (report is not null && !profile.IsDividerOrPlaceholderName(name))
+                {
+                    if (!string.IsNullOrWhiteSpace(protocol) && !SupportedProtocols.Contains(protocol))
+                    {
+                        report.RecordUnsupportedProtocol(rawProtocol);
+                    }
+                    else
+                    {
+                        report.RecordInvalidNode();
+                    }
+                }
                 continue;
             }
 
@@ -107,6 +123,31 @@ public static partial class NodeCatalog
             if ((!rawCopy.ContainsKey("udp") || rawCopy["udp"] is null) && ShouldDefaultUdp(protocol, rawCopy))
             {
                 rawCopy["udp"] = true;
+            }
+
+            if (protocol is "wireguard" or "masque" && !TunnelProfileValidation.ValidTransport(protocol, rawCopy) ||
+                !CoreConfigSchema.TrySanitizeProxyObject(protocol, rawCopy, out Dictionary<string, object?> sanitizedProxy, out int droppedParams) ||
+                !TunnelProfileValidation.ValidateAndNormalize(protocol, sanitizedProxy))
+            {
+                report?.RecordSchemaRejected();
+                continue;
+            }
+
+            if (!seenNames.Add(name))
+            {
+                report?.RecordDuplicateNode();
+                continue;
+            }
+
+            if (result.Count >= maxNodes)
+            {
+                report?.RecordTruncatedNode();
+                continue;
+            }
+
+            if (droppedParams > 0)
+            {
+                report?.RecordSkippedParameters(droppedParams);
             }
 
             (string countryCode, string countryNameRu) = DetectCountry(name, profile);
@@ -134,7 +175,7 @@ public static partial class NodeCatalog
                 IsTorrentFriendly = ProviderHeuristicsProfile.ContainsToken(name, profile.TorrentTokens),
                 SubscriptionIndex = subIndex++,
                 Section = currentSection,
-                RawProxy = rawCopy
+                RawProxy = sanitizedProxy
             });
         }
 
@@ -296,7 +337,7 @@ public static partial class NodeCatalog
         }
 
         List<CountrySummary> summaries = [];
-        foreach (IGrouping<string, ServerNode> group in nodes.GroupBy(n => n.CountryCode, StringComparer.OrdinalIgnoreCase))
+        foreach (IGrouping<string, ServerNode> group in nodes.Where(n => n.Chain == null).GroupBy(n => n.CountryCode, StringComparer.OrdinalIgnoreCase))
         {
             List<ServerNode> list = [.. group];
             if (list.Count == 0)
@@ -369,6 +410,7 @@ public static partial class NodeCatalog
         [
             .. nodes.Where(n =>
             {
+                if (n.Chain != null) return false;
                 bool hasMoscow = matchKeywords.Any(k => n.DisplayName.Contains(k, StringComparison.OrdinalIgnoreCase));
                 if (!hasMoscow)
                 {

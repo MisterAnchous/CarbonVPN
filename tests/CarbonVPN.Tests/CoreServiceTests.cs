@@ -28,29 +28,7 @@ public sealed class CoreServiceTests
 
     private const string ValidSecret = "0123456789abcdef0123456789abcdef";
 
-    private static int _nextTestPortCandidate = 38100 + (Environment.ProcessId % 500) * 10;
-
-    private static int AllocateFreeLoopbackPort()
-    {
-        for (int attempt = 0; attempt < 200; attempt++)
-        {
-            int candidate = 38000 + (Interlocked.Increment(ref _nextTestPortCandidate) % 9000);
-            try
-            {
-                using TcpListener probe = new(IPAddress.Loopback, candidate);
-                probe.Start();
-                return candidate;
-            }
-            catch (SocketException)
-            {
-                // Port in use; try next candidate outside Windows ephemeral range.
-            }
-        }
-
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
+    private static int AllocateFreeLoopbackPort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
     private static string CreateTempDir(string prefix)
     {

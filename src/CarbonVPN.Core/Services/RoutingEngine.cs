@@ -1,6 +1,7 @@
 using System.Net;
 using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
+using CarbonVPN.Protection;
 
 namespace CarbonVPN.Core.Services;
 
@@ -125,7 +126,7 @@ internal sealed class RoutingEngine
 
     private Dictionary<string, TunnelRuntimeStatus> _rawTunnelStatuses = new(StringComparer.Ordinal);
     private Dictionary<string, TunnelRuntimeStatus> _tunnelStatuses = new(StringComparer.Ordinal);
-    private Dictionary<string, MihomoProxyInfo>? _lastSelectors;
+    private Dictionary<string, string>? _lastSelectors;
     private string? _rawFaceitWeb;
     private string? _rawFaceitFar;
     private string? _rawSmartGoogleAi;
@@ -139,6 +140,7 @@ internal sealed class RoutingEngine
     private bool _mainConfirmed;
 
     public string? ActiveMainNode => _activeMainNode;
+    public string[] GeminiConflicts { get; private set; } = [];
     public bool MainBlocked => _mainBlocked;
     public bool AdBlockApplied { get; private set; }
     public bool RuDirectApplied { get; private set; }
@@ -147,7 +149,7 @@ internal sealed class RoutingEngine
     public bool HasMoscowServers => _hasMoscowServers;
     public bool FaceitWebBlocked => _faceitWebBlocked;
     public IReadOnlyList<string> ConfigWarnings => _configWarnings;
-    public Dictionary<string, MihomoProxyInfo>? LastSelectors => _lastSelectors;
+    public IReadOnlyDictionary<string, string>? LastSelectors => _lastSelectors;
 
     public void UpdateGeneratedStatus(
         GeneratedMihomoConfig generated,
@@ -155,6 +157,7 @@ internal sealed class RoutingEngine
         IReadOnlyList<ServerNode> nodes,
         IReadOnlyList<CountrySummary> countries)
     {
+        GeminiConflicts = new RouteAnalyzer(generated.Plan).GeminiConflicts();
         _configWarnings = generated.Warnings;
         AdBlockApplied = generated.AdBlockApplied;
         RuDirectApplied = generated.RuDirectApplied;
@@ -243,7 +246,7 @@ internal sealed class RoutingEngine
         AppConfig config,
         IReadOnlyList<ServerNode> nodes,
         IReadOnlyList<CountrySummary> countries,
-        Dictionary<string, MihomoProxyInfo>? liveProxies = null)
+        IReadOnlyDictionary<string, string>? liveSelectors = null)
     {
         using IDisposable? scope = AppLanguages.TryNormalize(config.Language, out string configLang)
             ? AppLocalization.PushScope(configLang)
@@ -266,7 +269,8 @@ internal sealed class RoutingEngine
                 continue;
             }
 
-            if (!tunnel.AlwaysOn && !config.MainVpnEnabled)
+            if (!tunnel.AlwaysOn && !config.MainVpnEnabled &&
+                !(tunnel.RouteMode == TunnelRouteMode.PinnedServer && UserChains.IsChain(tunnel.TargetKey)))
             {
                 status.EffectiveTarget = HumanizeTargetName("DIRECT", config, countries);
                 status.PingMs = null;
@@ -274,24 +278,15 @@ internal sealed class RoutingEngine
             }
 
             string rawGroup = $"TUNNEL_{tunnel.Id}";
-            if (liveProxies is not null &&
-                liveProxies.TryGetValue(rawGroup, out MihomoProxyInfo? liveGroup) &&
-                !string.IsNullOrWhiteSpace(liveGroup.Now))
+            if (liveSelectors is not null &&
+                liveSelectors.TryGetValue(rawGroup, out string? liveTarget) &&
+                !string.IsNullOrWhiteSpace(liveTarget))
             {
-                status.EffectiveTarget = HumanizeTargetName(ResolveLiveSelector(liveGroup.Now, liveProxies), config, countries);
+                status.EffectiveTarget = HumanizeTargetName(ResolveLiveSelector(liveTarget, liveSelectors), config, countries);
             }
             else
             {
-                string rawTarget = tunnel.RouteMode switch
-                {
-                    TunnelRouteMode.Direct => "DIRECT",
-                    TunnelRouteMode.Block => "REJECT",
-                    TunnelRouteMode.MainVpn => "MAIN-VPN",
-                    TunnelRouteMode.MoscowAuto => "MOSCOW-AUTO",
-                    TunnelRouteMode.CountryAuto => ResolveCountryTargetName(tunnel.TargetKey, config, nodes),
-                    TunnelRouteMode.PinnedServer => tunnel.TargetKey,
-                    _ => status.EffectiveTarget
-                };
+                string rawTarget = _rawTunnelStatuses[tunnel.Id].EffectiveTarget;
                 status.EffectiveTarget = HumanizeTargetName(rawTarget, config, countries);
             }
 
@@ -365,11 +360,11 @@ internal sealed class RoutingEngine
         var previous = (_mainConfirmed, _mainBlocked, _mainDirect, _activeMainNode);
         try
         {
-            Dictionary<string, MihomoProxyInfo> proxies = await api.GetProxiesAsync(ct).ConfigureAwait(false);
-            if (proxies.TryGetValue("MAIN-VPN", out MihomoProxyInfo? mainInfo) && !string.IsNullOrWhiteSpace(mainInfo.Now))
+            Dictionary<string, string> selectors = await api.GetSelectorTargetsAsync(ct).ConfigureAwait(false);
+            if (selectors.TryGetValue("MAIN-VPN", out string? mainTarget) && !string.IsNullOrWhiteSpace(mainTarget))
             {
-                _lastSelectors = proxies;
-                string resolved = ResolveLiveSelector(mainInfo.Now, proxies);
+                _lastSelectors = selectors;
+                string resolved = ResolveLiveSelector(mainTarget, selectors);
                 _mainBlocked = resolved == "REJECT";
                 _mainDirect = resolved == "DIRECT";
                 _mainConfirmed = _mainBlocked || _mainDirect || nodes.Any(n => n.Name == resolved);
@@ -377,7 +372,7 @@ internal sealed class RoutingEngine
                 _activeMainNode = HumanizeTargetName(resolved, config, countries);
             }
 
-            SyncTunnelStatusMetadata(config, nodes, countries, proxies);
+            SyncTunnelStatusMetadata(config, nodes, countries, selectors);
         }
         catch
         {
@@ -392,7 +387,7 @@ internal sealed class RoutingEngine
         using IDisposable? scope = AppLanguages.TryNormalize(config.Language, out string configLang)
             ? AppLocalization.PushScope(configLang)
             : null;
-        Dictionary<string, MihomoProxyInfo>? selectors = _lastSelectors;
+        IReadOnlyDictionary<string, string>? selectors = _lastSelectors;
         Dictionary<string, string> result = new(StringComparer.Ordinal);
 
         string FormatRoute(string raw)
@@ -465,6 +460,18 @@ internal sealed class RoutingEngine
     }
 
     // A selector may reference another selector, e.g. tunnel -> MAIN-VPN -> country.
+    public static string ResolveLiveSelector(string name, IReadOnlyDictionary<string, string>? selectors)
+    {
+        if (selectors == null) return name;
+        for (int i = 0; i < 8 && selectors.TryGetValue(name, out string? target); i++)
+        {
+            if (string.IsNullOrWhiteSpace(target) || target == name) break;
+            name = target;
+        }
+
+        return name;
+    }
+
     public static string ResolveLiveSelector(string name, Dictionary<string, MihomoProxyInfo>? selectors)
     {
         if (selectors == null) return name;
@@ -484,7 +491,7 @@ internal sealed class RoutingEngine
     {
         try
         {
-            Dictionary<string, MihomoProxyInfo> proxies = await api.GetProxiesAsync(ct).ConfigureAwait(false);
+            Dictionary<string, string> selectors = await api.GetSelectorTargetsAsync(ct).ConfigureAwait(false);
             string current = groupName;
             HashSet<string> visited = new(StringComparer.Ordinal);
 
@@ -495,12 +502,7 @@ internal sealed class RoutingEngine
                     break;
                 }
 
-                if (!proxies.TryGetValue(current, out MihomoProxyInfo? info))
-                {
-                    return null;
-                }
-
-                if (string.IsNullOrWhiteSpace(info.Now))
+                if (!selectors.TryGetValue(current, out string? next) || string.IsNullOrWhiteSpace(next))
                 {
                     return current is "DIRECT" or "REJECT" ||
                            string.Equals(current, groupName, StringComparison.Ordinal) ||
@@ -509,7 +511,7 @@ internal sealed class RoutingEngine
                         : current;
                 }
 
-                current = info.Now;
+                current = next;
                 if (current is "DIRECT" or "REJECT")
                 {
                     return null;
@@ -567,10 +569,9 @@ internal sealed class RoutingEngine
         bool coreStartedWithVpnDns)
     {
         // Switching only MAIN-VPN would leave independent provider routes active when turning VPN off.
-        return (config.MainVpnEnabled && !coreStartedWithVpnDns) ||
+        return config.MainVpnEnabled != coreStartedWithVpnDns ||
                ((config.ProviderRulesEnabled || config.AdBlockEnabled || config.RuDirectEnabled) &&
-                (coreStartedWithVpnDns != config.MainVpnEnabled ||
-                 _mainBlocked != (generated.ActiveMainNode == "REJECT")));
+                _mainBlocked != (generated.ActiveMainNode == "REJECT"));
     }
 
     public SaveTunnelMutation ApplySaveTunnel(
@@ -578,16 +579,41 @@ internal sealed class RoutingEngine
         TunnelRule rule,
         Func<string?, string?> resolveServerKey)
     {
+        if (!Enum.IsDefined(rule.RouteMode)) throw new ArgumentException(AppLocalization.T("routing.invalidTunnelId"));
         TunnelRule copy = rule.Clone();
         if (copy.RouteMode == TunnelRouteMode.PinnedServer)
         {
             copy.TargetKey = resolveServerKey(copy.TargetKey) ?? "";
+            if (UserChains.IsChain(copy.TargetKey)) copy.KillSwitch = copy.AlwaysOn = true;
         }
 
         if (string.IsNullOrWhiteSpace(copy.Id))
         {
             copy.Id = $"custom_{Guid.NewGuid():N}"[..15];
         }
+        else
+        {
+            copy.Id = copy.Id.Trim();
+            if (!CoreConfigSchema.IsValidTunnelId(copy.Id))
+            {
+                throw new ArgumentException(AppLocalization.T("routing.invalidTunnelId"));
+            }
+        }
+
+        copy.Processes = ValidateAndNormalizeRouteEntries(
+            copy.Processes,
+            MihomoConfigGenerator.NormalizeProcessName,
+            "routing.invalidProcessEntry");
+        copy.ProcessPaths = ValidateAndNormalizeRouteEntries(
+            copy.ProcessPaths, CoreConfigSchema.NormalizeProcessPath, "routing.invalidProcessEntry");
+        copy.Domains = ValidateAndNormalizeRouteEntries(
+            copy.Domains,
+            MihomoConfigGenerator.NormalizeDomain,
+            "routing.invalidDomainEntry");
+        copy.IpCidrs = ValidateAndNormalizeRouteEntries(
+            copy.IpCidrs,
+            MihomoConfigGenerator.NormalizeIpCidr,
+            "routing.invalidIpCidrEntry");
 
         int idx = config.Tunnels.FindIndex(t => string.Equals(t.Id, copy.Id, StringComparison.OrdinalIgnoreCase));
         TunnelRule? previousRule = idx >= 0 ? config.Tunnels[idx].Clone() : null;
@@ -595,6 +621,7 @@ internal sealed class RoutingEngine
 
         if (idx >= 0)
         {
+            copy.Id = config.Tunnels[idx].Id;
             copy.IsBuiltInPreset = config.Tunnels[idx].IsBuiltInPreset;
             config.Tunnels[idx] = copy;
             if (previousRule is not null && HasOnlyVisualFavoriteChanged(previousRule, copy))
@@ -656,38 +683,11 @@ internal sealed class RoutingEngine
             return false;
         }
 
-        Dictionary<string, TunnelRule> byId = new(StringComparer.OrdinalIgnoreCase);
-        foreach (TunnelRule tunnel in config.Tunnels)
-        {
-            byId.TryAdd(tunnel.Id, tunnel);
-        }
-
-        List<TunnelRule> reordered = new(config.Tunnels.Count);
-        HashSet<string> placed = new(StringComparer.OrdinalIgnoreCase);
-
-        foreach (string rawId in orderedTunnelIds)
-        {
-            if (string.IsNullOrWhiteSpace(rawId))
-            {
-                continue;
-            }
-
-            string id = rawId.Trim();
-            if (byId.TryGetValue(id, out TunnelRule? tunnel) && placed.Add(tunnel.Id))
-            {
-                reordered.Add(tunnel);
-            }
-        }
-
-        foreach (TunnelRule tunnel in config.Tunnels)
-        {
-            if (placed.Add(tunnel.Id))
-            {
-                reordered.Add(tunnel);
-            }
-        }
-
-        config.Tunnels = reordered;
+        if (orderedTunnelIds.Count != config.Tunnels.Count ||
+            !config.Tunnels.Select(t => t.Id).ToHashSet(StringComparer.Ordinal).SetEquals(orderedTunnelIds))
+            throw new ArgumentException(AppLocalization.T("routing.invalidTunnelId"));
+        var byId = config.Tunnels.ToDictionary(t => t.Id);
+        config.Tunnels = [.. orderedTunnelIds.Select(id => byId[id])];
         return true;
     }
 
@@ -741,8 +741,16 @@ internal sealed class RoutingEngine
         string targetTunnelId,
         TunnelRouteMode? routeMode,
         string? targetKey,
-        string? newTunnelName)
+        string? newTunnelName,
+        string? processPath = null)
     {
+        string path = CoreConfigSchema.NormalizeProcessPath(processPath);
+        if (!string.IsNullOrEmpty(processPath))
+        {
+            if (path.Length == 0) throw new ArgumentException(AppLocalization.T("routing.invalidProcessEntry"));
+            processName = "";
+            host = "";
+        }
         string normProc = MihomoConfigGenerator.NormalizeProcessName(processName);
         string normHost = MihomoConfigGenerator.NormalizeDomain(host);
         bool hostIsIp = IPAddress.TryParse(host?.Trim(), out _);
@@ -763,7 +771,7 @@ internal sealed class RoutingEngine
                 : targetTunnelId.Trim();
             string fallbackName = !string.IsNullOrWhiteSpace(newTunnelName)
                 ? newTunnelName.Trim()
-                : (!string.IsNullOrWhiteSpace(normProc) ? normProc : normHost);
+                : path.Length > 0 ? Path.GetFileName(path) : normProc.Length > 0 ? normProc : effectiveHost;
 
             target = new TunnelRule
             {
@@ -799,6 +807,8 @@ internal sealed class RoutingEngine
                 continue;
             }
 
+            if (path.Length > 0)
+                other.ProcessPaths.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
             if (hostIsIp && !string.IsNullOrWhiteSpace(normalizedCidr))
             {
                 other.IpCidrs.RemoveAll(c =>
@@ -840,6 +850,12 @@ internal sealed class RoutingEngine
             }
         }
 
+        if (path.Length > 0 && !target.ProcessPaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+            target.ProcessPaths.Add(path);
+        if (path.Length == 0 && !shouldAddProc && string.IsNullOrEmpty(effectiveHost))
+            throw new ArgumentException(AppLocalization.T("routing.invalidDomainEntry"));
+        if (!CoreConfigSchema.IsValidTunnelId(target.Id) || !Enum.IsDefined(target.RouteMode))
+            throw new ArgumentException(AppLocalization.T("routing.invalidTunnelId"));
         return new RadarReassignMutation(
             target,
             previousRule,
@@ -1236,6 +1252,7 @@ internal sealed class RoutingEngine
         previous.IsBuiltInPreset == updated.IsBuiltInPreset &&
         previous.IsHidden == updated.IsHidden &&
         previous.Processes.SequenceEqual(updated.Processes, StringComparer.OrdinalIgnoreCase) &&
+        previous.ProcessPaths.SequenceEqual(updated.ProcessPaths, StringComparer.OrdinalIgnoreCase) &&
         previous.Domains.SequenceEqual(updated.Domains, StringComparer.OrdinalIgnoreCase) &&
         previous.IpCidrs.SequenceEqual(updated.IpCidrs, StringComparer.OrdinalIgnoreCase);
 
@@ -1567,6 +1584,40 @@ internal sealed class RoutingEngine
         }
 
         return false;
+    }
+
+    private static List<string> ValidateAndNormalizeRouteEntries(
+        IEnumerable<string>? items,
+        Func<string, string> normalizer,
+        string errorLocalizationKey)
+    {
+        List<string> result = [];
+        if (items is null)
+        {
+            return result;
+        }
+
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in items)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string normalized = normalizer(raw);
+            if (string.IsNullOrEmpty(normalized))
+            {
+                throw new ArgumentException(AppLocalization.T(errorLocalizationKey));
+            }
+
+            if (seen.Add(normalized))
+            {
+                result.Add(normalized);
+            }
+        }
+
+        return result;
     }
 
     private static List<string> NormalizeDistinct(IEnumerable<string> items, Func<string, string> normalizer)

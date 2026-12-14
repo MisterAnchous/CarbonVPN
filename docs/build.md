@@ -9,7 +9,7 @@ Use a clean Windows x64 checkout of the exact revision you want to inspect. For 
 | [Patched mihomo](../core/BUILD.md) | Git, Go 1.26.11, Windows tar, PowerShell 7 |
 | [React UI](../ui/) | [Node.js 24.15.0](https://nodejs.org/) and npm with the checked-in lockfile |
 | [WPF app](../src/CarbonVPN.App/), [routing](../src/CarbonVPN.Core/) and [Windows service](../src/CarbonVPN.Guard/) | [.NET SDK 10.0.405](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) and [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) |
-| Optional installer | [Inno Setup 6.7.3](https://jrsoftware.org/isinfo.php) |
+| Optional installer | [Inno Setup 6.7.3](https://jrsoftware.org/isinfo.php) (exact pinned version enforced in CI and `Build-Installer.ps1`) |
 
 ## Compile
 
@@ -33,6 +33,7 @@ $env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path .\src\CarbonVPN.App\bin\x64\Rele
 dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated"
 python scripts/Test-CarbonCore.py
 .\scripts\Test-UpdateIsolation.ps1
+.\scripts\Test-ReleaseSigningIsolation.ps1
 python -m pip install playwright
 python -m playwright install chromium
 python scripts/Test-UiFeatures.py
@@ -43,17 +44,20 @@ Run `CarbonVPN.exe --preview` for the desktop preview or `--self-test` for the W
 
 ### Refresh the screenshots
 
-After building the UI, run `python scripts/Capture-Readme.py`. The [capture script](../scripts/Capture-Readme.py) serves only built assets in new browser contexts. A synthetic WebView2 host supplies the same fictional routes, reserved addresses and traffic samples in all three languages. It never opens the desktop app. Review all twelve PNGs in [screenshots](screenshots/) before committing.
+After building the UI, run `python scripts/Capture-Readme.py`. The [capture script](../scripts/Capture-Readme.py) serves only built assets in new browser contexts. A synthetic WebView2 host supplies the same fictional routes, reserved addresses and traffic samples in all three languages. It never opens the desktop app. For a read-only check of the public images, use `--test-only` to redirect captures to artifacts. See the [first connection acceptance check](first-run-validation.md). The script exercises link, file and QR onboarding, including failed verification and retry, and saves both 1180×828 and 800×600 views in `artifacts/stage16/`. Review the localized PNGs in [screenshots](screenshots/) before committing.
 
-## Package and compare
+## Package, sign and compare
 
-Read the [release workflow](../.github/workflows/release.yml) and [package checklist](../packaging/README.md). To build locally without installing or publishing, use the version from the project or set it to the target release number without the leading `v`.
+Read the [release workflow](../.github/workflows/release.yml), [release signing guide](release-signing.md) and [package checklist](../packaging/README.md). To build locally without installing or publishing, use the version from the project or set it to the target release number without the leading `v`.
 
 ```powershell
 [xml]$project = Get-Content src/CarbonVPN.App/CarbonVPN.App.csproj -Raw
 $version = $project.Project.PropertyGroup.Version
 .\scripts\Build-Installer.ps1 -Version $version -OutputDir "$PWD\out\$version" -SkipUiBuild
-.\scripts\New-PackageManifests.ps1 -Version $version
 ```
 
-The packaging scripts sort both ZIP archives by path and use fixed timestamps for ZIP entries and the Setup payload. For comparisons, use the same runner image, SDK, PowerShell and Inno Setup versions. Compare downloaded files with the sums from **their own release**. A local rebuild is useful for checking the build process and does not guarantee byte-for-byte identical artifacts. SHA-256 checks file integrity. Authenticode signing is a separate step.
+`Build-Installer.ps1` enforces the exact pinned **Inno Setup `6.7.3`** compiler version (matching Windows CI and Release workflows; pass `-AllowAnyInnoSetupVersion` only for local non-release experiments) and outputs `CarbonVPN-Setup-X.Y.Z-win-x64.exe`, `CarbonVPN-vX.Y.Z-win-x64.zip`, `mihomo-carbon-source.zip`, `SHA256SUMS.txt`, and an unsigned `release.json` manifest.
+
+Run `./scripts/New-PackageManifests.ps1 -Version $version` only after offline signing and verification. For unsigned development builds use the isolated [package rehearsal](../packaging/README.md#2-render-and-validate-locally).
+
+The packaging scripts sort both ZIP archives by path and use fixed timestamps for ZIP entries and the Setup payload. Public Release workflow runs also generate [GitHub Artifact Attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) verifiable with `gh attestation verify`. Before publication, the maintainer signs `release.json` offline outside the repository with `scripts/Release-Sign.ps1` to produce `release.json.sig`. See [release-signing.md](release-signing.md) for offline key setup, rotation, and manual verification of the first signed release when upgrading from `v2.0.0`. SHA-256 and ECDSA P-256 protect update integrity and authenticity; Windows Authenticode signing is a separate step.

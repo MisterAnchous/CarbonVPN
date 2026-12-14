@@ -1,0 +1,23 @@
+{
+  "name": "CarbonVPN Mihomo",
+  "description": "Serve native Mihomo YAML to CarbonVPN desktop clients",
+  "enabled": true,
+  "operator": "AND",
+  "conditions": [
+    {
+      "headerName": "user-agent",
+      "operator": "CONTAINS",
+      "value": "CarbonVPN",
+      "caseSensitive": false
+    }
+  ],
+  "responseType": "MIHOMO",
+  "responseModifications": {
+    "headers": [
+      {
+        "key": "profile-update-interval",
+        "value": "12"
+      }
+    ]
+  }
+}

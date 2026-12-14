@@ -20,6 +20,9 @@ public sealed class MihomoProxyInfo
 
 public sealed class MihomoConnectionMetadata
 {
+    [JsonPropertyName("dnsMode")]
+    public string DnsMode { get; set; } = string.Empty;
+
     [JsonPropertyName("network")]
     public string Network { get; set; } = string.Empty;
 
@@ -89,6 +92,7 @@ public sealed class MihomoApiClient : IDisposable
     };
 
     private readonly HttpClient _http;
+    private readonly HttpClient _streamHttp;
 
     public MihomoApiClient(int port, string secret)
     {
@@ -104,9 +108,23 @@ public sealed class MihomoApiClient : IDisposable
             Timeout = TimeSpan.FromSeconds(10)
         };
 
+        SocketsHttpHandler streamHandler = new()
+        {
+            UseProxy = false,
+            ConnectTimeout = TimeSpan.FromSeconds(3)
+        };
+
+        _streamHttp = new HttpClient(streamHandler)
+        {
+            BaseAddress = new Uri($"http://127.0.0.1:{port}"),
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+
         if (!string.IsNullOrWhiteSpace(secret))
         {
-            _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+            var auth = new AuthenticationHeaderValue("Bearer", secret);
+            _http.DefaultRequestHeaders.Authorization = auth;
+            _streamHttp.DefaultRequestHeaders.Authorization = auth;
         }
     }
 
@@ -193,10 +211,10 @@ public sealed class MihomoApiClient : IDisposable
 
     public async Task<Dictionary<string, MihomoProxyInfo>> GetProxiesAsync(CancellationToken ct = default)
     {
-        using HttpResponseMessage resp = await _http.GetAsync("/proxies", ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await _http.GetAsync("/proxies", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
-        string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        using JsonDocument doc = JsonDocument.Parse(json);
+        await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
 
         Dictionary<string, MihomoProxyInfo> result = new(StringComparer.Ordinal);
         if (!doc.RootElement.TryGetProperty("proxies", out JsonElement proxiesElem) ||
@@ -246,6 +264,69 @@ public sealed class MihomoApiClient : IDisposable
         return result;
     }
 
+    /// <summary>
+    /// Compact projection of /proxies retaining only selector/group -> active target ("now") mappings.
+    /// Avoids retaining hundreds of server entries and their full "all" lists in memory.
+    /// </summary>
+    public async Task<Dictionary<string, string>> GetSelectorTargetsAsync(CancellationToken ct = default)
+    {
+        using HttpResponseMessage resp = await _http.GetAsync("/proxies", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+
+        Dictionary<string, string> result = new(StringComparer.Ordinal);
+        if (!doc.RootElement.TryGetProperty("proxies", out JsonElement proxiesElem) ||
+            proxiesElem.ValueKind != JsonValueKind.Object)
+        {
+            return result;
+        }
+
+        foreach (JsonProperty prop in proxiesElem.EnumerateObject())
+        {
+            if (prop.Value.TryGetProperty("now", out JsonElement nowElem) &&
+                nowElem.ValueKind == JsonValueKind.String)
+            {
+                string? target = nowElem.GetString();
+                if (!string.IsNullOrWhiteSpace(target))
+                {
+                    result[prop.Name] = target;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Opens a passive quiet loopback stream (/logs?level=silent) that emits zero traffic while idle
+    /// and completes immediately (EOF / socket reset) if mihomo exits unexpectedly.
+    /// </summary>
+    internal async Task<bool> WatchQuietLogStreamAsync(CancellationToken ct)
+    {
+        using HttpResponseMessage resp = await _streamHttp.GetAsync(
+            "/logs?level=silent",
+            HttpCompletionOption.ResponseHeadersRead,
+            ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            return false;
+        }
+
+        await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        byte[] buffer = new byte[256];
+        while (!ct.IsCancellationRequested)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+            if (read == 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public async Task SelectProxyAsync(string group, string name, CancellationToken ct = default)
     {
         string payload = JsonSerializer.Serialize(new { name });
@@ -289,25 +370,104 @@ public sealed class MihomoApiClient : IDisposable
         int timeoutMs = 4000,
         CancellationToken ct = default)
     {
+        (int? delay, _, _) = await MeasureDelayDetailedAsync(proxyName, url, timeoutMs, expectedStatus: null, ct).ConfigureAwait(false);
+        return delay;
+    }
+
+    public async Task<(int? DelayMs, int HttpStatusCode, string? Message)> MeasureDelayDetailedAsync(
+        string proxyName,
+        string url = "https://www.gstatic.com/generate_204",
+        int timeoutMs = 4000,
+        string? expectedStatus = null,
+        CancellationToken ct = default)
+    {
         try
         {
             string reqUrl = $"/proxies/{Uri.EscapeDataString(proxyName)}/delay?url={Uri.EscapeDataString(url)}&timeout={timeoutMs}";
+            if (!string.IsNullOrWhiteSpace(expectedStatus))
+            {
+                reqUrl += $"&expected={Uri.EscapeDataString(expectedStatus.Trim())}";
+            }
+
+            using HttpResponseMessage resp = await _http.GetAsync(reqUrl, ct).ConfigureAwait(false);
+            string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            string? message = null;
+            int? delay = null;
+
+            if (!string.IsNullOrWhiteSpace(json))
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        if (doc.RootElement.TryGetProperty("delay", out JsonElement delayElem) &&
+                            delayElem.TryGetInt32(out int parsedDelay) &&
+                            parsedDelay > 0)
+                        {
+                            delay = parsedDelay;
+                        }
+                        if (doc.RootElement.TryGetProperty("message", out JsonElement msgElem) &&
+                            msgElem.ValueKind == JsonValueKind.String)
+                        {
+                            message = msgElem.GetString();
+                        }
+                    }
+                }
+                catch (JsonException)
+                {
+                    message = json.Trim();
+                }
+            }
+
+            return resp.IsSuccessStatusCode && delay.HasValue
+                ? (delay, (int)resp.StatusCode, null)
+                : (null, (int)resp.StatusCode, message);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (null, 0, ex.Message);
+        }
+    }
+
+    public async Task<(int Status, List<string> Answers)> QueryDnsAsync(
+        string domain,
+        string recordType = "A",
+        CancellationToken ct = default)
+    {
+        try
+        {
+            string reqUrl = $"/dns/query?name={Uri.EscapeDataString(domain)}&type={Uri.EscapeDataString(recordType)}";
             using HttpResponseMessage resp = await _http.GetAsync(reqUrl, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
-                return null;
+                return (-1, []);
             }
 
             string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using JsonDocument doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("delay", out JsonElement delayElem) &&
-                delayElem.TryGetInt32(out int delay) &&
-                delay > 0)
+            int status = doc.RootElement.TryGetProperty("Status", out JsonElement st) && st.TryGetInt32(out int code)
+                ? code
+                : -1;
+            List<string> answers = [];
+            if (doc.RootElement.TryGetProperty("Answer", out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
             {
-                return delay;
+                foreach (JsonElement item in arr.EnumerateArray())
+                {
+                    if (item.TryGetProperty("data", out JsonElement dataElem) &&
+                        dataElem.ValueKind == JsonValueKind.String &&
+                        dataElem.GetString() is { Length: > 0 } value)
+                    {
+                        answers.Add(value);
+                    }
+                }
             }
 
-            return null;
+            return (status, answers);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -315,16 +475,16 @@ public sealed class MihomoApiClient : IDisposable
         }
         catch
         {
-            return null;
+            return (-1, []);
         }
     }
 
     public async Task<MihomoConnectionsSnapshot> GetConnectionsAsync(CancellationToken ct = default)
     {
-        using HttpResponseMessage resp = await _http.GetAsync("/connections", ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await _http.GetAsync("/connections", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
-        string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        MihomoConnectionsSnapshot snap = JsonSerializer.Deserialize<MihomoConnectionsSnapshot>(json, JsonOptions)
+        await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        MihomoConnectionsSnapshot snap = await JsonSerializer.DeserializeAsync<MihomoConnectionsSnapshot>(stream, JsonOptions, ct).ConfigureAwait(false)
             ?? new MihomoConnectionsSnapshot();
         snap.Connections ??= [];
         return snap;
@@ -343,6 +503,7 @@ public sealed class MihomoApiClient : IDisposable
 
     public void Dispose()
     {
+        _streamHttp.Dispose();
         _http.Dispose();
     }
 }

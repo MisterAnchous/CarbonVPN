@@ -227,25 +227,25 @@ public sealed class SafetyAndDetectorTests
     [Fact]
     public void ConfigStore_ResolveDefaultDataDirectory_RespectsEnvOverrides()
     {
-        string? prevDataDir = Environment.GetEnvironmentVariable("CARBONVPN_DATA_DIR");
-        string? prevLocalAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-        try
-        {
-            string customLocal = Path.Combine(Path.GetTempPath(), "CarbonVPN_EnvLocal_" + Guid.NewGuid().ToString("N"));
-            string customData = Path.Combine(Path.GetTempPath(), "CarbonVPN_EnvData_" + Guid.NewGuid().ToString("N"));
+        string customLocal = Path.Combine(Path.GetTempPath(), "CarbonVPN_EnvLocal_" + Guid.NewGuid().ToString("N"));
+        string customData = Path.Combine(Path.GetTempPath(), "CarbonVPN_EnvData_" + Guid.NewGuid().ToString("N"));
 
-            Environment.SetEnvironmentVariable("CARBONVPN_DATA_DIR", null);
-            Environment.SetEnvironmentVariable("LOCALAPPDATA", customLocal);
-            Assert.Equal(Path.Combine(customLocal, "CarbonVPN"), ConfigStore.ResolveDefaultDataDirectory());
-
-            Environment.SetEnvironmentVariable("CARBONVPN_DATA_DIR", customData);
-            Assert.Equal(customData, ConfigStore.ResolveDefaultDataDirectory());
-        }
-        finally
+        Dictionary<string, string?> env = new(StringComparer.OrdinalIgnoreCase)
         {
-            Environment.SetEnvironmentVariable("CARBONVPN_DATA_DIR", prevDataDir);
-            Environment.SetEnvironmentVariable("LOCALAPPDATA", prevLocalAppData);
-        }
+            ["CARBONVPN_DATA_DIR"] = null,
+            ["LOCALAPPDATA"] = customLocal
+        };
+        Assert.Equal(
+            Path.Combine(customLocal, "CarbonVPN"),
+            ConfigStore.ResolveDefaultDataDirectory(name => env.TryGetValue(name, out string? v) ? v : null));
+
+        env["CARBONVPN_DATA_DIR"] = customData;
+        Assert.Equal(
+            customData,
+            ConfigStore.ResolveDefaultDataDirectory(name => env.TryGetValue(name, out string? v) ? v : null));
+
+        // Verify default zero-arg overload resolves a rooted path without mutating process environment.
+        Assert.True(Path.IsPathRooted(ConfigStore.ResolveDefaultDataDirectory()));
     }
 
     [Fact]
@@ -544,8 +544,16 @@ public sealed class SafetyAndDetectorTests
 
             List<ServerNode> sampleNodes =
             [
-                new ServerNode { Name = "🇷🇺 Москва Тест", CountryCode = "RU", CountryNameRu = "Россия", Protocol = "hysteria2", IsGaming = true },
-                new ServerNode { Name = "🇩🇪 Тест", CountryCode = "DE", CountryNameRu = "Германия", Protocol = "vless" }
+                new ServerNode
+                {
+                    Name = "🇷🇺 Москва Тест", CountryCode = "RU", CountryNameRu = "Россия", Protocol = "hysteria2", IsGaming = true,
+                    RawProxy = new(StringComparer.Ordinal) { ["name"] = "🇷🇺 Москва Тест", ["type"] = "hysteria2", ["server"] = "198.51.100.30", ["port"] = 443, ["password"] = "test-pass" }
+                },
+                new ServerNode
+                {
+                    Name = "🇩🇪 Тест", CountryCode = "DE", CountryNameRu = "Германия", Protocol = "vless",
+                    RawProxy = new(StringComparer.Ordinal) { ["name"] = "🇩🇪 Тест", ["type"] = "vless", ["server"] = "198.51.100.10", ["port"] = 443, ["uuid"] = "00000000-0000-0000-0000-000000000010" }
+                }
             ];
             ConfigStore checkStore = new(tempDir);
             const string fixedSecretForDiff = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -659,7 +667,7 @@ public sealed class SafetyAndDetectorTests
     }
 
     [Fact]
-    public async Task ReorderTunnels_PersistsNewOrderAndPreservesHiddenTunnelsAtEnd()
+    public async Task ReorderTunnels_PersistsOnlyCardOrderAndPreservesLegacyPriority()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_ReorderTunnelsTest_" + Guid.NewGuid().ToString("N"));
         try
@@ -687,7 +695,7 @@ public sealed class SafetyAndDetectorTests
             Assert.True(reordered.Tunnels.Single(t => t.Id == "t2").IsHidden);
 
             AppConfig reloaded = new ConfigStore(tempDir).Load();
-            Assert.Equal(["t4", "t1", "t3", "t2"], [.. reloaded.Tunnels.Select(t => t.Id)]);
+            Assert.Equal(["t1", "t2", "t3", "t4"], [.. reloaded.Tunnels.Select(t => t.Id)]);
             Assert.True(reloaded.Tunnels.Single(t => t.Id == "t2").IsHidden);
 
             using VpnController controller2 = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null);

@@ -119,15 +119,21 @@ index 12e1781..6cdfc91 100644
  	"github.com/metacubex/mihomo/component/resolver"
  	icontext "github.com/metacubex/mihomo/context"
  	D "github.com/miekg/dns"
-@@ -19,7 +20,10 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
+@@ -19,7 +20,16 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
  		return nil, errors.New("at least one question is required")
  	}
  
 -	r, err := s.handler(icontext.NewDNSContext(ctx), msg)
 +	ctx, trace := carbon.Begin(ctx, msg.Question[0])
 +	dnsContext := icontext.NewDNSContext(ctx)
-+	r, err := s.handler(dnsContext, msg)
-+	trace.End(r, err, dnsContext.Type())
++	var (
++		r   *D.Msg
++		err error
++	)
++	if trace != nil {
++		defer func() { trace.End(r, err, dnsContext.Type()) }()
++	}
++	r, err = s.handler(dnsContext, msg)
  	if err != nil {
  		return r, err
  	}

@@ -580,12 +580,7 @@ public sealed class ModernProtocolsTests : IDisposable
     [Fact]
     public async Task EndToEnd_EncryptedStorageReloadRoutingAndCoreStartup_WithModernProtocols()
     {
-        static int FreePort()
-        {
-            using TcpListener listener = new(IPAddress.Loopback, 0);
-            listener.Start();
-            return ((IPEndPoint)listener.LocalEndpoint).Port;
-        }
+        static int FreePort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
         string wgPriv = MakeWgKey(17);
         string wgPub = MakeWgKey(33);

@@ -19,6 +19,7 @@ export interface TunnelRule {
   killSwitch: boolean;
   routeMode: TunnelRouteMode;
   targetKey: string;
+  processPaths?: string[];
   processes: string[];
   domains: string[];
   ipCidrs: string[];
@@ -27,7 +28,71 @@ export interface TunnelRule {
   isHidden?: boolean;
 }
 
+export interface ProtocolCapabilitiesDto {
+  tlsFragment: boolean;
+  ech: boolean;
+  smux: boolean;
+  vision: boolean;
+  reality: boolean;
+  xhttp: boolean;
+  http3: boolean;
+  udp: boolean;
+  chains: boolean;
+}
+
+export interface NodeCompatibilityStep {
+  id: string;
+  status: 'ok' | 'warn' | 'failed' | 'skipped' | string;
+  label: string;
+  detail: string;
+  elapsedMs?: number | null;
+}
+
+export type NodeCompatibilityFailureKind =
+  | 'ok'
+  | 'dns_error'
+  | 'unreachable'
+  | 'tls_error'
+  | 'server_mismatch'
+  | 'transport_incompatible'
+  | 'intermediate_hop_failed'
+  | 'no_confirmed_exit'
+  | string;
+
+export interface NodeCompatibilityReport {
+  nodeId: string;
+  nodeName: string;
+  protocol: string;
+  transport?: string | null;
+  security?: string | null;
+  compatible: boolean;
+  failureKind: NodeCompatibilityFailureKind;
+  summary: string;
+  recommendation: string;
+  latencyMs?: number | null;
+  canAutoTune: boolean;
+  autoTuned: boolean;
+  appliedModeId?: string | null;
+  appliedModeLabel?: string | null;
+  hasActiveOverride: boolean;
+  usesChain: boolean;
+  firstHopName?: string | null;
+  capabilities: ProtocolCapabilitiesDto;
+  steps: NodeCompatibilityStep[];
+  testedModes: string[];
+  checkedAtUtc: string;
+}
+
+export interface UserChain {
+  id: string;
+  firstId: string;
+  exitId: string;
+}
+
 export interface ServerNodeDto {
+  canChain?: boolean;
+  carriesUdp?: boolean;
+  requiresUdp?: boolean;
   id?: string;
   providerId?: string;
   providerTitle?: string;
@@ -40,6 +105,8 @@ export interface ServerNodeDto {
   hasTlsFragment?: boolean;
   hasEch?: boolean;
   hasSmux?: boolean;
+  capabilities?: ProtocolCapabilitiesDto | null;
+  compatibilityModeId?: string | null;
   sourceFormat?: string | null;
   port: number;
   isGaming: boolean;
@@ -68,6 +135,57 @@ export interface CountrySummary {
   recommendedLteServer?: string | null;
 }
 
+export interface SubscriptionImportIssue {
+  code: string;
+  count: number;
+  detail?: string | null;
+}
+
+export interface NodeCompatibilitySummary {
+  name: string;
+  protocol: string;
+  status: 'compatible' | 'partial' | 'incompatible' | string;
+  differences: string[];
+}
+
+export interface ProviderRoutingOffer {
+  name: string;
+  fingerprint: string;
+  directCount: number;
+  proxyCount: number;
+  blockCount: number;
+  totalRules: number;
+  ignoredCount: number;
+  ignoredSystemSettings: boolean;
+  approved: boolean;
+  sampleRules: string[];
+}
+
+export interface SubscriptionImportReport {
+  format: string;
+  importedNodes: number;
+  compatibleNodes?: number;
+  partialNodes?: number;
+  incompatibleNodes?: number;
+  partialNodesIncluded?: boolean;
+  ignoredClientSections?: number;
+  skippedNodes: number;
+  brokenChains: number;
+  unsupportedNodes: number;
+  invalidNodes: number;
+  duplicateNodes: number;
+  truncatedNodes: number;
+  skippedParameters: number;
+  skippedRules: number;
+  providerRulesCount: number;
+  usedFallbackUserAgent?: boolean;
+  fallbackUserAgentId?: string | null;
+  fallbackReason?: string | null;
+  redirectedCrossOrigin?: boolean;
+  issues: SubscriptionImportIssue[];
+  nodeDetails?: NodeCompatibilitySummary[];
+}
+
 export interface SubscriptionMeta {
   maskedSourceUrl: string;
   hasSourceUrl: boolean;
@@ -86,8 +204,12 @@ export interface SubscriptionMeta {
   deviceLimit?: number | null;
   activeDevices?: number | null;
   deviceLimitReached?: boolean;
+  hwidActive?: boolean;
+  hwidConsentNeeded?: boolean;
   suggestedUpdateIntervalHours?: number | null;
   refillUnix?: number | null;
+  importReport?: SubscriptionImportReport | null;
+  routingOffer?: ProviderRoutingOffer | null;
 }
 
 export interface SubscriptionView {
@@ -98,6 +220,9 @@ export interface SubscriptionView {
   intervalHours: number;
   isLocal: boolean;
   needsSource: boolean;
+  hwidMode?: 'private' | 'pseudonym' | 'denied' | 'legacy' | string;
+  hwidOrigin?: string | null;
+  allowPartialNodes?: boolean;
   meta: SubscriptionMeta;
 }
 
@@ -111,7 +236,22 @@ export interface SubscriptionChange {
   intervalHours?: number;
   importToken?: string;
   matchId?: string;
+  hwidConsent?: boolean;
+  hwidMode?: 'private' | 'denied';
+  approveRoutingFingerprint?: string;
+  partialMode?: 'include' | 'compatible-only';
 }
+
+export interface HwidConsentRequest {
+  origin: string;
+  profileId?: string | null;
+  deviceLimit?: number | null;
+}
+
+export type BridgeError = Error & {
+  code?: string;
+  details?: unknown;
+};
 export type EditSubscription = (change: SubscriptionChange) => Promise<void>;
 export type ImportPreview = {
   token: string;
@@ -230,6 +370,9 @@ export interface RadarItem {
   iconBase64?: string | null;
   host: string;
   destinationIp: string;
+  network?: string;
+  destinationPort?: string;
+  dnsMode?: string;
   currentChain: string;
   matchedRule: string;
   matchedTunnelId: string;
@@ -267,6 +410,8 @@ export interface AppUpdateInfo {
   assetKind?: 'installer' | 'portable' | string | null;
   downloadUrl?: string | null;
   expectedSha256?: string | null;
+  verifiedKeyId?: string | null;
+  manifestExpiresAt?: string | null;
   releaseUrl?: string | null;
   releaseNotes?: string | null;
   publishedAt?: string | null;
@@ -291,6 +436,7 @@ export interface GeminiCalibrationStatus {
 }
 
 export interface AppStateSnapshot {
+  firstRun?: boolean;
   language?: string;
   coreRunning: boolean;
   connectedSinceUtc?: string | null;
@@ -357,8 +503,12 @@ export interface AppStateSnapshot {
   subscription: SubscriptionMeta;
   subscriptions?: SubscriptionView[];
   countries: CountrySummary[];
+  userChains?: UserChain[];
   servers: ServerNodeDto[];
   favoriteServers?: string[];
+  geminiConflicts?: string[];
+  canUndoRoute?: boolean;
+  tunnelPriority?: string[];
   tunnels: TunnelRule[];
   tunnelStatuses: Record<string, TunnelRuntimeStatus>;
   foreignVpn: ForeignVpnWarning;

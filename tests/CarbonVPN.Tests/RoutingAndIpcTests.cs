@@ -437,29 +437,8 @@ public sealed class RoutingAndIpcTests : IDisposable
                 uuid: "00000000-0000-0000-0000-000000000010"
             """);
 
-        static int FreeTcpUdpPort()
-        {
-            for (int attempt = 0; attempt < 64; attempt++)
-            {
-                using TcpListener tcp = new(IPAddress.Loopback, 0);
-                tcp.Start();
-                int port = ((IPEndPoint)tcp.LocalEndpoint).Port;
-                try
-                {
-                    using UdpClient udp = new(new IPEndPoint(IPAddress.Loopback, port));
-                    return port;
-                }
-                catch (SocketException)
-                {
-                    // Skip Windows Hyper-V excluded UDP port ranges.
-                }
-            }
-
-            throw new InvalidOperationException("Could not allocate a free TCP+UDP port.");
-        }
-
-        int mixedPort = FreeTcpUdpPort();
-        int apiPort = FreeTcpUdpPort();
+        int mixedPort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
+        int apiPort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
         ConfigStore store = new(tempDir);
         AppConfig cfg = store.Load();

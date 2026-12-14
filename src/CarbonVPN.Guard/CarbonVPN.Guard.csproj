@@ -7,7 +7,10 @@
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>2.0.0</Version>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+    <Version>2.1.0</Version>
     <Company>MisterAnchous</Company>
     <Product>CarbonVPN Guard</Product>
     <ApplicationIcon>../CarbonVPN.App/Assets/CarbonVPN.ico</ApplicationIcon>
@@ -15,6 +18,7 @@
   <ItemGroup>
     <Compile Include="../CarbonVPN.Core/Protection/GuardProtocol.cs" Link="GuardProtocol.cs" />
     <Compile Include="../CarbonVPN.Core/Protection/CoreProtocol.cs" Link="CoreProtocol.cs" />
+    <Compile Include="../CarbonVPN.Core/Protection/CoreConfigSchema.cs" Link="CoreConfigSchema.cs" />
     <Compile Include="../CarbonVPN.Core/Localization/*.cs" Link="Localization/%(Filename)%(Extension)" />
     <PackageReference Include="Microsoft.Windows.CsWin32" Version="0.3.371" PrivateAssets="all" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.16" />

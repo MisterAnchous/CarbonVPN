@@ -10,10 +10,7 @@ using Xunit;
 
 namespace CarbonVPN.Tests;
 
-[CollectionDefinition("Process language", DisableParallelization = true)]
-public sealed class LanguageCollection { }
-
-[Collection("Process language")]
+[Collection("ClashLoopback")]
 public sealed class LocalizationTests
 {
     private static readonly Regex CSharpPlaceholderRegex = new(@"\{(\d+)(?:[^}]*)\}", RegexOptions.Compiled);
@@ -190,7 +187,7 @@ public sealed class LocalizationTests
     [Fact]
     public async Task SettingsBackup_RoundTripsLanguage_SupportsUndo_AndAcceptsLegacyBackups()
     {
-        string previousDefault = AppLocalization.CurrentLanguage;
+        using IDisposable isolatedLanguage = AppLocalization.BeginIsolatedDefaultScope(AppLanguages.Ru);
         string tempDir = CreateTempDir("backup-lang");
         string backupFile = Path.Combine(tempDir, "settings.carbonbackup");
         try
@@ -263,7 +260,6 @@ public sealed class LocalizationTests
         }
         finally
         {
-            AppLocalization.SetDefaultLanguage(previousDefault);
             CleanupDir(tempDir);
         }
     }
@@ -272,20 +268,19 @@ public sealed class LocalizationTests
     public async Task VpnController_SetLanguageAsync_UpdatesImmediatelyWithoutRestartingRunningCore()
     {
         string mihomoExe = TestPaths.ResolveMihomoExe();
-        if (!File.Exists(mihomoExe))
-        {
-            return;
-        }
+        Assert.True(File.Exists(mihomoExe), $"Expected mihomo.exe at '{mihomoExe}'.");
 
-        string previousDefault = AppLocalization.CurrentLanguage;
+        using IDisposable isolatedLanguage = AppLocalization.BeginIsolatedDefaultScope(AppLanguages.Ru);
         string tempDir = CreateTempDir("live-lang-switch");
         string seedYaml = Path.Combine(tempDir, "seed.yaml");
         File.WriteAllText(seedYaml, SampleSeedYaml, Encoding.UTF8);
 
         var store = new ConfigStore(tempDir, detectSystemLanguage: () => AppLanguages.Ru);
         AppConfig cfg = store.Load();
-        cfg.MixedPort = 29480;
-        cfg.ApiPort = 29481;
+        cfg.MixedPort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
+        cfg.ApiPort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
+        cfg.ProbePort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
+        cfg.AutoPingEnabled = false;
         cfg.MainVpnEnabled = true;
         cfg.MainSelectionMode = "CountryAuto";
         cfg.MainCountryCode = "DE";
@@ -343,7 +338,6 @@ public sealed class LocalizationTests
         finally
         {
             await controller.StopCoreAsync();
-            AppLocalization.SetDefaultLanguage(previousDefault);
             CleanupDir(tempDir);
         }
     }

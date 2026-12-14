@@ -1,8 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Version>2.0.0</Version>
+    <Version>2.1.0</Version>
     <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -12,14 +14,31 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.0" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\CarbonVPN.RouteProbe\CarbonVPN.RouteProbe.csproj" />
+    <ProjectReference Include="..\..\src\CarbonVPN.App\CarbonVPN.App.csproj" />
     <ProjectReference Include="..\..\src\CarbonVPN.Core\CarbonVPN.Core.csproj" />
     <ProjectReference Include="..\..\src\CarbonVPN.Guard\CarbonVPN.Guard.csproj" Aliases="guard" />
   </ItemGroup>
+
+  <ItemGroup Condition="'$(WireGuardLoopback)' == 'true'">
+    <Compile Include="..\WireGuardLoopback\WireGuardLoopbackTests.cs" />
+  </ItemGroup>
+
+  <Target Name="BuildWireGuardPeer" AfterTargets="Build" Condition="'$(WireGuardLoopback)' == 'true'">
+    <Exec WorkingDirectory="$(MSBuildProjectDirectory)\..\..\artifacts\core\upstream"
+          EnvironmentVariables="GOPROXY=off"
+          Command="go build -mod=readonly -o &quot;$(TargetDir)wg-peer.exe&quot; &quot;$(MSBuildProjectDirectory)\..\WireGuardLoopback\peer.go&quot;" />
+  </Target>
 
 </Project>

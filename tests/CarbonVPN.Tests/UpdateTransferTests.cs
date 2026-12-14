@@ -2,6 +2,8 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Xunit;
@@ -30,40 +32,95 @@ public sealed class UpdateTransferTests
         <clipboard-copy aria-label="Copy to clipboard digest for {name}" value="sha256:{new string(hash, 64)}"></clipboard-copy>
         """;
 
-    private static HttpResponseMessage Page(HttpRequestMessage req, string assets) =>
+    private static string SignedAssetLinks(string tag = "v1.1.1") => $"""
+        <a href="/MisterAnchous/CarbonVPN/releases/download/{tag}/release.json"></a>
+        <a href="/MisterAnchous/CarbonVPN/releases/download/{tag}/release.json.sig"></a>
+        """;
+
+    private static (ReleaseTrustStore Store, byte[] ManifestBytes, byte[] SigBytes) CreateSignedV111Fixture(
+        char setupHashChar,
+        char zipHashChar,
+        long setupSize = 2_000_000,
+        long zipSize = 1_500_000)
+    {
+        using ECDsa primary = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using ECDsa backup = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var store = ReleaseTrustStore.FromKeys(
+        [
+            new TrustedReleaseKey("test-primary-2026", "primary", primary.ExportSubjectPublicKeyInfoPem()),
+            new TrustedReleaseKey("test-backup-2026", "backup", backup.ExportSubjectPublicKeyInfoPem())
+        ]);
+
+        string manifestJson = JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1,
+            project = "MisterAnchous/CarbonVPN",
+            version = "1.1.1",
+            tag = "v1.1.1",
+            architecture = "win-x64",
+            issuedAtUtc = "2026-12-01T00:00:00Z",
+            expiresAtUtc = "2027-06-01T00:00:00Z",
+            files = new object[]
+            {
+                new { name = Setup, kind = "installer", size = setupSize, sha256 = new string(setupHashChar, 64) },
+                new { name = Zip, kind = "portable", size = zipSize, sha256 = new string(zipHashChar, 64) },
+                new { name = "SHA256SUMS.txt", kind = "checksums", size = 256L, sha256 = new string('d', 64) },
+                new { name = "mihomo-carbon-source.zip", kind = "core-source", size = 2_000_000L, sha256 = new string('c', 64) }
+            }
+        });
+        byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestJson + "\n");
+        byte[] sigBytes = ReleaseManifestVerifier.SignManifestForTests(manifestBytes, primary, "test-primary-2026");
+        return (store, manifestBytes, sigBytes);
+    }
+
+    private static HttpResponseMessage Page(
+        HttpRequestMessage req,
+        string assets,
+        byte[]? manifestBytes = null,
+        byte[]? sigBytes = null) =>
         req.RequestUri!.AbsoluteUri switch
         {
             Releases + "/latest" => new(HttpStatusCode.OK)
                 { RequestMessage = new HttpRequestMessage(HttpMethod.Get, Releases + "/tag/v1.1.1") },
             Releases + "/expanded_assets/v1.1.1" => new(HttpStatusCode.OK) { Content = new StringContent(assets) },
-            _ => throw new Exception("Unexpected URL")
+            Releases + "/download/v1.1.1/release.json" when manifestBytes is not null =>
+                new(HttpStatusCode.OK) { Content = new ByteArrayContent(manifestBytes) },
+            Releases + "/download/v1.1.1/release.json.sig" when sigBytes is not null =>
+                new(HttpStatusCode.OK) { Content = new ByteArrayContent(sigBytes) },
+            _ => throw new Exception($"Unexpected URL: {req.RequestUri!.AbsoluteUri}")
         };
 
     [Theory]
     [InlineData(403, true)]
     [InlineData(429, false)]
-    public async Task LimitedApi_FindsExactAssetAndDigest(int status, bool installed)
+    public async Task LimitedApi_FindsExactAssetAndVerifiesDetachedSignature(int status, bool installed)
     {
         var dir = Directory.CreateTempSubdirectory();
         try
         {
             if (installed) File.WriteAllText(Path.Combine(dir.FullName, "unins000.exe"), "");
+            var (store, manifestBytes, sigBytes) = CreateSignedV111Fixture('a', 'b');
             int calls = 0;
-            var service = new AppUpdateService(_ => new Stub(req =>
-            {
-                calls++;
-                return req.RequestUri!.AbsoluteUri == AppUpdateService.LatestReleaseApiUrl
-                    ? new((HttpStatusCode)status) : Page(req, Asset(Setup, 'a') + Asset(Zip, 'b'));
-            }));
+            var service = new AppUpdateService(
+                _ => new Stub(req =>
+                {
+                    calls++;
+                    return req.RequestUri!.AbsoluteUri == AppUpdateService.LatestReleaseApiUrl
+                        ? new((HttpStatusCode)status)
+                        : Page(req, Asset(Setup, 'a') + Asset(Zip, 'b') + SignedAssetLinks(), manifestBytes, sigBytes);
+                }),
+                trustStore: store,
+                utcNowProvider: () => new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero));
             var info = await service.CheckForUpdatesAsync("1.1.0", dir.FullName, 12345);
             Assert.True(info.UpdateAvailable);
             Assert.Equal(installed ? Setup : Zip, info.AssetName);
             Assert.Equal(new string(installed ? 'a' : 'b', 64), info.ExpectedSha256);
-            Assert.Equal(3, calls);
+            Assert.Equal("test-primary-2026", info.VerifiedKeyId);
+            Assert.Equal(5, calls);
             var same = await service.CheckForUpdatesAsync("1.1.1", dir.FullName, null);
             Assert.False(same.UpdateAvailable);
             Assert.Equal("up_to_date", same.Status);
-            Assert.Equal(5, calls);
+            Assert.Equal(7, calls);
         }
         finally { dir.Delete(true); }
     }
@@ -73,7 +130,7 @@ public sealed class UpdateTransferTests
     [InlineData(true)]
     public async Task RejectsMissingOrAmbiguousDigest(bool duplicate)
     {
-        var html = Asset(Setup, 'a') + (duplicate ? Asset(Zip, 'b') + Asset(Zip, 'c') : "");
+        var html = Asset(Setup, 'a') + (duplicate ? Asset(Zip, 'b') + Asset(Zip, 'c') : "") + SignedAssetLinks();
         using var client = new HttpClient(new Stub(req => Page(req, html)));
         await Assert.ThrowsAsync<InvalidDataException>(() =>
             AppUpdateService.CheckReleasePageAsync(client, "1.1.0", "portable", default));
@@ -243,10 +300,41 @@ public sealed class UpdateTransferTests
         Directory.CreateDirectory(root);
         try
         {
-            // 1. User-writable install dir cannot trigger elevated self-update (no TOCTOU .ps1 in %LOCALAPPDATA%).
+            // 1. User-writable install dir cannot trigger elevated self-update (no TOCTOU .ps1 in %LOCALAPPDATA%),
+            //    even when the release manifest and signature are cryptographically valid.
             string fakeExe = Path.Combine(root, "CarbonVPN.exe");
             File.WriteAllBytes(fakeExe, [0x4D, 0x5A]);
-            var svc = new AppUpdateService(_ => new Stub(_ => new(HttpStatusCode.OK)));
+            using ECDsa primary = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            using ECDsa backup = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var trustStore = ReleaseTrustStore.FromKeys(
+            [
+                new TrustedReleaseKey("test-primary-2026", "primary", primary.ExportSubjectPublicKeyInfoPem()),
+                new TrustedReleaseKey("test-backup-2026", "backup", backup.ExportSubjectPublicKeyInfoPem())
+            ]);
+            string manifestJson = JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1,
+                project = "MisterAnchous/CarbonVPN",
+                version = "2.0.0",
+                tag = "v2.0.0",
+                architecture = "win-x64",
+                issuedAtUtc = "2026-12-01T00:00:00Z",
+                expiresAtUtc = "2027-06-01T00:00:00Z",
+                files = new object[]
+                {
+                    new { name = "CarbonVPN-Setup-2.0.0-win-x64.exe", kind = "installer", size = 2L * 1024 * 1024, sha256 = new string('a', 64) },
+                    new { name = "CarbonVPN-v2.0.0-win-x64.zip", kind = "portable", size = 2L * 1024 * 1024, sha256 = new string('b', 64) },
+                    new { name = "SHA256SUMS.txt", kind = "checksums", size = 256L, sha256 = new string('c', 64) },
+                    new { name = "mihomo-carbon-source.zip", kind = "core-source", size = 2L * 1024 * 1024, sha256 = new string('d', 64) }
+                }
+            });
+            byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestJson + "\n");
+            byte[] sigBytes = ReleaseManifestVerifier.SignManifestForTests(manifestBytes, primary, "test-primary-2026");
+
+            var svc = new AppUpdateService(
+                _ => new Stub(_ => new(HttpStatusCode.OK)),
+                trustStore: trustStore,
+                utcNowProvider: () => new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero));
             var update = new AppUpdateInfo
             {
                 CurrentVersion = "1.2.0",
@@ -256,7 +344,9 @@ public sealed class UpdateTransferTests
                 AssetName = "CarbonVPN-Setup-2.0.0-win-x64.exe",
                 DownloadUrl = $"{Releases}/download/v2.0.0/CarbonVPN-Setup-2.0.0-win-x64.exe",
                 ExpectedSha256 = new string('a', 64),
-                TotalBytes = 2 * 1024 * 1024
+                TotalBytes = 2 * 1024 * 1024,
+                ManifestBytes = manifestBytes,
+                SignatureBytes = sigBytes
             };
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 svc.DownloadAndPrepareUpdateAsync(update, root, false, Environment.ProcessId, null, null, default));

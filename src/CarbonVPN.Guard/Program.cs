@@ -45,15 +45,16 @@ internal static class Program
             if (!acquired) return 170;
             try
             {
+                var maintenance = new GuardMaintenance(new WindowsGuardMaintenanceOps());
                 switch (args[0])
                 {
-                    case "--install-service": InstallService(); break;
-                    case "--enable": EnableGuard(); break;
-                    case "--disable-guard": DisableGuardKeepService(); break;
-                    case "--unlock": TearDownAll(removeWorkRoot: false); break;
-                    case "--uninstall": TearDownAll(removeWorkRoot: true); break;
-                    case "--prepare-update": if (Registered()) PrepareUpdate(); break;
-                    case "--resume": if (Registered()) ResumeService(); break;
+                    case "--install-service": maintenance.InstallService(); break;
+                    case "--enable": maintenance.EnableGuard(); break;
+                    case "--disable-guard": maintenance.DisableGuardKeepService(); break;
+                    case "--unlock": maintenance.TearDownAll(removeWorkRoot: false); break;
+                    case "--uninstall": maintenance.TearDownAll(removeWorkRoot: true); break;
+                    case "--prepare-update": maintenance.PrepareUpdate(); break;
+                    case "--resume": maintenance.ResumeService(); break;
                     default: return 87;
                 }
                 return 0;
@@ -82,23 +83,6 @@ internal static class Program
         return key?.GetValue(GuardProtocol.WfpGuardEnabledValue) is int value && value != 0;
     }
 
-    private static void RemoveBaseline(FilteringEngine wfp, bool registered)
-    {
-        // Clear first. If removal fails or Windows shuts down in between,
-        // the surviving WFP provider still takes precedence on next start.
-        if (registered)
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(GuardProtocol.ParametersRegistrySubKey, writable: true);
-            key?.SetValue(GuardProtocol.WfpGuardEnabledValue, 0, RegistryValueKind.DWord);
-        }
-        try { wfp.SetBaseline(false); }
-        catch
-        {
-            if (registered) WriteWfpGuardState(wfp.Installed());
-            throw;
-        }
-    }
-
     internal static void WriteWfpGuardState(bool enabled)
     {
         try
@@ -111,6 +95,10 @@ internal static class Program
             // A surviving WFP provider still forces protection at startup.
         }
     }
+
+    private const int ErrorServiceDoesNotExist = 1060;
+    private const int ErrorServiceNotActive = 1062;
+    private const int ErrorServiceMarkedForDelete = 1072;
 
     private static bool Registered()
     {
@@ -143,184 +131,214 @@ internal static class Program
     {
         using var service = new ServiceController(GuardProtocol.Service);
         var target = run ? ServiceControllerStatus.Running : ServiceControllerStatus.Stopped;
-        service.Refresh();
+        try
+        {
+            service.Refresh();
+        }
+        catch (InvalidOperationException ex) when (!run && IsServiceMissingException(ex))
+        {
+            // Service was already deleted; still verify no lingering Session 0 host remains.
+            if (!WaitForServiceHostExit(TimeSpan.FromSeconds(10)))
+            {
+                throw new System.TimeoutException("CarbonVPN Guard service host process did not exit in time.");
+            }
+            return;
+        }
+
         if (service.Status != target)
         {
             if (run)
             {
                 if (service.Status == ServiceControllerStatus.StopPending)
                 {
-                    service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(12));
+                    service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
                 }
-                service.Start();
+
+                if (service.Status != ServiceControllerStatus.StartPending &&
+                    service.Status != ServiceControllerStatus.Running)
+                {
+                    service.Start();
+                }
             }
-            else if (service.Status != ServiceControllerStatus.StopPending)
+            else
             {
-                service.Stop(false);
+                if (service.Status == ServiceControllerStatus.StartPending)
+                {
+                    try
+                    {
+                        service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(8));
+                    }
+                    catch (System.ServiceProcess.TimeoutException)
+                    {
+                        service.Refresh();
+                    }
+                }
+
+                if (service.Status != ServiceControllerStatus.Stopped &&
+                    service.Status != ServiceControllerStatus.StopPending)
+                {
+                    try
+                    {
+                        service.Stop(false);
+                    }
+                    catch (InvalidOperationException ex) when (IsServiceNotActiveException(ex))
+                    {
+                        // Already stopped between Refresh() and Stop().
+                    }
+                }
             }
+
             service.WaitForStatus(target, TimeSpan.FromSeconds(15));
+            service.Refresh();
+            if (service.Status != target)
+            {
+                throw new InvalidOperationException($"CarbonVPN Guard service did not reach state {target} (actual: {service.Status}).");
+            }
         }
 
-        if (!run)
+        if (!run && !WaitForServiceHostExit(TimeSpan.FromSeconds(10)))
         {
-            WaitForServiceHostExit(TimeSpan.FromSeconds(8));
+            throw new System.TimeoutException("CarbonVPN Guard service host process did not exit in time.");
         }
     }
 
-    private static void WaitForServiceHostExit(TimeSpan timeout)
+    private static bool IsServiceMissingException(Exception ex) =>
+        ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == ErrorServiceDoesNotExist;
+
+    private static bool IsServiceNotActiveException(Exception ex) =>
+        ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == ErrorServiceNotActive;
+
+    private static bool WaitForServiceHostExit(TimeSpan timeout)
     {
         long deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
         int selfPid = Environment.ProcessId;
-        foreach (var process in Process.GetProcessesByName("CarbonVPN.Guard"))
+        while (true)
         {
-            using (process)
+            bool anyAlive = false;
+            foreach (var process in Process.GetProcessesByName("CarbonVPN.Guard"))
             {
-                try
+                using (process)
                 {
-                    if (process.Id == selfPid || process.SessionId != 0 || process.HasExited) continue;
-                    int remaining = (int)Math.Max(1, deadline - Environment.TickCount64);
-                    process.WaitForExit(remaining);
-                }
-                catch
-                {
-                    // Process exited or became inaccessible during shutdown.
+                    try
+                    {
+                        if (process.Id == selfPid || process.SessionId != 0 || process.HasExited) continue;
+                        anyAlive = true;
+                        int remaining = (int)Math.Max(1, Math.Min(500, deadline - Environment.TickCount64));
+                        process.WaitForExit(remaining);
+                    }
+                    catch
+                    {
+                        // Process exited or became inaccessible during shutdown.
+                    }
                 }
             }
+
+            if (!anyAlive)
+            {
+                return true;
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                return false;
+            }
+
+            Thread.Sleep(100);
         }
     }
 
-    private static void PrepareUpdate()
+    private static bool DeleteServiceAndVerifyRemoved()
     {
-        // Prevent SCM crash-recovery restart while the installer replaces coreclr.dll and Guard binaries.
-        Configure("failure", GuardProtocol.Service, "reset=", "86400", "actions=", "");
-        ChangeRunning(false);
-    }
-
-    private static void ResumeService()
-    {
-        Configure("failure", GuardProtocol.Service, "reset=", "86400", "actions=", "restart/2500/restart/5000/restart/15000");
-        ChangeRunning(true);
-    }
-
-    private static bool EnsureServiceRegistered()
-    {
-        if (Registered())
-        {
-            Configure("config", GuardProtocol.Service, "binPath=", Image, "start=", "auto",
-                "depend=", "BFE", "DisplayName=", "CarbonVPN Service");
-            Configure("failure", GuardProtocol.Service, "reset=", "86400", "actions=", "restart/2500/restart/5000/restart/15000");
-            return false;
-        }
-
-        Configure("create", GuardProtocol.Service, "binPath=", Image, "start=", "auto",
-            "depend=", "BFE", "DisplayName=", "CarbonVPN Service");
-        Configure("description", GuardProtocol.Service,
-            "Manages CarbonVPN TUN core and optional WFP kill-switch protection without requiring UI administrator rights.");
-        Configure("failure", GuardProtocol.Service, "reset=", "86400", "actions=", "restart/2500/restart/5000/restart/15000");
-        return true;
-    }
-
-    private static void InstallService()
-    {
-        // Pre-create ProgramData\CarbonVPN\core with Admins/SYSTEM-only ACL during installation
-        // before starting the service so unprivileged users have no directory squatting window.
-        CorePipeSecurity.EnsureProtectedDirectory(GuardProtocol.CoreWorkRoot, enforceSystemAcl: true);
-
-        bool created = EnsureServiceRegistered();
         try
-        {
-            using var wfp = new FilteringEngine(false);
-            WriteWfpGuardState(wfp.Installed() || GuardRequested());
-            ChangeRunning(true);
-        }
-        catch
-        {
-            if (created)
-            {
-                try { ChangeRunning(false); } catch { }
-                try { Configure("delete", GuardProtocol.Service); } catch { }
-            }
-            throw;
-        }
-    }
-
-    private static void EnableGuard()
-    {
-        CorePipeSecurity.EnsureProtectedDirectory(GuardProtocol.CoreWorkRoot, enforceSystemAcl: true);
-
-        using var wfp = new FilteringEngine(false);
-        bool originalWfp = wfp.Installed() || GuardRequested();
-        bool created = EnsureServiceRegistered();
-        try
-        {
-            if (!created)
-            {
-                ChangeRunning(false);
-            }
-            wfp.SetBaseline(true);
-            WriteWfpGuardState(true);
-            ChangeRunning(true);
-        }
-        catch
-        {
-            // A first activation that failed must not strand the user offline.
-            // Never undo a pre-existing, deliberately enabled protection.
-            if (!originalWfp)
-            {
-                try { ChangeRunning(false); } catch { }
-                RemoveBaseline(wfp, registered: true);
-                if (created)
-                {
-                    try { Configure("delete", GuardProtocol.Service); } catch { }
-                }
-                else
-                {
-                    try { ChangeRunning(true); } catch { }
-                }
-            }
-            throw;
-        }
-    }
-
-    private static void DisableGuardKeepService()
-    {
-        bool registered = Registered();
-        using var wfp = new FilteringEngine(false);
-        if (registered) ChangeRunning(false);
-        try { RemoveBaseline(wfp, registered); }
-        finally { if (registered) ChangeRunning(true); }
-    }
-
-    private static void TearDownAll(bool removeWorkRoot)
-    {
-        bool exists = ServiceKeyExists();
-        if (exists)
-        {
-            try { ChangeRunning(false); } catch { }
-        }
-        using var wfp = new FilteringEngine(false);
-        RemoveBaseline(wfp, exists);
-        if (exists)
         {
             Configure("delete", GuardProtocol.Service);
         }
-        TryCleanupWorkDir(removeWorkRoot);
+        catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorServiceDoesNotExist)
+        {
+            return false;
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorServiceMarkedForDelete)
+        {
+            // Already marked for deletion; wait briefly for SCM cleanup.
+        }
+
+        long deadline = Environment.TickCount64 + 6000;
+        while (ServiceKeyExists() && Environment.TickCount64 < deadline)
+        {
+            Thread.Sleep(150);
+        }
+
+        return true;
     }
 
     private static void TryCleanupWorkDir(bool removeDirectory)
     {
+        TryDeleteConfigArtifacts(GuardProtocol.CoreWorkRoot);
+        if (removeDirectory)
+        {
+            TryDeleteDirectory(GuardProtocol.CoreWorkRoot);
+            TryDeleteDirectory(GuardProtocol.PortableWorkRoot);
+        }
+    }
+
+    private static void TryDeleteConfigArtifacts(string directory)
+    {
         try
         {
-            string configPath = Path.Combine(GuardProtocol.CoreWorkRoot, "config.yaml");
+            if (!Directory.Exists(directory)) return;
+            string configPath = Path.Combine(directory, "config.yaml");
             if (File.Exists(configPath)) File.Delete(configPath);
-            if (removeDirectory && Directory.Exists(GuardProtocol.CoreWorkRoot))
+            foreach (string tmp in Directory.GetFiles(directory, "config.yaml.tmp.*"))
             {
-                Directory.Delete(GuardProtocol.CoreWorkRoot, recursive: true);
+                try { File.Delete(tmp); } catch { }
             }
         }
         catch
         {
             // Best-effort cleanup.
+        }
+    }
+
+    private static void TryDeleteDirectory(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup.
+        }
+    }
+
+    private sealed class WindowsGuardMaintenanceOps : IGuardMaintenanceOps
+    {
+        public bool ServiceKeyExists() => Program.ServiceKeyExists();
+        public bool IsRegisteredWithTrustedImage() => Program.Registered();
+        public void EnsureProtectedWorkDir() => CorePipeSecurity.EnsureProtectedDirectory(GuardProtocol.CoreWorkRoot, enforceSystemAcl: true);
+        public void ConfigureService(params string[] args) => Program.Configure(args);
+        public void DisableFailureRecovery() => Program.Configure("failure", GuardProtocol.Service, "reset=", "86400", "actions=", "");
+        public void RestoreFailureRecovery() => Program.Configure("failure", GuardProtocol.Service, "reset=", "86400", "actions=", "restart/2500/restart/5000/restart/15000");
+        public void StartServiceAndVerifyRunning() => Program.ChangeRunning(true);
+        public void StopServiceAndVerifyExited() => Program.ChangeRunning(false);
+        public bool DeleteServiceIfPresent() => Program.DeleteServiceAndVerifyRemoved();
+        public bool IsGuardRequested() => Program.GuardRequested();
+        public void WriteWfpGuardState(bool enabled) => Program.WriteWfpGuardState(enabled);
+        public void TryCleanupWorkDir(bool removeDirectory) => Program.TryCleanupWorkDir(removeDirectory);
+
+        public bool IsWfpBaselineInstalled()
+        {
+            using var wfp = new FilteringEngine(false);
+            return wfp.Installed();
+        }
+
+        public void SetWfpBaseline(bool enabled)
+        {
+            using var wfp = new FilteringEngine(false);
+            wfp.SetBaseline(enabled);
         }
     }
 
