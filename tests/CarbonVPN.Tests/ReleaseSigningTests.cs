@@ -245,7 +245,7 @@ public sealed class ReleaseSigningTests
         byte[] setup = BuildSyntheticSetupBytes(2048);
         byte[] zip = BuildSyntheticPortableZip("2.1.0", padOverOneMegabyte: false);
         byte[] manifest = BuildManifestBytes("2.1.0", setup, zip);
-        byte[] sig = ReleaseManifestVerifier.SignManifestForTests(manifest, keys.Primary, keys.PrimaryId);
+        byte[] sig = TestManifestSigner.Sign(manifest, keys.Primary, keys.PrimaryId);
 
         var exEmpty = Assert.Throws<ReleaseVerificationException>(() =>
             ReleaseManifestVerifier.Verify(manifest, sig, empty, FixedNowUtc, "2.0.0", "v2.1.0", "installer"));
@@ -279,7 +279,7 @@ public sealed class ReleaseSigningTests
         byte[] setup = BuildSyntheticSetupBytes();
         byte[] zip = BuildSyntheticPortableZip("2.1.0");
         byte[] manifest = BuildManifestBytes("2.1.0", setup, zip);
-        byte[] sig = ReleaseManifestVerifier.SignManifestForTests(manifest, keys.Primary, keys.PrimaryId);
+        byte[] sig = TestManifestSigner.Sign(manifest, keys.Primary, keys.PrimaryId);
 
         // 1. Tamper 1 byte in release.json (even trailing whitespace) -> InvalidSignature.
         byte[] tamperedManifest = (byte[])manifest.Clone();
@@ -370,7 +370,7 @@ public sealed class ReleaseSigningTests
         byte[] genuineSetup = BuildSyntheticSetupBytes();
         byte[] genuineZip = BuildSyntheticPortableZip("2.1.0");
         byte[] genuineManifest = BuildManifestBytes("2.1.0", genuineSetup, genuineZip);
-        byte[] genuineSig = ReleaseManifestVerifier.SignManifestForTests(genuineManifest, keys.Primary, keys.PrimaryId);
+        byte[] genuineSig = TestManifestSigner.Sign(genuineManifest, keys.Primary, keys.PrimaryId);
 
         // Attacker replaces Setup.exe AND updates GitHub's digest to match malicious bytes.
         byte[] evilSetup = BuildSyntheticSetupBytes(genuineSetup.Length);
@@ -412,7 +412,7 @@ public sealed class ReleaseSigningTests
             Assert.Equal(ReleaseVerificationError.InvalidSignature, exB.ErrorCode);
 
             // Case C: Attacker ALSO re-signs evilManifest with attacker's own key -> UntrustedKey / InvalidSignature.
-            byte[] attackerSigForgedId = ReleaseManifestVerifier.SignManifestForTests(evilManifest, keys.Attacker, keys.PrimaryId);
+            byte[] attackerSigForgedId = TestManifestSigner.Sign(evilManifest, keys.Attacker, keys.PrimaryId);
             var svcForgedSig = CreateService(store, req => req.RequestUri!.AbsoluteUri switch
             {
                 AppUpdateService.LatestReleaseApiUrl => new(HttpStatusCode.OK) { Content = new StringContent(evilApiJson) },
@@ -440,7 +440,7 @@ public sealed class ReleaseSigningTests
         byte[] manifest = BuildManifestBytes("2.1.0", setup, zip);
 
         // 1. Unknown keyId signed by attacker key -> UntrustedKey.
-        byte[] unknownKeySig = ReleaseManifestVerifier.SignManifestForTests(manifest, keys.Attacker, keys.AttackerId);
+        byte[] unknownKeySig = TestManifestSigner.Sign(manifest, keys.Attacker, keys.AttackerId);
         var exUnknown = Assert.Throws<ReleaseVerificationException>(() =>
             ReleaseManifestVerifier.Verify(manifest, unknownKeySig, store, FixedNowUtc, "2.0.0", "v2.1.0", "installer"));
         Assert.Equal(ReleaseVerificationError.UntrustedKey, exUnknown.ErrorCode);
@@ -463,7 +463,7 @@ public sealed class ReleaseSigningTests
         byte[] manifestWithPublicKey = BuildManifestBytes(
             "2.1.0", setup, zip,
             extraRootFields: new Dictionary<string, object> { ["publicKey"] = keys.Attacker.ExportSubjectPublicKeyInfoPem() });
-        byte[] sigForInjectedManifest = ReleaseManifestVerifier.SignManifestForTests(manifestWithPublicKey, keys.Primary, keys.PrimaryId);
+        byte[] sigForInjectedManifest = TestManifestSigner.Sign(manifestWithPublicKey, keys.Primary, keys.PrimaryId);
         var exInjectedManifest = Assert.Throws<ReleaseVerificationException>(() =>
             ReleaseManifestVerifier.Verify(manifestWithPublicKey, sigForInjectedManifest, store, FixedNowUtc, "2.0.0", "v2.1.0", "installer"));
         Assert.Equal(ReleaseVerificationError.ForbiddenFieldInPayload, exInjectedManifest.ErrorCode);
@@ -496,7 +496,7 @@ public sealed class ReleaseSigningTests
         byte[] setup = BuildSyntheticSetupBytes(4096);
         byte[] zip = BuildSyntheticPortableZip("2.1.0", padOverOneMegabyte: false);
         byte[] manifest = BuildManifestBytes("2.1.0", setup, zip);
-        byte[] sig = ReleaseManifestVerifier.SignManifestForTests(manifest, keys.Primary, keys.PrimaryId);
+        byte[] sig = TestManifestSigner.Sign(manifest, keys.Primary, keys.PrimaryId);
 
         string apiJson = BuildGitHubApiReleaseJson(
             "v2.1.0",
@@ -558,7 +558,7 @@ public sealed class ReleaseSigningTests
         // 1. Expiration boundary: valid 1 second before expiry, blocked 1 second after expiry.
         DateTimeOffset expires = FixedNowUtc.AddDays(30);
         byte[] validManifest = BuildManifestBytes("2.1.0", setup, zip, issuedAtUtc: FixedNowUtc.AddDays(-1), expiresAtUtc: expires);
-        byte[] validSig = ReleaseManifestVerifier.SignManifestForTests(validManifest, keys.Primary, keys.PrimaryId);
+        byte[] validSig = TestManifestSigner.Sign(validManifest, keys.Primary, keys.PrimaryId);
 
         VerifiedReleaseManifest ok = ReleaseManifestVerifier.Verify(
             validManifest, validSig, store, expires.AddSeconds(-1), "2.0.0", "v2.1.0", "installer");
@@ -570,7 +570,7 @@ public sealed class ReleaseSigningTests
 
         // 2. Far-future issuedAtUtc (> +24h) is blocked.
         byte[] futureManifest = BuildManifestBytes("2.1.0", setup, zip, issuedAtUtc: FixedNowUtc.AddDays(5), expiresAtUtc: FixedNowUtc.AddDays(90));
-        byte[] futureSig = ReleaseManifestVerifier.SignManifestForTests(futureManifest, keys.Primary, keys.PrimaryId);
+        byte[] futureSig = TestManifestSigner.Sign(futureManifest, keys.Primary, keys.PrimaryId);
         var exFuture = Assert.Throws<ReleaseVerificationException>(() =>
             ReleaseManifestVerifier.Verify(futureManifest, futureSig, store, FixedNowUtc, "2.0.0", "v2.1.0", "installer"));
         Assert.Equal(ReleaseVerificationError.NotYetValidManifest, exFuture.ErrorCode);
@@ -591,13 +591,13 @@ public sealed class ReleaseSigningTests
 
         // 5. Wrong project / wrong architecture -> ProjectMismatch / ArchitectureMismatch.
         byte[] wrongProjectManifest = BuildManifestBytes("2.1.0", setup, zip, project: "EvilOrg/CarbonVPN");
-        byte[] wrongProjectSig = ReleaseManifestVerifier.SignManifestForTests(wrongProjectManifest, keys.Primary, keys.PrimaryId);
+        byte[] wrongProjectSig = TestManifestSigner.Sign(wrongProjectManifest, keys.Primary, keys.PrimaryId);
         var exProj = Assert.Throws<ReleaseVerificationException>(() =>
             ReleaseManifestVerifier.Verify(wrongProjectManifest, wrongProjectSig, store, FixedNowUtc, "2.0.0", "v2.1.0", "installer"));
         Assert.Equal(ReleaseVerificationError.ProjectMismatch, exProj.ErrorCode);
 
         byte[] wrongArchManifest = BuildManifestBytes("2.1.0", setup, zip, architecture: "win-arm64");
-        byte[] wrongArchSig = ReleaseManifestVerifier.SignManifestForTests(wrongArchManifest, keys.Primary, keys.PrimaryId);
+        byte[] wrongArchSig = TestManifestSigner.Sign(wrongArchManifest, keys.Primary, keys.PrimaryId);
         var exArch = Assert.Throws<ReleaseVerificationException>(() =>
             ReleaseManifestVerifier.Verify(wrongArchManifest, wrongArchSig, store, FixedNowUtc, "2.0.0", "v2.1.0", "installer"));
         Assert.Equal(ReleaseVerificationError.ArchitectureMismatch, exArch.ErrorCode);
@@ -615,7 +615,7 @@ public sealed class ReleaseSigningTests
         byte[] manifest220 = BuildManifestBytes("2.2.0", setup, zip);
 
         // Transition release v2.2.0 is signed with the pre-trusted backup key.
-        byte[] sigByBackup = ReleaseManifestVerifier.SignManifestForTests(manifest220, keys.Backup, keys.BackupId);
+        byte[] sigByBackup = TestManifestSigner.Sign(manifest220, keys.Backup, keys.BackupId);
         string apiJson = BuildGitHubApiReleaseJson(
             "v2.2.0",
             "CarbonVPN-Setup-2.2.0-win-x64.exe", setup,
@@ -661,13 +661,13 @@ public sealed class ReleaseSigningTests
 
             // 2. After rotation, a release signed by the revoked old primary key is REJECTED with RevokedKey.
             byte[] manifest230 = BuildManifestBytes("2.3.0", setup, zip);
-            byte[] sigByRevokedPrimary = ReleaseManifestVerifier.SignManifestForTests(manifest230, keys.Primary, keys.PrimaryId);
+            byte[] sigByRevokedPrimary = TestManifestSigner.Sign(manifest230, keys.Primary, keys.PrimaryId);
             var exRevoked = Assert.Throws<ReleaseVerificationException>(() =>
                 ReleaseManifestVerifier.Verify(manifest230, sigByRevokedPrimary, rotatedClientStore, FixedNowUtc, "2.2.0", "v2.3.0", "installer"));
             Assert.Equal(ReleaseVerificationError.RevokedKey, exRevoked.ErrorCode);
 
             // 3. The rotated client accepts both the promoted primary (old backup) and the new next-generation backup key.
-            byte[] sigByNewBackup = ReleaseManifestVerifier.SignManifestForTests(manifest230, keys.NextBackup, keys.NextBackupId);
+            byte[] sigByNewBackup = TestManifestSigner.Sign(manifest230, keys.NextBackup, keys.NextBackupId);
             VerifiedReleaseManifest verifiedNext = ReleaseManifestVerifier.Verify(
                 manifest230, sigByNewBackup, rotatedClientStore, FixedNowUtc, "2.2.0", "v2.3.0", "installer");
             Assert.Equal(keys.NextBackupId, verifiedNext.VerifiedKeyId);
@@ -687,7 +687,7 @@ public sealed class ReleaseSigningTests
         byte[] setup = BuildSyntheticSetupBytes();
         byte[] zip = BuildSyntheticPortableZip("2.1.0");
         byte[] manifest = BuildManifestBytes("2.1.0", setup, zip);
-        byte[] sig = ReleaseManifestVerifier.SignManifestForTests(manifest, keys.Primary, keys.PrimaryId);
+        byte[] sig = TestManifestSigner.Sign(manifest, keys.Primary, keys.PrimaryId);
         string apiJson = BuildGitHubApiReleaseJson(
             "v2.1.0",
             "CarbonVPN-Setup-2.1.0-win-x64.exe", setup,

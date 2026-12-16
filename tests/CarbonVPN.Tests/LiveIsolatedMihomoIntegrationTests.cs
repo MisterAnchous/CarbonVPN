@@ -86,7 +86,6 @@ public sealed class LiveIsolatedMihomoIntegrationTests
             return;
         }
 
-        string runtimeDir = TestPaths.ResolveRuntimeDir();
         string tempDir = CreateWorkDir();
         try
         {

@@ -354,6 +354,42 @@ public sealed class ClashRoutingTests : IDisposable
     }
 
     [Fact]
+    public async Task SpeedLimitsPersistAndChangeWithoutRestartingCore()
+    {
+        var entry = new SubscriptionCatalog(_root).Stage(Entry(Profile));
+        var cfg = Config(entry);
+        cfg.AutoPingEnabled = false;
+        cfg.Profiles = [entry.Profile];
+        var store = new ConfigStore(_root);
+        store.Save(cfg);
+        string runtime = Path.GetDirectoryName(TestPaths.ResolveMihomoExe())!;
+        using (var first = new VpnController(_root, runtime) { IsSelfTestMode = true })
+        {
+            await first.InitializeAsync();
+            Assert.Empty(first.GetSnapshot().SpeedLimits);
+            await first.SetSpeedLimitAsync("chrome.exe", 60, 0);
+            await Assert.ThrowsAsync<ArgumentException>(() => first.SetSpeedLimitAsync("chrome.exe", -1, 0));
+            await Assert.ThrowsAsync<ArgumentException>(() => first.SetSpeedLimitAsync("chrome.exe", 0, 10001));
+            await Assert.ThrowsAsync<ArgumentException>(() => first.SetSpeedLimitAsync("dir/app.exe", 60, 0));
+        }
+
+        using var app = new VpnController(_root, runtime) { IsSelfTestMode = true };
+        await app.InitializeAsync();
+        var state = await app.StartCoreAsync(bypassForeignCheck: true);
+        Assert.Equal(new AppSpeedLimit("chrome.exe", 60, 0), Assert.Single(state.SpeedLimits));
+        var pid = app.CoreProcessId;
+        Assert.NotNull(pid);
+        await app.SetSpeedLimitAsync("CHROME.exe", 50, 5);
+        Assert.Equal(new AppSpeedLimit("CHROME.exe", 50, 5), Assert.Single(store.Load().SpeedLimits));
+        await app.SetSpeedLimitAsync("steam.exe", 20, 0);
+        await app.SetSpeedLimitAsync("chrome.exe", 0, 0);
+        Assert.Equal("steam.exe", Assert.Single(store.Load().SpeedLimits).Process);
+        Assert.Empty((await app.SetSpeedLimitAsync("steam.exe", 0, 0)).SpeedLimits);
+        Assert.Equal(pid, app.CoreProcessId);
+        await app.StopCoreAsync();
+    }
+
+    [Fact]
     public async Task CachedSmartRulesCanSwitchAndSurviveMainChangesWithoutTun()
     {
         var entry = new SubscriptionCatalog(_root).Stage(Entry(Profile));

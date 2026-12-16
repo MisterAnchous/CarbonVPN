@@ -6,12 +6,7 @@ using static CarbonVPN.Core.Services.JsonSubscriptionHelpers;
 
 namespace CarbonVPN.Core.Services;
 
-/// <summary>
-/// Local Xray JSON converter supporting single configs, arrays of configs (Remnawave/Marzban/3x-ui subJsonPath),
-/// and standalone outbound objects. Enforces 3-tier compatibility classification (Compatible / PartiallyCompatible /
-/// Incompatible), never silently drops critical security/auth/TLS/REALITY/chain/transport fields, and never
-/// executes client inbounds, routing rules, DNS, API, or scripts.
-/// </summary>
+// Import proxy definitions only. Client routing, listeners and DNS stay local to the source config.
 internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
 {
     private static readonly HashSet<string> IgnoredClientTopLevelKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -46,103 +41,87 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
         SubscriptionImportLimits limits,
         bool includePartial)
     {
-        string text = detected.EffectiveText;
-        if (string.IsNullOrWhiteSpace(text) || FormatDetector.LooksLikeHtml(text))
-        {
-            return null;
-        }
+        using var doc = OpenDocument(detected, limits);
+        if (doc is null) return null;
 
-        JsonDocument doc;
-        try
-        {
-            doc = JsonDocument.Parse(text, CreateBoundedJsonOptions(limits));
-        }
-        catch
-        {
-            return null;
-        }
+        JsonElement root = doc.RootElement;
+        DocumentSubscriptionMeta docMeta = new();
+        SubscriptionValidationReport report = new() { Format = detected.FormatId };
+        List<JsonProxyCandidate> candidates = [];
+        HashSet<string> usedNames = new(StringComparer.Ordinal);
 
-        using (doc)
+        if (root.ValueKind == JsonValueKind.Object)
         {
-            JsonElement root = doc.RootElement;
-            DocumentSubscriptionMeta docMeta = new();
-            SubscriptionValidationReport report = new() { Format = detected.FormatId };
-            List<JsonProxyCandidate> candidates = [];
-            HashSet<string> usedNames = new(StringComparer.Ordinal);
-
-            if (root.ValueKind == JsonValueKind.Object)
+            if (TryGetProp(root, "outbounds", out _) || TryGetProp(root, "outbound", out _))
             {
-                if (TryGetProp(root, "outbounds", out _) || TryGetProp(root, "outbound", out _))
+                string? remarks = GetString(root, "remarks");
+                if (!string.IsNullOrWhiteSpace(remarks))
                 {
-                    string? remarks = GetString(root, "remarks");
-                    if (!string.IsNullOrWhiteSpace(remarks))
-                    {
-                        docMeta.Title = SubscriptionMetadataExtractor.DecodeProfileTitle(remarks.Trim());
-                    }
-                    ProcessConfigObject(root, remarks, candidates, usedNames, report, limits);
+                    docMeta.Title = SubscriptionMetadataExtractor.DecodeProfileTitle(remarks.Trim());
                 }
-                else if (TryGetProp(root, "protocol", out _))
-                {
-                    ProcessOutboundList([root], remarks: null, candidates, usedNames, report, limits);
-                }
-                else
-                {
-                    return null;
-                }
+                ProcessConfigObject(root, remarks, candidates, usedNames, report, limits);
             }
-            else if (root.ValueKind == JsonValueKind.Array)
+            else if (TryGetProp(root, "protocol", out _))
             {
-                List<JsonElement> standaloneOutbounds = [];
-                int configCount = 0;
-                foreach (JsonElement item in root.EnumerateArray())
-                {
-                    if (item.ValueKind != JsonValueKind.Object)
-                    {
-                        report.RecordIncompatibleNode("item", "unknown", "invalid_json_entry");
-                        continue;
-                    }
-
-                    if (TryGetProp(item, "outbounds", out _) || TryGetProp(item, "outbound", out _))
-                    {
-                        configCount++;
-                        if (configCount > limits.MaxNodeCount)
-                        {
-                            report.RecordTruncatedNode();
-                            continue;
-                        }
-                        string? remarks = GetString(item, "remarks");
-                        ProcessConfigObject(item, remarks, candidates, usedNames, report, limits);
-                    }
-                    else if (TryGetProp(item, "protocol", out _))
-                    {
-                        standaloneOutbounds.Add(item);
-                    }
-                    else
-                    {
-                        report.RecordIncompatibleNode("item", "unknown", "invalid_json_entry");
-                    }
-                }
-
-                if (standaloneOutbounds.Count > 0)
-                {
-                    ProcessOutboundList(standaloneOutbounds, remarks: null, candidates, usedNames, report, limits);
-                }
+                ProcessOutboundList([root], remarks: null, candidates, usedNames, report, limits);
             }
             else
             {
                 return null;
             }
-
-            return FinalizeCandidates(
-                candidates,
-                staticGroups: [],
-                sourceFormat: "XRAY-JSON",
-                detected,
-                docMeta,
-                report,
-                limits,
-                includePartial);
         }
+        else if (root.ValueKind == JsonValueKind.Array)
+        {
+            List<JsonElement> standaloneOutbounds = [];
+            int configCount = 0;
+            foreach (JsonElement item in root.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    report.RecordIncompatibleNode("item", "unknown", "invalid_json_entry");
+                    continue;
+                }
+
+                if (TryGetProp(item, "outbounds", out _) || TryGetProp(item, "outbound", out _))
+                {
+                    configCount++;
+                    if (configCount > limits.MaxNodeCount)
+                    {
+                        report.RecordTruncatedNode();
+                        continue;
+                    }
+                    string? remarks = GetString(item, "remarks");
+                    ProcessConfigObject(item, remarks, candidates, usedNames, report, limits);
+                }
+                else if (TryGetProp(item, "protocol", out _))
+                {
+                    standaloneOutbounds.Add(item);
+                }
+                else
+                {
+                    report.RecordIncompatibleNode("item", "unknown", "invalid_json_entry");
+                }
+            }
+
+            if (standaloneOutbounds.Count > 0)
+            {
+                ProcessOutboundList(standaloneOutbounds, remarks: null, candidates, usedNames, report, limits);
+            }
+        }
+        else
+        {
+            return null;
+        }
+
+        return FinalizeCandidates(
+            candidates,
+            staticGroups: [],
+            sourceFormat: "XRAY-JSON",
+            detected,
+            docMeta,
+            report,
+            limits,
+            includePartial);
     }
 
     private static void ProcessConfigObject(
@@ -513,7 +492,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
 
         if (proto == "wireguard")
         {
-            if (!TryConvertXrayWireGuard(settings, hasStreamSettings ? streamSettings : default, hasStreamSettings, displayLabel, out Dictionary<string, object?>? wgProxy, out List<string> wgDiffs, out string? wgErr))
+            if (!TryConvertXrayWireGuard(settings, hasStreamSettings ? streamSettings : default, hasStreamSettings, out Dictionary<string, object?>? wgProxy, out List<string> wgDiffs, out string? wgErr))
             {
                 report.RecordIncompatibleNode(displayLabel, proto, wgErr ?? "invalid_wireguard");
                 return [];
@@ -533,7 +512,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
             return [(cand, rawDialer)];
         }
 
-        if (!TryExtractXrayProtocolEntries(proto, settings, displayLabel, out List<(Dictionary<string, object?> Proxy, List<string> Diffs)> entries, out string? protoErr))
+        if (!TryExtractXrayProtocolEntries(proto, settings, out List<(Dictionary<string, object?> Proxy, List<string> Diffs)> entries, out string? protoErr))
         {
             report.RecordIncompatibleNode(displayLabel, proto, protoErr ?? "invalid_settings");
             return [];
@@ -594,10 +573,89 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
         return result;
     }
 
+    private static Dictionary<string, object?>? ConvertVlessUser(
+        JsonElement user, string server, int port, string uuid, out string? errorCode)
+    {
+        errorCode = null;
+        string encryption = (GetString(user, "encryption") ?? "none").Trim();
+        if (!IsValidVlessEncryption(encryption))
+        {
+            errorCode = "unsupported_vless_encryption";
+            return null;
+        }
+
+        string flow = (GetString(user, "flow") ?? string.Empty).Trim();
+        string? mappedFlow = null;
+        if (!string.IsNullOrEmpty(flow))
+        {
+            if (flow.Equals("xtls-rprx-vision", StringComparison.OrdinalIgnoreCase) ||
+                flow.Equals("xtls-rprx-vision-udp443", StringComparison.OrdinalIgnoreCase))
+            {
+                mappedFlow = "xtls-rprx-vision";
+            }
+            else
+            {
+                errorCode = "unsupported_flow";
+                return null;
+            }
+        }
+
+        Dictionary<string, object?> map = new(StringComparer.Ordinal)
+        {
+            ["type"] = "vless",
+            ["server"] = server,
+            ["port"] = port,
+            ["uuid"] = uuid,
+            ["udp"] = true
+        };
+        if (mappedFlow is not null) map["flow"] = mappedFlow;
+        if (!encryption.Equals("none", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(encryption))
+        {
+            map["encryption"] = encryption;
+        }
+
+        string? packetEncoding = GetString(user, "packetEncoding")?.Trim();
+        if (!string.IsNullOrWhiteSpace(packetEncoding))
+        {
+            map["packet-encoding"] = packetEncoding;
+        }
+        return map;
+    }
+
+    private static Dictionary<string, object?>? ConvertVmessUser(
+        JsonElement user, string server, int port, string uuid, out string? errorCode)
+    {
+        errorCode = null;
+        string cipher = (GetString(user, "security") ?? "auto").Trim().ToLowerInvariant();
+        if (!SupportedVmessCiphers.Contains(cipher))
+        {
+            errorCode = "unsupported_cipher";
+            return null;
+        }
+
+        int alterId = GetInt(user, "alterId") ?? 0;
+        if (alterId < 0)
+        {
+            errorCode = "invalid_credentials";
+            return null;
+        }
+
+        Dictionary<string, object?> map = new(StringComparer.Ordinal)
+        {
+            ["type"] = "vmess",
+            ["server"] = server,
+            ["port"] = port,
+            ["uuid"] = uuid,
+            ["alterId"] = alterId,
+            ["cipher"] = cipher,
+            ["udp"] = true
+        };
+        return map;
+    }
+
     private static bool TryExtractXrayProtocolEntries(
         string proto,
         JsonElement settings,
-        string displayLabel,
         out List<(Dictionary<string, object?> Proxy, List<string> Diffs)> entries,
         out string? errorCode)
     {
@@ -606,7 +664,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
 
         switch (proto)
         {
-            case "vless":
+            case "vless" or "vmess":
             {
                 if (!TryGetProp(settings, "vnext", out JsonElement vnext) || vnext.ValueKind != JsonValueKind.Array || vnext.GetArrayLength() == 0)
                 {
@@ -634,7 +692,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                     foreach (JsonElement user in users.EnumerateArray())
                     {
                         if (user.ValueKind != JsonValueKind.Object) continue;
-                        if (HasNonEmptyProperty(user, "reverse"))
+                        if (proto == "vless" && HasNonEmptyProperty(user, "reverse"))
                         {
                             errorCode = "unsupported_vless_reverse";
                             return false;
@@ -647,126 +705,20 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                             return false;
                         }
 
-                        string encryption = (GetString(user, "encryption") ?? "none").Trim();
-                        if (!IsValidVlessEncryption(encryption))
-                        {
-                            errorCode = "unsupported_vless_encryption";
-                            return false;
-                        }
-
-                        string flow = (GetString(user, "flow") ?? string.Empty).Trim();
-                        string? mappedFlow = null;
-                        if (!string.IsNullOrEmpty(flow))
-                        {
-                            if (flow.Equals("xtls-rprx-vision", StringComparison.OrdinalIgnoreCase) ||
-                                flow.Equals("xtls-rprx-vision-udp443", StringComparison.OrdinalIgnoreCase))
-                            {
-                                mappedFlow = "xtls-rprx-vision";
-                            }
-                            else
-                            {
-                                errorCode = "unsupported_flow";
-                                return false;
-                            }
-                        }
-
-                        Dictionary<string, object?> map = new(StringComparer.Ordinal)
-                        {
-                            ["type"] = "vless",
-                            ["server"] = server,
-                            ["port"] = port.Value,
-                            ["uuid"] = uuid,
-                            ["udp"] = true
-                        };
-                        if (mappedFlow is not null) map["flow"] = mappedFlow;
-                        if (!encryption.Equals("none", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(encryption))
-                        {
-                            map["encryption"] = encryption;
-                        }
-
-                        string? packetEncoding = GetString(user, "packetEncoding")?.Trim();
-                        if (!string.IsNullOrWhiteSpace(packetEncoding))
-                        {
-                            map["packet-encoding"] = packetEncoding;
-                        }
-
-                        entries.Add((map, []));
-                    }
-                }
-
-                return entries.Count > 0 || (errorCode = "missing_credentials") == null;
-            }
-
-            case "vmess":
-            {
-                if (!TryGetProp(settings, "vnext", out JsonElement vnext) || vnext.ValueKind != JsonValueKind.Array || vnext.GetArrayLength() == 0)
-                {
-                    errorCode = "missing_vnext";
-                    return false;
-                }
-
-                foreach (JsonElement srv in vnext.EnumerateArray())
-                {
-                    if (srv.ValueKind != JsonValueKind.Object) continue;
-                    string? server = GetString(srv, "address")?.Trim();
-                    int? port = GetInt(srv, "port");
-                    if (string.IsNullOrWhiteSpace(server) || port is not (> 0 and <= 65535))
-                    {
-                        errorCode = "invalid_endpoint";
-                        return false;
-                    }
-
-                    if (!TryGetProp(srv, "users", out JsonElement users) || users.ValueKind != JsonValueKind.Array || users.GetArrayLength() == 0)
-                    {
-                        errorCode = "missing_credentials";
-                        return false;
-                    }
-
-                    foreach (JsonElement user in users.EnumerateArray())
-                    {
-                        if (user.ValueKind != JsonValueKind.Object) continue;
-                        string? uuid = GetString(user, "id")?.Trim();
-                        if (string.IsNullOrWhiteSpace(uuid))
-                        {
-                            errorCode = "missing_credentials";
-                            return false;
-                        }
-
-                        string cipher = (GetString(user, "security") ?? "auto").Trim().ToLowerInvariant();
-                        if (!SupportedVmessCiphers.Contains(cipher))
-                        {
-                            errorCode = "unsupported_cipher";
-                            return false;
-                        }
-
-                        int alterId = GetInt(user, "alterId") ?? 0;
-                        if (alterId < 0)
-                        {
-                            errorCode = "invalid_credentials";
-                            return false;
-                        }
-
-                        Dictionary<string, object?> map = new(StringComparer.Ordinal)
-                        {
-                            ["type"] = "vmess",
-                            ["server"] = server,
-                            ["port"] = port.Value,
-                            ["uuid"] = uuid,
-                            ["alterId"] = alterId,
-                            ["cipher"] = cipher,
-                            ["udp"] = true
-                        };
+                        var map = proto == "vless"
+                            ? ConvertVlessUser(user, server, port.Value, uuid, out errorCode)
+                            : ConvertVmessUser(user, server, port.Value, uuid, out errorCode);
+                        if (map is null) return false;
 
                         List<string> diffs = [];
-                        if (HasNonEmptyProperty(user, "experiments"))
+                        if (proto == "vmess" && HasNonEmptyProperty(user, "experiments"))
                         {
                             diffs.Add("ignored_vmess_experiments");
                         }
                         entries.Add((map, diffs));
                     }
                 }
-
-                return entries.Count > 0 || (errorCode = "missing_credentials") == null;
+                break;
             }
 
             case "trojan":
@@ -809,7 +761,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                     }, []));
                 }
 
-                return entries.Count > 0 || (errorCode = "missing_credentials") == null;
+                break;
             }
 
             case "shadowsocks":
@@ -865,7 +817,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                     entries.Add((map, []));
                 }
 
-                return entries.Count > 0 || (errorCode = "missing_credentials") == null;
+                break;
             }
 
             case "socks" or "http":
@@ -910,20 +862,23 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                     entries.Add((map, []));
                 }
 
-                return entries.Count > 0 || (errorCode = "missing_servers") == null;
+                break;
             }
 
             default:
                 errorCode = $"unsupported_protocol:{proto}";
                 return false;
         }
+
+        if (entries.Count > 0) return true;
+        errorCode = proto is "socks" or "http" ? "missing_servers" : "missing_credentials";
+        return false;
     }
 
     private static bool TryConvertXrayWireGuard(
         JsonElement settings,
         JsonElement streamSettings,
         bool hasStreamSettings,
-        string displayLabel,
         out Dictionary<string, object?>? proxy,
         out List<string> diffs,
         out string? errorCode)
@@ -1086,7 +1041,6 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
             return false;
         }
 
-        // 1. Security (none / tls / reality)
         string security = (GetString(stream, "security") ?? "none").Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(security)) security = "none";
 
@@ -1149,7 +1103,6 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
             return false;
         }
 
-        // 2. Transport network
         string network = (GetString(stream, "network") ?? "tcp").Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(network) || network == "raw") network = "tcp";
 
@@ -1158,7 +1111,6 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
             return false;
         }
 
-        // 3. Sockopt
         if (TryGetProp(stream, "sockopt", out JsonElement sockopt) && sockopt.ValueKind == JsonValueKind.Object)
         {
             if (!TryApplyXraySockopt(proxy, sockopt, diffs, out errorCode))
@@ -1706,8 +1658,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                     }
                 }
 
-                JsonElement dsXhttp = default;
-                if ((TryGetProp(ds, "xhttpSettings", out dsXhttp) && dsXhttp.ValueKind == JsonValueKind.Object) ||
+                if ((TryGetProp(ds, "xhttpSettings", out JsonElement dsXhttp) && dsXhttp.ValueKind == JsonValueKind.Object) ||
                     (TryGetProp(ds, "splithttpSettings", out dsXhttp) && dsXhttp.ValueKind == JsonValueKind.Object))
                 {
                     if (GetString(dsXhttp, "path") is { Length: > 0 } dp) dsMap["path"] = dp;
@@ -1772,13 +1723,4 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                int.TryParse(s[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out port) &&
                port is >= 1 and <= 65535;
     }
-
-    private static bool HasNonEmptyValue(JsonElement elem) => elem.ValueKind switch
-    {
-        JsonValueKind.Null or JsonValueKind.Undefined => false,
-        JsonValueKind.Array => elem.GetArrayLength() > 0,
-        JsonValueKind.Object => elem.EnumerateObject().Any(),
-        JsonValueKind.String => !string.IsNullOrWhiteSpace(elem.GetString()),
-        _ => true
-    };
 }

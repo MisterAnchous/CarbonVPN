@@ -116,7 +116,8 @@ internal sealed class CorePipeServer : IDisposable
                 finally
                 {
                     // Always reset the server pipe instance (even when State == Broken and IsConnected == false).
-                    try { pipe.Disconnect(); } catch { }
+                    try { pipe.Disconnect(); }
+                    catch (Exception ex) when (ex is IOException or InvalidOperationException) { }
                 }
             }
         }
@@ -289,9 +290,22 @@ internal sealed class CorePipeServer : IDisposable
         }
 
         _disposed = true;
-        try { _cts.Cancel(); } catch { }
-        try { _loopTask?.Wait(1600); } catch { }
-        _cts.Dispose();
+        try
+        {
+            _cts.Cancel();
+            if (_loopTask?.Wait(1600) == false)
+                System.Diagnostics.Trace.TraceWarning("Timed out stopping the core pipe server");
+        }
+        catch (AggregateException ex)
+        {
+            foreach (var error in ex.Flatten().InnerExceptions)
+                if (error is not OperationCanceledException)
+                    System.Diagnostics.Trace.TraceWarning("Core pipe shutdown failed ({0})", error.GetType().Name);
+        }
+        finally
+        {
+            _cts.Dispose();
+        }
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

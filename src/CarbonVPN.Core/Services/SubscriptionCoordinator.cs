@@ -637,19 +637,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             return;
         }
 
-        try
-        {
-            cts.Cancel();
-            task?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore cancellation wait errors.
-        }
-        finally
-        {
-            cts.Dispose();
-        }
+        BackgroundChecks.StopLoop(cts, task);
     }
 
     public static int NormalizeAutoUpdateIntervalHours(int hours)

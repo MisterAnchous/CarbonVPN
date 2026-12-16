@@ -171,7 +171,8 @@ internal sealed class GuardService : ServiceBase
                 catch (Exception) when (ct.IsCancellationRequested) { break; }
                 finally
                 {
-                    try { pipe.Disconnect(); } catch { }
+                    try { pipe.Disconnect(); }
+                    catch (Exception ex) when (ex is IOException or InvalidOperationException) { }
                 }
             }
         }

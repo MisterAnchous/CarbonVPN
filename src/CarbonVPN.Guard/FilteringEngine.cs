@@ -76,7 +76,10 @@ internal sealed unsafe class FilteringEngine : IPermitSession
         }
         catch
         {
-            FwpmTransactionAbort0(_handle);
+            // Preserve the original transaction error if the abort also fails.
+            uint abortError = FwpmTransactionAbort0(_handle);
+            if (abortError != 0)
+                System.Diagnostics.Trace.TraceWarning("WFP transaction abort failed ({0})", abortError);
             throw;
         }
     }

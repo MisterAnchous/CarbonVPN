@@ -160,12 +160,12 @@ public sealed class MihomoConfigGeneratorTests
         Assert.Equal("DIRECT", off["TUNNEL_work"]);
         Assert.Equal("COUNTRY_DE", on["MAIN-VPN"]);
         Assert.Equal("COUNTRY_NL", on["TUNNEL_work"]);
-        Assert.True(VpnController.UsesPreviousSelection(["DIRECT", "TUNNEL_work"], on));
-        Assert.True(VpnController.UsesPreviousSelection(["node", "COUNTRY_DE", "MAIN-VPN"], off));
-        Assert.False(VpnController.UsesPreviousSelection(["node", "COUNTRY_NL", "TUNNEL_work"], on));
-        Assert.False(VpnController.UsesPreviousSelection(["DIRECT", "TUNNEL_direct_app"], on));
-        Assert.False(VpnController.UsesPreviousSelection(["node", "MOSCOW-AUTO", "TUNNEL_moscow_web"], on));
-        Assert.False(VpnController.UsesPreviousSelection([SampleMoscowHy2Node, "TUNNEL_pinned_ru"], off));
+        Assert.True(RoutingEngine.UsesPreviousSelection(["DIRECT", "TUNNEL_work"], on));
+        Assert.True(RoutingEngine.UsesPreviousSelection(["node", "COUNTRY_DE", "MAIN-VPN"], off));
+        Assert.False(RoutingEngine.UsesPreviousSelection(["node", "COUNTRY_NL", "TUNNEL_work"], on));
+        Assert.False(RoutingEngine.UsesPreviousSelection(["DIRECT", "TUNNEL_direct_app"], on));
+        Assert.False(RoutingEngine.UsesPreviousSelection(["node", "MOSCOW-AUTO", "TUNNEL_moscow_web"], on));
+        Assert.False(RoutingEngine.UsesPreviousSelection([SampleMoscowHy2Node, "TUNNEL_pinned_ru"], off));
     }
 
     [Theory]

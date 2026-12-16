@@ -19,10 +19,10 @@ namespace CarbonVPN.Tests;
 // - 03.2 GuardMaintenance stop-error propagation, exit verification, idempotency, local crash config cleanup,
 //        no clash:// auto-hijack in installer, and WFP SYSTEM-SID invariant.
 [Collection("ClashLoopback")]
-public sealed class Stage03SecurityHardeningTests : IDisposable
+public sealed class SecurityHardeningTests : IDisposable
 {
     private const string ValidSecret = "0123456789abcdef0123456789abcdef";
-    private readonly string _root = Directory.CreateTempSubdirectory("CarbonVPN-Stage03-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("CarbonVPN-Security-").FullName;
 
     public void Dispose()
     {
@@ -82,9 +82,7 @@ public sealed class Stage03SecurityHardeningTests : IDisposable
             """;
     }
 
-    // -------------------------------------------------------------------------
     // 03.1 Protocol schemas, local file blocking, proxy-group & rule hardening
-    // -------------------------------------------------------------------------
 
     [Theory]
     [InlineData("tailscale", "state-dir: C:\\Windows\\Temp\\ts")]
@@ -399,9 +397,7 @@ public sealed class Stage03SecurityHardeningTests : IDisposable
         Assert.DoesNotContain(leakedPassword, yamlErr, StringComparison.Ordinal);
     }
 
-    // -------------------------------------------------------------------------
     // 03.2 GuardMaintenance lifecycle, local core crash cleanup, installer clash:// policy
-    // -------------------------------------------------------------------------
 
     private sealed class FakeMaintenanceOps : IGuardMaintenanceOps
     {

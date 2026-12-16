@@ -20,17 +20,6 @@ internal sealed class AppImportSession
     private SettingsBackup? _pendingRestore;
     private string? _pendingRestoreSource;
 
-    internal bool HasPendingImport
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _pendingImportPreview is not null || !string.IsNullOrWhiteSpace(_pendingImportError);
-            }
-        }
-    }
-
     internal (ImportPreview? Preview, string? Error) StageDeepLink(string rawUri)
     {
         if (string.IsNullOrWhiteSpace(rawUri))

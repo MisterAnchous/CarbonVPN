@@ -1,11 +1,5 @@
 namespace CarbonVPN.Core.Services;
 
-/// <summary>
-/// Unified extensible subscription parsing pipeline:
-/// FormatDetector -> registered ISubscriptionFormatParser -> NormalizedSubscription (Nodes + ClashRouting + Meta + ValidationReport).
-/// Future formats (Xray JSON, sing-box JSON, etc.) plug in via <see cref="ISubscriptionFormatParser"/>
-/// without touching <see cref="SubscriptionFetcher"/> or <see cref="SubscriptionCoordinator"/>.
-/// </summary>
 internal sealed class SubscriptionPipeline
 {
     private readonly IReadOnlyList<ISubscriptionFormatParser> _parsers;

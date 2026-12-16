@@ -1,9 +1,10 @@
+import { CompatibilityList } from './CompatibilityList';
 import { useEffect, useState } from 'react';
 import { AlertCircle, CalendarClock, Clock3, ExternalLink, Fingerprint, KeyRound, LifeBuoy, Link2, MonitorSmartphone, MoreHorizontal, Pencil, Plus, Route, Server, ShieldOff, Trash2 } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useI18n } from '../i18n';
 import { ActionIcon, Disclosure, SwitchThumb, useDeepSleepBlocker } from '../motion';
-import { extractHwidConsentRequest, formatCompatibilityDifference, profilesOf } from '../subscriptions';
+import { affectedImportNodes, extractHwidConsentRequest, profilesOf } from '../subscriptions';
 import type {
   AppStateSnapshot,
   EditSubscription,
@@ -18,7 +19,7 @@ import { formatBytes, formatExpireDate, formatUpdatedTime } from '../utils/forma
 import { Dialog } from './Controls';
 import { SourceDialog } from './SourceDialog';
 
-export function Toggle({ label, checked, onChange, disabled = false }: {
+function Toggle({ label, checked, onChange, disabled = false }: {
   label: string; checked: boolean; onChange: () => void; disabled?: boolean;
 }) {
   return <button type="button" className="cv-toggle" role="switch" aria-label={label} aria-checked={checked}
@@ -375,7 +376,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
         </>}
         {!p.needsSource && hasImportWarnings(meta.importReport) && meta.importReport && (() => {
           const rep = meta.importReport;
-          const affectedNodes = (rep.nodeDetails ?? []).filter(n => n.status !== 'compatible');
+          const affectedNodes = affectedImportNodes(rep);
           return (
             <details className="profile-announcement profile-report" data-testid="profile-import-report">
               <summary>
@@ -393,26 +394,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
               {affectedNodes.length > 0 && (
                 <details className="profile-report-nodes">
                   <summary>{t('profiles.importReportNodeDetails', { count: affectedNodes.length })}</summary>
-                  <ul className="compat-node-list">
-                    {affectedNodes.map((node, idx) => (
-                      <li key={`${node.name}-${idx}`} className="compat-node-item">
-                        <div className="compat-node-head">
-                          <strong>{node.name}</strong>
-                          <span className="compat-badge">{node.protocol}</span>
-                          <span className="compat-status">
-                            {node.status === 'partial' ? t('compat.statusPartial') : t('compat.statusIncompatible')}
-                          </span>
-                        </div>
-                        {node.differences.length > 0 && (
-                          <ul className="compat-node-diffs">
-                            {node.differences.map((code, dIdx) => (
-                              <li key={dIdx}>{formatCompatibilityDifference(code, t)}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
+                  <CompatibilityList nodes={affectedNodes} />
                 </details>
               )}
               {rep.usedFallbackUserAgent && (

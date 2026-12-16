@@ -51,9 +51,6 @@ internal sealed class SubscriptionFetcher
         new("v2rayn", "v2rayN/7.12")
     ];
 
-    internal static readonly string[] DefaultUserAgents =
-        [.. DefaultUserAgentProfiles.Select(p => p.UserAgent)];
-
     internal sealed record FetchStrategy(string? LocalBindIp, int? ProxyPort);
 
     private readonly SubscriptionPipeline _pipeline;
@@ -671,7 +668,7 @@ internal sealed class SubscriptionFetcher
         Version? ver = typeof(SubscriptionFetcher).Assembly.GetName().Version;
         if (ver is null || ver.Major <= 0)
         {
-            return "2.1.0";
+            return "2.1.1";
         }
 
         return $"{ver.Major}.{Math.Max(0, ver.Minor)}.{Math.Max(0, ver.Build)}";

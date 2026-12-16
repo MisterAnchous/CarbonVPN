@@ -89,33 +89,6 @@ internal static class HappRoutingParser
                trimmed.StartsWith("happ://routing/onadd/", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static string? ExtractInlineRoutingLine(string content)
-    {
-        if (string.IsNullOrWhiteSpace(content))
-        {
-            return null;
-        }
-
-        int pos = 0;
-        while (pos < content.Length)
-        {
-            int nextBreak = content.IndexOfAny(['\r', '\n'], pos);
-            ReadOnlySpan<char> line = nextBreak >= 0
-                ? content.AsSpan(pos, nextBreak - pos)
-                : content.AsSpan(pos);
-            pos = nextBreak >= 0 ? nextBreak + 1 : content.Length;
-
-            ReadOnlySpan<char> trimmed = line.Trim();
-            if (trimmed.StartsWith("happ://routing/add/", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.StartsWith("happ://routing/onadd/", StringComparison.OrdinalIgnoreCase))
-            {
-                return trimmed.ToString();
-            }
-        }
-
-        return null;
-    }
-
     public static ParsedHappRouting? TryParse(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))

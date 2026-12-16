@@ -65,7 +65,7 @@ internal sealed class RadarService : IDisposable
     internal TimeSpan ActiveNodeConfirmInterval { get; set; } = DefaultActiveNodeConfirmInterval;
     internal TimeSpan ActiveNodeUiInterval { get; set; } = DefaultActiveNodeUiInterval;
     internal TimeSpan HiddenBackgroundInterval { get; set; } = DefaultHiddenBackgroundInterval;
-    internal long BackgroundLoopWakeCountForTests => Interlocked.Read(ref _backgroundLoopWakeCount);
+    internal long BackgroundLoopWakeCount => Interlocked.Read(ref _backgroundLoopWakeCount);
 
     public event Action<List<RadarItem>>? RadarUpdated;
     public event Action<object>? TelemetryUpdated;
@@ -482,19 +482,7 @@ internal sealed class RadarService : IDisposable
             return;
         }
 
-        try
-        {
-            cts.Cancel();
-            task?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore task cancellation wait errors.
-        }
-        finally
-        {
-            cts.Dispose();
-        }
+        BackgroundChecks.StopLoop(cts, task);
     }
 
     public static string ResolveMatchedTunnelId(List<string> chains)

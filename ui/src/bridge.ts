@@ -1,7 +1,9 @@
 import { translate, type Language } from './i18n';
 import type {
   AntiDpiSettingsPayload,
+  BridgeError,
   SmartRuleKey,
+  AppSpeedLimit,
   AppStateSnapshot,
   CloudBackupSaveRequest,
   CloudBackupTestResult,
@@ -69,23 +71,39 @@ export interface Presentation {
   session?: UiSessionState | null;
 }
 
-interface IpcEvent {
-  type: 'event';
-  event:
-    | 'state'
-    | 'radar'
-    | 'runningApps'
-    | 'toast'
-    | 'presentation'
-    | 'telemetry'
-    | 'pingRunProgress'
-    | 'pingRunFinished'
-    | 'deepLinkImport';
-  data: unknown;
+interface HostEvents {
+  state: AppStateSnapshot;
+  radar: RadarItem[];
+  toast: ToastMessage;
+  presentation: Presentation;
+  pingRunProgress: PingProgress;
+  pingRunFinished: PingProgress;
+  telemetry: Telemetry;
+  deepLinkImport: ImportPreview;
+}
+
+type IpcEvent = {
+  [K in keyof HostEvents]: { type: 'event'; event: K; data: HostEvents[K] };
+}[keyof HostEvents];
+
+function subscribe<T>(listeners: Set<(data: T) => void>, listener: (data: T) => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+function notify<T>(listeners: Set<(data: T) => void>, data: T) {
+  for (const listener of listeners) {
+    try {
+      listener(data);
+    } catch {
+      // A broken subscriber must not starve others or expose the IPC payload.
+      window.reportError(new Error('WebView event handler failed'));
+    }
+  }
 }
 
 type PendingCall = {
-  resolve: (value: any) => void;
+  resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: number;
 };
@@ -111,24 +129,14 @@ class HostBridge {
   private pingListeners = new Set<(value: PingProgress) => void>();
   private telemetryListeners = new Set<(value: Telemetry) => void>();
   private deepLinkListeners = new Set<(value: ImportPreview) => void>();
-  onPing(cb: (value: PingProgress) => void) {
-    this.pingListeners.add(cb);
-    return () => {
-      this.pingListeners.delete(cb);
-    };
-  }
-  onTelemetry(cb: (value: Telemetry) => void) {
-    this.telemetryListeners.add(cb);
-    return () => {
-      this.telemetryListeners.delete(cb);
-    };
-  }
-  onDeepLink(cb: (value: ImportPreview) => void) {
-    this.deepLinkListeners.add(cb);
-    return () => {
-      this.deepLinkListeners.delete(cb);
-    };
-  }
+  onPing = (cb: (data: PingProgress) => void) => subscribe(this.pingListeners, cb);
+  onTelemetry = (cb: (data: Telemetry) => void) => subscribe(this.telemetryListeners, cb);
+  onDeepLink = (cb: (data: ImportPreview) => void) => subscribe(this.deepLinkListeners, cb);
+  onState = (cb: (data: AppStateSnapshot) => void) => subscribe(this.stateListeners, cb);
+  onRadar = (cb: (data: RadarItem[]) => void) => subscribe(this.radarListeners, cb);
+  onToast = (cb: (data: ToastMessage) => void) => subscribe(this.toastListeners, cb);
+  onPresentation = (cb: (data: Presentation) => void) => subscribe(this.presentationListeners, cb);
+
   private seq = 0;
 
   constructor() {
@@ -142,54 +150,46 @@ class HostBridge {
     return Boolean(window.chrome?.webview);
   }
 
+  private takePending(id: string) {
+    const call = this.pending.get(id);
+    if (call) {
+      this.pending.delete(id);
+      window.clearTimeout(call.timer);
+    }
+    return call;
+  }
+
   private handleMessage = (ev: { data: unknown }) => {
-    try {
-      const msg =
-        typeof ev.data === 'string'
-          ? (JSON.parse(ev.data) as IpcResponse | IpcEvent)
-          : (ev.data as IpcResponse | IpcEvent);
-
-      if (!msg || typeof msg !== 'object') return;
-
-      if (msg.type === 'response') {
-        const call = this.pending.get(msg.id);
-        if (!call) return;
-        window.clearTimeout(call.timer);
-        this.pending.delete(msg.id);
-        if (msg.ok) {
-          call.resolve(msg.data);
-        } else {
-          const err = new Error(msg.error || translate('bridge.unknownHostError')) as Error & {
-            code?: string;
-            details?: unknown;
-          };
-          if (msg.code) err.code = msg.code;
-          if (msg.details !== undefined) err.details = msg.details;
-          call.reject(err);
-        }
-      } else if (msg.type === 'event') {
-        if (msg.event === 'pingRunProgress' || msg.event === 'pingRunFinished')
-          this.pingListeners.forEach((cb) => cb(msg.data as PingProgress));
-        else if (msg.event === 'telemetry')
-          this.telemetryListeners.forEach((cb) => cb(msg.data as Telemetry));
-        else if (msg.event === 'presentation') {
-          this.presentationListeners.forEach((cb) => cb(msg.data as Presentation));
-        } else if (msg.event === 'state') {
-          const snapshot = msg.data as AppStateSnapshot;
-          this.stateListeners.forEach((cb) => cb(snapshot));
-        } else if (msg.event === 'radar') {
-          const items = msg.data as RadarItem[];
-          this.radarListeners.forEach((cb) => cb(items));
-        } else if (msg.event === 'toast') {
-          const toast = msg.data as ToastMessage;
-          this.toastListeners.forEach((cb) => cb(toast));
-        } else if (msg.event === 'deepLinkImport') {
-          const preview = msg.data as ImportPreview;
-          this.deepLinkListeners.forEach((cb) => cb(preview));
-        }
+    let raw = ev.data;
+    if (typeof raw === 'string') {
+      try { raw = JSON.parse(raw); }
+      catch { return; }
+    }
+    if (!raw || typeof raw !== 'object') return;
+    const msg = raw as IpcResponse | IpcEvent;
+    if (msg.type === 'response') {
+      const call = this.takePending(msg.id);
+      if (!call) return;
+      if (msg.ok) {
+        call.resolve(msg.data);
+      } else {
+        const err: BridgeError = new Error(msg.error || translate('bridge.unknownHostError'));
+        if (msg.code) err.code = msg.code;
+        if (msg.details !== undefined) err.details = msg.details;
+        call.reject(err);
       }
-    } catch {
-      // Ignore malformed IPC payloads cleanly
+      return;
+    }
+    if (msg.type !== 'event' || msg.data == null) return;
+    switch (msg.event) {
+      case 'pingRunProgress':
+      case 'pingRunFinished': return notify(this.pingListeners, msg.data);
+      case 'telemetry': return notify(this.telemetryListeners, msg.data);
+      case 'presentation': return notify(this.presentationListeners, msg.data);
+      case 'state': return notify(this.stateListeners, msg.data);
+      case 'radar': return notify(this.radarListeners, msg.data);
+      case 'toast': return notify(this.toastListeners, msg.data);
+      case 'deepLinkImport': return notify(this.deepLinkListeners, msg.data);
     }
   };
 
@@ -204,35 +204,17 @@ class HostBridge {
         this.pending.delete(id);
         reject(new Error(translate('bridge.commandTimeout', { action })));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      wv.postMessage(JSON.stringify({ id, action, payload: payload ?? {} }));
+      this.pending.set(id, { resolve: value => resolve(value as T), reject, timer });
+      try {
+        wv.postMessage(JSON.stringify({ id, action, payload: payload ?? {} }));
+      } catch (error) {
+        this.takePending(id);
+        reject(error);
+      }
     });
   }
 
-  public onState(cb: (state: AppStateSnapshot) => void): () => void {
-    this.stateListeners.add(cb);
-    return () => this.stateListeners.delete(cb);
-  }
-
-  public onRadar(cb: (items: RadarItem[]) => void): () => void {
-    this.radarListeners.add(cb);
-    return () => this.radarListeners.delete(cb);
-  }
-
-  public onToast(cb: (toast: ToastMessage) => void): () => void {
-    this.toastListeners.add(cb);
-    return () => this.toastListeners.delete(cb);
-  }
-
-  onPresentation(cb: (prefs: Presentation) => void) {
-    this.presentationListeners.add(cb);
-    return () => {
-      this.presentationListeners.delete(cb);
-    };
-  }
-
   getUiPreferences = () => this.invoke<Presentation>('getUiPreferences');
-  getUiSessionState = () => this.invoke<UiSessionState>('getUiSessionState', {}, 5000);
   syncUiSessionState = (session: Partial<UiSessionState>) =>
     this.invoke<{ ok: boolean }>('syncUiSessionState', session, 5000);
   setAccent = (accent: string) => this.invoke<Presentation>('setAccent', { accent });
@@ -242,7 +224,6 @@ class HostBridge {
   cancelPingRun = (runId: string) => this.invoke('cancelPingRun', { runId });
   getPingRunStatus = () => this.invoke<PingProgress | null>('getPingRunStatus');
 
-  // Typed API methods
   dismissWelcome = () => this.invoke<boolean>('dismissWelcome');
   inspectSource = (source: string) => this.invoke<ImportPreview>('inspectSource', { source });
   reviewImport = (change: SubscriptionChange) =>
@@ -303,14 +284,6 @@ class HostBridge {
       enabled,
       interfaceName: interfaceName ?? null,
     });
-  refreshSubscription = (subscriptionUrl?: string) =>
-    this.invoke<AppStateSnapshot>(
-      'refreshSubscription',
-      {
-        subscriptionUrl: subscriptionUrl ?? null,
-      },
-      60000,
-    );
   createChain = (firstId: string, exitId: string) => this.invoke<AppStateSnapshot>('createChain', { firstId, exitId });
   deleteChain = (id: string) => this.invoke<AppStateSnapshot>('deleteChain', { id });
   saveTunnel = (tunnel: TunnelRule) => this.invoke<AppStateSnapshot>('saveTunnel', tunnel);
@@ -329,14 +302,6 @@ class HostBridge {
   deleteTunnel = (id: string) => this.invoke<AppStateSnapshot>('deleteTunnel', { id });
   pingServer = (name: string) =>
     this.invoke<{ name: string; pingMs: number | null }>('pingServer', { name });
-  pingCountryServers = (countryCode?: string | null) =>
-    this.invoke<AppStateSnapshot>(
-      'pingCountryServers',
-      {
-        countryCode: countryCode ?? null,
-      },
-      60000,
-    );
   getRunningApps = () => this.invoke<RunningAppInfo[]>('getRunningApps');
   getRadar = () => this.invoke<RadarItem[]>('getRadar');
   analyzeRoute = (request: RouteRequest) => this.invoke<RouteReport>('analyzeRoute', request);
@@ -350,6 +315,7 @@ class HostBridge {
   setChromeCompatibility = (enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setChromeCompatibility', { enabled });
 
+  setSpeedLimit = (rule: AppSpeedLimit) => this.invoke<AppStateSnapshot>('setSpeedLimit', rule);
   setSmartRule = (rule: SmartRuleKey, enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setSmartRule', { rule, enabled });
 
@@ -377,11 +343,6 @@ class HostBridge {
   clearNodeCompatibilityOverride = (serverId: string) =>
     this.invoke<AppStateSnapshot>('clearNodeCompatibilityOverride', { serverId }, 15000);
   setAutoPing = (enabled: boolean) => this.invoke<AppStateSnapshot>('setAutoPing', { enabled });
-  setAutoUpdateSubscription = (enabled: boolean, intervalHours?: number) =>
-    this.invoke<AppStateSnapshot>('setAutoUpdateSubscription', {
-      enabled,
-      ...(typeof intervalHours === 'number' ? { intervalHours } : {}),
-    });
   setFaceitRoutingSettings = (
     enabled: boolean,
     moscowServer?: string | null,
@@ -395,7 +356,6 @@ class HostBridge {
   setGeminiCalibrationSettings = (enabled: boolean) =>
     this.invoke<AppStateSnapshot>('setGeminiCalibrationSettings', { enabled });
   runGeminiCalibration = () => this.invoke<AppStateSnapshot>('runGeminiCalibration', {}, 120000);
-  setSubscriptionUrl = (url: string) => this.invoke<AppStateSnapshot>('setSubscriptionUrl', { url });
   checkAppUpdate = () => this.invoke<AppStateSnapshot>('checkAppUpdate', {}, 45000);
   installAppUpdate = () => this.invoke<AppStateSnapshot>('installAppUpdate', {}, 660000);
   openReleasePage = (url: string) => this.invoke<{ ok: boolean }>('openReleasePage', { url }, 5000);

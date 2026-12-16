@@ -206,9 +206,20 @@ internal sealed class GuardCoordinator
         var task = Interlocked.Exchange(ref _guardTask, null);
         if (cts != null)
         {
-            cts.Cancel();
-            if (task != null) { try { await task.ConfigureAwait(false); } catch { } }
-            cts.Dispose();
+            using (cts)
+            {
+                BackgroundChecks.Cancel(cts);
+                try
+                {
+                    if (task != null) await task.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+                catch (Exception ex)
+                {
+                    // A monitor failure must not prevent the lock request below.
+                    System.Diagnostics.Trace.TraceWarning("Guard monitor failed ({0})", ex.GetType().Name);
+                }
+            }
         }
         if (!_host.GetConfig().GuardEnabled || !revoke || _host.IsPreviewMode() || _host.IsSelfTestMode()) return;
         _guardState = "locked";

@@ -2,6 +2,7 @@
 import json
 import subprocess
 from pathlib import Path
+
 from playwright.sync_api import sync_playwright
 
 repo = Path(__file__).resolve().parents[1]
@@ -132,7 +133,12 @@ mock = r"""
       switch(action){
         case 'getUiPreferences': return send({...prefs, session: structuredClone(sessionState)});
         case 'getUiSessionState': return send(structuredClone(sessionState));
+        case 'windowAction': return send({ok:true});
         case 'syncUiSessionState':
+          if (window.rejectNextSync) {
+            window.rejectNextSync=false;
+            return handle({data:{type:'response',id,ok:false,error:'Session rejected'}});
+          }
           Object.assign(sessionState, payload || {});
           window.__savedSessionJson = JSON.stringify(sessionState);
           return send({ok:true});
@@ -285,6 +291,10 @@ mock = r"""
           return send(s);
         }
         case 'setGuard':s.guardEnabled=payload.enabled;s.guardState=payload.enabled?'connected':'off';return send(s);
+        case 'setSpeedLimit':
+          s.speedLimits=s.speedLimits.filter(l=>l.process!==payload.process);
+          if(payload.download||payload.upload)s.speedLimits.push(payload);
+          return send(s);
         case 'setSmartRule':
           s[payload.rule]={enabled:payload.enabled,applied:payload.enabled,
             updatedAt:'2026-12-13T10:20:00Z',updateFailed:payload.rule==='adBlock'};
@@ -316,7 +326,15 @@ mock = r"""
           s.activeMainNode=s.mainPinnedServer=payload.pinnedServer;
           if(window.selectMakesCoreRunning){s.coreRunning=true;}
           return send(s);
-        case 'setFavoriteServers':s.favoriteServers=payload.serverNames;return send(s);
+        case 'setFavoriteServers': {
+          const finish = ok => {
+            if (!ok) return handle({data:{type:'response',id,ok:false,error:'Favorites rejected'}});
+            s.favoriteServers=payload.serverNames;
+            send(s);
+          };
+          if (window.favoriteQueue) return window.favoriteQueue.push(finish);
+          return finish(true);
+        }
         case 'manageSubscription':{
           const entry=s.subscriptions.find(p=>p.id===payload.id);
           if(payload.action==='add'&&window.requirePartialConfirm&&payload.partialMode===undefined){
@@ -362,6 +380,83 @@ mock = r"""
 """.replace('/*state*/', fixture.strip())
 
 
+def check_favorite_writes(page):
+    star = page.locator('[data-slot] button[aria-pressed]').first
+    page.evaluate("window.favoriteQueue = []")
+    star.click()
+    page.wait_for_function("() => favoriteQueue.length === 1")
+    assert star.get_attribute("aria-pressed") == "true"
+    page.evaluate("favoriteQueue.shift()(false)")
+    page.get_by_text("Favorites rejected", exact=True).wait_for()
+    assert star.get_attribute("aria-pressed") == "false"
+
+    # A slow first save must not overwrite the next click.
+    star.click()
+    star.click()
+    assert star.get_attribute("aria-pressed") == "false"
+    page.evaluate("favoriteQueue.shift()(true)")
+    page.wait_for_function("() => favoriteQueue.length === 1")
+    assert star.get_attribute("aria-pressed") == "false"
+    page.evaluate("favoriteQueue.shift()(true)")
+    assert page.evaluate("s.favoriteServers.length === 0")
+    page.evaluate("delete window.favoriteQueue")
+
+
+def check_failed_post(page):
+    page.evaluate("""() => {
+      const host = window.chrome.webview;
+      const {setTimeout, clearTimeout} = window;
+      const post = host.postMessage;
+      const pending = new Set();
+      window.setTimeout = (fn, delay, ...args) => {
+        const id = setTimeout(fn, delay, ...args);
+        if (delay === 45000) pending.add(id);
+        return id;
+      };
+      window.clearTimeout = id => { pending.delete(id); clearTimeout(id); };
+      host.postMessage = raw => {
+        if (JSON.parse(raw).action === 'setFavoriteServers') throw Error('Host unavailable');
+        post(raw);
+      };
+      window.restoreHost = () => {
+        Object.assign(window, {setTimeout, clearTimeout});
+        host.postMessage = post;
+        return pending.size;
+      };
+    }""")
+    page.locator('[data-slot] button[aria-pressed]').first.click()
+    page.get_by_text("Host unavailable", exact=True).wait_for()
+    assert page.evaluate("restoreHost()") == 0
+
+
+def check_draft_sync(page):
+    name = page.locator("dialog.drawer-shell input[required]")
+    name.wait_for()
+    page.wait_for_function("() => window.__hostSession.tunnelDraft != null")
+    page.evaluate("window.calls.length = 0")
+    name.press_sequentially("sample", delay=5)
+    page.wait_for_function("() => window.__hostSession.tunnelDraft.name === 'sample'")
+    assert page.evaluate("calls.filter(c => c.action === 'syncUiSessionState').length") == 1
+
+    page.evaluate("window.rejectNextSync = true")
+    name.fill("retry")
+    page.wait_for_function("() => !window.rejectNextSync")
+    assert page.evaluate("__hostSession.tunnelDraft.name") == "sample"
+    page.wait_for_function("() => __hostSession.tunnelDraft.name === 'retry'")
+    assert page.evaluate("calls.filter(c => c.action === 'syncUiSessionState').length") == 3
+
+    # Window actions must flush a new draft before the host can suspend the view.
+    name.fill("before minimize")
+    page.evaluate("document.querySelector('header button[data-caption]').click()")
+    assert page.evaluate("""() => {
+      const relevant = calls.filter(c => ['windowAction', 'syncUiSessionState'].includes(c.action));
+      return relevant.at(-1).action === 'windowAction' &&
+             relevant.at(-2).payload.tunnelDraft.name === 'before minimize';
+    }""")
+    page.evaluate("present(false)")
+    page.evaluate("present(true)")
+
+
 def run(pw):
     browser = pw.chromium.launch()
     page = browser.new_page(viewport={"width": 980, "height": 640})
@@ -398,6 +493,8 @@ def run(pw):
 
     try:
         layout('dashboard')
+        check_favorite_writes(page)
+        check_failed_post(page)
         # Check the shipped files in Chromium, including flags outside our demo providers.
         icons = repo/'ui/node_modules/flag-icons'
         countries = json.loads((icons/'country.json').read_text(encoding='utf-8'))
@@ -417,7 +514,7 @@ def run(pw):
           }
         }""", urls)
         for width, height in [(1220, 780), (800, 600), (980, 640)]:
-            page.set_viewport_size(dict(width=width, height=height))
+            page.set_viewport_size({'width': width, 'height': height})
             layout(f'server-actions-{width}')
             rows = loc('[data-server-row]')
             assert rows.count() >= 2
@@ -453,7 +550,7 @@ def run(pw):
         loc('[data-hop=exit]').click()
         loc('[data-chain-option]').nth(1).click()
         for w,h in [(1120,760),(800,520)]:
-            page.set_viewport_size(dict(width=w,height=h))
+            page.set_viewport_size({'width': w, 'height': h})
             layout(f'chains-{w}')
             assert loc('[data-save-chain]').is_enabled()
             if (repo/'artifacts').exists():
@@ -465,7 +562,7 @@ def run(pw):
         loc('dialog button.danger').click()
         loc('.chain-saved').wait_for(state='detached')
         page.keyboard.press('Escape')
-        page.set_viewport_size(dict(width=980,height=640))
+        page.set_viewport_size({'width': 980, 'height': 640})
 
         ev("() => emitState({servers:window.savedServers})")
         nav('dashboard')
@@ -493,7 +590,7 @@ def run(pw):
         layout('profiles-import-report-open')
         report.locator('summary').click()
 
-        # Stage 12: Safe provider routing header preview & consent dialog
+        # Safe provider routing header preview & consent dialog
         assert loc('[data-testid="profile-routing-row"]').first.is_visible()
         loc('[data-testid="profile-routing-open"]').first.click()
         loc('[data-testid="provider-routing-dialog"]').wait_for()
@@ -509,7 +606,7 @@ def run(pw):
         loc('[data-testid="provider-routing-dialog"]').wait_for(state='detached')
         assert calls('manageSubscription')[-1]['approveRoutingFingerprint'] == ''
 
-        # Stage 12: HWID revocation in profile menu & one-time consent prompt in SourceDialog
+        # HWID revocation in profile menu & one-time consent prompt in SourceDialog
         loc('[aria-label="Действия · North"]').click()
         loc('[data-testid="profile-hwid-revoke"]').click()
         assert calls('manageSubscription')[-1]['hwidMode'] == 'denied'
@@ -530,7 +627,7 @@ def run(pw):
         loc('dialog .danger').click()
         assert loc('.profile-card').count()==2
 
-        # Stage 13: Local Xray/sing-box JSON file/text import + calm partial-compatibility confirmation
+        # Local Xray/sing-box JSON file/text import + partial-compatibility confirmation
         ev("() => { window.requirePartialConfirm = true; }")
         click('Добавить подписку')
         loc('dialog[open]').wait_for()
@@ -606,10 +703,10 @@ def run(pw):
         assert not loc('[data-testid="smart-rules"]').count()
         assert not loc('.backup-actions').is_visible()
         for w,h in [(980,640),(1220,780)]:
-            page.set_viewport_size(dict(width=w,height=h))
+            page.set_viewport_size({'width': w, 'height': h})
             layout(f'ru-general-{w}')
             assert loc('main').evaluate('el => el.scrollHeight === el.clientHeight')
-        page.set_viewport_size(dict(width=980,height=640))
+        page.set_viewport_size({'width': 980, 'height': 640})
         for name in ['Запускать вместе с Windows','Сворачивать в трей при запуске']:
             toggle=page.get_by_role('switch',name=name)
             before=toggle.get_attribute('aria-checked')
@@ -619,6 +716,25 @@ def run(pw):
             assert toggle.get_attribute('aria-checked') == before
         assert len(calls('setAutostart'))==4
         click('Маршруты')
+        limits = loc('[data-testid="speed-limits"]')
+        limits.get_by_text('Добавить', exact=True).click()
+        assert limits.locator('option[value="chrome.exe"]').count() == 1
+        limits.locator('[name=process]').fill('chrome.exe')
+        limits.get_by_text('Сохранить', exact=True).click()
+        assert not calls('setSpeedLimit')
+        limits.locator('[name=download]').fill('60')
+        limits.get_by_text('Сохранить', exact=True).click()
+        assert calls('setSpeedLimit')[-1] == {'process':'chrome.exe','download':60,'upload':0}
+        limits.get_by_role('button', name='Изменить chrome.exe').click()
+        assert limits.locator('[name=download]').input_value() == '60'
+        limits.locator('[name=upload]').fill('5')
+        layout('speed-limits-editor')
+        limits.screenshot(path=repo/'artifacts'/'speed-limits-edit.png')
+        limits.get_by_text('Сохранить', exact=True).click()
+        assert calls('setSpeedLimit')[-1]['upload'] == 5
+        limits.screenshot(path=repo/'artifacts'/'speed-limits.png')
+        limits.get_by_role('button', name='Удалить chrome.exe').click()
+        assert calls('setSpeedLimit')[-1] == {'process':'chrome.exe','download':0,'upload':0}
         smart = loc('[data-testid="smart-rules"]')
         assert not loc('[data-testid="regional-rules"]').count()
         loc('[data-testid="scenarios"]').click()
@@ -719,7 +835,7 @@ def run(pw):
         page.keyboard.press('Escape')
 
         # Cloud WebDAV backup UI flow
-        cloud = loc('[data-testid="cloud-backup-section"]')
+        assert loc('[data-testid="cloud-backup-section"]').is_visible()
         assert not loc('[data-testid="cloud-backup-form"]').is_visible()
         loc('[data-testid="cloud-backup-toggle"]').click()
         loc('[data-testid="cloud-backup-form"]').wait_for()
@@ -749,9 +865,9 @@ def run(pw):
         loc('dialog .primary').click()
         assert 'Восстановлено из облака' in loc('[data-testid="cloud-backup-sync-status"]').inner_text()
         for w,h in [(860,600),(980,640),(1220,780)]:
-            page.set_viewport_size(dict(width=w,height=h))
+            page.set_viewport_size({'width': w, 'height': h})
             layout('cloud-backup-responsive')
-        page.set_viewport_size(dict(width=980,height=640))
+        page.set_viewport_size({'width': 980, 'height': 640})
         loc('[data-testid="cloud-backup-toggle"]').click()
         loc('[data-testid="cloud-backup-clear"]').click()
         loc('dialog .danger').click()
@@ -818,7 +934,7 @@ def run(pw):
         loc('.dns-scroll').evaluate('el=>el.scrollTop=el.scrollHeight')
         page.get_by_text('dns-1.example.invalid',exact=True).wait_for()
         for w,h in [(860,600),(980,640),(1220,780)]:
-            page.set_viewport_size(dict(width=w,height=h))
+            page.set_viewport_size({'width': w, 'height': h})
             layout('DNS')
         loc('[aria-label="Очистить журнал"]').click()
         loc('.dns-empty').wait_for()
@@ -894,24 +1010,24 @@ def run(pw):
             assert loc('[data-nav="dashboard"]').inner_text().strip() == checks['dashboard_nav']
             assert checks['tunnels_nav'] in loc('[data-nav="tunnels"]').inner_text()
             for w,h in [(980,640),(1220,780)]:
-                page.set_viewport_size(dict(width=w,height=h))
+                page.set_viewport_size({'width': w, 'height': h})
                 layout(f'{lang_code}-general-{w}')
                 assert loc('main').evaluate('el => el.scrollHeight === el.clientHeight')
             loc('[data-settings-cat="5"]').click()
             for group in ['dns','network','servers','antidpi']:
                 loc(f'[data-testid="{group}-toggle"]').click()
             for w,h in [(980,640),(1220,780)]:
-                page.set_viewport_size(dict(width=w,height=h))
+                page.set_viewport_size({'width': w, 'height': h})
                 layout(f'{lang_code}-advanced-{w}')
                 assert_no_cyrillic(f'{lang_code}-advanced-{w}')
             loc('[data-settings-cat="0"]').click()
             loc('[data-testid="backup-toggle"]').click()
             loc('[data-testid="cloud-backup-toggle"]').click()
             for w, h in [(980, 640), (1220, 780)]:
-                page.set_viewport_size(dict(width=w, height=h))
+                page.set_viewport_size({'width': w, 'height': h})
                 layout(f'{lang_code}-settings-general-{w}')
                 assert_no_cyrillic(f'{lang_code}-settings-general-{w}')
-            page.set_viewport_size(dict(width=980, height=640))
+            page.set_viewport_size({'width': 980, 'height': 640})
             loc('[data-testid="cloud-backup-toggle"]').click()
 
             # Check backup restore preview displays Language row in target locale
@@ -950,10 +1066,10 @@ def run(pw):
             # Dashboard + Active Routes dialog
             nav('dashboard')
             for w, h in [(980, 640), (1220, 780)]:
-                page.set_viewport_size(dict(width=w, height=h))
+                page.set_viewport_size({'width': w, 'height': h})
                 layout(f'{lang_code}-dashboard-{w}')
                 assert_no_cyrillic(f'{lang_code}-dashboard-{w}')
-            page.set_viewport_size(dict(width=980, height=640))
+            page.set_viewport_size({'width': 980, 'height': 640})
             loc('.power-actions button').first.click()
             loc('dialog[open]').wait_for()
             layout(f'{lang_code}-routes-dialog')
@@ -1053,7 +1169,7 @@ def run(pw):
         loc('[data-slot]').nth(0).click()
         page.wait_for_function(f"() => window.calls.filter(c=>c.action==='startCore').length === {start_calls_0 + 1}")
 
-        # Stage 14: Check Compatibility command, collapsed technical details, safe auto-tune & reset
+        # Check Compatibility command, collapsed technical details, safe auto-tune & reset
         loc('[data-testid="compat-check-btn"]').first.click()
         loc('[data-testid="compat-dialog"]').wait_for()
         loc('[data-testid="compat-verdict"]').wait_for()
@@ -1094,11 +1210,12 @@ def run(pw):
         page.keyboard.press('Escape')
         page.wait_for_function("() => JSON.parse(window.__savedSessionJson || '{}').hasActiveModalBlocker === false")
 
-        # Stage 05: Verify deep-sleep reload restores active tab + unfinished TunnelModal draft
+        # Verify deep-sleep reload restores active tab + unfinished TunnelModal draft
         nav('tunnels')
         loc('main button.primary').first.click()
         loc('dialog.drawer-shell').wait_for()
         name_input = loc('dialog.drawer-shell input[required]')
+        check_draft_sync(page)
         name_input.fill('Sample')
         wait(450)
         box = name_input.bounding_box()
@@ -1142,7 +1259,7 @@ def run(pw):
         page2.close()
 
         assert not errors, errors
-        print('Multi-language RU/EN/ZH-CN switching, CSP, non-error toasts, server select race fix, SourceDialog QR title preservation, Stage 05 deep-sleep draft restore, and responsive layouts OK')
+        print('Multi-language RU/EN/ZH-CN switching, CSP, non-error toasts, server select race fix, SourceDialog QR title preservation, deep-sleep draft restore, and responsive layouts OK')
     finally:
         if errors:
             print(errors)

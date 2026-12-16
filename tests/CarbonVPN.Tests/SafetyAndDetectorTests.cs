@@ -324,9 +324,9 @@ public sealed class SafetyAndDetectorTests
     {
         const string dir = @"C:\ProgramData\CarbonVPN\work";
         const string args = """mihomo.exe -d "C:\ProgramData\CarbonVPN\work" -f "C:\ProgramData\CarbonVPN\work\config.yaml" """;
-        Assert.True(VpnController.HasCoreWorkArguments(args.TrimEnd(), dir));
-        Assert.False(VpnController.HasCoreWorkArguments(args.Replace("work", "work-other"), dir));
-        Assert.False(VpnController.HasCoreWorkArguments(args.Replace("config.yaml", "other.yaml"), dir));
+        Assert.True(CoreSessionService.HasCoreWorkArguments(args.TrimEnd(), dir));
+        Assert.False(CoreSessionService.HasCoreWorkArguments(args.Replace("work", "work-other"), dir));
+        Assert.False(CoreSessionService.HasCoreWorkArguments(args.Replace("config.yaml", "other.yaml"), dir));
         Assert.True(ForeignVpnDetector.IsBlockingForeignProcess("mihomo", @"C:\Clash\mihomo.exe", args, @"C:\CarbonVPN\runtime"));
     }
 
@@ -462,27 +462,27 @@ public sealed class SafetyAndDetectorTests
         };
 
         // AlwaysOn true -> false (Main VPN off): old VPN socket MUST close, new DIRECT socket stays, unrelated tunnel stays.
-        Assert.True(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.True(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             activeVpnConn, ruleAlwaysOn, statusVpn, ruleAlwaysOff, statusDirect, subscriptionHost: null));
-        Assert.False(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.False(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             freshDirectConn, ruleAlwaysOn, statusVpn, ruleAlwaysOff, statusDirect, subscriptionHost: null));
-        Assert.False(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.False(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             otherTunnelConn, ruleAlwaysOn, statusVpn, ruleAlwaysOff, statusDirect, subscriptionHost: null));
 
         // AlwaysOn false -> true (Main VPN off): old DIRECT socket MUST close, new VPN socket stays.
-        Assert.True(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.True(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             freshDirectConn, ruleAlwaysOff, statusDirect, ruleAlwaysOn, statusVpn, subscriptionHost: null));
-        Assert.False(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.False(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             activeVpnConn, ruleAlwaysOff, statusDirect, ruleAlwaysOn, statusVpn, subscriptionHost: null));
 
         // Tunnel disabled or deleted: active TUNNEL_telegram socket MUST close, unrelated tunnel stays.
         var ruleDisabled = ruleAlwaysOn.Clone();
         ruleDisabled.Enabled = false;
-        Assert.True(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.True(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             activeVpnConn, ruleAlwaysOn, statusVpn, ruleDisabled, null, subscriptionHost: null));
-        Assert.True(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.True(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             activeVpnConn, ruleAlwaysOn, statusVpn, null, null, subscriptionHost: null));
-        Assert.False(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.False(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             otherTunnelConn, ruleAlwaysOn, statusVpn, null, null, subscriptionHost: null));
 
         // Tunnel re-enabled: existing Telegram.exe connection on MAIN-VPN MUST close to pick up TUNNEL_telegram.
@@ -492,20 +492,20 @@ public sealed class SafetyAndDetectorTests
             Chains = ["DIRECT", "MAIN-VPN"],
             Metadata = new MihomoConnectionMetadata { Process = "Telegram.exe", DestinationIP = "149.154.167.91" }
         };
-        Assert.True(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.True(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             preExistingMainConn, ruleDisabled, null, ruleAlwaysOn, statusVpn, subscriptionHost: null));
 
         // RouteMode switch CountryAuto DE -> CountryAuto NL: old DE socket MUST close.
         var ruleNl = ruleAlwaysOn.Clone();
         ruleNl.TargetKey = "NL";
         var statusNl = new TunnelRuntimeStatus { TunnelId = "telegram", EffectiveTarget = "COUNTRY_NL" };
-        Assert.True(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.True(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             activeVpnConn, ruleAlwaysOn, statusVpn, ruleNl, statusNl, subscriptionHost: null));
 
         // Cosmetic rename only: MUST NOT close existing connections.
         var renamed = ruleAlwaysOn.Clone();
         renamed.Name = "Telegram Desktop";
-        Assert.False(VpnController.ShouldCloseConnectionForTunnelChange(
+        Assert.False(RoutingEngine.ShouldCloseConnectionForTunnelChange(
             activeVpnConn, ruleAlwaysOn, statusVpn, renamed, statusVpn, subscriptionHost: null));
     }
 
@@ -835,7 +835,7 @@ public sealed class SafetyAndDetectorTests
             })
         ];
 
-        List<ServerNode> smallTargets = VpnController.SelectAutoPingTargets(
+        List<ServerNode> smallTargets = PingOrchestrator.SelectAutoPingTargets(
             smallList,
             favoriteServers: ["Node #50"],
             activeMainNode: "Node #10",
@@ -853,7 +853,7 @@ public sealed class SafetyAndDetectorTests
             })
         ];
 
-        List<ServerNode> largeTargets = VpnController.SelectAutoPingTargets(
+        List<ServerNode> largeTargets = PingOrchestrator.SelectAutoPingTargets(
             largeList,
             favoriteServers: ["Node #150", "Node #5", "Node #170", "Missing Node"],
             activeMainNode: "Node #120",
@@ -1014,7 +1014,7 @@ public sealed class SafetyAndDetectorTests
     public void IsFaceitMoscowWhitelistConnection_MatchesProbesAndProtectsGameAndServiceConnections()
     {
         // Matches non-loopback UDP faceitservice.exe (by Process and by ProcessPath).
-        Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        Assert.True(RoutingEngine.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "f1",
             Chains = ["DIRECT"],
@@ -1026,7 +1026,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationPort = "27015"
             }
         }, siteRouteChanged: true));
-        Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        Assert.True(RoutingEngine.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "f2",
             Chains = ["FACEIT-FAR-UDP"],
@@ -1040,7 +1040,7 @@ public sealed class SafetyAndDetectorTests
         }, siteRouteChanged: true));
 
         // Matches Host and SniffHost for ping.faceit.com and visp.gg.
-        Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        Assert.True(RoutingEngine.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "f3",
             Chains = ["MOSCOW-AUTO"],
@@ -1051,7 +1051,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationIP = "1.2.3.4"
             }
         }, siteRouteChanged: true));
-        Assert.True(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        Assert.True(RoutingEngine.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "f4",
             Chains = ["MAIN-VPN"],
@@ -1064,7 +1064,7 @@ public sealed class SafetyAndDetectorTests
         }, siteRouteChanged: true));
 
         // Does NOT match cs2.exe, TCP :443 faceitservice.exe, loopback, or PROBE-SELECT*.
-        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        Assert.False(RoutingEngine.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "n1",
             Chains = ["DIRECT"],
@@ -1076,7 +1076,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationPort = "27015"
             }
         }, siteRouteChanged: true));
-        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        Assert.False(RoutingEngine.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "n2",
             Chains = ["MAIN-VPN"],
@@ -1089,7 +1089,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationPort = "443"
             }
         }, siteRouteChanged: true));
-        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        Assert.False(RoutingEngine.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "n3",
             Chains = ["DIRECT"],
@@ -1101,7 +1101,7 @@ public sealed class SafetyAndDetectorTests
                 DestinationPort = "27015"
             }
         }, siteRouteChanged: true));
-        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
+        Assert.False(RoutingEngine.IsFaceitMoscowWhitelistConnection(new MihomoConnectionItem
         {
             Id = "n4",
             Chains = ["PROBE-SELECT-1"],
@@ -1131,8 +1131,8 @@ public sealed class SafetyAndDetectorTests
                 DestinationIP = "192.0.2.1", DestinationPort = "443"
             }
         };
-        Assert.Equal(expected, VpnController.IsFaceitMoscowWhitelistConnection(conn, siteRouteChanged: true));
-        Assert.False(VpnController.IsFaceitMoscowWhitelistConnection(conn, siteRouteChanged: false));
+        Assert.Equal(expected, RoutingEngine.IsFaceitMoscowWhitelistConnection(conn, siteRouteChanged: true));
+        Assert.False(RoutingEngine.IsFaceitMoscowWhitelistConnection(conn, siteRouteChanged: false));
     }
 
     [Fact]
@@ -1313,9 +1313,9 @@ public sealed class SafetyAndDetectorTests
         Assert.Equal("COUNTRY_DE", allTargets["TUNNEL_de_work"]);
         Assert.Equal("MOSCOW-AUTO", allTargets["TUNNEL_ru_bank"]);
 
-        Assert.False(VpnController.UsesPreviousSelection(["DIRECT", "TUNNEL_cs2"], allTargets));
-        Assert.False(VpnController.UsesPreviousSelection(["🇩🇪 Германия #1", "COUNTRY_DE", "TUNNEL_de_work"], allTargets));
-        Assert.False(VpnController.UsesPreviousSelection(["🇷🇺 Россия, Москва #1", "MOSCOW-AUTO", "TUNNEL_ru_bank"], allTargets));
+        Assert.False(RoutingEngine.UsesPreviousSelection(["DIRECT", "TUNNEL_cs2"], allTargets));
+        Assert.False(RoutingEngine.UsesPreviousSelection(["🇩🇪 Германия #1", "COUNTRY_DE", "TUNNEL_de_work"], allTargets));
+        Assert.False(RoutingEngine.UsesPreviousSelection(["🇷🇺 Россия, Москва #1", "MOSCOW-AUTO", "TUNNEL_ru_bank"], allTargets));
     }
 
     [Fact]

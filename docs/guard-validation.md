@@ -2,7 +2,7 @@
 
 ## Что проверяется изолированно
 
-`GuardTests`, `GuardTransitionTests`, `CoreServiceTests` и `Stage03SecurityHardeningTests` проверяют структуры WFP в памяти, строгий AST-валидатор YAML (`proxies`, `proxy-groups`, `rules`, схемы 21 протокола, запрет локальных файлов и авто-включения групп), идемпотентность и отказоустойчивость `GuardMaintenance`, очистку временных конфигов при падении локального ядра и переходы `GuardSession` с управляемыми часами и снимками сети.
+`GuardTests`, `GuardTransitionTests`, `CoreServiceTests` и `SecurityHardeningTests` проверяют структуры WFP в памяти, строгий AST-валидатор YAML (`proxies`, `proxy-groups`, `rules`, схемы 21 протокола, запрет локальных файлов и авто-включения групп), идемпотентность и отказоустойчивость `GuardMaintenance`, очистку временных конфигов при падении локального ядра и переходы `GuardSession` с управляемыми часами и снимками сети.
 
 Для проверки оркестрации VM-сценария без установки выполните:
 

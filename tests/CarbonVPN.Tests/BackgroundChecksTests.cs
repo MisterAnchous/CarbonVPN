@@ -30,7 +30,7 @@ public sealed class BackgroundChecksTests
     public async Task AutomatedPingRetriesBusyPeriodAndMeasuresFilteredCatalog()
     {
         var nodes = Enumerable.Range(0, 663).Select(i => new ServerNode { Name = $"Node {i}" }).ToList();
-        var targets = VpnController.SelectAutoPingTargets(nodes, ["Node 111"], "Node 220", "Node 450");
+        var targets = PingOrchestrator.SelectAutoPingTargets(nodes, ["Node 111"], "Node 220", "Node 450");
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         int ticks = 0, calls = 0, inflight = 0, peak = 0;
         int?[]? results = null;

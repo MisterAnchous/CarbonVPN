@@ -61,6 +61,8 @@
 
 ![我的分流中分别设置了固定节点、按国家自动选择和直连](docs/screenshots/zh-CN/tunnels.png)
 
+在**「设置 → 路由 → 应用限速」**中选择 `chrome.exe`，将下载速度设为 60 Mbps。上传留空即不限速。同名进程共享限速，正在进行的下载也会生效。仅限 CarbonVPN 处理且能识别应用的流量，包括直连。预留带宽有助于缓解延迟，但不能保证延迟稳定。
+
 在**「设置 → 路由」**中可以开启广告拦截。**「其他场景」**集中管理俄罗斯网站直连、区域 DNS、Gemini 和 FACEIT。直连时网站可见你的真实出口 IP。现有设置将保留。
 
 支持导入 [Xray 和 sing-box JSON](docs/json-import-compatibility.md)、[WireGuard 和现成的 WARP 配置](docs/wireguard-and-chains.md)。在「我的分流」中可以设置双跳代理链并调整规则顺序。流量监控可查看冲突，[兼容性检查](docs/core-and-compatibility.md)可帮助定位连接故障。

@@ -27,7 +27,7 @@ label.preference-line, .rule-line { cursor: pointer; }
   display: grid;
   gap: 12px;
 }
-.general-connection > h2, .route-rules h2, .services-title { font-size: 15px; }
+.general-connection > h2, .route-rules h2 { font-size: 15px; }
 .connection-options { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
 .connection-option {
   background: var(--rail);
@@ -98,7 +98,6 @@ label.preference-line, .rule-line { cursor: pointer; }
 .route-rules { padding: 16px 20px 4px; }
 .rule-line { padding-block: 11px; }
 .rule-line > svg { flex: none; }
-.services-title { padding: 3px 2px 0; }
 .service-state { margin-left: auto; text-align: right; }
 .service-state[data-enabled=true] { color: var(--accent); }
 .service-state[data-warning=true] { color: #ffd393; }

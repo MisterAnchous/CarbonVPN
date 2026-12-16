@@ -14,7 +14,7 @@ function Assert-Close {
     }
 }
 
-# 1. Syntax / AST check of all Stage 01 scripts
+# Parse the benchmark scripts before running tests.
 $scriptsToParse = @(
     (Join-Path $PSScriptRoot 'perf\PerfBench.Core.psm1'),
     (Join-Path $PSScriptRoot 'Measure-Performance.ps1'),

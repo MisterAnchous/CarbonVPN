@@ -2040,7 +2040,6 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
     {
         string proto = proxy.GetValueOrDefault("type")?.ToString() ?? string.Empty;
 
-        // 1. ECH (Encrypted Client Hello)
         if (!proxy.ContainsKey("ech-opts") && AntiDpiSettings.SupportsEch(proto, proxy, out bool insidePluginOpts) && !insidePluginOpts)
         {
             string echRaw = GetParam(q, "ech");
@@ -2081,7 +2080,6 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             }
         }
 
-        // 2. TLS Fragmentation
         if (!proxy.ContainsKey("tls-fragment") && AntiDpiSettings.SupportsTlsFragment(proto, proxy))
         {
             string fragRaw = GetFirstNonEmptyParam(q, "tls-fragment", "fragment");
@@ -2129,7 +2127,6 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             }
         }
 
-        // 3. smux
         if (!proxy.ContainsKey("smux") && AntiDpiSettings.SupportsSmux(proto, proxy))
         {
             string smuxRaw = GetFirstNonEmptyParam(q, "smux", "mux");

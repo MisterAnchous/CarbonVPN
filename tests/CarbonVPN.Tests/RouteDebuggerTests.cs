@@ -8,7 +8,7 @@ using Xunit;
 namespace CarbonVPN.Tests;
 
 [Collection("ClashLoopback")]
-public sealed class Stage10RouteDebuggerTests
+public sealed class RouteDebuggerTests
 {
     private static AppConfig Profile() => new()
     {

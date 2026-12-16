@@ -268,7 +268,11 @@ public static class AutostartService
         DirectorySecurity actual = new DirectoryInfo(dir).GetAccessControl();
         if (!CorePipeSecurity.IsProtectedDirectorySecurityTrusted(actual, out string? reason))
         {
-            try { Directory.Delete(dir, recursive: true); } catch { }
+            try { Directory.Delete(dir, recursive: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                System.Diagnostics.Trace.TraceWarning("Temporary file cleanup failed ({0})", ex.GetType().Name);
+            }
             throw new UnauthorizedAccessException($"Protected autostart directory failed ACL check: {reason}");
         }
         return dir;

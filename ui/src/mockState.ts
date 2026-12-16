@@ -137,6 +137,7 @@ export const MOCK_APP_STATE: AppStateSnapshot = {
   providerRulesEnabled: false,
   ruDirect: { enabled: false },
   adBlock: { enabled: false },
+  speedLimits: [],
   dnsPreset: 'auto',
   customDnsServers: [],
   regionalDnsPreset: 'none',
@@ -551,7 +552,7 @@ export const MOCK_APP_STATE: AppStateSnapshot = {
   uploadSpeedBps: 245_760,
   downloadSpeedBps: 1_820_400,
   appUpdate: {
-    currentVersion: '2.1.0',
+    currentVersion: '2.1.1',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',

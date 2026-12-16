@@ -216,19 +216,7 @@ internal sealed class PingOrchestrator : IDisposable
             return;
         }
 
-        try
-        {
-            cts.Cancel();
-            task?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore cancellation wait errors.
-        }
-        finally
-        {
-            cts.Dispose();
-        }
+        BackgroundChecks.StopLoop(cts, task);
     }
 
     public async Task StopProbeSupervisorAsync()
@@ -325,8 +313,8 @@ internal sealed class PingOrchestrator : IDisposable
         }
 
         _disposed = true;
-        try { _disposeCts.Cancel(); } catch { }
-        try { EndPingAsync(AppLocalization.T("ping.appClosing")).Wait(TimeSpan.FromSeconds(2)); } catch { }
+        BackgroundChecks.Cancel(_disposeCts);
+        BackgroundChecks.WaitForStop(EndPingAsync(AppLocalization.T("ping.appClosing")), TimeSpan.FromSeconds(2));
         CancelProbeIdleTimer();
         StopAutoPingLoop();
 
@@ -398,7 +386,7 @@ internal sealed class PingOrchestrator : IDisposable
                     if (!_disposed && !_host.IsDisposed() && !_host.IsCoreRunning() && _probeSupervisor.IsRunning) ResetProbeIdleTimer();
                     Interlocked.Decrement(ref _manualPingInFlight);
                 }
-            });
+            }, CancellationToken.None);
             return run;
         }
         finally { _host.ReleaseOpLock(); }
@@ -627,7 +615,7 @@ internal sealed class PingOrchestrator : IDisposable
             _probeIdleCts = nextCts;
         }
 
-        try { prevCts?.Cancel(); } catch { }
+        BackgroundChecks.Cancel(prevCts);
         prevCts?.Dispose();
 
         CancellationToken token = nextCts.Token;
@@ -664,7 +652,7 @@ internal sealed class PingOrchestrator : IDisposable
             _probeIdleCts = null;
         }
 
-        try { prevCts?.Cancel(); } catch { }
+        BackgroundChecks.Cancel(prevCts);
         prevCts?.Dispose();
     }
 

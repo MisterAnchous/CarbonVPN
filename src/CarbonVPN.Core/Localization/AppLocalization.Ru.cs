@@ -431,6 +431,9 @@ public static partial class AppLocalization
 
         // Smart Rules
         ["smart.unknownRule"] = "Неизвестное правило.",
+        ["limits.invalid"] = "Проверьте имя .exe и скорость. Можно добавить до 128 программ.",
+        ["limits.failed"] = "Не удалось применить лимит скорости. Проверьте версию ядра и повторите попытку.",
+        ["limits.unsynced"] = "Не удалось проверить лимиты в ядре. Переподключите VPN для восстановления настроек.",
         ["smart.toggleFailed"] = "Не удалось изменить правило. Попробуйте ещё раз.",
         ["smart.restoreFailed"] = "Не удалось восстановить прежние правила. Проверьте подключение.",
 
@@ -549,7 +552,7 @@ public static partial class AppLocalization
         ["country.EU"] = "Европа",
         ["country.OTHER"] = "Другие",
 
-        // Stage 14: Node compatibility diagnostics & auto-tuning
+        // Node compatibility diagnostics
         ["compat.mode.default"] = "Стандартный режим",
         ["compat.mode.tls_fragment_balanced"] = "TLS-фрагментация (сбалансированная)",
         ["compat.mode.tls_fragment_aggressive"] = "TLS-фрагментация (усиленная)",

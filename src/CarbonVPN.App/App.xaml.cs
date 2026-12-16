@@ -317,8 +317,8 @@ public partial class App : System.Windows.Application
         catch (Exception ex)
         {
             ObserveFaultedTask(prewarmedEnvTask);
-            error = ex.ToString();
-            Console.Error.WriteLine($"[CarbonVPN SelfTest Error] {ex}");
+            error = $"{ex.GetType().Name}: {MihomoConfigGenerator.SanitizeUiError(ex.Message)}";
+            Console.Error.WriteLine($"[CarbonVPN SelfTest Error] {error}");
         }
         finally
         {
@@ -530,8 +530,8 @@ public partial class App : System.Windows.Application
         }
         catch (Exception ex)
         {
-            error = ex.ToString();
-            Console.Error.WriteLine($"[CarbonVPN SelfTest PerfBench Error] {ex}");
+            error = $"{ex.GetType().Name}: {MihomoConfigGenerator.SanitizeUiError(ex.Message)}";
+            Console.Error.WriteLine($"[CarbonVPN SelfTest PerfBench Error] {error}");
         }
         finally
         {
@@ -543,7 +543,10 @@ public partial class App : System.Windows.Application
                     await _controller.StopCoreForTrayAsync(stopCts.Token);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[CarbonVPN SelfTest PerfBench] Isolated core stop failed ({ex.GetType().Name})");
+            }
 
             try
             {
@@ -596,7 +599,7 @@ public partial class App : System.Windows.Application
             }
             catch (Exception reportEx)
             {
-                Console.Error.WriteLine($"[CarbonVPN SelfTest PerfBench Report Error] {reportEx}");
+                Console.Error.WriteLine($"[CarbonVPN SelfTest PerfBench Report Error] {reportEx.GetType().Name}");
             }
 
             CleanupResources();

@@ -15,7 +15,7 @@ using Xunit;
 namespace CarbonVPN.Tests;
 
 [Collection("ClashLoopback")]
-public sealed class Stage14CoreAndCapabilitiesTests
+public sealed class CoreAndCapabilitiesTests
 {
     private static string ResolveRepoRoot()
     {
@@ -30,34 +30,6 @@ public sealed class Stage14CoreAndCapabilitiesTests
         }
         throw new InvalidOperationException("Could not locate CarbonVPN.sln above test directory.");
     }
-
-    private static string ResolveMihomoExe()
-    {
-        string? envDir = Environment.GetEnvironmentVariable("CARBONVPN_TEST_RUNTIME_DIR");
-        if (!string.IsNullOrWhiteSpace(envDir))
-        {
-            string fromEnv = Path.Combine(envDir, "mihomo.exe");
-            if (File.Exists(fromEnv)) return fromEnv;
-        }
-
-        string repoRoot = ResolveRepoRoot();
-        string[] candidates =
-        [
-            Path.Combine(repoRoot, "artifacts", "core", "mihomo.exe"),
-            Path.Combine(repoRoot, "src", "CarbonVPN.App", "bin", "x64", "Release", "net10.0-windows", "runtime", "mihomo.exe"),
-            Path.Combine(repoRoot, "runtime", "mihomo.exe")
-        ];
-        foreach (string c in candidates)
-        {
-            if (File.Exists(c)) return c;
-        }
-
-        throw new FileNotFoundException("mihomo.exe not found for Stage 14 tests.");
-    }
-
-    // =========================================================================
-    // 14.1 Managed Fork Manifest Alignment
-    // =========================================================================
 
     [Fact]
     public void UpstreamManifest_IsValidAndMatchesBuildDocsAndCi()
@@ -84,10 +56,6 @@ public sealed class Stage14CoreAndCapabilitiesTests
         Assert.Contains(goVersion, ciYml, StringComparison.Ordinal);
         Assert.Contains("Test-CarbonForkUpdate.ps1", ciYml, StringComparison.Ordinal);
     }
-
-    // =========================================================================
-    // 14.3 Unified ProtocolCapabilities Matrix + Real mihomo -t Validation
-    // =========================================================================
 
     public static IEnumerable<object?[]> CapabilityMatrixCases()
     {
@@ -171,7 +139,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             new Dictionary<string, object?>
             {
                 ["type"] = "trojan", ["server"] = "198.51.100.7", ["port"] = 443,
-                ["password"] = "stage14-trojan-pass", ["sni"] = "trojan.example.invalid", ["udp"] = true
+                ["password"] = "compat-trojan-pass", ["sni"] = "trojan.example.invalid", ["udp"] = true
             },
             true, true, true, false, true, false, false, true, true, "TCP", "TLS"
         ];
@@ -181,7 +149,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             new Dictionary<string, object?>
             {
                 ["type"] = "trojan", ["server"] = "198.51.100.8", ["port"] = 443,
-                ["password"] = "stage14-trojan-pass", ["network"] = "grpc",
+                ["password"] = "compat-trojan-pass", ["network"] = "grpc",
                 ["grpc-opts"] = new Dictionary<string, object?> { ["grpc-service-name"] = "tr" }
             },
             true, true, false, false, true, false, false, true, true, "gRPC", "TLS"
@@ -192,7 +160,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             new Dictionary<string, object?>
             {
                 ["type"] = "ss", ["server"] = "198.51.100.9", ["port"] = 8388,
-                ["cipher"] = "aes-256-gcm", ["password"] = "stage14-ss-pass", ["udp"] = true
+                ["cipher"] = "aes-256-gcm", ["password"] = "compat-ss-pass", ["udp"] = true
             },
             false, false, true, false, false, false, false, true, true, null, null
         ];
@@ -202,7 +170,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             new Dictionary<string, object?>
             {
                 ["type"] = "ss", ["server"] = "198.51.100.10", ["port"] = 443,
-                ["cipher"] = "aes-256-gcm", ["password"] = "stage14-ss-pass",
+                ["cipher"] = "aes-256-gcm", ["password"] = "compat-ss-pass",
                 ["plugin"] = "v2ray-plugin",
                 ["plugin-opts"] = new Dictionary<string, object?> { ["mode"] = "websocket", ["tls"] = true, ["host"] = "ss.example.invalid" }
             },
@@ -214,7 +182,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             new Dictionary<string, object?>
             {
                 ["type"] = "ss", ["server"] = "198.51.100.11", ["port"] = 443,
-                ["cipher"] = "aes-256-gcm", ["password"] = "stage14-ss-pass",
+                ["cipher"] = "aes-256-gcm", ["password"] = "compat-ss-pass",
                 ["plugin"] = "shadow-tls",
                 ["plugin-opts"] = new Dictionary<string, object?> { ["host"] = "stls.example.invalid", ["password"] = "stls-pass", ["version"] = 3 }
             },
@@ -226,7 +194,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             new Dictionary<string, object?>
             {
                 ["type"] = "hysteria2", ["server"] = "198.51.100.12", ["port"] = 443,
-                ["password"] = "stage14-hy2-pass", ["sni"] = "hy2.example.invalid"
+                ["password"] = "compat-hy2-pass", ["sni"] = "hy2.example.invalid"
             },
             false, true, false, false, false, false, true, true, true, "QUIC", "TLS"
         ];
@@ -405,7 +373,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
     [Fact]
     public async Task AllDeclaredProtocolCapabilityCombinations_WithAntiDpiOverrides_PassRealMihomoValidation()
     {
-        string mihomoExe = ResolveMihomoExe();
+        string mihomoExe = TestPaths.ResolveMihomoExe();
         List<ServerNode> nodes = [];
         foreach (object?[] row in CapabilityMatrixCases())
         {
@@ -460,7 +428,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
         Assert.False(nodes.Single(n => n.Name == "gost-relay-tls").RawProxy.ContainsKey("tls-fragment"));
         Assert.Contains("tls-fragment:", generated.Yaml, StringComparison.Ordinal);
 
-        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN-Stage14-Matrix-" + Guid.NewGuid().ToString("N"));
+        string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN-Compatibility-Matrix-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
         try
         {
@@ -472,25 +440,21 @@ public sealed class Stage14CoreAndCapabilitiesTests
         }
     }
 
-    // =========================================================================
-    // 14.4 Compatibility Diagnostics: All 7 Failure Causes + Safe Auto-Tuning
-    // =========================================================================
-
     [Fact]
     public async Task DiagnoseNode_DistinguishesAllSevenFailureCauses_AndSuccess_OnRealIsolatedCore()
     {
         using var _locale = AppLocalization.BeginIsolatedDefaultScope("en");
-        string mihomoExe = ResolveMihomoExe();
-        string workDir = Path.Combine(Path.GetTempPath(), "CarbonVPN-Stage14-Diag-" + Guid.NewGuid().ToString("N"));
+        string mihomoExe = TestPaths.ResolveMihomoExe();
+        string workDir = Path.Combine(Path.GetTempPath(), "CarbonVPN-Compatibility-Diag-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(workDir);
 
-        await using LoopbackHttpServer http204 = await LoopbackHttpServer.StartAsync(204);
-        await using LoopbackHttpServer http502 = await LoopbackHttpServer.StartAsync(502);
+        using var http204 = RespondWith(204);
+        using var http502 = RespondWith(502);
         await using LoopbackSocks5Server goodSocks = await LoopbackSocks5Server.StartAsync(rejectAuth: false);
         await using LoopbackSocks5Server authRejectSocks = await LoopbackSocks5Server.StartAsync(rejectAuth: true);
-        await using LoopbackHttpServer ws404Server = await LoopbackHttpServer.StartAsync(404);
+        using var ws404Server = RespondWith(404);
         await using LoopbackTlsServer untrustedTls = await LoopbackTlsServer.StartAsync(sniDpiBlock: null, trojanPassword: null, forwardPort: 0);
-        await using LoopbackNxdomainDnsServer nxDns = await LoopbackNxdomainDnsServer.StartAsync();
+        await using LoopbackDnsServer nxDns = await LoopbackDnsServer.StartAsync(null);
 
         int closedPort = AllocateClosedLoopbackPort();
         AppConfig baseCfg = new() { ApiSecret = CoreSessionService.GenerateEphemeralApiSecret() };
@@ -500,15 +464,15 @@ public sealed class Stage14CoreAndCapabilitiesTests
             // 0. OK: Working node + confirmed HTTP 204 exit
             ServerNode okNode = MakeSocksNode("node-ok", "127.0.0.1", goodSocks.Port);
             NodeCompatibilityReport okReport = await NodeCompatibilityService.DiagnoseNodeAsync(
-                okNode, [okNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Url);
+                okNode, [okNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Origin + "/generate_204");
             Assert.True(okReport.Compatible, $"Expected OK, got {okReport.FailureKind}: {okReport.Summary}");
             Assert.Equal(NodeCompatibilityFailureKinds.Ok, okReport.FailureKind);
             Assert.True(okReport.LatencyMs is > 0);
 
             // 1. DNS error (verified via isolated loopback NXDOMAIN DNS server so even Fake-IP host TUN is handled accurately!)
-            ServerNode dnsNode = MakeSocksNode("node-dns", "nonexistent-stage14-host.invalid", 1080);
+            ServerNode dnsNode = MakeSocksNode("node-dns", "nonexistent-compat-host.invalid", 1080);
             NodeCompatibilityReport dnsReport = await NodeCompatibilityService.DiagnoseNodeAsync(
-                dnsNode, [dnsNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Url, probeDnsServer: nxDns.Url);
+                dnsNode, [dnsNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Origin + "/generate_204", probeDnsServer: nxDns.Url);
             Assert.False(dnsReport.Compatible);
             Assert.Equal(NodeCompatibilityFailureKinds.DnsError, dnsReport.FailureKind);
             Assert.False(dnsReport.CanAutoTune);
@@ -516,7 +480,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             // 2. Unreachable host/port
             ServerNode unreachableNode = MakeSocksNode("node-unreachable", "127.0.0.1", closedPort);
             NodeCompatibilityReport unreachableReport = await NodeCompatibilityService.DiagnoseNodeAsync(
-                unreachableNode, [unreachableNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Url);
+                unreachableNode, [unreachableNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Origin + "/generate_204");
             Assert.False(unreachableReport.Compatible);
             Assert.Equal(NodeCompatibilityFailureKinds.Unreachable, unreachableReport.FailureKind);
             Assert.False(unreachableReport.CanAutoTune);
@@ -540,7 +504,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 }
             };
             NodeCompatibilityReport tlsReport = await NodeCompatibilityService.DiagnoseNodeAsync(
-                tlsNode, [tlsNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Url);
+                tlsNode, [tlsNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Origin + "/generate_204");
             Assert.False(tlsReport.Compatible);
             Assert.Equal(NodeCompatibilityFailureKinds.TlsError, tlsReport.FailureKind);
             AssertNoSecretLeak(tlsReport, "secret-never-leak-12345");
@@ -548,7 +512,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             // Auto-tune on untrusted TLS cert MUST NEVER weaken skip-cert-verify
             (NodeCompatibilityReport tuneTlsReport, NodeCompatibilityOverride? tuneTlsWin) =
                 await NodeCompatibilityService.AutoTuneNodeAsync(
-                    tlsNode, [tlsNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Url);
+                    tlsNode, [tlsNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Origin + "/generate_204");
             Assert.False(tuneTlsReport.Compatible);
             Assert.Null(tuneTlsWin);
             Assert.Equal(false, tlsNode.RawProxy["skip-cert-verify"]);
@@ -556,7 +520,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             // 4. Server mismatch (SOCKS5 rejects credentials)
             ServerNode mismatchNode = MakeSocksNode("node-mismatch", "127.0.0.1", authRejectSocks.Port, user: "user1", pass: "wrong-pass-999");
             NodeCompatibilityReport mismatchReport = await NodeCompatibilityService.DiagnoseNodeAsync(
-                mismatchNode, [mismatchNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Url);
+                mismatchNode, [mismatchNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Origin + "/generate_204");
             Assert.False(mismatchReport.Compatible);
             Assert.Equal(NodeCompatibilityFailureKinds.ServerMismatch, mismatchReport.FailureKind);
             AssertNoSecretLeak(mismatchReport, "wrong-pass-999");
@@ -581,7 +545,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 }
             };
             NodeCompatibilityReport wsReport = await NodeCompatibilityService.DiagnoseNodeAsync(
-                wsNode, [wsNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Url);
+                wsNode, [wsNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Origin + "/generate_204");
             Assert.False(wsReport.Compatible);
             Assert.Equal(NodeCompatibilityFailureKinds.TransportIncompatible, wsReport.FailureKind);
             AssertNoSecretLeak(wsReport, "11111111-2222-3333-4444-555555555555");
@@ -606,7 +570,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 }
             };
             NodeCompatibilityReport staticReport = await NodeCompatibilityService.DiagnoseNodeAsync(
-                staticBadNode, [staticBadNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Url);
+                staticBadNode, [staticBadNode], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Origin + "/generate_204");
             Assert.False(staticReport.Compatible);
             Assert.Equal(NodeCompatibilityFailureKinds.TransportIncompatible, staticReport.FailureKind);
 
@@ -615,7 +579,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
             ServerNode chainedExit = MakeSocksNode("exit-chained", "127.0.0.1", goodSocks.Port);
             chainedExit.RawProxy["dialer-proxy"] = deadHop.Name;
             NodeCompatibilityReport hopReport = await NodeCompatibilityService.DiagnoseNodeAsync(
-                chainedExit, [deadHop, chainedExit], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Url);
+                chainedExit, [deadHop, chainedExit], baseCfg, mihomoExe, workDir, probeExitUrl: http204.Origin + "/generate_204");
             Assert.False(hopReport.Compatible);
             Assert.Equal(NodeCompatibilityFailureKinds.IntermediateHopFailed, hopReport.FailureKind);
             Assert.True(hopReport.UsesChain);
@@ -623,7 +587,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
 
             // 7. No confirmed exit (proxy connects cleanly, exit returns HTTP 502 instead of 204)
             NodeCompatibilityReport noExitReport = await NodeCompatibilityService.DiagnoseNodeAsync(
-                okNode, [okNode], baseCfg, mihomoExe, workDir, probeExitUrl: http502.Url);
+                okNode, [okNode], baseCfg, mihomoExe, workDir, probeExitUrl: http502.Origin + "/generate_204");
             Assert.False(noExitReport.Compatible);
             Assert.Equal(NodeCompatibilityFailureKinds.NoConfirmedExit, noExitReport.FailureKind);
         }
@@ -637,15 +601,15 @@ public sealed class Stage14CoreAndCapabilitiesTests
     public async Task AutoTuneNode_FindsTlsFragmentModeUnderDpiSniBlock_PreservesStrictCertPinningAndSubscription()
     {
         using var _locale = AppLocalization.BeginIsolatedDefaultScope("en");
-        string mihomoExe = ResolveMihomoExe();
+        string mihomoExe = TestPaths.ResolveMihomoExe();
         string runtimeDir = Path.GetDirectoryName(mihomoExe)!;
-        string dataDir = Path.Combine(Path.GetTempPath(), "CarbonVPN-Stage14-AutoTune-" + Guid.NewGuid().ToString("N"));
+        string dataDir = Path.Combine(Path.GetTempPath(), "CarbonVPN-Compatibility-AutoTune-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dataDir);
 
         const string blockedSni = "dpi-blocked-sni-fragment-verification.example.invalid";
-        const string trojanPassword = "stage14-strict-trojan-password";
+        const string trojanPassword = "compat-strict-trojan-password";
 
-        await using LoopbackHttpServer http204 = await LoopbackHttpServer.StartAsync(204);
+        using var http204 = RespondWith(204);
         await using LoopbackDnsServer localDns = await LoopbackDnsServer.StartAsync(IPAddress.Loopback);
         await using LoopbackTlsServer dpiTrojan = await LoopbackTlsServer.StartAsync(
             sniDpiBlock: blockedSni,
@@ -682,36 +646,33 @@ public sealed class Stage14CoreAndCapabilitiesTests
             Assert.False(nodeDto.HasTlsFragment);
             Assert.True(nodeDto.Capabilities.TlsFragment);
 
-            // 1. Baseline diagnose fails because the DPI filter drops unfragmented ClientHello containing blockedSni.
-            NodeCompatibilityReport before = await controller.DiagnoseNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Url, probeDnsServer: localDns.Url);
+            // The mock server rejects the unsplit first record.
+            NodeCompatibilityReport before = await controller.DiagnoseNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Origin + "/generate_204", probeDnsServer: localDns.Url);
             Assert.False(before.Compatible);
             Assert.Equal(NodeCompatibilityFailureKinds.TlsError, before.FailureKind);
             Assert.True(before.CanAutoTune);
             AssertNoSecretLeak(before, trojanPassword);
 
-            // 2. Explicit auto-tune discovers tls_fragment_balanced, splits ClientHello SNI, completes strict pinned TLS + Trojan -> HTTP 204 OK!
-            NodeCompatibilityReport tuned = await controller.AutoTuneNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Url, probeDnsServer: localDns.Url);
-            Assert.True(tuned.Compatible, $"Expected auto-tune success, got {tuned.FailureKind}: {tuned.Summary}");
+            NodeCompatibilityReport tuned = await controller.AutoTuneNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Origin + "/generate_204", probeDnsServer: localDns.Url);
+            Assert.True(tuned.Compatible, $"Expected auto-tune success, got {tuned.FailureKind}. " +
+                string.Join(", ", tuned.Steps.Select(step => $"{step.Id}={step.Status}")));
             Assert.True(tuned.AutoTuned);
             Assert.True(tuned.HasActiveOverride);
             Assert.Equal("tls_fragment_balanced", tuned.AppliedModeId);
             Assert.True(tuned.LatencyMs is > 0);
             AssertNoSecretLeak(tuned, trojanPassword);
 
-            // 3. Verify persistence in AppConfig & DTO projection without mutating original subscription!
             AppStateSnapshot afterSnap = controller.GetSnapshot();
             ServerNodeDto updatedDto = Assert.Single(afterSnap.Servers);
             Assert.Equal("tls_fragment_balanced", updatedDto.CompatibilityModeId);
             Assert.True(updatedDto.HasTlsFragment);
             Assert.Equal(yamlSub, await File.ReadAllTextAsync(seedFile));
 
-            // 4. Subsequent diagnose using saved per-node mode now passes cleanly!
-            NodeCompatibilityReport recheck = await controller.DiagnoseNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Url, probeDnsServer: localDns.Url);
+            NodeCompatibilityReport recheck = await controller.DiagnoseNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Origin + "/generate_204", probeDnsServer: localDns.Url);
             Assert.True(recheck.Compatible, $"Recheck failed ({recheck.FailureKind}): {recheck.Summary} | {string.Join("; ", recheck.Steps.Select(s => $"{s.Id}={s.Status}:{s.Detail}"))}");
             Assert.True(recheck.HasActiveOverride);
             Assert.Equal("tls_fragment_balanced", recheck.AppliedModeId);
 
-            // 5. Resetting the compatibility mode clears the override cleanly without touching subscription.
             AppStateSnapshot clearedSnap = await controller.ClearNodeCompatibilityOverrideAsync(nodeId);
             ServerNodeDto clearedDto = Assert.Single(clearedSnap.Servers);
             Assert.Null(clearedDto.CompatibilityModeId);
@@ -728,13 +689,13 @@ public sealed class Stage14CoreAndCapabilitiesTests
     public async Task AutoTuneNode_DisablesConflictingGlobalSmuxForSpecificNode_WithoutMutatingGlobalOrSubscription()
     {
         using var _locale = AppLocalization.BeginIsolatedDefaultScope("en");
-        string mihomoExe = ResolveMihomoExe();
+        string mihomoExe = TestPaths.ResolveMihomoExe();
         string runtimeDir = Path.GetDirectoryName(mihomoExe)!;
-        string dataDir = Path.Combine(Path.GetTempPath(), "CarbonVPN-Stage14-SmuxTune-" + Guid.NewGuid().ToString("N"));
+        string dataDir = Path.Combine(Path.GetTempPath(), "CarbonVPN-Compatibility-SmuxTune-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dataDir);
 
-        const string trojanPassword = "stage14-nosmux-password";
-        await using LoopbackHttpServer http204 = await LoopbackHttpServer.StartAsync(204);
+        const string trojanPassword = "compat-nosmux-password";
+        using var http204 = RespondWith(204);
         await using LoopbackDnsServer localDns = await LoopbackDnsServer.StartAsync(IPAddress.Loopback);
         await using LoopbackTlsServer plainTrojan = await LoopbackTlsServer.StartAsync(
             sniDpiBlock: null,
@@ -765,11 +726,11 @@ public sealed class Stage14CoreAndCapabilitiesTests
             await controller.SetAntiDpiSettingsAsync(smuxEnabled: true, smuxProtocol: AntiDpiSettings.SmuxProtocolH2Mux);
 
             string nodeId = Assert.Single(controller.GetSnapshot().Servers).Id;
-            NodeCompatibilityReport before = await controller.DiagnoseNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Url, probeDnsServer: localDns.Url);
+            NodeCompatibilityReport before = await controller.DiagnoseNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Origin + "/generate_204", probeDnsServer: localDns.Url);
             Assert.False(before.Compatible);
             Assert.True(before.CanAutoTune);
 
-            NodeCompatibilityReport tuned = await controller.AutoTuneNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Url, probeDnsServer: localDns.Url);
+            NodeCompatibilityReport tuned = await controller.AutoTuneNodeCompatibilityAsync(nodeId, probeExitUrl: http204.Origin + "/generate_204", probeDnsServer: localDns.Url);
             Assert.True(tuned.Compatible, $"Expected smux-off auto-tune to succeed, got {tuned.FailureKind}: {tuned.Summary}");
             Assert.Equal("disable_smux", tuned.AppliedModeId);
 
@@ -786,10 +747,6 @@ public sealed class Stage14CoreAndCapabilitiesTests
             try { Directory.Delete(dataDir, recursive: true); } catch { }
         }
     }
-
-    // =========================================================================
-    // Test Helpers & Loopback Servers
-    // =========================================================================
 
     private static ServerNode MakeSocksNode(string name, string host, int port, string? user = null, string? pass = null)
     {
@@ -833,74 +790,22 @@ public sealed class Stage14CoreAndCapabilitiesTests
         }
     }
 
-    private sealed class LoopbackHttpServer : IAsyncDisposable
+    private static LocalHttpServer RespondWith(int status)
     {
-        private readonly TcpListener _listener;
-        private readonly CancellationTokenSource _cts = new();
-        private readonly Task _loop;
-        public int Port { get; }
-        public string Url => $"http://127.0.0.1:{Port}/generate_204";
-
-        private LoopbackHttpServer(TcpListener listener, int statusCode)
+        string reason = status switch
         {
-            _listener = listener;
-            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            _loop = Task.Run(() => ServeAsync(statusCode, _cts.Token));
-        }
-
-        public static Task<LoopbackHttpServer> StartAsync(int statusCode)
-        {
-            TcpListener l = new(IPAddress.Loopback, 0);
-            l.Start();
-            return Task.FromResult(new LoopbackHttpServer(l, statusCode));
-        }
-
-        private async Task ServeAsync(int statusCode, CancellationToken ct)
-        {
-            string reason = statusCode switch
-            {
-                204 => "No Content",
-                404 => "Not Found",
-                502 => "Bad Gateway",
-                _ => "OK"
-            };
-            byte[] response = Encoding.ASCII.GetBytes($"HTTP/1.1 {statusCode} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-
-            while (!ct.IsCancellationRequested)
-            {
-                try
-                {
-                    TcpClient client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                    _ = Task.Run(async () =>
-                    {
-                        using TcpClient c = client;
-                        try
-                        {
-                            NetworkStream ns = c.GetStream();
-                            byte[] buf = new byte[2048];
-                            _ = await ns.ReadAsync(buf, ct).ConfigureAwait(false);
-                            await ns.WriteAsync(response, ct).ConfigureAwait(false);
-                            await ns.FlushAsync(ct).ConfigureAwait(false);
-                        }
-                        catch { }
-                    }, ct);
-                }
-                catch { break; }
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            _cts.Cancel();
-            try { _listener.Stop(); } catch { }
-            try { await _loop.ConfigureAwait(false); } catch { }
-            _cts.Dispose();
-        }
+            204 => "No Content",
+            404 => "Not Found",
+            502 => "Bad Gateway",
+            _ => throw new ArgumentOutOfRangeException(nameof(status))
+        };
+        return new LocalHttpServer((_, _) => (status, reason, [], []));
     }
 
     private sealed class LoopbackSocks5Server : IAsyncDisposable
     {
         private readonly TcpListener _listener;
+        private readonly List<Task> _clients = [];
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _loop;
         public int Port { get; }
@@ -926,9 +831,9 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 try
                 {
                     TcpClient client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                    _ = Task.Run(() => HandleClientAsync(client, rejectAuth, ct), ct);
+                    _clients.Add(HandleClientAsync(client, rejectAuth, ct));
                 }
-                catch { break; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             }
         }
 
@@ -1000,16 +905,22 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 NetworkStream rns = remote.GetStream();
                 Task up = ns.CopyToAsync(rns, ct);
                 Task down = rns.CopyToAsync(ns, ct);
-                await Task.WhenAny(up, down).ConfigureAwait(false);
+                var completed = await Task.WhenAny(up, down).ConfigureAwait(false);
+                await completed.ConfigureAwait(false);
             }
-            catch { }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (EndOfStreamException) { /* A reachability probe disconnects before the handshake. */ }
+            catch (IOException ex) when (ex.InnerException is SocketException) { }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or
+                SocketError.ConnectionAborted or SocketError.NotConnected) { }
         }
 
         public async ValueTask DisposeAsync()
         {
             _cts.Cancel();
-            try { _listener.Stop(); } catch { }
-            try { await _loop.ConfigureAwait(false); } catch { }
+            await _loop.ConfigureAwait(false);
+            _listener.Stop();
+            await Task.WhenAll(_clients).ConfigureAwait(false);
             _cts.Dispose();
         }
     }
@@ -1017,6 +928,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
     private sealed class LoopbackTlsServer : IAsyncDisposable
     {
         private readonly TcpListener _listener;
+        private readonly List<Task> _clients = [];
         private readonly X509Certificate2 _cert;
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _loop;
@@ -1035,9 +947,9 @@ public sealed class Stage14CoreAndCapabilitiesTests
         public static Task<LoopbackTlsServer> StartAsync(string? sniDpiBlock, string? trojanPassword, int forwardPort, IPAddress? bindAddress = null)
         {
             using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-            CertificateRequest req = new("CN=stage14.example.invalid", key, HashAlgorithmName.SHA256);
+            CertificateRequest req = new("CN=compat.example.invalid", key, HashAlgorithmName.SHA256);
             SubjectAlternativeNameBuilder san = new();
-            san.AddDnsName("stage14.example.invalid");
+            san.AddDnsName("compat.example.invalid");
             san.AddDnsName("dpi-blocked-sni-fragment-verification.example.invalid");
             san.AddDnsName("dpi-blocked.example.invalid");
             san.AddDnsName("plain-trojan.example.invalid");
@@ -1060,9 +972,9 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 try
                 {
                     TcpClient client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                    _ = Task.Run(() => HandleClientAsync(client, sniDpiBlock, trojanPassword, forwardPort, ct), ct);
+                    _clients.Add(HandleClientAsync(client, sniDpiBlock, trojanPassword, forwardPort, ct));
                 }
-                catch { break; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             }
         }
 
@@ -1074,9 +986,6 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 NetworkStream ns = c.GetStream();
                 Stream innerStream = ns;
 
-                // Optional DPI SNI inspection on the very first TLS record:
-                // if the blocked SNI string appears intact inside record #1, immediately drop the connection!
-                // If ClientHello was fragmented into small records so SNI is split across records, allow handshake.
                 if (!string.IsNullOrEmpty(sniDpiBlock))
                 {
                     byte[] hdr = new byte[5];
@@ -1100,12 +1009,20 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 }
 
                 await using SslStream ssl = new(innerStream, leaveInnerStreamOpen: false);
-                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                try
                 {
-                    ServerCertificate = _cert,
-                    ClientCertificateRequired = false,
-                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
-                }, ct).ConfigureAwait(false);
+                    await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _cert,
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+                    }, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (trojanPassword is null && ex is (IOException or AuthenticationException))
+                {
+                    // The untrusted-certificate fixture expects a TCP probe or a rejected handshake.
+                    return;
+                }
 
                 if (string.IsNullOrEmpty(trojanPassword) || forwardPort <= 0)
                 {
@@ -1113,7 +1030,6 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 }
 
                 // Minimal Trojan server handler: 56 hex chars (SHA224(password)) + "\r\n" + CMD(1) + ATYP + ADDR + PORT + "\r\n"
-                // Rejects sing-mux magic destination ("sp.v2ray.com" / "sp.mux.sing-box.arpa") cleanly!
                 byte[] hashAndCrLf = new byte[58];
                 await ssl.ReadExactlyAsync(hashAndCrLf, ct).ConfigureAwait(false);
                 if (hashAndCrLf[56] != '\r' || hashAndCrLf[57] != '\n')
@@ -1152,7 +1068,7 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 byte[] tailCrLf = new byte[2];
                 await ssl.ReadExactlyAsync(tailCrLf, ct).ConfigureAwait(false);
 
-                // Reject sing-mux / smux virtual destination so smux-conflict auto-tune test fails cleanly when smux is on!
+                // This fixture accepts plain connections only.
                 if (destHost.Contains("mux", StringComparison.OrdinalIgnoreCase) ||
                     destHost.Contains("v2ray", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1166,17 +1082,23 @@ public sealed class Stage14CoreAndCapabilitiesTests
                 Task down = tns.CopyToAsync(ssl, ct);
                 await down.ConfigureAwait(false);
                 await ssl.FlushAsync(ct).ConfigureAwait(false);
-                try { target.Client.Shutdown(SocketShutdown.Both); } catch { }
-                try { await up.WaitAsync(TimeSpan.FromMilliseconds(200), ct).ConfigureAwait(false); } catch { }
+                target.Client.Shutdown(SocketShutdown.Both);
+                try { await up.WaitAsync(TimeSpan.FromMilliseconds(200), ct).ConfigureAwait(false); }
+                catch (TimeoutException) { /* The test client may keep its read side open. */ }
             }
-            catch { }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (EndOfStreamException) { /* A reachability probe disconnects before the handshake. */ }
+            catch (IOException ex) when (ex.InnerException is SocketException) { }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or
+                SocketError.ConnectionAborted or SocketError.NotConnected) { }
         }
 
         public async ValueTask DisposeAsync()
         {
             _cts.Cancel();
-            try { _listener.Stop(); } catch { }
-            try { await _loop.ConfigureAwait(false); } catch { }
+            await _loop.ConfigureAwait(false);
+            _listener.Stop();
+            await Task.WhenAll(_clients).ConfigureAwait(false);
             _cert.Dispose();
             _cts.Dispose();
         }
@@ -1294,72 +1216,15 @@ public sealed class Stage14CoreAndCapabilitiesTests
                         await _udp.SendAsync(resp, res.RemoteEndPoint, ct).ConfigureAwait(false);
                     }
                 }
-                catch { break; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             }
         }
 
         public async ValueTask DisposeAsync()
         {
             _cts.Cancel();
-            try { _udp.Dispose(); } catch { }
-            try { await _loop.ConfigureAwait(false); } catch { }
-            _cts.Dispose();
-        }
-    }
-
-    private sealed class LoopbackNxdomainDnsServer : IAsyncDisposable
-    {
-        private readonly UdpClient _udp;
-        private readonly CancellationTokenSource _cts = new();
-        private readonly Task _loop;
-        public string Url { get; }
-
-        private LoopbackNxdomainDnsServer(UdpClient udp)
-        {
-            _udp = udp;
-            int port = ((IPEndPoint)udp.Client.LocalEndPoint!).Port;
-            Url = $"udp://127.0.0.1:{port}";
-            _loop = Task.Run(() => ServeAsync(_cts.Token));
-        }
-
-        public static Task<LoopbackNxdomainDnsServer> StartAsync()
-        {
-            UdpClient udp = new(new IPEndPoint(IPAddress.Loopback, 0));
-            return Task.FromResult(new LoopbackNxdomainDnsServer(udp));
-        }
-
-        private async Task ServeAsync(CancellationToken ct)
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                try
-                {
-                    UdpReceiveResult res = await _udp.ReceiveAsync(ct).ConfigureAwait(false);
-                    byte[] req = res.Buffer;
-                    if (req.Length < 12) continue;
-
-                    // Echo DNS header with QR=1, RA=1, RCODE=3 (NXDOMAIN) and original question section.
-                    int end = 12;
-                    while (end < req.Length && req[end] != 0) end += req[end] + 1;
-                    int qEnd = Math.Min(req.Length, end + 5);
-                    byte[] resp = new byte[qEnd];
-                    Buffer.BlockCopy(req, 0, resp, 0, qEnd);
-                    resp[2] = 0x81; // QR=1, RD=1
-                    resp[3] = 0x83; // RA=1, RCODE=3 (NXDOMAIN)
-                    resp[6] = 0; resp[7] = 0; // ANCOUNT=0
-                    resp[8] = 0; resp[9] = 0; // NSCOUNT=0
-                    resp[10] = 0; resp[11] = 0; // ARCOUNT=0
-                    await _udp.SendAsync(resp, res.RemoteEndPoint, ct).ConfigureAwait(false);
-                }
-                catch { break; }
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            _cts.Cancel();
-            try { _udp.Dispose(); } catch { }
-            try { await _loop.ConfigureAwait(false); } catch { }
+            await _loop.ConfigureAwait(false);
+            _udp.Dispose();
             _cts.Dispose();
         }
     }

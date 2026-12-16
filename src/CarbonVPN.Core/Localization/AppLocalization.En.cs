@@ -431,6 +431,9 @@ public static partial class AppLocalization
 
         // Smart Rules
         ["smart.unknownRule"] = "Unknown rule.",
+        ["limits.invalid"] = "Check the .exe name and speed. You can add up to 128 apps.",
+        ["limits.failed"] = "Could not apply the speed limit. Check the core version and try again.",
+        ["limits.unsynced"] = "Could not verify the active limits. Reconnect to restore saved settings.",
         ["smart.toggleFailed"] = "Couldn't change the rule. Please try again.",
         ["smart.restoreFailed"] = "Couldn't restore previous rules. Check your connection.",
 
@@ -549,7 +552,7 @@ public static partial class AppLocalization
         ["country.EU"] = "Europe",
         ["country.OTHER"] = "Other",
 
-        // Stage 14: Node compatibility diagnostics & auto-tuning
+        // Node compatibility diagnostics
         ["compat.mode.default"] = "Default mode",
         ["compat.mode.tls_fragment_balanced"] = "TLS fragmentation (balanced)",
         ["compat.mode.tls_fragment_aggressive"] = "TLS fragmentation (aggressive)",

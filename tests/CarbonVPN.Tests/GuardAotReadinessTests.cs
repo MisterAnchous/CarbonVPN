@@ -9,7 +9,7 @@ using G = guard::CarbonVPN.Protection;
 
 namespace CarbonVPN.Tests;
 
-public sealed class Stage07GuardAotReadinessTests
+public sealed class GuardAotReadinessTests
 {
     [Fact]
     public void CoreProtocol_UsesSourceGeneratedJsonContextInBothCoreAndGuard()

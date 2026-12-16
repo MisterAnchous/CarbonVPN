@@ -80,17 +80,6 @@ internal sealed class CoreSessionService : IDisposable
     public int? ProcessId => _supervisor.ProcessId;
     public long SessionGeneration => Volatile.Read(ref _sessionGeneration);
     public MihomoApiClient? ApiClient => _supervisor.ApiClient;
-    internal TimeSpan RemoteFallbackPollInterval
-    {
-        get => _supervisor.RemoteFallbackPollInterval;
-        set => _supervisor.RemoteFallbackPollInterval = value;
-    }
-    internal TimeSpan RemoteErrorRetryInterval
-    {
-        get => _supervisor.RemoteErrorRetryInterval;
-        set => _supervisor.RemoteErrorRetryInterval = value;
-    }
-    internal int RemoteStatusPollCountForTests => _supervisor.RemoteStatusPollCountForTests;
     public bool IsEffectivelyRunning => IsPreviewMode ? _previewSimulatedRunning : _supervisor.IsRunning;
     public bool PreviewSimulatedRunning => _previewSimulatedRunning;
 
@@ -453,28 +442,27 @@ internal sealed class CoreSessionService : IDisposable
 
     public static (int ApiPort, int MixedPort) ResolveAvailableCorePorts(AppConfig config)
     {
-        // Always use a fresh ephemeral loopback port for the controller API instead of a predictable static port.
-        HashSet<int> used = [];
         int apiPort = GetFreeLoopbackPort();
-        used.Add(apiPort);
+        return (apiPort, ResolveMixedPort(apiPort, config.MixedPort));
+    }
 
-        int mixedPort;
-        if (config.MixedPort is > 0 and <= 65535 &&
-            !used.Contains(config.MixedPort) &&
-            IsLoopbackPortAvailable(config.MixedPort, requireUdp: true))
+    internal static int ResolveMixedPort(int apiPort, int preferredPort = 0)
+    {
+        // Mihomo needs the same port for both transports. Windows can exclude a range for UDP only.
+        if (preferredPort is > 0 and <= 65535 && preferredPort != apiPort &&
+            IsLoopbackPortAvailable(preferredPort, requireUdp: true))
         {
-            mixedPort = config.MixedPort;
-        }
-        else
-        {
-            mixedPort = GetFreeLoopbackPort(requireUdp: true);
-            for (int attempt = 0; attempt < 8 && !used.Add(mixedPort); attempt++)
-            {
-                mixedPort = GetFreeLoopbackPort(requireUdp: true);
-            }
+            return preferredPort;
         }
 
-        return (apiPort, mixedPort);
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            // The allocator can fall back to a TCP-only candidate after repeated conflicts.
+            int port = GetFreeLoopbackPort(requireUdp: true);
+            if (port != apiPort && IsLoopbackPortAvailable(port, requireUdp: true)) return port;
+        }
+
+        throw new SocketException((int)SocketError.AddressNotAvailable);
     }
 
     public static List<int> ResolveAvailableProbePorts(AppConfig config, int? mixedPort = null, int? apiPort = null)
@@ -670,6 +658,24 @@ internal sealed class CoreSessionService : IDisposable
     }
 
     private async Task StartSupervisedCoreAsync(
+        string yaml, AppConfig config, string mihomoExe, int apiPort, string apiSecret, CancellationToken ct)
+    {
+        await LaunchCoreAsync(yaml, config, mihomoExe, apiPort, apiSecret, ct).ConfigureAwait(false);
+        if (config.SpeedLimits.Length == 0) return;
+
+        try
+        {
+            var api = ApiClient ?? throw new InvalidOperationException();
+            await api.SetSpeedLimitsAsync(config.SpeedLimits, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            await _supervisor.StopAsync().ConfigureAwait(false);
+            throw new InvalidOperationException(AppLocalization.T("limits.failed"));
+        }
+    }
+
+    private async Task LaunchCoreAsync(
         string yaml,
         AppConfig config,
         string mihomoExe,

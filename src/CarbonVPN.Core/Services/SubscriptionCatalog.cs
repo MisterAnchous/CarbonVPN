@@ -8,7 +8,7 @@ namespace CarbonVPN.Core.Services;
 
 /// <summary>
 /// Metadata and content digest of a subscription source. Raw payload text is kept only transiently
-/// between fetch/import and encrypted staging to disk so large YAML/base64 bodies are never retained in RAM.
+/// between import and encrypted staging on disk.
 /// </summary>
 internal sealed class SourcePayload : IEquatable<SourcePayload>
 {

@@ -25,10 +25,6 @@ const DICTIONARIES: Record<Language, Record<TranslationKey, string>> = {
 
 let activeLanguage: Language = 'ru';
 
-export function getActiveLanguage(): Language {
-  return activeLanguage;
-}
-
 export function setActiveLanguage(language: Language): void {
   activeLanguage = normalizeLanguage(language, 'en');
 }
@@ -62,15 +58,7 @@ export function formatNodeCount(n: number, lang: Language = activeLanguage): str
   return `${n}${suffix}`;
 }
 
-export function getCountryName(
-  code?: string | null,
-  fallbackRu?: string | null,
-  lang: Language = activeLanguage,
-): string {
-  return resolveCountryName(code, fallbackRu, lang);
-}
-
-export interface I18nContextValue {
+interface I18nContextValue {
   language: Language;
   locale: string;
   savingLanguage: boolean;

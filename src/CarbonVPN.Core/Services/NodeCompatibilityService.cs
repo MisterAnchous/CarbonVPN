@@ -68,13 +68,13 @@ public static class NodeCompatibilityService
             }
         }
 
-        // 1. If smux is active (globally or from subscription), try disabling smux first.
+        // If smux is active (globally or from subscription), try disabling smux first.
         if (effectiveSmux && caps.SupportsSmux)
         {
             Add("disable_smux", new NodeCompatibilityOverride { SmuxEnabled = false });
         }
 
-        // 2. TLS ClientHello fragmentation modes for TCP+TLS protocols.
+        // TLS ClientHello fragmentation modes for TCP+TLS protocols.
         if (caps.SupportsTlsFragment)
         {
             if (!effectiveFrag)
@@ -117,7 +117,7 @@ public static class NodeCompatibilityService
             }
         }
 
-        // 3. ECH toggle when supported by protocol/transport (never on REALITY/ShadowTLS/Restls/JLS).
+        // ECH toggle when supported by protocol/transport (never on REALITY/ShadowTLS/Restls/JLS).
         if (caps.SupportsEch)
         {
             if (effectiveEch)
@@ -157,7 +157,6 @@ public static class NodeCompatibilityService
 
         List<NodeCompatibilityStep> steps = [];
 
-        // 1. Static capability & transport consistency check.
         string? staticError = ValidateStaticCapabilities(node, caps);
         if (staticError is not null)
         {
@@ -184,7 +183,6 @@ public static class NodeCompatibilityService
             AppLocalization.T("compat.step.capabilities"),
             capSummary));
 
-        // 2. Resolve chain (dialer-proxy) dependencies if present.
         if (!TryResolveChain(node, catalogNodes, out List<ServerNode> chainNodes, out ServerNode? firstHop, out string? chainError))
         {
             steps.Add(new NodeCompatibilityStep(
@@ -224,7 +222,7 @@ public static class NodeCompatibilityService
                 customSummary: AppLocalization.T("compat.previewOk"));
         }
 
-        // 3. Intermediate hop DNS + TCP check when chained.
+        // Intermediate hop DNS + TCP check when chained.
         if (usesChain && firstHop is not null)
         {
             ProtocolCapabilities hopCaps = ProtocolCapabilities.Inspect(firstHop);
@@ -280,7 +278,7 @@ public static class NodeCompatibilityService
                 CoreErrorSanitizer.SanitizeCoreDiagnostic($"{firstHop.DisplayName} ({firstHop.Server}:{firstHop.Port}) reachable")));
         }
 
-        // 4. Direct endpoint DNS and reachability checks (for non-chained nodes).
+        // Direct endpoint DNS and reachability checks (for non-chained nodes).
         IPAddress[] directIps = [];
         bool verifyDnsInCore = false;
         if (!usesChain)
@@ -365,7 +363,7 @@ public static class NodeCompatibilityService
             }
         }
 
-        // 5. Isolated no-TUN core exit probe (and intermediate hop / Fake-IP-safe DNS verification).
+        // Isolated no-TUN core exit probe (and intermediate hop / Fake-IP-safe DNS verification).
         if (!File.Exists(mihomoExePath))
         {
             throw new InvalidOperationException(AppLocalization.T("compat.error.coreMissing"));
@@ -432,8 +430,8 @@ public static class NodeCompatibilityService
                 steps, testedModes: []);
         }
 
-        // 6. On failure, run optional direct strict TLS check for standard TLS TCP nodes
-        // so we accurately distinguish TLS errors from post-TLS auth/transport/exit failures.
+        // On failure, run optional direct strict TLS check for standard TLS TCP nodes
+        // to distinguish TLS errors from post-TLS auth/transport/exit failures.
         bool directTlsAttempted = false;
         bool directTlsOk = false;
         string? directTlsError = null;
@@ -616,28 +614,28 @@ public static class NodeCompatibilityService
         string combined = string.Join(" | ", new[] { delayMessage, coreLog }.Where(s => !string.IsNullOrWhiteSpace(s)));
         string lower = combined.ToLowerInvariant();
 
-        // 1. Intermediate hop failure takes priority when chained and hop itself failed.
+        // Intermediate hop failure takes priority when chained and hop itself failed.
         if (usesChain && firstHopHealthy == false)
         {
             return (NodeCompatibilityFailureKinds.IntermediateHopFailed,
                 $"Intermediate hop '{firstHopName ?? "hop"}' failed core probe.");
         }
 
-        // 2. Direct strict TLS verification failed -> definitive TLS error.
+        // Direct strict TLS verification failed -> definitive TLS error.
         if (directTlsAttempted && !directTlsOk)
         {
             return (NodeCompatibilityFailureKinds.TlsError,
                 directTlsError ?? "TLS handshake or certificate verification failed.");
         }
 
-        // 3. Explicit HTTP status mismatch from mihomo URLTest (tunnel connected to exit URL, received non-204).
+        // Explicit HTTP status mismatch from mihomo URLTest (tunnel connected to exit URL, received non-204).
         if (lower.Contains("status code", StringComparison.Ordinal) &&
             (lower.Contains("is not in", StringComparison.Ordinal) || lower.Contains("expected", StringComparison.Ordinal)))
         {
             return (NodeCompatibilityFailureKinds.NoConfirmedExit, delayMessage ?? "Unexpected HTTP status from exit probe.");
         }
 
-        // 4. DNS errors reported by core (common for chained / UDP / QUIC / ECH-DNS).
+        // DNS errors reported by core (common for chained / UDP / QUIC / ECH-DNS).
         if (lower.Contains("no such host", StringComparison.Ordinal) ||
             lower.Contains("dns resolve", StringComparison.Ordinal) ||
             (lower.Contains("lookup ", StringComparison.Ordinal) && lower.Contains("server misbehaving", StringComparison.Ordinal)))
@@ -645,7 +643,6 @@ public static class NodeCompatibilityService
             return (NodeCompatibilityFailureKinds.DnsError, ExtractBestErrorLine(combined, "DNS lookup failed."));
         }
 
-        // 5. Transport / multiplex incompatibilities.
         if (lower.Contains("websocket", StringComparison.Ordinal) ||
             lower.Contains("bad handshake", StringComparison.Ordinal) ||
             lower.Contains("httpupgrade", StringComparison.Ordinal) ||
@@ -666,7 +663,6 @@ public static class NodeCompatibilityService
                 ExtractBestErrorLine(combined, "Transport or multiplex handshake rejected."));
         }
 
-        // 6. TLS / REALITY / ECH errors reported by core.
         if (lower.Contains("x509:", StringComparison.Ordinal) ||
             lower.Contains("certificate", StringComparison.Ordinal) ||
             lower.Contains("tls:", StringComparison.Ordinal) ||
@@ -681,7 +677,6 @@ public static class NodeCompatibilityService
                 ExtractBestErrorLine(combined, "TLS/REALITY handshake failed."));
         }
 
-        // 7. Server auth / protocol / cipher mismatch.
         if (lower.Contains("authentication", StringComparison.Ordinal) ||
             lower.Contains("auth fail", StringComparison.Ordinal) ||
             lower.Contains("need auth", StringComparison.Ordinal) ||
@@ -706,7 +701,7 @@ public static class NodeCompatibilityService
                 ExtractBestErrorLine(combined, "Server rejected authentication or protocol parameters."));
         }
 
-        // 8. UDP/QUIC unreachability (when direct TCP check was skipped).
+        // UDP/QUIC unreachability (when direct TCP check was skipped).
         if (!UsesDirectTcpEndpoint(caps) &&
             (lower.Contains("connection refused", StringComparison.Ordinal) ||
              lower.Contains("no recent network activity", StringComparison.Ordinal) ||
@@ -718,7 +713,7 @@ public static class NodeCompatibilityService
                 ExtractBestErrorLine(combined, "UDP/QUIC server did not respond."));
         }
 
-        // 9. Immediate EOF / connection reset right after TCP (and optional strict TLS) succeeded.
+        // Immediate EOF / connection reset right after TCP (and optional strict TLS) succeeded.
         if (lower.Contains("eof", StringComparison.Ordinal) ||
             lower.Contains("connection reset", StringComparison.Ordinal) ||
             lower.Contains("forcibly closed", StringComparison.Ordinal))
@@ -739,14 +734,14 @@ public static class NodeCompatibilityService
                 ExtractBestErrorLine(combined, "Server closed connection during protocol authentication."));
         }
 
-        // 10. Non-204 HTTP response observed directly through the tunnel when no dial/TLS/auth failure occurred.
+        // Non-204 HTTP response observed directly through the tunnel when no dial/TLS/auth failure occurred.
         if (exitHttpStatus.HasValue && exitHttpStatus.Value != 204)
         {
             return (NodeCompatibilityFailureKinds.NoConfirmedExit,
                 $"Exit check returned HTTP {exitHttpStatus.Value} instead of 204.");
         }
 
-        // 11. Otherwise connection/tunnel succeeded or timed out waiting for HTTP 204 exit confirmation.
+        // Otherwise connection/tunnel succeeded or timed out waiting for HTTP 204 exit confirmation.
         return (NodeCompatibilityFailureKinds.NoConfirmedExit,
             ExtractBestErrorLine(combined, "Exit connectivity check (HTTP 204) did not succeed."));
     }
@@ -783,11 +778,7 @@ public static class NodeCompatibilityService
         try
         {
             int apiPort = CoreSessionService.GetFreeLoopbackPort();
-            int mixedPort = CoreSessionService.GetFreeLoopbackPort();
-            if (mixedPort == apiPort)
-            {
-                mixedPort = CoreSessionService.GetFreeLoopbackPort();
-            }
+            int mixedPort = CoreSessionService.ResolveMixedPort(apiPort);
             string apiSecret = CoreSessionService.GenerateEphemeralApiSecret();
 
             // Build isolated minimal config with targetNode (+ chain hops) and optional candidate clones.
@@ -1025,7 +1016,11 @@ public static class NodeCompatibilityService
         }
         finally
         {
-            try { await supervisor.StopAsync().ConfigureAwait(false); } catch { }
+            try { await supervisor.StopAsync().ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Trace.TraceWarning("Could not stop the probe core ({0})", ex.GetType().Name);
+            }
             try
             {
                 if (Directory.Exists(tempDir))

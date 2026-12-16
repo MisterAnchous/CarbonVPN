@@ -7,7 +7,7 @@ using Xunit;
 namespace CarbonVPN.Tests;
 
 [Collection("ClashLoopback")]
-public sealed class Stage16Tests
+public sealed class FirstRunAndDiagnosticsTests
 {
     [Fact]
     public async Task DesktopBridgeBindsReviewedResponseToCurrentSource()
@@ -15,7 +15,7 @@ public sealed class Stage16Tests
         var root = Directory.CreateTempSubdirectory("CarbonVPN-16-");
         try
         {
-            await Stage04StabilityAndAppTests.RunOnStaDispatcherAsync(async _ =>
+            await StabilityAndAppTests.RunOnStaDispatcherAsync(async _ =>
             {
                 using var app = new VpnController(root.FullName, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
                 await app.InitializeAsync();
@@ -25,7 +25,7 @@ public sealed class Stage16Tests
                 try
                 {
                     Task<object?> Call(string action, object data) =>
-                        window.DispatchIpcActionForTestsAsync(action, JsonSerializer.SerializeToElement(data));
+                        window.DispatchIpcActionAsync(action, JsonSerializer.SerializeToElement(data));
                     async Task<ReviewedImport> Review(string name)
                     {
                         var source = "proxies:\n  - {name: " + name + ", type: http, server: 127.0.0.2, port: 18080}";

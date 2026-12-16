@@ -222,7 +222,7 @@ internal static partial class CoreErrorSanitizer
 /// <summary>
 /// Shared fail-closed schemas for Mihomo proxy protocols, proxy-groups, and routing rules.
 /// Compiled into both CarbonVPN.Core (pre-YAML validation) and CarbonVPN.Guard (IPC AST gate).
-/// Derived directly from the pinned mihomo v1.19.34-carbon.6 outbound and outboundgroup sources.
+/// Derived directly from the pinned mihomo v1.19.34-carbon.7 outbound and outboundgroup sources.
 /// </summary>
 internal static class CoreConfigSchema
 {
@@ -620,23 +620,6 @@ internal static class CoreConfigSchema
 
         ip = parsed;
         return true;
-    }
-
-    internal static bool IsValidCidrAllowZeroPrefix(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return false;
-        }
-
-        string s = raw.Trim();
-        if (s is "0.0.0.0/0" or "::/0")
-        {
-            return true;
-        }
-
-        int slash = s.IndexOf('/');
-        return slash > 0 && !string.IsNullOrEmpty(NormalizeIpCidr(s));
     }
 
     internal static bool IsValidGroupMemberName(string? name) =>

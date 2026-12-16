@@ -31,12 +31,12 @@ CarbonVPN локально конвертирует распространённ
 
 ## Методика и результаты проверки корпуса
 
-Автоматизированный корпус в [`tests/CarbonVPN.Tests/Stage13JsonImportTests.cs`](../tests/CarbonVPN.Tests/Stage13JsonImportTests.cs) включает **130+ синтетических и обезличенных примеров**:
+Автоматизированный корпус в [`tests/CarbonVPN.Tests/JsonImportTests.cs`](../tests/CarbonVPN.Tests/JsonImportTests.cs) включает **130+ синтетических и обезличенных примеров**:
 
 - **Репрезентативная выборка из 100 примеров** (50 Xray JSON + 50 sing-box JSON):
   - Xray JSON: VLESS (REALITY + Vision / `xtls-rprx-vision-udp443`, XHTTP / SplitHTTP `auto`/`packet-up`/`stream-up`/`stream-one` + `xmux` + `downloadSettings`, WS + `?ed=`, HTTPUpgrade, gRPC, H2, TCP HTTP-header, ECH, VLESS post-quantum `mlkem768x25519plus`, `freedom` TLS-fragment), VMess (TCP, WS, gRPC, HTTPUpgrade, H2, mKCP), Trojan (TCP/WS/gRPC/HTTPUpgrade + TLS/REALITY), Shadowsocks (AEAD, 2022-blake3, UoT), WireGuard, SOCKS5, HTTP, цепочки `dialerProxy` / `proxySettings`, массивы Remnawave/3x-ui, Base64 JSON и JSONC.
   - sing-box JSON: VLESS, VMess (`global_padding`, `authenticated_length`), Trojan, Shadowsocks (AEAD, 2022, UoT, `obfs-local`, `v2ray-plugin`), Hysteria2 (Salamander, bandwidth, `server_ports`, `hop_interval`, ECH), Hysteria v1, TUIC v5, AnyTLS, WireGuard (`outbounds` и `endpoints` 1.11+, multi-peer, IPv4/IPv6, `reserved`), SOCKS5, HTTP, `multiplex` (`smux`/`yamux`/`h2mux` + brutal), TLS fragment, `detour`-цепочки и статические группы `selector`/`urltest`.
-  - **Фактический процент совместимости на репрезентативном корпусе:** **98,11%** (`104 / 106` узлов; `100` полностью совместимых, `4` частично совместимых с подтверждением, `2` несовместимых — legacy QUIC и Tor).
+  - Из 107 узлов тестового корпуса полностью совместим 101. Ещё 4 можно импортировать после подтверждения. Итого **105 из 107 (98,13%)**. Отклонены 2 узла с legacy QUIC и Tor.
   - **100%** всех совместимых и подтверждённых частично совместимых узлов проходят реальную проверку **`mihomo.exe -t`** без ошибок.
 - **30+ негативных и security-сценариев**: проверка fail-closed отказа на критических параметрах TLS/REALITY/Vision/cipher/transport, циклических и неоднозначных цепочках, транзитивных зависимостях, враждебных `inbounds`/`route`/`experimental`, глубоко вложенных JSON-бомбах (глубина > 64), DPAPI-кэше и HTTP-автообновлении.
 

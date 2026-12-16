@@ -6,7 +6,7 @@ using YamlDotNet.RepresentationModel;
 namespace CarbonVPN.Tests;
 
 [Collection("ClashLoopback")]
-public sealed class Stage09RoutePlanTests : IDisposable
+public sealed class RoutePlanTests : IDisposable
 {
     private readonly string _root = Directory.CreateTempSubdirectory("CarbonRoutes-").FullName;
     public void Dispose() => Directory.Delete(_root, true);

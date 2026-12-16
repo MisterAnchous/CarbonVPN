@@ -9,7 +9,7 @@ using Xunit;
 namespace CarbonVPN.Tests;
 
 [Collection("ClashLoopback")]
-public sealed class Stage13JsonImportTests
+public sealed class JsonImportTests
 {
     // Valid 32-byte X25519 public key (raw URL-safe base64, 43 chars) — synthetic test fixture only.
     private const string ValidRealityPubKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -19,28 +19,6 @@ public sealed class Stage13JsonImportTests
     private const string ValidWgPsk = "c3ludGhldGljLXBzay10ZXN0LWtleS0wMDAwMDAwMDA=";
     private const string ValidUuid = "11111111-2222-3333-4444-555555555555";
     private const string ValidEchConfig = "AEj+DQBEAQAgACAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=";
-
-    private static string ResolveTestMihomoPath()
-    {
-        string? runtimeDir = Environment.GetEnvironmentVariable("CARBONVPN_TEST_RUNTIME_DIR");
-        if (!string.IsNullOrWhiteSpace(runtimeDir))
-        {
-            string candidate = Path.Combine(runtimeDir, "mihomo.exe");
-            if (File.Exists(candidate)) return candidate;
-        }
-
-        string? dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8 && !string.IsNullOrWhiteSpace(dir); i++)
-        {
-            string c1 = Path.Combine(dir, "src", "CarbonVPN.App", "bin", "x64", "Release", "net10.0-windows", "runtime", "mihomo.exe");
-            if (File.Exists(c1)) return c1;
-            string c2 = Path.Combine(dir, "runtime", "mihomo.exe");
-            if (File.Exists(c2)) return c2;
-            dir = Directory.GetParent(dir)?.FullName;
-        }
-
-        throw new FileNotFoundException("Could not locate isolated mihomo.exe for Stage 13 validation.");
-    }
 
     private sealed record CorpusCase(
         string Id,
@@ -55,9 +33,7 @@ public sealed class Stage13JsonImportTests
     {
         List<CorpusCase> cases = [];
 
-        // =========================================================================
         // 50 REPRESENTATIVE XRAY JSON EXAMPLES (synthetic & anonymized panel outputs)
-        // =========================================================================
 
         // 1-6: VLESS + REALITY + Vision across fingerprints & shortIds (Remnawave / 3x-ui / Marzban style)
         string[] fps = ["chrome", "firefox", "safari", "ios", "android", "edge"];
@@ -490,9 +466,7 @@ public sealed class Stage13JsonImportTests
         }
         """, 0, 0, 1));
 
-        // =========================================================================
         // 50 REPRESENTATIVE SING-BOX JSON EXAMPLES (synthetic & anonymized outputs)
-        // =========================================================================
 
         // 51-56: VLESS + REALITY + Vision / uTLS / WS / gRPC / HTTPUpgrade / H2
         cases.Add(new("sb-vless-reality-vision", "singbox-json", $$"""
@@ -706,8 +680,8 @@ public sealed class Stage13JsonImportTests
         int totalPartialNodes = 0;
         int totalIncompatibleNodes = 0;
 
-        string mihomoExe = ResolveTestMihomoPath();
-        string tempDir = Path.Combine(Path.GetTempPath(), "carbonvpn-stage13-corpus-" + Guid.NewGuid().ToString("N"));
+        string mihomoExe = TestPaths.ResolveMihomoExe();
+        string tempDir = Path.Combine(Path.GetTempPath(), "carbonvpn-json-corpus-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
 
         try
@@ -733,7 +707,6 @@ public sealed class Stage13JsonImportTests
                 totalUsableNodes += withPartial.Nodes.Count;
                 totalRepresentativeNodes += tc.ExpectedCompatible + tc.ExpectedPartial + tc.ExpectedIncompatible;
 
-                // Validate each multi-node/chained config individually with mihomo -t to preserve its ClashRouting graph!
                 if (withPartial.Nodes.Count > 1 || withPartial.Nodes.Any(n => n.RawProxy.ContainsKey("dialer-proxy")))
                 {
                     var probeCfg = new AppConfig
@@ -752,14 +725,12 @@ public sealed class Stage13JsonImportTests
                     string expectedSourceFormat = tc.Format.Contains("xray") ? "XRAY-JSON" : "SINGBOX-JSON";
                     Assert.Equal(expectedSourceFormat, dto.SourceFormat);
 
-                    // Assign unique name for batch mihomo -t validation
                     node.Name = $"corpus-{++index:D3}-{tc.Id}";
                     node.RawProxy["name"] = node.Name;
                     batchForCore.Add(node);
                 }
             }
 
-            // Validate ALL single-node compatible + confirmed-partial outputs together through real mihomo -t!
             Assert.True(batchForCore.Count >= 90, $"Expected >= 90 single-node outputs for mihomo -t, got {batchForCore.Count}.");
             var batchCfg = new AppConfig
             {
@@ -773,6 +744,9 @@ public sealed class Stage13JsonImportTests
             Assert.True(
                 compatRate >= 95.0,
                 $"Representative corpus compatibility was {compatRate:F2}% ({totalUsableNodes}/{totalRepresentativeNodes}), below 95% gate.");
+            Assert.Equal(107, totalRepresentativeNodes);
+            Assert.Equal(105, totalUsableNodes);
+            Assert.Equal(101, totalCompatibleNodes);
             Assert.Equal(2, totalIncompatibleNodes);
             Assert.Equal(4, totalPartialNodes);
         }
@@ -930,10 +904,10 @@ public sealed class Stage13JsonImportTests
     [Fact]
     public async Task Coordinator_PartialConfirmation_DpapiCacheReload_AndHttpAutoUpdate_WorkEndToEnd()
     {
-        string tempDir = Path.Combine(Path.GetTempPath(), "carbonvpn-stage13-coord-" + Guid.NewGuid().ToString("N"));
+        string tempDir = Path.Combine(Path.GetTempPath(), "carbonvpn-json-coord-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
 
-        string mihomoExe = ResolveTestMihomoPath();
+        string mihomoExe = TestPaths.ResolveMihomoExe();
         AppConfig currentCfg = new();
         SubscriptionCoordinatorHost host = new()
         {
@@ -990,13 +964,11 @@ public sealed class Stage13JsonImportTests
             Assert.DoesNotContain(ValidUuid, serializedReport, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("clean.example.invalid", serializedReport, StringComparison.OrdinalIgnoreCase);
 
-            // 2. Confirm "compatible-only" -> imports only the 1 compatible node
             await coord.ManageSubscriptionAsync(new SubscriptionChange("add", Source: mixedXrayJson, Title: "Compat Only", PartialMode: "compatible-only"));
             Assert.Single(coord.Nodes);
             Assert.Equal("🇩🇪 DE Clean", coord.Nodes[0].DisplayName);
             Assert.False(coord.Profiles[0].Profile.AllowPartialNodes);
 
-            // 3. Reload from DPAPI encrypted cache -> preserves compatible-only choice (1 node)
             var catalog = new SubscriptionCatalog(tempDir);
             CatalogEntry reloadedCompat = catalog.Load(coord.Profiles[0].Profile);
             Assert.Single(reloadedCompat.Nodes);
@@ -1008,7 +980,6 @@ public sealed class Stage13JsonImportTests
             Assert.True(coord.Profiles[0].Profile.AllowPartialNodes);
             Assert.True(coord.Profiles[0].Profile.Meta.ImportReport?.PartialNodesIncluded);
 
-            // 5. Reload from DPAPI encrypted cache -> preserves confirmed partial nodes (2 nodes)
             CatalogEntry reloadedIncluded = catalog.Load(coord.Profiles[0].Profile);
             Assert.Equal(2, reloadedIncluded.Nodes.Count);
 

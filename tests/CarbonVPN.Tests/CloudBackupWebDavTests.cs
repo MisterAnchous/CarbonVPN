@@ -24,9 +24,7 @@ public sealed class CloudBackupWebDavTests
     private const string SampleVlessB =
         "vless://22222222-2222-2222-2222-222222222222@198.51.100.20:443?encryption=none&type=tcp&security=tls&sni=example.net#NL%20Amsterdam";
 
-    // -------------------------------------------------------------------------
     // Encryption & Integrity (CloudBackupCrypto)
-    // -------------------------------------------------------------------------
 
     [Fact]
     public void CloudBackupCrypto_RoundTrip_UsesUniqueSaltAndNonce_AndHidesPlaintext()
@@ -105,9 +103,7 @@ public sealed class CloudBackupWebDavTests
         Assert.Equal(AppLocalization.T("cloud.crypto.unpackedTooLarge"), bombEx.Message);
     }
 
-    // -------------------------------------------------------------------------
     // DPAPI Secret Store (WebDavSecretStore)
-    // -------------------------------------------------------------------------
 
     [Fact]
     public void WebDavSecretStore_UsesWindowsDpapi_HidesPlaintextOnDisk_AndHandlesCorruptFileGracefully()
@@ -172,9 +168,7 @@ public sealed class CloudBackupWebDavTests
         }
     }
 
-    // -------------------------------------------------------------------------
     // URL & Path Validation (WebDavClient)
-    // -------------------------------------------------------------------------
 
     [Fact]
     public void WebDavClient_EnforcesHttps_RejectsUserInfoAndTraversal_AndBuildsProviderPaths()
@@ -220,9 +214,7 @@ public sealed class CloudBackupWebDavTests
         Assert.Throws<InvalidDataException>(() => WebDavClient.ValidateCredentials("bad:user", "secret123"));
     }
 
-    // -------------------------------------------------------------------------
     // Full Cross-PC E2E Flow Against Local WebDAV Test Server
-    // -------------------------------------------------------------------------
 
     [Fact]
     public async Task WebDavBackup_CrossPcUploadPreviewRestoreUndo_AndZeroSecretLeakage()
@@ -399,9 +391,7 @@ public sealed class CloudBackupWebDavTests
         }
     }
 
-    // -------------------------------------------------------------------------
     // Security: Origin-Bound Secret Reuse & Error Handling
-    // -------------------------------------------------------------------------
 
     [Fact]
     public async Task WebDavBackup_OriginChangeBlocksCredentialReuse_AndSameOriginPreservesSecrets()
@@ -598,9 +588,7 @@ public sealed class CloudBackupWebDavTests
             normalClient.DownloadAsync(endpoint, creds, localProxyPort: null, CancellationToken.None));
     }
 
-    // -------------------------------------------------------------------------
     // Helpers & In-Process Loopback WebDAV Test Server
-    // -------------------------------------------------------------------------
 
     private static byte[] EncryptRawCompressedPayloadForTest(byte[] hugePlaintext, string password)
     {

@@ -4,7 +4,7 @@ import { Globe } from 'lucide-react';
 import { getCountryName } from '../i18n/countries';
 import { useI18n } from '../i18n';
 
-export type FlagSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
+type FlagSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 
 interface CountryFlagProps {
   code?: string | null;

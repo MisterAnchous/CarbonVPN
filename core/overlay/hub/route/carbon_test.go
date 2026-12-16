@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/http"
+	C "github.com/metacubex/mihomo/constant"
 )
 
 func newHardenedRequest(method, target, host, secret, body string) *http.Request {

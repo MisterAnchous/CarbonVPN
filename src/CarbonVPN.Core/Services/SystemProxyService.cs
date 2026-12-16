@@ -112,10 +112,7 @@ public sealed class NoOpSystemProxyBackend : ISystemProxyBackend
 }
 
 /// <summary>
-/// Crash-safe manager for Windows System Proxy mode:
-/// persists the user's original proxy configuration atomically before modifying anything,
-/// applies loopback proxy + LAN bypass rules, and guarantees clean restoration on stop,
-/// core crash, app exit, or next startup after abnormal termination.
+/// Save the user's proxy settings before changing them so recovery can retry on startup.
 /// </summary>
 public sealed class SystemProxyManager
 {

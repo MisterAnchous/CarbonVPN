@@ -1,3 +1,4 @@
+import { checkDemoUpdate, installDemoUpdate, runDemoGeminiCalibration } from './demoActions';
 import { editDemoProfile } from './subscriptions';
 import { serverId } from './utils/servers';
 import { usePingEvents } from './ping';
@@ -7,14 +8,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { I18nProvider, translate } from './i18n';
 import { DeepSleepBlockerContext, PresentationContext, usePresentation, usePressFeedback } from './motion';
 import { usePowerFeedback } from './power';
-import { bridge, type TunnelDraftState } from './bridge';
+import { bridge, type Assignment } from './bridge';
+import { useConnection } from './useConnection';
+import { useToasts } from './useToasts';
+import { useUiSession } from './useUiSession';
 import { DashboardView } from './components/DashboardView';
 import { RadarView } from './components/RadarView';
 import { Statistics } from './components/Statistics';
 import { DnsView } from './components/DnsView';
 import { ServersSettingsView } from './components/ServersSettingsView';
 import { Sidebar } from './components/Sidebar';
-import { ToastStack, type ToastItem } from './components/ToastStack';
+import { ToastStack } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
 import { GuardNotice } from './components/GuardCard';
 import { FirstConnection } from './components/FirstConnection';
@@ -24,14 +28,10 @@ import { MOCK_APP_STATE, MOCK_RADAR_ITEMS, MOCK_RUNNING_APPS } from './mockState
 import type {
   AntiDpiSettingsPayload,
   AppStateSnapshot,
-  ConnectionMode,
   ImportPreview,
   SubscriptionChange,
-  NavTabId,
   RunningAppInfo,
   Telemetry,
-  ToastMessage,
-  TunnelRouteMode,
   TunnelRule,
 } from './types';
 
@@ -57,21 +57,7 @@ function sameRoutingTelemetry(prev: AppStateSnapshot, packet: Partial<Telemetry>
 
 export const App: React.FC = () => {
   const isNative = bridge.isNativeHost;
-  const mainRef = useRef<HTMLElement>(null);
-  const dashboardView = useRef<{ search: string; limit: number; provider?: string }>({ search: '', limit: 80, provider: '' });
-  const scroll = useRef(0);
-  const [category, setCategory] = useState(0);
-  const [monitor, setMonitor] = useState<'connections' | 'statistics' | 'dns'>('connections');
-  const [tunnelDraft, setTunnelDraft] = useState<TunnelDraftState | null>(null);
-  const [modalBlockerCount, setModalBlockerCount] = useState(0);
-  const adjustModalBlocker = useCallback((delta: number) => {
-    setModalBlockerCount((prev) => Math.max(0, prev + delta));
-  }, []);
-  const sessionRestoredRef = useRef(!isNative);
-  const [sessionReady, setSessionReady] = useState(!isNative);
-  const [powerMessage, setPowerMessage] = useState('');
   const [loaded, setLoaded] = useState(!isNative);
-  const uiReadySentRef = useRef(false);
   const radarInitializedRef = useRef(false);
   if (!radarInitializedRef.current) {
     radarInitializedRef.current = true;
@@ -81,17 +67,9 @@ export const App: React.FC = () => {
   const [state, setState] = useState<AppStateSnapshot>(MOCK_APP_STATE);
   const stateRef = useRef(state);
   stateRef.current = state;
-  const [activeTab, setActiveTab] = useState<NavTabId>('dashboard');
-  const activeTabRef = useRef(activeTab);
-  activeTabRef.current = activeTab;
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const { toasts, pushToast, dismissToast, showError } = useToasts();
   const pageRef = useRef<HTMLDivElement>(null);
-  const [direction, setDirection] = useState(1);
   const [refreshDone, setRefreshDone] = useState(0);
-  const [powerError, setPowerError] = useState(0);
-  const [isBusyCore, setIsBusyCore] = useState(false);
-  const coreOpInFlightRef = useRef(false);
   const [welcome, setWelcome] = useState<'source' | 'connect' | null>(null);
   const [profileBusy, setProfileBusy] = useState<string | null>(null);
   const profileBusyRef = useRef(profileBusy);
@@ -100,52 +78,12 @@ export const App: React.FC = () => {
   const [pendingDeepLink, setPendingDeepLink] = useState<ImportPreview | null>(null);
   const [isInitialLoading, setIsInitialLoading] = useState(isNative);
 
-  useEffect(() => {
-    const timers = toastTimersRef.current;
-    return () => {
-      timers.forEach((timerId) => window.clearTimeout(timerId));
-      timers.clear();
-    };
-  }, []);
-
-  const pushToast = useCallback((toast: ToastMessage) => {
-    const message = toast?.message?.trim();
-    if (!message) return;
-    const kind =
-      toast.kind === 'error' || toast.kind === 'warning' || toast.kind === 'success' || toast.kind === 'info'
-        ? toast.kind
-        : 'info';
-    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => {
-      const removed = prev.filter((t) => t.message === message);
-      for (const item of removed) {
-        const existingTimer = toastTimersRef.current.get(item.id);
-        if (existingTimer !== undefined) {
-          window.clearTimeout(existingTimer);
-          toastTimersRef.current.delete(item.id);
-        }
-      }
-      const next = [...prev.filter((t) => t.message !== message), { kind, message, id }];
-      while (next.length > 3) {
-        const evicted = next.shift();
-        if (evicted) {
-          const evictedTimer = toastTimersRef.current.get(evicted.id);
-          if (evictedTimer !== undefined) {
-            window.clearTimeout(evictedTimer);
-            toastTimersRef.current.delete(evicted.id);
-          }
-        }
-      }
-      return next;
-    });
-    const durationMs = kind === 'error' ? 5000 : kind === 'warning' ? 4500 : 3500;
-    const timerId = window.setTimeout(() => {
-      toastTimersRef.current.delete(id);
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, durationMs);
-    toastTimersRef.current.set(id, timerId);
-  }, []);
-
+  const presentation = usePresentation(showError, setState);
+  const {
+    activeTab, setActiveTab, navigate, direction, mainRef, dashboardView,
+    category, setCategory, monitor, setMonitor, tunnelDraft, setTunnelDraft,
+    adjustModalBlocker, flushSession,
+  } = useUiSession(presentation, pendingDeepLink !== null, isInitialLoading);
   React.useLayoutEffect(() => {
     const page = pageRef.current;
     if (!page) return;
@@ -153,9 +91,6 @@ export const App: React.FC = () => {
     const timer = window.setTimeout(() => delete page.dataset.enter, 270);
     return () => window.clearTimeout(timer);
   }, [activeTab]);
-
-  const showError = useCallback((message: string) => pushToast({ kind: 'error', message }), [pushToast]);
-  const presentation = usePresentation(showError, setState);
   useEffect(() => {
     presentation.syncLanguage(state.language);
   }, [state.language, presentation.syncLanguage]);
@@ -164,17 +99,6 @@ export const App: React.FC = () => {
   usePingEvents(state.servers, state.subscription.updatedAt);
   useTrafficSession(loaded && state.coreRunning);
   usePressFeedback(presentation.enabled);
-  const navigate = useCallback((tab: NavTabId) => {
-    const current = activeTabRef.current;
-    if (tab === current) return;
-    if (current === 'dashboard') scroll.current = mainRef.current?.scrollTop ?? 0;
-    const order = ['dashboard', 'tunnels', 'radar', 'settings'];
-    setDirection(order.indexOf(tab) > order.indexOf(current) ? 1 : -1);
-    setActiveTab(tab);
-  }, []);
-  React.useLayoutEffect(() => {
-    mainRef.current?.scrollTo(0, activeTab === 'dashboard' ? scroll.current : 0);
-  }, [activeTab]);
   useEffect(
     () =>
       bridge.onTelemetry((packet) => {
@@ -196,16 +120,26 @@ export const App: React.FC = () => {
     [],
   );
 
-  usePowerFeedback(state, presentation.enabled && !isInitialLoading, powerError);
+  const runAction = useCallback(
+    async (fn: () => Promise<AppStateSnapshot>): Promise<boolean> => {
+      try {
+        const next = await fn();
+        setState(next);
+        return true;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : translate('app.commandFailed');
+        pushToast({ kind: 'error', message: msg });
+        return false;
+      }
+    },
+    [pushToast],
+  );
 
-  const dismissToast = useCallback((id: string) => {
-    const timerId = toastTimersRef.current.get(id);
-    if (timerId !== undefined) {
-      window.clearTimeout(timerId);
-      toastTimersRef.current.delete(id);
-    }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
-  }, []);
+  const {
+    powerMessage, powerError, isBusyCore, handleStartCore, handleStopCore, handleRecheckForeignVpn,
+    handleToggleMainVpn, handleSelectAndConnectServer, handleToggleHotspotLte, handleSetConnectionMode,
+  } = useConnection(stateRef, setState, pushToast, runAction);
+  usePowerFeedback(state, presentation.enabled && !isInitialLoading, powerError);
 
   useEffect(() => {
     if (!isNative) return;
@@ -271,275 +205,6 @@ export const App: React.FC = () => {
     };
   }, [isNative, pushToast]);
 
-  // Restore in-memory UI session (tab, scroll, unfinished tunnel editor draft) after deep sleep.
-  useEffect(() => {
-    if (!isNative || !presentation.ready || sessionRestoredRef.current) return;
-    sessionRestoredRef.current = true;
-    const saved = presentation.initialSession;
-    if (saved) {
-      if (saved.activeTab) setActiveTab(saved.activeTab);
-      if (saved.monitorTab) setMonitor(saved.monitorTab);
-      if (typeof saved.settingsCategory === 'number') {
-        setCategory(Math.max(0, Math.min(5, saved.settingsCategory)));
-      }
-      dashboardView.current = {
-        search: saved.dashboardSearch ?? '',
-        provider: saved.dashboardProvider ?? '',
-        limit: typeof saved.dashboardLimit === 'number' && saved.dashboardLimit >= 20 ? saved.dashboardLimit : 80,
-      };
-      if (typeof saved.dashboardScrollTop === 'number' && saved.dashboardScrollTop >= 0) {
-        scroll.current = saved.dashboardScrollTop;
-      }
-      if (saved.tunnelDraft) {
-        setTunnelDraft(saved.tunnelDraft);
-      }
-    }
-    setSessionReady(true);
-  }, [isNative, presentation.ready, presentation.initialSession]);
-
-  const hasActiveModalBlocker = modalBlockerCount > 0 || pendingDeepLink !== null;
-  const tunnelDraftSyncTimerRef = useRef<number | null>(null);
-  const lastSessionSyncJsonRef = useRef('');
-
-  const pushUiSessionState = useCallback(() => {
-    if (!isNative || !presentation.supportsSessionSync || !sessionReady) return;
-    const scrollTop =
-      activeTabRef.current === 'dashboard'
-        ? (mainRef.current?.scrollTop ?? scroll.current)
-        : scroll.current;
-    const payload = {
-      activeTab: activeTabRef.current,
-      monitorTab: monitor,
-      settingsCategory: category,
-      dashboardSearch: dashboardView.current.search ?? '',
-      dashboardProvider: dashboardView.current.provider ?? '',
-      dashboardLimit: dashboardView.current.limit ?? 80,
-      dashboardScrollTop: scrollTop,
-      tunnelDraft,
-      hasActiveModalBlocker,
-    };
-    const serialized = JSON.stringify(payload);
-    if (serialized === lastSessionSyncJsonRef.current) return;
-    lastSessionSyncJsonRef.current = serialized;
-    void bridge.syncUiSessionState(payload).catch(() => {});
-  }, [isNative, presentation.supportsSessionSync, sessionReady, monitor, category, tunnelDraft, hasActiveModalBlocker]);
-
-  useEffect(() => {
-    if (!isNative || !presentation.supportsSessionSync || !sessionReady) return;
-    pushUiSessionState();
-  }, [isNative, presentation.supportsSessionSync, sessionReady, activeTab, monitor, category, hasActiveModalBlocker, presentation.visible, pushUiSessionState]);
-
-  useEffect(() => {
-    if (!isNative || !presentation.supportsSessionSync || !sessionReady) return;
-    if (tunnelDraftSyncTimerRef.current !== null) {
-      window.clearTimeout(tunnelDraftSyncTimerRef.current);
-    }
-    tunnelDraftSyncTimerRef.current = window.setTimeout(() => {
-      tunnelDraftSyncTimerRef.current = null;
-      pushUiSessionState();
-    }, 120);
-    return () => {
-      if (tunnelDraftSyncTimerRef.current !== null) {
-        window.clearTimeout(tunnelDraftSyncTimerRef.current);
-        tunnelDraftSyncTimerRef.current = null;
-      }
-    };
-  }, [isNative, presentation.supportsSessionSync, sessionReady, tunnelDraft, pushUiSessionState]);
-
-  // Keep the native splash until the first painted frame uses the saved accent and restored session.
-  useEffect(() => {
-    if (!isNative || isInitialLoading || !presentation.ready || !sessionReady || uiReadySentRef.current) return;
-    uiReadySentRef.current = true;
-    requestAnimationFrame(() => requestAnimationFrame(() => void bridge.notifyUiReady()));
-  }, [isNative, isInitialLoading, presentation.ready, sessionReady]);
-
-  const runAction = useCallback(
-    async (fn: () => Promise<AppStateSnapshot>): Promise<boolean> => {
-      try {
-        const next = await fn();
-        setState(next);
-        return true;
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : translate('app.commandFailed');
-        pushToast({ kind: 'error', message: msg });
-        return false;
-      }
-    },
-    [pushToast],
-  );
-
-  const runPower = useCallback(async (command: () => Promise<AppStateSnapshot>): Promise<AppStateSnapshot | null> => {
-    setPowerMessage('');
-    try {
-      const next = await command();
-      setState(next);
-      if (next.lastError) {
-        setPowerError((n) => n + 1);
-        return null;
-      }
-      return next;
-    } catch (error) {
-      setPowerMessage(error instanceof Error ? error.message : translate('app.toggleVpnFailed'));
-      setPowerError((n) => n + 1);
-      return null;
-    }
-  }, []);
-
-  const handleStartCore = useCallback(async (bypassForeignCheck = false) => {
-    if (coreOpInFlightRef.current) return;
-    coreOpInFlightRef.current = true;
-    setIsBusyCore(true);
-    try {
-      if (isNative) {
-        const current = stateRef.current;
-        if (current.guardEnabled && !current.mainVpnEnabled && !(await runPower(() => bridge.toggleMainVpn(true)))) return;
-        await runPower(() => bridge.startCore(bypassForeignCheck));
-      } else {
-        setState((prev) => ({
-          ...prev,
-          coreRunning: true,
-          mainVpnEnabled: prev.guardEnabled || prev.mainVpnEnabled,
-          guardState: prev.guardEnabled ? 'connected' : 'off',
-          connectedSinceUtc: prev.mainVpnEnabled
-            ? (prev.connectedSinceUtc ?? new Date().toISOString())
-            : null,
-          foreignVpn: bypassForeignCheck ? { ...prev.foreignVpn, hasConflict: false } : prev.foreignVpn,
-        }));
-        pushToast({ kind: 'success', message: translate('app.demo.coreStarted') });
-      }
-    } finally {
-      coreOpInFlightRef.current = false;
-      setIsBusyCore(false);
-    }
-  }, [isNative, pushToast, runPower]);
-
-  const handleStopCore = useCallback(async () => {
-    if (coreOpInFlightRef.current) return;
-    coreOpInFlightRef.current = true;
-    setIsBusyCore(true);
-    try {
-      if (isNative) {
-        await runPower(() => bridge.stopCore());
-      } else {
-        setState((prev) => ({
-          ...prev,
-          coreRunning: false,
-          guardState: prev.guardEnabled ? 'locked' : 'off',
-          connectedSinceUtc: null,
-        }));
-        pushToast({ kind: 'info', message: translate('app.demo.coreStopped') });
-      }
-    } finally {
-      coreOpInFlightRef.current = false;
-      setIsBusyCore(false);
-    }
-  }, [isNative, pushToast, runPower]);
-
-  const handleRecheckForeignVpn = useCallback(async () => {
-    if (isNative) {
-      await runAction(() => bridge.recheckForeignVpn());
-    } else {
-      setState((prev) => ({
-        ...prev,
-        foreignVpn: {
-          hasConflict: false,
-          summary: '',
-          activeAdapters: [],
-          activeProcesses: [],
-        },
-      }));
-      pushToast({ kind: 'info', message: translate('app.demo.envRechecked') });
-    }
-  }, [isNative, pushToast, runAction]);
-
-  const handleToggleMainVpn = useCallback(async (enabled: boolean) => {
-    if (isNative) {
-      if (coreOpInFlightRef.current) return;
-      coreOpInFlightRef.current = true;
-      setIsBusyCore(true);
-      try {
-        await runPower(() => bridge.toggleMainVpn(enabled));
-      } finally {
-        coreOpInFlightRef.current = false;
-        setIsBusyCore(false);
-      }
-    } else {
-      const guardEnabled = stateRef.current.guardEnabled;
-      setState((prev) => ({
-        ...prev,
-        mainVpnEnabled: enabled,
-        guardState: prev.guardEnabled ? (enabled ? 'connected' : 'locked') : 'off',
-        connectedSinceUtc:
-          prev.coreRunning && enabled ? (prev.connectedSinceUtc ?? new Date().toISOString()) : null,
-      }));
-      pushToast({
-        kind: enabled ? 'success' : 'info',
-        message: enabled
-          ? translate('app.demo.mainVpnOn')
-          : guardEnabled
-            ? translate('app.demo.mainVpnOffGuard')
-            : translate('app.demo.mainVpnOffDirect'),
-      });
-    }
-  }, [isNative, pushToast, runPower]);
-
-  const handleSelectAndConnectServer = useCallback(async (countryCode: string, serverName: string) => {
-    const normalizedCode = countryCode.toUpperCase();
-    if (isNative) {
-      if (coreOpInFlightRef.current) return;
-      coreOpInFlightRef.current = true;
-      setIsBusyCore(true);
-      try {
-        const next = await runPower(() => bridge.selectMainCountry(normalizedCode, serverName));
-        if (next && !next.coreRunning) {
-          if (next.guardEnabled && !next.mainVpnEnabled) {
-            const toggled = await runPower(() => bridge.toggleMainVpn(true));
-            if (!toggled) return;
-          }
-          await runPower(() => bridge.startCore(false));
-        }
-      } finally {
-        coreOpInFlightRef.current = false;
-        setIsBusyCore(false);
-      }
-    } else {
-      setState((prev) => ({
-        ...prev,
-        coreRunning: true,
-        mainVpnEnabled: true,
-        mainCountryCode: normalizedCode,
-        mainSelectionMode: 'PinnedServer',
-        guardState: prev.guardEnabled ? 'connected' : 'off',
-        mainPinnedServer: serverName,
-        activeMainNode: serverName,
-        connectedSinceUtc:
-          prev.coreRunning && prev.mainVpnEnabled && prev.connectedSinceUtc
-            ? prev.connectedSinceUtc
-            : new Date().toISOString(),
-      }));
-      pushToast({
-        kind: 'success',
-        message: translate('app.demo.connectingNode', { server: serverName }),
-      });
-    }
-  }, [isNative, pushToast, runPower]);
-
-  const handleToggleHotspotLte = useCallback(async (enabled: boolean, interfaceName?: string | null) => {
-    if (isNative) {
-      await runAction(() => bridge.toggleHotspotLte(enabled, interfaceName));
-    } else {
-      setState((prev) => ({
-        ...prev,
-        hotspotLteMode: enabled,
-        preferredHotspotInterface:
-          interfaceName !== undefined ? interfaceName : prev.preferredHotspotInterface,
-      }));
-      pushToast({
-        kind: enabled ? 'warning' : 'info',
-        message: enabled ? translate('app.demo.lteOn') : translate('app.demo.lteOff'),
-      });
-    }
-  }, [isNative, pushToast, runAction]);
 
   const editSubscription = useCallback(async (change: SubscriptionChange) => {
     if (profileBusyRef.current) throw new Error(translate('app.waitRefreshFinish'));
@@ -651,15 +316,29 @@ export const App: React.FC = () => {
     }
   }, [isNative, runAction]);
 
-  const handleSetFavoriteServers = useCallback(async (serverNames: string[]) => {
-    setState((prev) => ({
-      ...prev,
-      favoriteServers: serverNames,
-    }));
-    if (isNative) {
-      await runAction(() => bridge.setFavoriteServers(serverNames));
+  // Keep the preview separate from confirmed snapshots, including state events
+  // emitted while a save is pending. Each request replaces the complete list.
+  const [pendingFavorites, setPendingFavorites] = useState<string[] | null>(null);
+  const favoriteWrites = useRef(Promise.resolve());
+  const handleSetFavoriteServers = useCallback((serverNames: string[]) => {
+    if (!isNative) {
+      setState(prev => ({ ...prev, favoriteServers: serverNames }));
+      return;
     }
-  }, [isNative, runAction]);
+    setPendingFavorites(serverNames);
+    const write = favoriteWrites.current.then(async () => {
+      try {
+        const { favoriteServers } = await bridge.setFavoriteServers(serverNames);
+        setState(prev => ({ ...prev, favoriteServers }));
+      } catch (error) {
+        showError(error instanceof Error ? error.message : translate('app.commandFailed'));
+      } finally {
+        if (favoriteWrites.current === write) setPendingFavorites(null);
+      }
+    });
+    favoriteWrites.current = write;
+    return write;
+  }, [isNative, showError]);
 
   const handleReorderTunnels = useCallback(async (tunnelIds: string[]) => {
     if (isNative) {
@@ -730,14 +409,7 @@ export const App: React.FC = () => {
     }
   }, [isNative]);
 
-  const handleReassignRadarItem = useCallback(async (params: {
-    processName: string;
-    host: string;
-    targetTunnelId: string;
-    routeMode?: TunnelRouteMode;
-    targetKey?: string;
-    newTunnelName?: string;
-  }) => {
+  const handleReassignRadarItem = useCallback(async (params: Assignment) => {
     if (isNative) {
       return runAction(() => bridge.reassignRadarItem(params));
     } else {
@@ -802,61 +474,6 @@ export const App: React.FC = () => {
     }
   }, [isNative, pushToast, runAction]);
 
-  const handleSetConnectionMode = useCallback(async (
-    mode: ConnectionMode,
-    startCore = false,
-    bypassForeignCheck = false,
-  ) => {
-    const current = stateRef.current;
-    const needsBusy = startCore || current.coreRunning;
-    if (needsBusy) {
-      if (coreOpInFlightRef.current) return;
-      coreOpInFlightRef.current = true;
-      setIsBusyCore(true);
-    }
-    try {
-      if (isNative) {
-        if (needsBusy) {
-          await runPower(() => bridge.setConnectionMode(mode, startCore, bypassForeignCheck));
-        } else {
-          setPowerMessage('');
-          await runAction(() => bridge.setConnectionMode(mode, false, bypassForeignCheck));
-        }
-      } else {
-        if (mode === 'SystemProxy' && current.guardEnabled) {
-          pushToast({
-            kind: 'error',
-            message: translate('app.demo.disableGuardForProxy'),
-          });
-          return;
-        }
-        setPowerMessage('');
-        setState((prev) => {
-          const running = prev.coreRunning || startCore;
-          return {
-            ...prev,
-            connectionMode: mode,
-            activeConnectionMode: running ? mode : null,
-            coreRunning: running,
-            systemProxyActive: running && mode === 'SystemProxy',
-            systemProxyPort: running && mode === 'SystemProxy' ? 28757 : null,
-            suggestSystemProxyFallback: false,
-            lastError: null,
-            connectedSinceUtc:
-              running && prev.mainVpnEnabled
-                ? (prev.connectedSinceUtc ?? new Date().toISOString())
-                : null,
-          };
-        });
-      }
-    } finally {
-      if (needsBusy) {
-        coreOpInFlightRef.current = false;
-        setIsBusyCore(false);
-      }
-    }
-  }, [isNative, pushToast, runAction, runPower]);
-
   const handleSetAutoPing = useCallback((enabled: boolean) => {
     if (isNative) {
       void runAction(() => bridge.setAutoPing(enabled));
@@ -901,89 +518,6 @@ export const App: React.FC = () => {
     }
   }, [isNative, pushToast, runAction]);
 
-  const runDemoGeminiCalibration = useCallback(async () => {
-    const eligible = stateRef.current.servers.filter(
-      (s) =>
-        s.countryCode.toUpperCase() !== 'RU' &&
-        !s.isBridge &&
-        !s.isAuto &&
-        !/мост|bridge|авто|auto|balancer|балансир/i.test(s.name),
-    );
-
-    setState((prev) => ({
-      ...prev,
-      geminiCalibration: {
-        ...(prev.geminiCalibration ?? {
-          enabled: true,
-          reserveCount: 0,
-          reserveNodes: [],
-        }),
-        status: 'calibrating',
-        probedCount: 0,
-        totalCandidates: eligible.length,
-        lastError: null,
-      },
-    }));
-
-    await new Promise((resolve) => window.setTimeout(resolve, 120));
-
-    const nowIso = new Date().toISOString();
-    if (eligible.length === 0) {
-      setState((prev) => ({
-        ...prev,
-        geminiCalibration: {
-          ...(prev.geminiCalibration ?? {
-            enabled: true,
-          }),
-          status: 'error',
-          activeNode: null,
-          activeNodePingMs: null,
-          reserveNodes: [],
-          reserveCount: 0,
-          probedCount: 0,
-          totalCandidates: 0,
-          lastCheckedAt: nowIso,
-          lastError: translate('app.demo.geminiNoNodes'),
-        },
-      }));
-      return;
-    }
-
-    const ordered = [...eligible].sort((a, b) => {
-      const rank = (cc: string) =>
-        ['DE', 'NL', 'FI', 'SE', 'PL', 'GB', 'CH', 'AT', 'FR', 'IE', 'NO'].includes(cc)
-          ? 0
-          : ['US', 'CA', 'TR', 'KZ'].includes(cc)
-            ? 1
-            : 2;
-      const rDiff = rank(a.countryCode) - rank(b.countryCode);
-      if (rDiff !== 0) return rDiff;
-      return (a.pingMs ?? 9999) - (b.pingMs ?? 9999);
-    });
-    const primary = serverId(ordered[0]);
-    const primaryPingMs = ordered[0].pingMs ?? null;
-    const reserve = ordered.slice(1, 5).map(serverId);
-
-    setState((prev) => ({
-      ...prev,
-      geminiCalibration: {
-        ...(prev.geminiCalibration ?? {
-          enabled: true,
-        }),
-        status: 'ready',
-        activeNode: primary,
-        activeNodePingMs: primaryPingMs,
-        reserveNodes: reserve,
-        reserveCount: reserve.length,
-        probedCount: Math.min(ordered.length, 5),
-        totalCandidates: ordered.length,
-        lastCheckedAt: nowIso,
-        lastSwitchedAt: nowIso,
-        lastError: null,
-      },
-    }));
-  }, []);
-
   const handleSetGeminiCalibrationSettings = useCallback(async (enabled: boolean) => {
     if (isNative) {
       await runAction(() => bridge.setGeminiCalibrationSettings(enabled));
@@ -1018,53 +552,25 @@ export const App: React.FC = () => {
       });
 
       if (shouldCalibrate) {
-        await runDemoGeminiCalibration();
+        await runDemoGeminiCalibration(stateRef.current, setState);
       }
     }
-  }, [isNative, runAction, runDemoGeminiCalibration]);
+  }, [isNative, runAction]);
 
   const handleRunGeminiCalibration = useCallback(async () => {
     if (isNative) {
       await runAction(() => bridge.runGeminiCalibration());
     } else {
       if (!stateRef.current.geminiCalibration?.enabled) return;
-      await runDemoGeminiCalibration();
+      await runDemoGeminiCalibration(stateRef.current, setState);
     }
-  }, [isNative, runAction, runDemoGeminiCalibration]);
+  }, [isNative, runAction]);
 
   const handleCheckAppUpdate = useCallback(async () => {
     if (isNative) {
       await runAction(() => bridge.checkAppUpdate());
     } else {
-      setState((prev) => ({
-        ...prev,
-        appUpdate: {
-          ...(prev.appUpdate ?? {
-            currentVersion: '2.1.0',
-            updateAvailable: false,
-            downloadedBytes: 0,
-            totalBytes: 0,
-            status: 'idle',
-          }),
-          status: 'checking',
-          error: null,
-        },
-      }));
-      await new Promise((resolve) => window.setTimeout(resolve, 120));
-      setState((prev) => ({
-        ...prev,
-        appUpdate: {
-          currentVersion: prev.appUpdate?.currentVersion ?? '2.1.0',
-          latestVersion: '2.1.0',
-          updateAvailable: false,
-          status: 'idle',
-          downloadProgress: null,
-          downloadedBytes: 0,
-          totalBytes: 0,
-          checkedAt: new Date().toISOString(),
-          error: null,
-        },
-      }));
+      await checkDemoUpdate(setState);
     }
   }, [isNative, runAction]);
 
@@ -1072,33 +578,7 @@ export const App: React.FC = () => {
     if (isNative) {
       await runAction(() => bridge.installAppUpdate());
     } else {
-      const total = stateRef.current.appUpdate?.totalBytes || 38_200_000;
-      for (const pct of [35, 75, 100]) {
-        setState((prev) => ({
-          ...prev,
-          appUpdate: prev.appUpdate
-            ? {
-                ...prev.appUpdate,
-                status: 'downloading',
-                downloadProgress: pct,
-                downloadedBytes: Math.round((total * pct) / 100),
-                error: null,
-              }
-            : prev.appUpdate,
-        }));
-        await new Promise((resolve) => window.setTimeout(resolve, 80));
-      }
-      setState((prev) => ({
-        ...prev,
-        appUpdate: prev.appUpdate
-          ? {
-              ...prev.appUpdate,
-              status: 'installing',
-              downloadProgress: 100,
-              downloadedBytes: total,
-            }
-          : prev.appUpdate,
-      }));
+      await installDemoUpdate(stateRef.current, setState);
     }
   }, [isNative, runAction]);
 
@@ -1177,6 +657,7 @@ export const App: React.FC = () => {
 
   const handleWindowAction = useCallback((action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') => {
     if (isNative) {
+      if (action === 'minimize' || action === 'close' || action === 'hideToTray') flushSession();
       void bridge.windowAction(action);
     } else if (action !== 'drag') {
       pushToast({
@@ -1184,7 +665,7 @@ export const App: React.FC = () => {
         message: translate('app.windowActionDesktopOnly', { action }),
       });
     }
-  }, [isNative, pushToast]);
+  }, [isNative, pushToast, flushSession]);
 
   const handleRefreshSubClick = useCallback(() => {
     void handleRefreshSubscription();
@@ -1359,7 +840,7 @@ export const App: React.FC = () => {
                 )}
               {activeTab === 'dashboard' && (
                 <DashboardView
-                  state={state}
+                  state={pendingFavorites ? { ...state, favoriteServers: pendingFavorites } : state}
                   isBusyCore={isBusyCore}
                   onStartCore={handleStartCore}
                   onStopCore={handleStopCore}

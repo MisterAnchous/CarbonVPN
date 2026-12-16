@@ -435,10 +435,9 @@ index 6d37d48..0968efc 100644
  			}
  
 diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
-index 2fbb1cf..561e2a4 100644
 --- a/tunnel/statistic/tracker.go
 +++ b/tunnel/statistic/tracker.go
-@@ -9,6 +9,7 @@ import (
+@@ -9,6 +9,7 @@
  	"github.com/metacubex/mihomo/common/buf"
  	N "github.com/metacubex/mihomo/common/net"
  	"github.com/metacubex/mihomo/common/utils"
@@ -446,102 +445,126 @@ index 2fbb1cf..561e2a4 100644
  	C "github.com/metacubex/mihomo/constant"
  
  	"github.com/gofrs/uuid/v5"
-@@ -22,6 +23,7 @@ type Tracker interface {
+@@ -22,6 +23,8 @@
  }
  
  type TrackerInfo struct {
 +	meter         *carbon.Meter
++	flow          *carbon.AppFlow
  	UUID          uuid.UUID    `json:"id"`
  	Metadata      *C.Metadata  `json:"metadata"`
  	UploadTotal   atomic.Int64 `json:"upload"`
-@@ -56,6 +58,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
+@@ -56,6 +59,8 @@
  		tt.manager.PushDownloaded(download)
  	}
  	tt.DownloadTotal.Add(download)
++	tt.flow.Pace(0, download)
 +	tt.meter.Add(0, download)
  	return n, err
  }
  
-@@ -66,6 +69,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
+@@ -66,6 +71,8 @@
  		tt.manager.PushDownloaded(download)
  	}
  	tt.DownloadTotal.Add(download)
++	tt.flow.Pace(0, download)
 +	tt.meter.Add(0, download)
  	return
  }
  
-@@ -75,6 +79,7 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
+@@ -75,6 +82,8 @@
  			tt.manager.PushDownloaded(download)
  		}
  		tt.DownloadTotal.Add(download)
++		tt.flow.Pace(0, download)
 +		tt.meter.Add(0, download)
  	}}
  }
  
-@@ -85,6 +90,7 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
+@@ -85,6 +94,8 @@
  		tt.manager.PushUploaded(upload)
  	}
  	tt.UploadTotal.Add(upload)
++	tt.flow.Pace(upload, 0)
 +	tt.meter.Add(upload, 0)
  	return n, err
  }
  
-@@ -95,6 +101,9 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
+@@ -95,6 +106,10 @@
  		tt.manager.PushUploaded(upload)
  	}
  	tt.UploadTotal.Add(upload)
 +	if err == nil {
++		tt.flow.Pace(upload, 0)
 +		tt.meter.Add(upload, 0)
 +	}
  	return
  }
  
-@@ -104,6 +113,7 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
+@@ -104,10 +119,13 @@
  			tt.manager.PushUploaded(upload)
  		}
  		tt.UploadTotal.Add(upload)
++		tt.flow.Pace(upload, 0)
 +		tt.meter.Add(upload, 0)
  	}}
  }
  
-@@ -136,6 +146,8 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
+ func (tt *tcpTracker) Close() error {
++	tt.flow.Close()
+ 	tt.manager.Leave(tt)
+ 	return tt.Conn.Close()
+ }
+@@ -136,6 +154,10 @@
  	}
  
  	if pushToManager {
++		t.flow = carbon.NewAppFlow(metadata)
 +		t.meter = carbon.NewMeter(metadata, t.Chain)
++		t.flow.Pace(uploadTotal, downloadTotal)
 +		t.meter.Add(uploadTotal, downloadTotal)
  		if uploadTotal > 0 {
  			manager.PushUploaded(uploadTotal)
  		}
-@@ -176,6 +188,7 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
+@@ -176,6 +198,8 @@
  		ut.manager.PushDownloaded(download)
  	}
  	ut.DownloadTotal.Add(download)
++	ut.flow.Pace(0, download)
 +	ut.meter.Add(0, download)
  	return n, addr, err
  }
  
-@@ -186,6 +199,7 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
+@@ -186,6 +210,8 @@
  		ut.manager.PushDownloaded(download)
  	}
  	ut.DownloadTotal.Add(download)
++	ut.flow.Pace(0, download)
 +	ut.meter.Add(0, download)
  	return
  }
  
-@@ -196,6 +210,7 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
+@@ -196,10 +222,13 @@
  		ut.manager.PushUploaded(upload)
  	}
  	ut.UploadTotal.Add(upload)
++	ut.flow.Pace(upload, 0)
 +	ut.meter.Add(upload, 0)
  	return n, err
  }
  
-@@ -228,6 +243,8 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
+ func (ut *udpTracker) Close() error {
++	ut.flow.Close()
+ 	ut.manager.Leave(ut)
+ 	return ut.PacketConn.Close()
+ }
+@@ -228,6 +257,10 @@
  	}
  
  	if pushToManager {
++		ut.flow = carbon.NewAppFlow(metadata)
 +		ut.meter = carbon.NewMeter(metadata, ut.Chain)
++		ut.flow.Pace(uploadTotal, downloadTotal)
 +		ut.meter.Add(uploadTotal, downloadTotal)
  		if uploadTotal > 0 {
  			manager.PushUploaded(uploadTotal)

@@ -6,13 +6,7 @@ using static CarbonVPN.Core.Services.JsonSubscriptionHelpers;
 
 namespace CarbonVPN.Core.Services;
 
-/// <summary>
-/// Local sing-box JSON converter supporting standard configs (<c>outbounds</c> and 1.11+ <c>endpoints</c>),
-/// arrays of configs/outbounds, and standalone outbound objects. Enforces 3-tier compatibility classification
-/// (Compatible / PartiallyCompatible / Incompatible), preserves detour chains and static selector/urltest groups
-/// only when semantics are intact, never silently drops critical security/auth/TLS/REALITY/transport fields,
-/// and never executes client inbounds, route rules, DNS, or experimental settings.
-/// </summary>
+// Import proxy definitions only. Client routing, listeners and DNS stay local to the source config.
 internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
 {
     private static readonly HashSet<string> IgnoredClientTopLevelKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -38,98 +32,82 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
         SubscriptionImportLimits limits,
         bool includePartial)
     {
-        string text = detected.EffectiveText;
-        if (string.IsNullOrWhiteSpace(text) || FormatDetector.LooksLikeHtml(text))
-        {
-            return null;
-        }
+        using var doc = OpenDocument(detected, limits);
+        if (doc is null) return null;
 
-        JsonDocument doc;
-        try
-        {
-            doc = JsonDocument.Parse(text, CreateBoundedJsonOptions(limits));
-        }
-        catch
-        {
-            return null;
-        }
+        JsonElement root = doc.RootElement;
+        DocumentSubscriptionMeta docMeta = new();
+        SubscriptionValidationReport report = new() { Format = detected.FormatId };
+        List<JsonProxyCandidate> candidates = [];
+        List<StaticProxyGroupInput> staticGroups = [];
+        HashSet<string> usedNames = new(StringComparer.Ordinal);
 
-        using (doc)
+        if (root.ValueKind == JsonValueKind.Object)
         {
-            JsonElement root = doc.RootElement;
-            DocumentSubscriptionMeta docMeta = new();
-            SubscriptionValidationReport report = new() { Format = detected.FormatId };
-            List<JsonProxyCandidate> candidates = [];
-            List<StaticProxyGroupInput> staticGroups = [];
-            HashSet<string> usedNames = new(StringComparer.Ordinal);
-
-            if (root.ValueKind == JsonValueKind.Object)
+            if (TryGetProp(root, "outbounds", out _) || TryGetProp(root, "endpoints", out _) || TryGetProp(root, "outbound", out _))
             {
-                if (TryGetProp(root, "outbounds", out _) || TryGetProp(root, "endpoints", out _) || TryGetProp(root, "outbound", out _))
-                {
-                    ProcessConfigObject(root, candidates, staticGroups, usedNames, report, limits);
-                }
-                else if (TryGetProp(root, "type", out _))
-                {
-                    ProcessOutboundAndEndpointLists([root], [], candidates, staticGroups, usedNames, report, limits);
-                }
-                else
-                {
-                    return null;
-                }
+                ProcessConfigObject(root, candidates, staticGroups, usedNames, report, limits);
             }
-            else if (root.ValueKind == JsonValueKind.Array)
+            else if (TryGetProp(root, "type", out _))
             {
-                List<JsonElement> standaloneOutbounds = [];
-                int configCount = 0;
-                foreach (JsonElement item in root.EnumerateArray())
-                {
-                    if (item.ValueKind != JsonValueKind.Object)
-                    {
-                        report.RecordIncompatibleNode("item", "unknown", "invalid_json_entry");
-                        continue;
-                    }
-
-                    if (TryGetProp(item, "outbounds", out _) || TryGetProp(item, "endpoints", out _) || TryGetProp(item, "outbound", out _))
-                    {
-                        configCount++;
-                        if (configCount > limits.MaxNodeCount)
-                        {
-                            report.RecordTruncatedNode();
-                            continue;
-                        }
-                        ProcessConfigObject(item, candidates, staticGroups, usedNames, report, limits);
-                    }
-                    else if (TryGetProp(item, "type", out _))
-                    {
-                        standaloneOutbounds.Add(item);
-                    }
-                    else
-                    {
-                        report.RecordIncompatibleNode("item", "unknown", "invalid_json_entry");
-                    }
-                }
-
-                if (standaloneOutbounds.Count > 0)
-                {
-                    ProcessOutboundAndEndpointLists(standaloneOutbounds, [], candidates, staticGroups, usedNames, report, limits);
-                }
+                ProcessOutboundAndEndpointLists([root], [], candidates, staticGroups, usedNames, report, limits);
             }
             else
             {
                 return null;
             }
-
-            return FinalizeCandidates(
-                candidates,
-                staticGroups,
-                sourceFormat: "SINGBOX-JSON",
-                detected,
-                docMeta,
-                report,
-                limits,
-                includePartial);
         }
+        else if (root.ValueKind == JsonValueKind.Array)
+        {
+            List<JsonElement> standaloneOutbounds = [];
+            int configCount = 0;
+            foreach (JsonElement item in root.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    report.RecordIncompatibleNode("item", "unknown", "invalid_json_entry");
+                    continue;
+                }
+
+                if (TryGetProp(item, "outbounds", out _) || TryGetProp(item, "endpoints", out _) || TryGetProp(item, "outbound", out _))
+                {
+                    configCount++;
+                    if (configCount > limits.MaxNodeCount)
+                    {
+                        report.RecordTruncatedNode();
+                        continue;
+                    }
+                    ProcessConfigObject(item, candidates, staticGroups, usedNames, report, limits);
+                }
+                else if (TryGetProp(item, "type", out _))
+                {
+                    standaloneOutbounds.Add(item);
+                }
+                else
+                {
+                    report.RecordIncompatibleNode("item", "unknown", "invalid_json_entry");
+                }
+            }
+
+            if (standaloneOutbounds.Count > 0)
+            {
+                ProcessOutboundAndEndpointLists(standaloneOutbounds, [], candidates, staticGroups, usedNames, report, limits);
+            }
+        }
+        else
+        {
+            return null;
+        }
+
+        return FinalizeCandidates(
+            candidates,
+            staticGroups,
+            sourceFormat: "SINGBOX-JSON",
+            detected,
+            docMeta,
+            report,
+            limits,
+            includePartial);
     }
 
     private static void ProcessConfigObject(
@@ -372,7 +350,7 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
                 proxyMap = ConvertTrojan(ob, diffs, out errorCode);
                 break;
             case "shadowsocks":
-                proxyMap = ConvertShadowsocks(ob, diffs, out errorCode);
+                proxyMap = ConvertShadowsocks(ob, out errorCode);
                 break;
             case "hysteria2":
                 proxyMap = ConvertHysteria2(ob, diffs, out errorCode);
@@ -581,7 +559,7 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
         return map;
     }
 
-    private static Dictionary<string, object?>? ConvertShadowsocks(JsonElement ob, List<string> diffs, out string? errorCode)
+    private static Dictionary<string, object?>? ConvertShadowsocks(JsonElement ob, out string? errorCode)
     {
         errorCode = null;
         if (!TryReadEndpoint(ob, out string server, out int port, out errorCode)) return null;
@@ -1441,13 +1419,4 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
 
         return opts;
     }
-
-    private static bool HasNonEmptyValue(JsonElement elem) => elem.ValueKind switch
-    {
-        JsonValueKind.Null or JsonValueKind.Undefined => false,
-        JsonValueKind.Array => elem.GetArrayLength() > 0,
-        JsonValueKind.Object => elem.EnumerateObject().Any(),
-        JsonValueKind.String => !string.IsNullOrWhiteSpace(elem.GetString()),
-        _ => true
-    };
 }

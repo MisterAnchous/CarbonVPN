@@ -125,8 +125,8 @@ public sealed partial class VpnController
 
         if (oldCts is not null)
         {
-            try { oldCts.Cancel(); } catch { }
-            try { oldTask?.Wait(TimeSpan.FromSeconds(1)); } catch { }
+            BackgroundChecks.Cancel(oldCts);
+            BackgroundChecks.WaitForStop(oldTask, TimeSpan.FromSeconds(1));
             oldCts.Dispose();
         }
     }
@@ -326,12 +326,12 @@ public sealed partial class VpnController
             _maintenanceSignal = null;
             pendingTask = _lastSmartUpdateTask;
             _lastSmartUpdateTask = null;
-            try { _smartStop.Cancel(); } catch { }
-            try { maintenanceCts?.Cancel(); } catch { }
+            BackgroundChecks.Cancel(_smartStop);
+            BackgroundChecks.Cancel(maintenanceCts);
         }
 
-        try { maintenanceTask?.Wait(TimeSpan.FromSeconds(1.5)); } catch { }
-        try { pendingTask?.Wait(TimeSpan.FromSeconds(1.5)); } catch { }
+        BackgroundChecks.WaitForStop(maintenanceTask, TimeSpan.FromSeconds(1.5));
+        BackgroundChecks.WaitForStop(pendingTask, TimeSpan.FromSeconds(1.5));
         maintenanceCts?.Dispose();
         _smartStop.Dispose();
     }

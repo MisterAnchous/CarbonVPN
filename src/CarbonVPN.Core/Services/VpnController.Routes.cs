@@ -175,7 +175,7 @@ public sealed partial class VpnController
 
             if (change.Visual)
             {
-                _configStore.SaveRoutes(draft);
+                _configStore.SaveProfileJson(draft);
                 RunInStateLock(() => _config.Tunnels = draft.Tunnels);
             }
             else
@@ -215,7 +215,7 @@ public sealed partial class VpnController
                     .ConfigureAwait(false);
             }
             ct.ThrowIfCancellationRequested();
-            _configStore.SaveRoutes(draft);
+            _configStore.SaveProfileJson(draft);
         }
         catch (Exception error)
         {

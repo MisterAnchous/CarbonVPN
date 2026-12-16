@@ -1,18 +1,16 @@
-"""Isolated loopback benchmark for CarbonVPN core (mihomo v1.19.34-carbon.6).
+"""Isolated loopback benchmark for CarbonVPN core (mihomo v1.19.34-carbon.7).
 Measures connection success rate, setup latency (p50/p95), bulk throughput (MiB/s),
 and stability across TCP, UDP, TLS-fragmented outbound, and dialer-proxy chains.
 Uses loopback sockets only — no TUN adapter, no Guard modification, no external traffic."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import secrets
 import shutil
 import socket
 import socketserver
-import ssl
 import statistics
 import struct
 import subprocess
@@ -69,7 +67,7 @@ def percentile(values: list[float], p: float) -> float:
     if not values:
         return 0.0
     ordered = sorted(values)
-    idx = min(len(ordered) - 1, max(0, int(round((p / 100.0) * (len(ordered) - 1)))))
+    idx = min(len(ordered) - 1, max(0, round((p / 100.0) * (len(ordered) - 1))))
     return ordered[idx]
 
 

@@ -1,7 +1,7 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-    Isolated Stage 02 verification suite for scripts/Release-Sign.ps1 and pinned Inno Setup checks.
+    Isolated verification suite for scripts/Release-Sign.ps1 and pinned Inno Setup checks.
     Uses ONLY ephemeral keys inside a disposable %TEMP% directory (never touches Git, Program Files,
     dist, active VPN, or real signing keys).
 #>

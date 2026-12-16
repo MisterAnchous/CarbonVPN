@@ -4,7 +4,7 @@ Use disposable Windows 10/11 x64 machines with local console access. Keep the ho
 
 ## Automated coverage
 
-From a built checkout, run `python scripts/Capture-Readme.py --test-only`. This opens the compiled UI in Chromium with a synthetic WebView host. Browser requests outside the local fixture are blocked. Results are in `artifacts/stage16/`. Inspect both 1180×828 and 800×600. The script also checks the provider HTML template without invoking a Windows handler. [Desktop tests](../tests/CarbonVPN.Tests/Stage16Tests.cs) exercise the real IPC dispatch, local parsing, stale preview rejection, commit, diagnostic projection and verification decisions. These checks do not time a person or establish a real VPN.
+From a built checkout, run `python scripts/Capture-Readme.py --test-only`. This opens the compiled UI in Chromium with a synthetic WebView host. Browser requests outside the local fixture are blocked. Results are in `artifacts/stage16/`. Inspect both 1180×828 and 800×600. The script also checks the provider HTML template without invoking a Windows handler. [Desktop tests](../tests/CarbonVPN.Tests/FirstRunAndDiagnosticsTests.cs) exercise the real IPC dispatch, local parsing, stale preview rejection, commit, diagnostic projection and verification decisions. These checks do not time a person or establish a real VPN.
 
 ## Timed run with a new user
 

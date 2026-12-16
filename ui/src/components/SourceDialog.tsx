@@ -1,9 +1,10 @@
+import { CompatibilityList } from './CompatibilityList';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Check, Clipboard, FileCode2, FileImage, FileText, Fingerprint, Link2, LockKeyhole, ScanLine, ScanQrCode, SlidersHorizontal, X } from 'lucide-react';
 import { bridge } from '../bridge';
 import { LANGUAGE_META, SUPPORTED_LANGUAGES, translate, useI18n } from '../i18n';
 import { RefreshGlyph, useDeepSleepBlocker, usePresentationState } from '../motion';
-import { extractHwidConsentRequest, extractPartialConfirmReport, formatCompatibilityDifference } from '../subscriptions';
+import { affectedImportNodes, extractHwidConsentRequest, extractPartialConfirmReport } from '../subscriptions';
 import type { EditSubscription, HwidConsentRequest, ImportPreview, SubscriptionChange, SubscriptionImportReport, SubscriptionView } from '../types';
 import { Dialog } from './Controls';
 
@@ -215,9 +216,7 @@ export function SourceDialog({ welcome, edit, profile, close, available = [], in
     await executeChange(payload);
   };
 
-  const partialAffectedNodes = partialConfirm
-    ? (partialConfirm.nodeDetails ?? []).filter(n => n.status !== 'compatible')
-    : [];
+  const partialAffectedNodes = affectedImportNodes(partialConfirm);
   const partialCompatibleCount = partialConfirm?.compatibleNodes ?? 0;
   const partialCount = partialConfirm?.partialNodes ?? 0;
   const incompatibleCount = partialConfirm?.incompatibleNodes ?? 0;
@@ -267,26 +266,7 @@ export function SourceDialog({ welcome, edit, profile, close, available = [], in
             </div>
           </div>
           {partialAffectedNodes.length > 0 && (
-            <ul className="compat-node-list" data-testid="partial-compat-nodes">
-              {partialAffectedNodes.map((node, idx) => (
-                <li key={`${node.name}-${idx}`} className="compat-node-item">
-                  <div className="compat-node-head">
-                    <strong>{node.name}</strong>
-                    <span className="compat-badge">{node.protocol}</span>
-                    <span className="compat-status">
-                      {node.status === 'partial' ? t('compat.statusPartial') : t('compat.statusIncompatible')}
-                    </span>
-                  </div>
-                  {node.differences.length > 0 && (
-                    <ul className="compat-node-diffs">
-                      {node.differences.map((code, dIdx) => (
-                        <li key={dIdx}>{formatCompatibilityDifference(code, t)}</li>
-                      ))}
-                    </ul>
-                  )}
-                </li>
-              ))}
-            </ul>
+            <CompatibilityList nodes={partialAffectedNodes} testId="partial-compat-nodes" />
           )}
           {(partialConfirm.ignoredClientSections ?? 0) > 0 && (
             <p className="muted">{t('sourceDialog.partialIgnoredSections', { count: partialConfirm.ignoredClientSections ?? 0 })}</p>

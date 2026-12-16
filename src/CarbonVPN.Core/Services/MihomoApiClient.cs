@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CarbonVPN.Core.Localization;
+using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
 
@@ -140,6 +141,12 @@ public sealed class MihomoApiClient : IDisposable
     internal async Task<CoreTraffic> ReadTrafficAsync(CancellationToken ct, string? session = null, long cursor = 0) =>
         await _http.GetFromJsonAsync<CoreTraffic>($"/carbon/traffic?session={session}&after={cursor}", ct).ConfigureAwait(false)
         ?? throw new InvalidDataException(AppLocalization.T("insights.noTrafficData"));
+
+    internal async Task SetSpeedLimitsAsync(AppSpeedLimit[] limits, CancellationToken ct)
+    {
+        using var response = await _http.PutAsJsonAsync("/carbon/limits", limits, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+    }
 
     internal async Task ResetTrafficAsync(CancellationToken ct)
     {

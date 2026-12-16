@@ -1,6 +1,4 @@
 extern alias guard;
-using System.Net;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -15,7 +13,7 @@ using G = guard::CarbonVPN.Protection;
 namespace CarbonVPN.Tests;
 
 [Collection("ClashLoopback")]
-public sealed class Stage12PanelsAndHwidTests
+public sealed class PanelsAndHwidTests
 {
     private const string SyntheticVlessUri =
         "vless://11111111-2222-4333-8444-555555555555@198.51.100.11:443?encryption=none&security=tls&sni=edge.provider.example&type=tcp#DE-Edge-01";
@@ -61,84 +59,6 @@ public sealed class Stage12PanelsAndHwidTests
             dir = dir.Parent;
         }
         throw new DirectoryNotFoundException("Could not locate CarbonVPN repository root.");
-    }
-
-    private sealed class LocalHttpServer : IDisposable
-    {
-        private readonly TcpListener _listener;
-        private readonly CancellationTokenSource _stop = new();
-        private readonly Task _loop;
-
-        public int Port { get; }
-        public string Origin => $"http://127.0.0.1:{Port}";
-
-        public LocalHttpServer(
-            Func<string, Dictionary<string, string>, (int Status, string Reason, Dictionary<string, string> Headers, byte[] Body)> handler)
-        {
-            _listener = new TcpListener(IPAddress.Loopback, 0);
-            _listener.Start();
-            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            _loop = Task.Run(async () =>
-            {
-                while (!_stop.IsCancellationRequested)
-                {
-                    try
-                    {
-                        using TcpClient client = await _listener.AcceptTcpClientAsync(_stop.Token);
-                        using NetworkStream stream = client.GetStream();
-                        using StreamReader reader = new(stream, Encoding.ASCII, leaveOpen: true);
-                        string? reqLine = await reader.ReadLineAsync(_stop.Token);
-                        if (string.IsNullOrEmpty(reqLine)) continue;
-                        string path = reqLine.Split(' ').ElementAtOrDefault(1) ?? "/";
-                        Dictionary<string, string> reqHeaders = new(StringComparer.OrdinalIgnoreCase);
-                        while (await reader.ReadLineAsync(_stop.Token) is { Length: > 0 } line)
-                        {
-                            int colon = line.IndexOf(':');
-                            if (colon > 0)
-                            {
-                                reqHeaders[line[..colon].Trim()] = line[(colon + 1)..].Trim();
-                            }
-                        }
-
-                        var (status, reason, headers, body) = handler(path, reqHeaders);
-                        StringBuilder sb = new();
-                        sb.Append($"HTTP/1.1 {status} {reason}\r\n");
-                        bool hasLength = false;
-                        foreach (var kv in headers)
-                        {
-                            if (kv.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) hasLength = true;
-                            sb.Append($"{kv.Key}: {kv.Value}\r\n");
-                        }
-                        if (!hasLength)
-                        {
-                            sb.Append($"Content-Length: {body.Length}\r\n");
-                        }
-                        sb.Append("Connection: close\r\n\r\n");
-                        await stream.WriteAsync(Encoding.ASCII.GetBytes(sb.ToString()), _stop.Token);
-                        if (body.Length > 0)
-                        {
-                            await stream.WriteAsync(body, _stop.Token);
-                        }
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        return;
-                    }
-                    catch
-                    {
-                        // Ignore client disconnects during tests.
-                    }
-                }
-            });
-        }
-
-        public void Dispose()
-        {
-            _stop.Cancel();
-            _listener.Stop();
-            try { _loop.Wait(TimeSpan.FromSeconds(2)); } catch { }
-            _stop.Dispose();
-        }
     }
 
     [Fact]
@@ -431,7 +351,7 @@ public sealed class Stage12PanelsAndHwidTests
     }
 
     [Fact]
-    public async Task LegacyPreStage12ProfileMigration_PreservesLegacyHwidWithoutDuplicatingDevice()
+    public async Task LegacyProfileMigration_PreservesLegacyHwidWithoutDuplicatingDevice()
     {
         List<Dictionary<string, string>> captured = [];
         using LocalHttpServer server = new((path, headers) =>
@@ -443,7 +363,6 @@ public sealed class Stage12PanelsAndHwidTests
         string dir = CreateTempDir("legacy-hwid");
         try
         {
-            // Seed a pre-Stage-12 profile (DPAPI payload + config.json WITHOUT "hwidMode").
             string profileId = Guid.NewGuid().ToString("N");
             string revision = Guid.NewGuid().ToString("N");
             string profilesDir = Path.Combine(dir, "profiles");

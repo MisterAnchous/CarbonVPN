@@ -1,4 +1,5 @@
-import { serverId, serverLabel, targetLabel } from '../utils/servers';
+import { ROUTE_MODES, TunnelServerList } from './TunnelServerList';
+import { serverId, targetLabel } from '../utils/servers';
 import type { TunnelDraftState } from '../bridge';
 import { menuKeys, Confirm } from './Controls';
 import { SwitchThumb, PingResult, Disclosure, usePresentationState } from '../motion';
@@ -31,7 +32,7 @@ import type {
   TunnelRouteMode,
   TunnelRule,
 } from '../types';
-import { matchesCountryQuery, useI18n } from '../i18n';
+import { useI18n } from '../i18n';
 import {
   formatPing,
   getPingTone,
@@ -61,15 +62,6 @@ interface TunnelsViewProps {
   onPingTunnelTarget?: (rule: TunnelRule) => Promise<void> | void;
 }
 
-const ROUTE_MODES: TunnelRouteMode[] = [
-  'PinnedServer',
-  'MoscowAuto',
-  'CountryAuto',
-  'MainVpn',
-  'Direct',
-  'Block',
-];
-
 interface InlineServerPickerProps {
   value: string;
   servers: ServerNodeDto[];
@@ -77,7 +69,7 @@ interface InlineServerPickerProps {
 }
 
 const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers, onChange }) => {
-  const { t, language } = useI18n();
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [above, setAbove] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -87,19 +79,6 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
   const selectedServer = useMemo(() => servers.find((s) => serverId(s) === value) ?? null, [servers, value]);
 
   // Preserve exact subscription order, grouped into original subscription sections
-  const filteredServers = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = q
-      ? servers.filter(
-          (s) =>
-            stripFlagEmojis(serverLabel(s)).toLowerCase().includes(q) ||
-            matchesCountryQuery(s.countryCode, s.countryNameRu, q, language) ||
-            (s.section ?? '').toLowerCase().includes(q),
-        )
-      : servers;
-    return list;
-  }, [servers, search, language]);
-
   const flagCode = selectedServer?.countryCode || inferCountryCodeFromName(value);
 
   return (
@@ -153,47 +132,16 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
               </div>
             </div>
             <div className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
-              {filteredServers.length === 0 ? (
-                <div className="py-4 text-center text-xs text-zinc-500">{t('common.nothingFound')}</div>
-              ) : (
-                filteredServers.map((srv, idx) => {
-                  const prevSection = idx > 0 ? filteredServers[idx - 1].section : null;
-                  const showSection = Boolean(srv.section && srv.section !== prevSection);
-                  return (
-                    <React.Fragment key={serverId(srv)}>
-                      {showSection && (
-                        <div className="px-2 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 border-b border-[#222228] mb-0.5">
-                          {srv.section}
-                        </div>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onChange(serverId(srv));
-                          setOpen(false);
-                        }}
-                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors cursor-pointer ${
-                          serverId(srv) === value
-                            ? 'bg-zinc-200 text-zinc-950 font-semibold'
-                            : 'text-zinc-300 hover:bg-[#1c1c22]'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <CountryFlag code={srv.countryCode} serverName={srv.name} size="xs" />
-                          <span className="truncate">{stripFlagEmojis(serverLabel(srv))}</span>
-                        </div>
-                        <span
-                          className={`text-[11px] shrink-0 tabular-nums ${
-                            serverId(srv) === value ? 'text-zinc-800' : 'text-zinc-500'
-                          }`}
-                        >
-                          {formatPing(srv.pingMs, language)}
-                        </span>
-                      </button>
-                    </React.Fragment>
-                  );
-                })
-              )}
+              <TunnelServerList
+                inline
+                servers={servers}
+                search={search}
+                value={value}
+                onChange={(id) => {
+                  onChange(id);
+                  setOpen(false);
+                }}
+              />
             </div>
           </div>
         </>

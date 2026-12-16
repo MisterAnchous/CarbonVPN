@@ -39,7 +39,6 @@ internal sealed class WebDavBackupCoordinator : IDisposable
         _client = client ?? new WebDavClient();
     }
 
-    public string SecretStorePath => _store.FilePath;
 
     public void LoadStatus()
     {

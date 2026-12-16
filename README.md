@@ -61,6 +61,8 @@ In **My Tunnels → Add tunnel**, match an executable, domain, IP or CIDR range.
 
 ![My Tunnels with a pinned server, automatic country selection and a direct route](docs/screenshots/en/tunnels.png)
 
+In **Settings → Routes → App speed limits**, choose `chrome.exe` and set download to 60 Mbps. Leave upload blank for unlimited speed. All processes with that name share the cap, including ongoing downloads. Only traffic identified and handled by CarbonVPN counts, including direct routes. Leaving bandwidth available can help with latency, but cannot guarantee stable ping.
+
 In **Settings → Routes**, you can block ads. **Additional scenarios** groups direct access to listed Russian sites, regional DNS, Gemini and FACEIT. Direct connections expose your regular IP. Existing settings are preserved.
 
 Import [Xray and sing-box JSON](docs/json-import-compatibility.md), [WireGuard or ready-made WARP profiles](docs/wireguard-and-chains.md). Link two servers in My Tunnels, reorder rules and inspect conflicts in Monitor. [Compatibility checks](docs/core-and-compatibility.md) can help explain why a server fails.

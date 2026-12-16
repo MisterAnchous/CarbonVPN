@@ -66,6 +66,33 @@ internal static partial class JsonSubscriptionHelpers
     [GeneratedRegex(@"^(?:(?<h>\d+)h)?(?:(?<m>\d+)m)?(?:(?<s>\d+)s)?(?:(?<ms>\d+)ms)?$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
     private static partial Regex GoDurationRegex();
 
+    internal static JsonDocument? OpenDocument(DetectedSubscriptionFormat detected, SubscriptionImportLimits limits)
+    {
+        string text = detected.EffectiveText;
+        if (string.IsNullOrWhiteSpace(text) || FormatDetector.LooksLikeHtml(text))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonDocument.Parse(text, CreateBoundedJsonOptions(limits));
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    internal static bool HasNonEmptyValue(JsonElement elem) => elem.ValueKind switch
+    {
+        JsonValueKind.Null or JsonValueKind.Undefined => false,
+        JsonValueKind.Array => elem.GetArrayLength() > 0,
+        JsonValueKind.Object => elem.EnumerateObject().Any(),
+        JsonValueKind.String => !string.IsNullOrWhiteSpace(elem.GetString()),
+        _ => true
+    };
+
     internal static JsonDocumentOptions CreateBoundedJsonOptions(SubscriptionImportLimits limits) => new()
     {
         MaxDepth = Math.Clamp(limits.MaxStructureDepth, 8, 64),

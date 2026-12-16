@@ -357,10 +357,9 @@ public static class ReleaseManifestVerifier
                 AppLocalization.T("update.signatureInvalid"));
         }
 
-        // 1. Strictly parse detached signature envelope (forbids unknown/injected key fields).
         (string keyId, byte[] derSignature) = ParseSignatureEnvelope(signatureBytes);
 
-        // 2. Resolve key strictly from the compiled-in trust store (never from network/payload).
+        // Resolve key strictly from the compiled-in trust store (never from network/payload).
         if (store.IsRevoked(keyId))
         {
             throw new ReleaseVerificationException(
@@ -375,7 +374,7 @@ public static class ReleaseManifestVerifier
                 AppLocalization.T("update.keyUntrusted"));
         }
 
-        // 3. Authenticate exact raw bytes of release.json BEFORE trusting any manifest contents.
+        // Authenticate exact raw bytes of release.json before trusting any manifest contents.
         bool signatureValid;
         try
         {
@@ -400,7 +399,6 @@ public static class ReleaseManifestVerifier
                 AppLocalization.T("update.signatureInvalid"));
         }
 
-        // 4. Strictly parse & validate the authenticated manifest bytes.
         VerifiedReleaseManifest manifest = ParseAndValidateManifest(
             manifestBytes,
             trustedKey,
@@ -451,35 +449,6 @@ public static class ReleaseManifestVerifier
                 ReleaseVerificationError.AssetHashMismatch,
                 AppLocalization.T("update.sha256Mismatch"));
         }
-    }
-
-    internal static byte[] SignManifestForTests(
-        ReadOnlySpan<byte> manifestBytes,
-        ECDsa privateKey,
-        string keyId)
-    {
-        ArgumentNullException.ThrowIfNull(privateKey);
-        if (!IsValidKeyId(keyId))
-        {
-            throw new ArgumentException("Invalid keyId.", nameof(keyId));
-        }
-
-        byte[] derSig = privateKey.SignData(
-            manifestBytes,
-            HashAlgorithmName.SHA256,
-            DSASignatureFormat.Rfc3279DerSequence);
-
-        string json = JsonSerializer.Serialize(
-            new
-            {
-                schemaVersion = ExpectedSchemaVersion,
-                algorithm = ExpectedAlgorithm,
-                keyId,
-                signature = Convert.ToBase64String(derSig)
-            },
-            new JsonSerializerOptions { WriteIndented = true });
-
-        return Encoding.UTF8.GetBytes(json.Replace("\r\n", "\n", StringComparison.Ordinal) + "\n");
     }
 
     private static (string KeyId, byte[] DerSignature) ParseSignatureEnvelope(ReadOnlySpan<byte> signatureBytes)

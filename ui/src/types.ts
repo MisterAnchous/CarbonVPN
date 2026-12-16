@@ -28,7 +28,7 @@ export interface TunnelRule {
   isHidden?: boolean;
 }
 
-export interface ProtocolCapabilitiesDto {
+interface ProtocolCapabilitiesDto {
   tlsFragment: boolean;
   ech: boolean;
   smux: boolean;
@@ -40,7 +40,7 @@ export interface ProtocolCapabilitiesDto {
   chains: boolean;
 }
 
-export interface NodeCompatibilityStep {
+interface NodeCompatibilityStep {
   id: string;
   status: 'ok' | 'warn' | 'failed' | 'skipped' | string;
   label: string;
@@ -48,7 +48,7 @@ export interface NodeCompatibilityStep {
   elapsedMs?: number | null;
 }
 
-export type NodeCompatibilityFailureKind =
+type NodeCompatibilityFailureKind =
   | 'ok'
   | 'dns_error'
   | 'unreachable'
@@ -83,7 +83,7 @@ export interface NodeCompatibilityReport {
   checkedAtUtc: string;
 }
 
-export interface UserChain {
+interface UserChain {
   id: string;
   firstId: string;
   exitId: string;
@@ -148,7 +148,7 @@ export interface NodeCompatibilitySummary {
   differences: string[];
 }
 
-export interface ProviderRoutingOffer {
+interface ProviderRoutingOffer {
   name: string;
   fingerprint: string;
   directCount: number;
@@ -186,7 +186,7 @@ export interface SubscriptionImportReport {
   nodeDetails?: NodeCompatibilitySummary[];
 }
 
-export interface SubscriptionMeta {
+interface SubscriptionMeta {
   maskedSourceUrl: string;
   hasSourceUrl: boolean;
   title: string;
@@ -266,7 +266,7 @@ export interface ProtocolRegistrationStatus {
   clashClaimedByOther: boolean;
   clashCurrentHandler?: string | null;
 }
-export interface SmartRuleStatus {
+interface SmartRuleStatus {
   enabled: boolean;
   updatedAt?: string | null;
   updating?: boolean;
@@ -337,14 +337,14 @@ export type DnsQuery = {
   answers: string[]; code: string; elapsed: number; cached: boolean;
 };
 
-export interface ForeignVpnWarning {
+interface ForeignVpnWarning {
   hasConflict: boolean;
   summary: string;
   activeAdapters: string[];
   activeProcesses: string[];
 }
 
-export interface AdapterCandidate {
+interface AdapterCandidate {
   name: string;
   description: string;
   type: 'Wi-Fi' | 'Ethernet' | 'Other' | string;
@@ -354,7 +354,7 @@ export interface AdapterCandidate {
   ipAddress?: string | null;
 }
 
-export interface TunnelRuntimeStatus {
+interface TunnelRuntimeStatus {
   tunnelId: string;
   effectiveTarget: string;
   pingMs?: number | null;
@@ -382,6 +382,12 @@ export interface RadarItem {
   connectionCount: number;
 }
 
+export interface AppSpeedLimit {
+  process: string;
+  download: number;
+  upload: number;
+}
+
 export interface RunningAppInfo {
   processName: string;
   displayTitle: string;
@@ -389,7 +395,7 @@ export interface RunningAppInfo {
   iconBase64?: string | null;
 }
 
-export type AppUpdateStatus =
+type AppUpdateStatus =
   | 'idle'
   | 'checking'
   | 'up_to_date'
@@ -398,7 +404,7 @@ export type AppUpdateStatus =
   | 'installing'
   | 'error';
 
-export interface AppUpdateInfo {
+interface AppUpdateInfo {
   currentVersion: string;
   latestVersion?: string | null;
   updateAvailable: boolean;
@@ -419,9 +425,9 @@ export interface AppUpdateInfo {
   error?: string | null;
 }
 
-export type GeminiCalibrationState = 'idle' | 'calibrating' | 'ready' | 'error';
+type GeminiCalibrationState = 'idle' | 'calibrating' | 'ready' | 'error';
 
-export interface GeminiCalibrationStatus {
+interface GeminiCalibrationStatus {
   enabled: boolean;
   status: GeminiCalibrationState | string;
   activeNode?: string | null;
@@ -467,6 +473,7 @@ export interface AppStateSnapshot {
   providerRulesEnabled: boolean;
   ruDirect: SmartRuleStatus;
   adBlock: SmartRuleStatus;
+  speedLimits: AppSpeedLimit[];
   dnsPreset?: string;
   customDnsServers?: string[];
   regionalDnsPreset?: string;

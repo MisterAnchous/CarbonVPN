@@ -2,6 +2,8 @@
 package route
 
 import (
+	"encoding/json"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -182,6 +184,16 @@ func carbonRouter() http.Handler {
 			result["firstHop"] = first.Name()
 		}
 		render.JSON(w, r, result)
+	})
+	r.Put("/limits", func(w http.ResponseWriter, r *http.Request) {
+		var limits []carbon.SpeedLimit
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&limits) != nil || decoder.Decode(new(any)) != io.EOF || !carbon.SetSpeedLimits(limits) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		render.NoContent(w, r)
 	})
 	r.Get("/traffic", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()

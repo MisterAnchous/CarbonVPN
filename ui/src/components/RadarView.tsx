@@ -19,7 +19,7 @@ import {
   PlusCircle,
   Search,
 } from 'lucide-react';
-import type { AppStateSnapshot, RadarItem, TunnelRouteMode } from '../types';
+import type { AppStateSnapshot, RadarItem } from '../types';
 import { translate, useI18n, type Language } from '../i18n';
 import { formatBytes, formatSpeed, stripFlagEmojis } from '../utils/formatters';
 import { CountryFlag } from './CountryFlag';
@@ -335,12 +335,7 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
   }, [limit, filteredItems.length]);
   const triggerReassign = async (
     item: RadarItem,
-    params: {
-      targetTunnelId: string;
-      routeMode?: TunnelRouteMode;
-      targetKey?: string;
-      newTunnelName?: string;
-    },
+    params: Omit<Assignment, 'processName' | 'host' | 'processPath'>,
   ) => {
     setMenu(null);
     if (

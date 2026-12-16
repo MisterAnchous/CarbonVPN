@@ -14,7 +14,7 @@ using ZXing.Common;
 namespace CarbonVPN.Tests;
 
 [Collection("ClashLoopback")]
-public sealed class Stage05DeepSleepTests
+public sealed class DeepSleepTests
 {
     private const string SampleSeedYaml = """
         proxies:
@@ -150,7 +150,7 @@ public sealed class Stage05DeepSleepTests
                     Assert.NotNull(win1);
                     Assert.Equal(UiLifecycleState.Active, lifecycle.State);
 
-                    var syncRes = await win1!.InvokeIpcEnvelopeForTestsAsync("""
+                    var syncRes = await win1!.HandleIpcMessageAsync("""
                         {
                           "id": "s1",
                           "action": "syncUiSessionState",
@@ -211,7 +211,7 @@ public sealed class Stage05DeepSleepTests
                     Assert.Equal(2, lifecycle.WindowCreateCount);
                     Assert.Equal(UiLifecycleState.Active, lifecycle.State);
 
-                    var sessionRes = await win2!.InvokeIpcEnvelopeForTestsAsync("""{"id":"s2","action":"getUiSessionState","payload":{}}""");
+                    var sessionRes = await win2!.HandleIpcMessageAsync("""{"id":"s2","action":"getUiSessionState","payload":{}}""");
                     Assert.True(sessionRes.Ok);
                     string json = JsonSerializer.Serialize(sessionRes.Data);
                     Assert.Contains("\"activeTab\":\"tunnels\"", json, StringComparison.Ordinal);
@@ -273,7 +273,7 @@ public sealed class Stage05DeepSleepTests
                 Assert.NotNull(win);
 
                 // Secret/transient dialog open (e.g. SourceDialog / WebDAV credentials form).
-                var blockRes = await win!.InvokeIpcEnvelopeForTestsAsync("""
+                var blockRes = await win!.HandleIpcMessageAsync("""
                     {"id":"b1","action":"syncUiSessionState","payload":{"hasActiveModalBlocker":true}}
                     """);
                 Assert.True(blockRes.Ok);
@@ -289,7 +289,7 @@ public sealed class Stage05DeepSleepTests
                 Assert.Equal(0, lifecycle.DeepSleepCount);
 
                 // Clearing the blocker while still hidden allows deferred deep sleep to complete.
-                var unblockRes = await win.InvokeIpcEnvelopeForTestsAsync("""
+                var unblockRes = await win.HandleIpcMessageAsync("""
                     {"id":"b2","action":"syncUiSessionState","payload":{"hasActiveModalBlocker":false}}
                     """);
                 Assert.True(unblockRes.Ok);
@@ -344,7 +344,7 @@ public sealed class Stage05DeepSleepTests
                 Assert.NotNull(lifecycle.CurrentWindow);
                 Assert.Equal(1, lifecycle.WindowCreateCount);
 
-                var pending1 = await lifecycle.CurrentWindow!.InvokeIpcEnvelopeForTestsAsync("""{"id":"d1","action":"getPendingDeepLink","payload":{}}""");
+                var pending1 = await lifecycle.CurrentWindow!.HandleIpcMessageAsync("""{"id":"d1","action":"getPendingDeepLink","payload":{}}""");
                 Assert.True(pending1.Ok);
                 string pending1Json = JsonSerializer.Serialize(pending1.Data);
                 Assert.Contains("example.com", pending1Json, StringComparison.Ordinal);
@@ -362,7 +362,7 @@ public sealed class Stage05DeepSleepTests
                 Assert.NotNull(lifecycle.CurrentWindow);
                 Assert.Equal(2, lifecycle.WindowCreateCount);
 
-                var pending2 = await lifecycle.CurrentWindow!.InvokeIpcEnvelopeForTestsAsync("""{"id":"q1","action":"getPendingDeepLink","payload":{}}""");
+                var pending2 = await lifecycle.CurrentWindow!.HandleIpcMessageAsync("""{"id":"q1","action":"getPendingDeepLink","payload":{}}""");
                 Assert.True(pending2.Ok);
                 using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(pending2.Data));
                 JsonElement previewEl = doc.RootElement.GetProperty("preview");
@@ -563,7 +563,7 @@ public sealed class Stage05DeepSleepTests
         })
         {
             IsBackground = true,
-            Name = "Stage05StaTest"
+            Name = "DeepSleepStaTest"
         };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
@@ -572,7 +572,7 @@ public sealed class Stage05DeepSleepTests
 
     private static string CreateTempDir(string prefix)
     {
-        string path = Path.Combine(Path.GetTempPath(), $"CarbonVPN_Stage05_{prefix}_{Guid.NewGuid():N}");
+        string path = Path.Combine(Path.GetTempPath(), $"CarbonVPN_DeepSleep_{prefix}_{Guid.NewGuid():N}");
         Directory.CreateDirectory(path);
         return path;
     }

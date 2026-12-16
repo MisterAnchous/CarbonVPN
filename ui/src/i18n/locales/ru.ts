@@ -349,12 +349,7 @@ export const ru = {
   'routeMode.MainVpn': 'Основной маршрут',
   'routeMode.Direct': 'Напрямую',
   'routeMode.Block': 'Заблокировать',
-  'routeModeShort.PinnedServer': 'Сервер',
-  'routeModeShort.MoscowAuto': 'Авто-Москва',
   'routeModeShort.CountryAuto': 'Авто-страна',
-  'routeModeShort.MainVpn': 'Общий VPN',
-  'routeModeShort.Direct': 'Напрямую',
-  'routeModeShort.Block': 'Блок',
 
   // Tunnel icons
   'tunnelIcon.gamepad': 'Игры',
@@ -637,6 +632,19 @@ export const ru = {
     'Помогает, если сайты не открываются с ошибкой ERR_QUIC_PROTOCOL_ERROR. На основном маршруте VPN блокирует UDP на порту 443 только для Chrome, чтобы браузер мог перейти на TCP. После изменения обновите страницу.',
 
   // Smart Rules
+  'limits.title': 'Скорость приложений',
+  'limits.hint': 'Один лимит на все соединения программы через CarbonVPN.',
+  'limits.example': 'Например, 60 Мбит/с для Chrome на тарифе 100 Мбит/с.',
+  'limits.paused': 'Лимиты начнут действовать при подключении.',
+  'limits.app': 'Выберите программу или введите имя .exe',
+  'limits.download': 'Скачивание',
+  'limits.upload': 'Отдача',
+  'limits.unit': 'Мбит/с',
+  'limits.none': 'Без лимита',
+  'limits.edit': 'Изменить',
+  'limits.invalid': 'Укажите имя .exe и хотя бы одну скорость от 1 до 10 000 Мбит/с.',
+  'limits.exists': 'Лимит для этой программы уже есть. Его можно изменить в списке.',
+  'limits.failed': 'Не удалось сохранить лимит.',
   'smartRules.title': 'Умные правила',
   'smartRules.subtitle': 'Ваши туннели имеют приоритет. Списки сайтов и рекламы обновляются раз в сутки.',
   'smartRules.ruDirectTitle': 'Сайты РФ напрямую',

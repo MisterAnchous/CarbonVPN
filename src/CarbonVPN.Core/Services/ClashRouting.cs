@@ -297,11 +297,6 @@ internal sealed class ClashRouting
         _routingHeaderApproved = approved;
     }
 
-    internal void SetRoutingHeaderApproved(bool approved)
-    {
-        _routingHeaderApproved = approved;
-    }
-
     internal void Append(bool enabled, bool guard, List<Dictionary<string, object?>> groups,
         List<string> rules, List<string> warnings) =>
         Append(enabled, applyApprovedRoutingHeader: true, guard, groups, rules, warnings);

@@ -1,4 +1,5 @@
-import { serverId, serverLabel, targetLabel } from '../utils/servers';
+import { ROUTE_MODES, TunnelServerList } from './TunnelServerList';
+import { serverId, targetLabel } from '../utils/servers';
 import type { TunnelDraftState } from '../bridge';
 import { RefreshGlyph } from '../motion';
 import { Dialog, useBackdropClick } from './Controls';
@@ -24,11 +25,10 @@ import type {
   TunnelRouteMode,
   TunnelRule,
 } from '../types';
-import { matchesCountryQuery, useI18n } from '../i18n';
+import { useI18n } from '../i18n';
 import { cleanDomainInput, formatPing, getRouteModeLabel, stripFlagEmojis } from '../utils/formatters';
 import { RoutePreview, useReport } from './RouteTools';
 import type { AppStateSnapshot } from '../types';
-import { CountryFlag } from './CountryFlag';
 import { TUNNEL_ICON_OPTIONS, TunnelIcon } from './TunnelIcon';
 
 interface TunnelModalProps {
@@ -43,15 +43,6 @@ interface TunnelModalProps {
   onSave: (rule: TunnelRule) => Promise<boolean>;
   onClose: () => void;
 }
-
-const ROUTE_MODES: TunnelRouteMode[] = [
-  'PinnedServer',
-  'MoscowAuto',
-  'CountryAuto',
-  'MainVpn',
-  'Direct',
-  'Block',
-];
 
 export const TunnelModal: React.FC<TunnelModalProps> = ({
   initialRule,
@@ -236,19 +227,6 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   }, [routeMode, countries, servers, targetKey]);
 
   // Preserve exact subscription order
-  const orderedServers = useMemo(() => {
-    const q = serverSearch.trim().toLowerCase();
-    const filtered = q
-      ? servers.filter(
-          (s) =>
-            stripFlagEmojis(serverLabel(s)).toLowerCase().includes(q) ||
-            matchesCountryQuery(s.countryCode, s.countryNameRu, q, language) ||
-            (s.section ?? '').toLowerCase().includes(q),
-        )
-      : servers;
-    return filtered;
-  }, [servers, serverSearch, language]);
-
   const filteredApps = useMemo(() => {
     const q = appSearch.trim().toLowerCase();
     if (!q) return runningApps;
@@ -525,47 +503,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     {t('tunnelModal.serverListLabel', { count: servers.length })}
                   </label>
                   <div className="max-h-40 overflow-y-auto rounded-xl bg-[#121215] border border-[#24242a] p-1 space-y-0.5">
-                    {orderedServers.length === 0 ? (
-                      <div className="p-3 text-xs text-zinc-500 text-center">
-                        {t('tunnelModal.serversEmpty')}
-                      </div>
-                    ) : (
-                      orderedServers.map((srv, idx) => {
-                        const prevSection = idx > 0 ? orderedServers[idx - 1].section : null;
-                        const showSection = Boolean(srv.section && srv.section !== prevSection);
-                        const selected = targetKey === serverId(srv);
-                        return (
-                          <React.Fragment key={serverId(srv)}>
-                            {showSection && (
-                              <div className="px-2 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 border-b border-[#222228] mb-0.5">
-                                {srv.section}
-                              </div>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setTargetKey(serverId(srv))}
-                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors cursor-pointer ${
-                                selected
-                                  ? 'bg-zinc-200 text-zinc-950 font-semibold'
-                                  : 'text-zinc-300 hover:bg-[#1a1a20]'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <CountryFlag code={srv.countryCode} serverName={srv.name} size="xs" />
-                                <span className="truncate">{stripFlagEmojis(serverLabel(srv))}</span>
-                              </div>
-                              <span
-                                className={`text-[11px] shrink-0 tabular-nums ${
-                                  selected ? 'text-zinc-800' : 'text-zinc-500'
-                                }`}
-                              >
-                                {formatPing(srv.pingMs, language)}
-                              </span>
-                            </button>
-                          </React.Fragment>
-                        );
-                      })
-                    )}
+                    <TunnelServerList servers={servers} search={serverSearch} value={targetKey} onChange={setTargetKey} />
                   </div>
                 </div>
               )}

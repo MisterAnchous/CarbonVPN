@@ -431,6 +431,9 @@ public static partial class AppLocalization
 
         // Smart Rules
         ["smart.unknownRule"] = "未知规则。",
+        ["limits.invalid"] = "请检查 .exe 文件名和速度。最多可添加 128 个应用。",
+        ["limits.failed"] = "无法应用限速。请检查内核版本并重试。",
+        ["limits.unsynced"] = "无法验证当前限速。请重新连接以恢复已保存的设置。",
         ["smart.toggleFailed"] = "无法更改规则，请重试。",
         ["smart.restoreFailed"] = "无法恢复先前的规则，请检查网络连接。",
 
@@ -549,7 +552,7 @@ public static partial class AppLocalization
         ["country.EU"] = "欧洲",
         ["country.OTHER"] = "其他地区",
 
-        // Stage 14: Node compatibility diagnostics & auto-tuning
+        // Node compatibility diagnostics
         ["compat.mode.default"] = "默认模式",
         ["compat.mode.tls_fragment_balanced"] = "TLS 分片（均衡）",
         ["compat.mode.tls_fragment_aggressive"] = "TLS 分片（强力）",

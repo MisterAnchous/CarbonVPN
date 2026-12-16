@@ -106,7 +106,7 @@ const keyCallRegex = /\b(?:t|translate)\(\s*'([^']+)'/g;
 const cyrillicRegex = /[\u0400-\u04FF]/;
 const cyrillicAllowList = new Map([
   ['src/utils/formatters.ts', (line) => line.includes('lower.includes(')],
-  ['src/App.tsx', (line) => line.includes('мост|bridge|авто|auto|balancer|балансир')],
+  ['src/demoActions.ts', (line) => line.includes('мост|bridge|авто|auto|balancer|балансир')],
   ['src/ping.tsx', (line) => line.includes('Список серверов обновлён')],
   [
     'src/components/DashboardView.tsx',

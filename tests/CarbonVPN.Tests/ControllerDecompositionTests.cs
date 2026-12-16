@@ -107,9 +107,7 @@ public sealed class ControllerDecompositionTests
         }, Backend);
     }
 
-    // -------------------------------------------------------------------------
     // GuardCoordinator
-    // -------------------------------------------------------------------------
 
     [Fact]
     public void GuardCoordinator_ReadState_SyncsConfigAndStateUnlessPreviewOrSelfTest()
@@ -230,9 +228,26 @@ public sealed class ControllerDecompositionTests
         Assert.Equal("locked", guard.State);
     }
 
-    // -------------------------------------------------------------------------
     // CoreSessionService
-    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void MixedPort_RejectsTcpCandidateAlreadyInUseByUdp()
+    {
+        using var api = new TcpListener(IPAddress.Loopback, 0);
+        api.Start();
+        int apiPort = ((IPEndPoint)api.LocalEndpoint).Port;
+        int candidate = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
+        using var occupied = new UdpClient(AddressFamily.InterNetwork) { ExclusiveAddressUse = true };
+        occupied.Client.Bind(new IPEndPoint(IPAddress.Loopback, candidate));
+        Assert.True(CoreSessionService.IsLoopbackPortAvailable(candidate));
+        Assert.False(CoreSessionService.IsLoopbackPortAvailable(candidate, requireUdp: true));
+
+        int mixedPort = CoreSessionService.ResolveMixedPort(apiPort, candidate);
+
+        Assert.NotEqual(candidate, mixedPort);
+        Assert.NotEqual(apiPort, mixedPort);
+        Assert.True(CoreSessionService.IsLoopbackPortAvailable(mixedPort, requireUdp: true));
+    }
 
     [Fact]
     public void CoreSessionService_ResolveAvailableCorePorts_AvoidsBusyLoopbackPorts()
@@ -343,9 +358,7 @@ public sealed class ControllerDecompositionTests
         }
     }
 
-    // -------------------------------------------------------------------------
     // RoutingEngine
-    // -------------------------------------------------------------------------
 
     [Fact]
     public void RoutingEngine_ApplySaveTunnel_DetectsVisualFavoriteOnlyFastPath()
@@ -495,9 +508,7 @@ public sealed class ControllerDecompositionTests
         Assert.True(cycleResult is "CYCLE_A" or "CYCLE_B");
     }
 
-    // -------------------------------------------------------------------------
     // RadarService
-    // -------------------------------------------------------------------------
 
     [Fact]
     public async Task RadarService_AggregateConnections_FiltersProbesAndComputesSpeedsAndCounts()
@@ -621,9 +632,7 @@ public sealed class ControllerDecompositionTests
         Assert.NotEmpty(await radar.GetRadarAsync());
     }
 
-    // -------------------------------------------------------------------------
     // TrafficInsightsService
-    // -------------------------------------------------------------------------
 
     [Fact]
     public async Task TrafficInsightsService_HandlesStoppedCoreAndTempHistoryStore()
@@ -653,9 +662,7 @@ public sealed class ControllerDecompositionTests
         }
     }
 
-    // -------------------------------------------------------------------------
     // AppUpdateCoordinator
-    // -------------------------------------------------------------------------
 
     [Fact]
     public async Task AppUpdateCoordinator_RejectsPreviewAndMissingUpdateAndTracksFailure()
@@ -688,9 +695,7 @@ public sealed class ControllerDecompositionTests
         Assert.Equal("custom update error", snap.Error);
     }
 
-    // -------------------------------------------------------------------------
     // SubscriptionCoordinator & SettingsBackupCoordinator
-    // -------------------------------------------------------------------------
 
     [Fact]
     public async Task SubscriptionAndBackupCoordinators_EnforceBoundsTitlesKeysAndBackupExtension()
@@ -786,9 +791,7 @@ public sealed class ControllerDecompositionTests
         }
     }
 
-    // -------------------------------------------------------------------------
     // PingOrchestrator & GeminiCalibrationCoordinator
-    // -------------------------------------------------------------------------
 
     [Fact]
     public void PingOrchestrator_SelectAutoPingTargets_PrioritizesActivePinnedAndFavorites()

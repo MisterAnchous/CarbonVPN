@@ -69,7 +69,7 @@ public sealed class UpdateTransferTests
             }
         });
         byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestJson + "\n");
-        byte[] sigBytes = ReleaseManifestVerifier.SignManifestForTests(manifestBytes, primary, "test-primary-2026");
+        byte[] sigBytes = TestManifestSigner.Sign(manifestBytes, primary, "test-primary-2026");
         return (store, manifestBytes, sigBytes);
     }
 
@@ -329,7 +329,7 @@ public sealed class UpdateTransferTests
                 }
             });
             byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestJson + "\n");
-            byte[] sigBytes = ReleaseManifestVerifier.SignManifestForTests(manifestBytes, primary, "test-primary-2026");
+            byte[] sigBytes = TestManifestSigner.Sign(manifestBytes, primary, "test-primary-2026");
 
             var svc = new AppUpdateService(
                 _ => new Stub(_ => new(HttpStatusCode.OK)),

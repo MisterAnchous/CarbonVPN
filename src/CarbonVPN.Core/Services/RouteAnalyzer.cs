@@ -48,7 +48,7 @@ internal sealed class RouteAnalyzer(RoutePlan plan)
         string proc = CoreConfigSchema.NormalizeProcessName(path.Length > 0 ? path : q.ProcessName);
         string host = CoreConfigSchema.NormalizeDomain(q.Host);
         if (IPAddress.TryParse(q.Host, out var ip)) host = "";
-        else IPAddress.TryParse(q.DestinationIp, out ip);
+        else _ = IPAddress.TryParse(q.DestinationIp, out ip);
         string? missing = null;
 
         bool? Test(string kind, string value) => kind switch

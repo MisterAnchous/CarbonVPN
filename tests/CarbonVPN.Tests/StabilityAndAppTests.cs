@@ -17,7 +17,7 @@ using Forms = System.Windows.Forms;
 namespace CarbonVPN.Tests;
 
 [Collection("ClashLoopback")]
-public sealed class Stage04StabilityAndAppTests
+public sealed class StabilityAndAppTests
 {
     private const string SampleSeedYaml = """
         proxies:
@@ -44,10 +44,6 @@ public sealed class Stage04StabilityAndAppTests
         rules:
           - MATCH,PROXY
         """;
-
-    // =========================================================================
-    // 1. Concurrency, Unexpected Core Exit Serialization, Cancellation, Disposal
-    // =========================================================================
 
     [Fact]
     public async Task VpnController_ConcurrentGetSnapshot_DuringHeavyStateMutations_NeverThrows()
@@ -421,10 +417,6 @@ public sealed class Stage04StabilityAndAppTests
         await Task.WhenAll([.. writers, reader]);
     }
 
-    // =========================================================================
-    // 2. CarbonVPN.App: CLI Startup Options, Single-Instance IPC
-    // =========================================================================
-
     [Fact]
     public void App_ParseArgs_AndStartupRouting_HandleAllFlagsAndDeepLinksSafely()
     {
@@ -522,10 +514,6 @@ public sealed class Stage04StabilityAndAppTests
         }
     }
 
-    // =========================================================================
-    // 3. CarbonVPN.App: TrayMenu & TrayController (3 Languages + Guard Confirm)
-    // =========================================================================
-
     [Theory]
     [InlineData(AppLanguages.Ru)]
     [InlineData(AppLanguages.En)]
@@ -549,11 +537,17 @@ public sealed class Stage04StabilityAndAppTests
         Assert.DoesNotContain(connectedEntries, e => e.Command == TrayMenu.ConnectVpn);
         Assert.Contains(connectedEntries, e => e.Command == TrayMenu.DisconnectVpn && !e.Disabled);
 
-        var (stoppedIcon, stoppedText) = TrayController.ComputeVisualState(new AppStateSnapshot { CoreRunning = false });
+        var stopped = new TrayState(
+            CoreRunning: false, MainVpnEnabled: false, MainBlocked: false, MainConfirmed: false,
+            MainDirect: false, GuardEnabled: false, GuardState: "disabled",
+            ConnectionMode: ConnectionModes.Tun, Language: language, MainSelectionMode: "auto",
+            MainCountryCode: "DE", MainPinnedServer: null, ActiveMainNode: null,
+            ActiveCountryCode: "DE", ActiveCountryNameRu: "DE", LastError: null);
+        var (stoppedIcon, stoppedText) = TrayController.ComputeVisualState(stopped);
         Assert.Equal(TrayController.TrayIconState.Stopped, stoppedIcon);
         Assert.Equal(AppLocalization.T("app.tray.status.stopped", language), stoppedText);
 
-        var (activeIcon, activeText) = TrayController.ComputeVisualState(new AppStateSnapshot
+        var (activeIcon, activeText) = TrayController.ComputeVisualState(stopped with
         {
             CoreRunning = true,
             MainVpnEnabled = true,
@@ -565,7 +559,7 @@ public sealed class Stage04StabilityAndAppTests
         Assert.Contains(AppLocalization.CountryName("DE", "DE", language), activeText);
         Assert.Contains(AppLocalization.T("app.tray.proxySuffix", language), activeText);
 
-        var (tunnelsIcon, tunnelsText) = TrayController.ComputeVisualState(new AppStateSnapshot
+        var (tunnelsIcon, tunnelsText) = TrayController.ComputeVisualState(stopped with
         {
             CoreRunning = true,
             MainVpnEnabled = false,
@@ -574,7 +568,7 @@ public sealed class Stage04StabilityAndAppTests
         Assert.Equal(TrayController.TrayIconState.CoreOnly, tunnelsIcon);
         Assert.Equal(AppLocalization.F("app.tray.status.tunnelsOnly", string.Empty), tunnelsText);
 
-        var (guardLockedIcon, guardLockedText) = TrayController.ComputeVisualState(new AppStateSnapshot
+        var (guardLockedIcon, guardLockedText) = TrayController.ComputeVisualState(stopped with
         {
             CoreRunning = true,
             MainVpnEnabled = true,
@@ -693,10 +687,6 @@ public sealed class Stage04StabilityAndAppTests
         }
     }
 
-    // =========================================================================
-    // 4. CarbonVPN.App: MainWindow Lifecycle, Window Restore/Suspend & IPC Bridge
-    // =========================================================================
-
     [Fact]
     public async Task MainWindow_LifecycleHideRestoreSuspendRecovery_AndIpcDispatch_WorkEndToEnd()
     {
@@ -778,33 +768,42 @@ public sealed class Stage04StabilityAndAppTests
 
                     // Deep-link queuing and IPC consumption.
                     window.HandleIncomingDeepLink("carbonvpn://install-config?url=https%3A%2F%2Fexample.com%2Fsub");
-                    var deepLinkRes = await window.InvokeIpcEnvelopeForTestsAsync("""{"id":"1","action":"getPendingDeepLink","payload":{}}""");
+                    var deepLinkRes = await window.HandleIpcMessageAsync("""{"id":"1","action":"getPendingDeepLink","payload":{}}""");
                     Assert.True(deepLinkRes.Ok);
                     Assert.NotNull(deepLinkRes.Data);
 
                     // IPC getState, getUiPreferences, setAccent, setLanguage, saveTunnel.
-                    var getStateRes = await window.InvokeIpcEnvelopeForTestsAsync("""{"id":"2","action":"getState","payload":{}}""");
+                    var getStateRes = await window.HandleIpcMessageAsync("""{"id":"2","action":"getState","payload":{}}""");
                     Assert.True(getStateRes.Ok);
                     Assert.IsType<AppStateSnapshot>(getStateRes.Data);
                     Assert.True(window.SelfTestGetStateVerified);
 
-                    var setAccentRes = await window.InvokeIpcEnvelopeForTestsAsync("""{"id":"3","action":"setAccent","payload":{"accent":"amethyst"}}""");
+                    var setAccentRes = await window.HandleIpcMessageAsync("""{"id":"3","action":"setAccent","payload":{"accent":"amethyst"}}""");
                     Assert.True(setAccentRes.Ok);
                     Assert.Equal("amethyst", new UiPreferencesStore(tempDir).Read().Accent);
 
-                    var setLangRes = await window.InvokeIpcEnvelopeForTestsAsync("""{"id":"4","action":"setLanguage","payload":{"language":"en"}}""");
+                    var setLangRes = await window.HandleIpcMessageAsync("""{"id":"4","action":"setLanguage","payload":{"language":"en"}}""");
                     Assert.True(setLangRes.Ok);
                     AppStateSnapshot langSnap = Assert.IsType<AppStateSnapshot>(setLangRes.Data);
                     Assert.Equal(AppLanguages.En, langSnap.Language);
 
                     // Invalid accent / unknown IPC action must fail with sanitized error (no raw secrets/YAML).
-                    var badAccent = await window.InvokeIpcEnvelopeForTestsAsync("""{"id":"5","action":"setAccent","payload":{"accent":"not-a-color"}}""");
+                    var badAccent = await window.HandleIpcMessageAsync("""{"id":"5","action":"setAccent","payload":{"accent":"not-a-color"}}""");
                     Assert.False(badAccent.Ok);
                     Assert.False(string.IsNullOrWhiteSpace(badAccent.Error));
 
-                    var badTunnel = await window.InvokeIpcEnvelopeForTestsAsync("""{"id":"6","action":"saveTunnel","payload":{"id":"bad,id","name":"X","processes":["app.exe"]}}""");
+                    var badTunnel = await window.HandleIpcMessageAsync("""{"id":"6","action":"saveTunnel","payload":{"id":"bad,id","name":"X","processes":["app.exe"]}}""");
                     Assert.False(badTunnel.Ok);
                     Assert.False(string.IsNullOrWhiteSpace(badTunnel.Error));
+
+                    var unknown = await window.HandleIpcMessageAsync("""{"id":"7","action":"unknown"}""");
+                    Assert.False(unknown.Ok);
+                    Assert.Equal("7", unknown.Id);
+                    Assert.Equal("response", unknown.Type);
+
+                    var malformed = await window.HandleIpcMessageAsync("{");
+                    Assert.False(malformed.Ok);
+                    Assert.Empty(malformed.Id);
                 }
                 finally
                 {
@@ -874,7 +873,7 @@ public sealed class Stage04StabilityAndAppTests
 
     private static string CreateTempDir(string prefix)
     {
-        string path = Path.Combine(Path.GetTempPath(), $"CarbonVPN_Stage04_{prefix}_{Guid.NewGuid():N}");
+        string path = Path.Combine(Path.GetTempPath(), $"CarbonVPN_App_{prefix}_{Guid.NewGuid():N}");
         Directory.CreateDirectory(path);
         return path;
     }

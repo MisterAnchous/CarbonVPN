@@ -473,12 +473,12 @@ public sealed class SystemProxyTests
     [Fact]
     public void IsElevationFallbackTrigger_DetectsUacCancelAndElevationErrorsOnly()
     {
-        Assert.True(VpnController.IsElevationFallbackTrigger(new CoreElevationRequiredException("UAC cancelled")));
-        Assert.True(VpnController.IsElevationFallbackTrigger(new InvalidOperationException("wrap", new Win32Exception(1223))));
-        Assert.True(VpnController.IsElevationFallbackTrigger(new Win32Exception(740)));
-        Assert.True(VpnController.IsElevationFallbackTrigger(new Win32Exception(5)));
-        Assert.False(VpnController.IsElevationFallbackTrigger(new InvalidOperationException("Subscription empty")));
-        Assert.False(VpnController.IsElevationFallbackTrigger(new TimeoutException("Timed out")));
+        Assert.True(CoreSessionService.IsElevationFallbackTrigger(new CoreElevationRequiredException("UAC cancelled")));
+        Assert.True(CoreSessionService.IsElevationFallbackTrigger(new InvalidOperationException("wrap", new Win32Exception(1223))));
+        Assert.True(CoreSessionService.IsElevationFallbackTrigger(new Win32Exception(740)));
+        Assert.True(CoreSessionService.IsElevationFallbackTrigger(new Win32Exception(5)));
+        Assert.False(CoreSessionService.IsElevationFallbackTrigger(new InvalidOperationException("Subscription empty")));
+        Assert.False(CoreSessionService.IsElevationFallbackTrigger(new TimeoutException("Timed out")));
     }
 
     [Fact]

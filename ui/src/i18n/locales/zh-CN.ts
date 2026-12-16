@@ -342,12 +342,7 @@ export const zhCN: Record<TranslationKey, string> = {
   'routeMode.MainVpn': '跟随主 VPN',
   'routeMode.Direct': '直连',
   'routeMode.Block': '拦截',
-  'routeModeShort.PinnedServer': '节点',
-  'routeModeShort.MoscowAuto': '莫斯科自动',
   'routeModeShort.CountryAuto': '国家自动',
-  'routeModeShort.MainVpn': '主 VPN',
-  'routeModeShort.Direct': '直连',
-  'routeModeShort.Block': '拦截',
 
   // Tunnel icons
   'tunnelIcon.gamepad': '游戏',
@@ -624,6 +619,19 @@ export const zhCN: Record<TranslationKey, string> = {
     '当网页出现 ERR_QUIC_PROTOCOL_ERROR 时开启。仅针对主 VPN 路由上的 Chrome 屏蔽 UDP 443 端口，使其平稳回退至 TCP。切换后请刷新页面。',
 
   // Smart Rules
+  'limits.title': '应用限速',
+  'limits.hint': '同一应用通过 CarbonVPN 的所有连接共享限速。',
+  'limits.example': '例如，100 Mbps 的宽带可将 Chrome 限制为 60 Mbps。',
+  'limits.paused': '连接后限速生效。',
+  'limits.app': '选择应用或输入 .exe 文件名',
+  'limits.download': '下载',
+  'limits.upload': '上传',
+  'limits.unit': 'Mbps',
+  'limits.none': '不限速',
+  'limits.edit': '编辑',
+  'limits.invalid': '请输入 .exe 文件名，并至少设置一项 1 至 10,000 Mbps 的速度。',
+  'limits.exists': '该应用已设置限速，请在列表中编辑。',
+  'limits.failed': '无法保存限速。',
   'smartRules.title': '智能规则',
   'smartRules.subtitle': '您的分流规则优先。网站和广告列表每天更新一次。',
   'smartRules.ruDirectTitle': '俄罗斯网站直连',

@@ -1,7 +1,8 @@
 """Capture the built WebView UI in fresh Chromium contexts with a synthetic IPC host."""
+import argparse
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
-import argparse
+
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -180,7 +181,7 @@ def capture(browser, language):
 
 def extra(page, language, name, errors):
     for w, h in [(1180, 828), (800, 600)]:
-        page.set_viewport_size(dict(width=w, height=h))
+        page.set_viewport_size({"width": w, "height": h})
         page.mouse.move(0, 0)
         page.wait_for_timeout(300)
         if errors:
@@ -191,13 +192,14 @@ def extra(page, language, name, errors):
         data = page.screenshot(path=folder / f"{name}-{w}.png", animations="disabled")
         if w == 1180 and name in ('welcome', 'connect', 'scenarios', 'diagnostics'):
             (SHOTS / language / f"{name}.png").write_bytes(data)
-    page.set_viewport_size(dict(width=1180, height=828))
+    page.set_viewport_size({"width": 1180, "height": 828})
 
 
 def first_launch(browser, language, method):
-    context = browser.new_context(locale=language, viewport=dict(width=1180, height=828),
-                                  device_scale_factor=1.5, service_workers="block")
+    context = browser.new_context(locale=language, viewport={"width": 1180, "height": 828},
+                                  timezone_id="UTC", device_scale_factor=1.5, service_workers="block")
     page = context.new_page()
+    page.clock.set_fixed_time("2026-06-15T10:24:00Z")
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("requestfailed", lambda req: errors.append(req.url))

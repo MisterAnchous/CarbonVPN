@@ -42,6 +42,16 @@ public sealed record PreparedAppUpdate(
 /// </summary>
 public sealed class AppUpdateService
 {
+    private static void DeleteStagingDirectory(string path)
+    {
+        try { Directory.Delete(path, recursive: true); }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            System.Diagnostics.Trace.TraceWarning("Update staging cleanup failed ({0})", ex.GetType().Name);
+        }
+    }
+
     public const string RepositoryOwner = "MisterAnchous";
     public const string RepositoryName = "CarbonVPN";
     public const string LatestReleaseApiUrl =
@@ -108,7 +118,7 @@ public sealed class AppUpdateService
             return $"{asmVer.Major}.{asmVer.Minor}.{Math.Max(0, asmVer.Build)}";
         }
 
-        return "2.1.0";
+        return "2.1.1";
     }
 
     public static string NormalizeVersionString(string? raw)
@@ -792,7 +802,7 @@ public sealed class AppUpdateService
         }
         catch
         {
-            try { Directory.Delete(workDir, recursive: true); } catch { }
+            DeleteStagingDirectory(workDir);
             throw;
         }
     }
@@ -995,12 +1005,12 @@ public sealed class AppUpdateService
         }
         catch (ReleaseVerificationException ex)
         {
-            try { Directory.Delete(adminWorkDir, recursive: true); } catch { }
+            DeleteStagingDirectory(adminWorkDir);
             return MapVerificationErrorToExitCode(ex.ErrorCode);
         }
         catch
         {
-            try { Directory.Delete(adminWorkDir, recursive: true); } catch { }
+            DeleteStagingDirectory(adminWorkDir);
             throw;
         }
     }
@@ -1076,7 +1086,11 @@ public sealed class AppUpdateService
         }
         catch
         {
-            try { if (File.Exists(protectedDestinationPath)) File.Delete(protectedDestinationPath); } catch { }
+            try { if (File.Exists(protectedDestinationPath)) File.Delete(protectedDestinationPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                System.Diagnostics.Trace.TraceWarning("Temporary file cleanup failed ({0})", ex.GetType().Name);
+            }
             return false;
         }
     }
@@ -1186,7 +1200,7 @@ public sealed class AppUpdateService
             DirectorySecurity actual = new DirectoryInfo(workDir).GetAccessControl();
             if (!CorePipeSecurity.IsProtectedDirectorySecurityTrusted(actual, out string? reason))
             {
-                try { Directory.Delete(workDir, recursive: true); } catch { }
+                DeleteStagingDirectory(workDir);
                 throw new UnauthorizedAccessException($"Protected update staging directory failed ACL check: {reason}");
             }
 

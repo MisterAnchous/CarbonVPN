@@ -348,12 +348,7 @@ export const en: Record<TranslationKey, string> = {
   'routeMode.MainVpn': 'Main VPN route',
   'routeMode.Direct': 'Direct',
   'routeMode.Block': 'Block',
-  'routeModeShort.PinnedServer': 'Server',
-  'routeModeShort.MoscowAuto': 'Moscow Auto',
   'routeModeShort.CountryAuto': 'Country Auto',
-  'routeModeShort.MainVpn': 'Main VPN',
-  'routeModeShort.Direct': 'Direct',
-  'routeModeShort.Block': 'Block',
 
   // Tunnel icons
   'tunnelIcon.gamepad': 'Games',
@@ -632,6 +627,19 @@ export const en: Record<TranslationKey, string> = {
     'Helps when sites fail with ERR_QUIC_PROTOCOL_ERROR. Blocks UDP port 443 for Chrome on the main VPN route so it falls back cleanly to TCP. Reload the tab after toggling.',
 
   // Smart Rules
+  'limits.title': 'App speed limits',
+  'limits.hint': 'One limit covers all app connections through CarbonVPN.',
+  'limits.example': 'For example, cap Chrome at 60 Mbps on a 100 Mbps plan.',
+  'limits.paused': 'Limits take effect when you connect.',
+  'limits.app': 'Select an app or enter an .exe name',
+  'limits.download': 'Download',
+  'limits.upload': 'Upload',
+  'limits.unit': 'Mbps',
+  'limits.none': 'Unlimited',
+  'limits.edit': 'Edit',
+  'limits.invalid': 'Enter an .exe name and at least one speed from 1 to 10,000 Mbps.',
+  'limits.exists': 'This app already has a limit. Edit it in the list.',
+  'limits.failed': 'Could not save the limit.',
   'smartRules.title': 'Smart Rules',
   'smartRules.subtitle': 'Your tunnels take priority. Site and ad lists update daily.',
   'smartRules.ruDirectTitle': 'Russian sites direct',

@@ -534,23 +534,6 @@ internal sealed class RoutingEngine
         }
     }
 
-    public static string ResolveCountryTargetName(
-        string? targetKey,
-        AppConfig config,
-        IReadOnlyList<ServerNode> nodes)
-    {
-        string cc = string.IsNullOrWhiteSpace(targetKey)
-            ? config.MainCountryCode
-            : targetKey.Trim().ToUpperInvariant();
-        if (config.HotspotLteMode &&
-            nodes.Any(n => string.Equals(n.CountryCode, cc, StringComparison.OrdinalIgnoreCase) && n.IsLte))
-        {
-            return $"COUNTRY_LTE_{cc}";
-        }
-
-        return $"COUNTRY_{cc}";
-    }
-
     public static bool IsPreferredHotspotInterfaceUp(AppConfig config, IReadOnlyList<AdapterCandidate> adapters)
     {
         if (string.IsNullOrWhiteSpace(config.PreferredHotspotInterface) || adapters.Count == 0)

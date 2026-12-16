@@ -17,7 +17,7 @@ using Forms = System.Windows.Forms;
 namespace CarbonVPN.Tests;
 
 [Collection("LocalizationAndEnv")]
-public sealed class Stage06BackgroundPerfTests
+public sealed class BackgroundPerfTests
 {
     private const string TwoCountryCatalogYaml = """
         proxies:
@@ -330,7 +330,7 @@ public sealed class Stage06BackgroundPerfTests
             await Task.Delay(850);
             int hiddenConnections = Volatile.Read(ref connectionsHits);
             int hiddenTraffic = Volatile.Read(ref trafficHits);
-            long hiddenWakes = radar.BackgroundLoopWakeCountForTests;
+            long hiddenWakes = radar.BackgroundLoopWakeCount;
 
             Assert.Equal(0, hiddenConnections);
             Assert.True(hiddenTraffic >= 1, $"Expected coalesced hidden /carbon/traffic tick, got {hiddenTraffic}");
@@ -831,7 +831,7 @@ public sealed class Stage06BackgroundPerfTests
 
     private static string CreateTempDir()
     {
-        string path = Path.Combine(Path.GetTempPath(), "CarbonVPN-Stage06-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(Path.GetTempPath(), "CarbonVPN-Background-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(path);
         return path;
     }

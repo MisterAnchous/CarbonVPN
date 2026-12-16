@@ -12,7 +12,7 @@ using Xunit;
 namespace CarbonVPN.Tests;
 
 [Collection("ClashLoopback")]
-public sealed class Stage15Tests : IDisposable
+public sealed class WireGuardAndChainTests : IDisposable
 {
     private readonly string _root = Directory.CreateTempSubdirectory("CarbonVPN-15-").FullName;
     public void Dispose() => Directory.Delete(_root, recursive: true);

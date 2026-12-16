@@ -367,10 +367,15 @@ public sealed class MihomoProcessSupervisor : IDisposable
 
         if (monitorCts is not null)
         {
-            try { monitorCts.Cancel(); } catch { }
+            BackgroundChecks.Cancel(monitorCts);
             if (monitorTask is not null)
             {
-                try { await monitorTask.ConfigureAwait(false); } catch { }
+                try { await monitorTask.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (monitorCts.IsCancellationRequested) { }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Trace.TraceWarning("Core monitor failed on shutdown ({0})", ex.GetType().Name);
+                }
             }
             monitorCts.Dispose();
         }

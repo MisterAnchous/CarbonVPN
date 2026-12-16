@@ -131,9 +131,8 @@ public sealed class ConfigStore
                     SubscriptionProfile profile = config.Profiles[i];
                     if (profile.HwidMode is null)
                     {
-                        // Seamless upgrade: keep legacy machine HWID compatibility for existing
-                        // pre-Stage-12 configured profiles (unless global HideDeviceHwid was ON)
-                        // so panels do not see a duplicate device; new profiles default to Private.
+                        // Reuse the previous HWID only for profiles that already sent it.
+                        // Otherwise the provider may count an upgrade as another device.
                         string migratedMode = existed && !config.HideDeviceHwid && profile.Revision is not null
                             ? SubscriptionHwidModes.Legacy
                             : SubscriptionHwidModes.Private;
@@ -170,7 +169,7 @@ public sealed class ConfigStore
     }
 
     /// <summary>
-    /// Masks subscription URL token path so secrets are never leaked to UI or logs.
+    /// Masks the token path in a subscription URL.
     /// </summary>
     public static string MaskUrl(string? url)
     {
@@ -298,6 +297,11 @@ public sealed class ConfigStore
             config.Language = normalizedLanguage;
             changed = true;
         }
+
+        if (config.SpeedLimits is not { Length: <= AppSpeedLimit.MaxRules } limits ||
+            limits.Any(l => l is null || !l.IsValid || (l.Download == 0 && l.Upload == 0)) ||
+            limits.DistinctBy(l => l.Process, StringComparer.OrdinalIgnoreCase).Count() != limits.Length)
+            throw new InvalidDataException(AppLocalization.T("limits.invalid"));
 
         config.UserChains ??= [];
         if (config.UserChains.RemoveAll(c => c == null || !UserChains.ValidReferences(c)) > 0) changed = true;
@@ -615,8 +619,8 @@ public sealed class ConfigStore
         }
     }
 
-    // Route edits leave the separately encrypted subscription untouched.
-    internal void SaveRoutes(AppConfig config)
+    // Route and settings edits leave the separately encrypted subscription untouched.
+    internal void SaveProfileJson(AppConfig config)
     {
         lock (_gate) SaveConfigJsonInternal(config);
     }

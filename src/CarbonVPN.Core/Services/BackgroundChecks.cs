@@ -1,9 +1,58 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
 
 internal static class BackgroundChecks
 {
+    internal static void StopLoop(CancellationTokenSource cts, Task? task, [CallerMemberName] string caller = "")
+    {
+        using (cts)
+        {
+            Cancel(cts, caller);
+            WaitForStop(task, TimeSpan.FromSeconds(2), caller);
+        }
+    }
+
+    internal static void Cancel(CancellationTokenSource? cts, [CallerMemberName] string caller = "")
+    {
+        try
+        {
+            cts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // A superseded operation can finish and dispose its own source first.
+        }
+        catch (AggregateException ex)
+        {
+            ReportFailures(caller, ex);
+        }
+    }
+
+    internal static void WaitForStop(Task? task, TimeSpan timeout, [CallerMemberName] string caller = "")
+    {
+        try
+        {
+            if (task?.Wait(timeout) == false)
+                Trace.TraceWarning("{0} timed out waiting for a background operation", caller);
+        }
+        catch (AggregateException ex)
+        {
+            ReportFailures(caller, ex);
+        }
+    }
+
+    private static void ReportFailures(string caller, AggregateException errors)
+    {
+        foreach (var error in errors.Flatten().InnerExceptions)
+        {
+            if (error is not OperationCanceledException)
+                Trace.TraceWarning("{0} failed during shutdown ({1})", caller, error.GetType().Name);
+        }
+    }
+
     // Re-evaluate the due date after a manual refresh or a clock change. Once overdue,
     // a failed attempt must back off rather than immediately queueing another request.
     internal static TimeSpan SubscriptionDelay(DateTimeOffset now, DateTimeOffset? updated,

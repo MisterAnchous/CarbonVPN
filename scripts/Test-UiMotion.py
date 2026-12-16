@@ -2,9 +2,10 @@
 All requests resolve to the built UI in memory. No real WebView, VPN or profile.
 """
 
-from pathlib import Path
 import json
 import subprocess
+from pathlib import Path
+
 from playwright.sync_api import sync_playwright
 
 repo = Path(__file__).resolve().parents[1]
@@ -181,7 +182,7 @@ loc(".categories button").nth(1).click()
 assert loc(".swatch").nth(7).get_attribute("aria-pressed")=="true"
 assert ev("document.documentElement.dataset.motion")== "on"
 for width,height in [(980,640),(1220,780),(860,600)]:
-    page.set_viewport_size(dict(width=width,height=height))
+    page.set_viewport_size({"width": width,"height": height})
     for tab in ["dashboard","tunnels","radar","settings"]:
         nav(tab)
         assert ev("document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth")
@@ -418,7 +419,7 @@ wait(240)
 row = loc("[data-radar-row]").first
 assert row.get_by_text("Discord", exact=True).is_visible()
 for width, height in [(1220, 780), (980, 640), (860, 600)]:
-    page.set_viewport_size(dict(width=width, height=height))
+    page.set_viewport_size({"width": width, "height": height})
     assert row.evaluate("""row => {
       const grid=row.querySelector('.radar-grid');
       const cells=[...grid.children].map(c=>c.getBoundingClientRect());
@@ -433,7 +434,7 @@ assert ev(
     "document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth"
 )
 row.locator("button").nth(1).click()
-page.set_viewport_size(dict(width=1220, height=780))
+page.set_viewport_size({"width": 1220, "height": 780})
 wait(330)
 row.locator("button").first.click()
 assert loc(".menu-surface").is_visible()

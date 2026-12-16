@@ -2,8 +2,8 @@
   "upstreamRepo": "https://github.com/MetaCubeX/mihomo.git",
   "upstreamTag": "v1.19.34",
   "upstreamCommit": "0455d0d28c4526937380505153e65a843d8612e8",
-  "carbonRevision": 6,
-  "version": "v1.19.34-carbon.6",
+  "carbonRevision": 7,
+  "version": "v1.19.34-carbon.7",
   "goVersion": "1.26.11",
   "minClientVersion": "2.0.0",
   "patchFile": "core/hooks.patch",
@@ -36,6 +36,10 @@
     {
       "file": "tunnel/statistic/tracker.go",
       "contains": "carbon.NewMeter("
+    },
+    {
+      "file": "tunnel/statistic/tracker.go",
+      "contains": "carbon.NewAppFlow("
     }
   ]
 }

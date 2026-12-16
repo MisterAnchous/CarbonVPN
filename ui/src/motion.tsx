@@ -416,7 +416,7 @@ export function usePressFeedback(enabled: boolean) {
   }, [enabled]);
 }
 
-export function useValueFlash<T>(value: T, significant = true) {
+export function useValueFlash<T>(value: T) {
   const ref = useRef<HTMLSpanElement>(null);
   const last = useRef(value);
   const { enabled } = usePresentationState();
@@ -424,7 +424,6 @@ export function useValueFlash<T>(value: T, significant = true) {
     const el = ref.current;
     if (
       enabled &&
-      significant &&
       value !== last.current &&
       el &&
       el.getBoundingClientRect().top < innerHeight &&
@@ -439,24 +438,8 @@ export function useValueFlash<T>(value: T, significant = true) {
       );
     }
     last.current = value;
-  }, [enabled, significant, value]);
+  }, [enabled, value]);
   return ref;
-}
-
-export function LiveValue({ value, children }: React.PropsWithChildren<{ value: number }>) {
-  const previous = useRef(value);
-  const ref = useValueFlash(
-    value,
-    Math.abs(previous.current - value) > Math.max(1024, previous.current * 0.15),
-  );
-  useLayoutEffect(() => {
-    previous.current = value;
-  }, [value]);
-  return (
-    <span ref={ref} className="inline-block tabular-nums">
-      {children}
-    </span>
-  );
 }
 
 export function PingResult({ children }: React.PropsWithChildren) {

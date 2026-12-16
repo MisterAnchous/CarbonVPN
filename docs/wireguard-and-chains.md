@@ -32,11 +32,11 @@
 
 ```powershell
 $env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path src/CarbonVPN.App/bin/x64/Release/net10.0-windows/runtime).Path
-dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 -p:WireGuardLoopback=true --filter "FullyQualifiedName~Stage15Tests|FullyQualifiedName~WireGuardLoopbackTests"
+dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 -p:WireGuardLoopback=true --filter "FullyQualifiedName~WireGuardAndChainTests|FullyQualifiedName~WireGuardLoopbackTests"
 python scripts/Test-UiFeatures.py
 ```
 
-- `Stage15Tests` проверяет импорт, повторное чтение DPAPI, схемы клиента и службы, `mihomo -t`, потерю узлов, DNS-политику, Guard с тестовой реализацией IPC и восстановление маршрута. Локальный обмен через HTTP и SOCKS5 проверяет фактические звенья, Диспетчер, счётчики и отсутствие прямого подключения при отказе.
+- `WireGuardAndChainTests` проверяет импорт, повторное чтение DPAPI, схемы клиента и службы, `mihomo -t`, потерю узлов, DNS-политику, Guard с тестовой реализацией IPC и восстановление маршрута. Локальный обмен через HTTP и SOCKS5 проверяет фактические звенья, Диспетчер, счётчики и отсутствие прямого подключения при отказе.
 - `WireGuardLoopbackTests` проверяет зашифрованный обмен UDP через самостоятельный WireGuard и через SOCKS5 → WireGuard.
 - Playwright проверяет собранный интерфейс с синтетическими данными. Снимки сохраняются в `artifacts/chains-1120.png`, `chains-800.png` и `chains-monitor.png`.
 

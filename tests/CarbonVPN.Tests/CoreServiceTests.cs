@@ -685,7 +685,6 @@ public sealed class CoreServiceTests
     [Fact]
     public void ProgramDataDirectoryTrust_RejectsSquattedOwnerInheritedOrUserWritableDacl()
     {
-        var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
         var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
         var authUsersSid = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);

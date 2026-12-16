@@ -75,7 +75,7 @@ public sealed class RunningAppInfo
 
 public sealed class AppUpdateInfo
 {
-    public string CurrentVersion { get; set; } = "2.1.0";
+    public string CurrentVersion { get; set; } = "2.1.1";
     public string? LatestVersion { get; set; }
     public bool UpdateAvailable { get; set; }
     public string Status { get; set; } = "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "installing" | "error"
@@ -193,6 +193,7 @@ public sealed class AppStateSnapshot
     public bool ChromeCompatibilityEnabled { get; set; } = true;
     public bool ProviderRulesEnabled { get; set; }
     public SmartRuleStatus RuDirect { get; set; } = new();
+    public AppSpeedLimit[] SpeedLimits { get; set; } = [];
     public SmartRuleStatus AdBlock { get; set; } = new();
     public string DnsPreset { get; set; } = "auto";
     public List<string> CustomDnsServers { get; set; } = [];

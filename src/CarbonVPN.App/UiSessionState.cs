@@ -38,29 +38,9 @@ internal sealed class UiSessionState
     private bool _hasActiveModalBlocker;
     private WindowPlacementPreferences? _windowPlacement;
 
-    internal string ActiveTab
-    {
-        get { lock (_gate) return _activeTab; }
-    }
-
-    internal string MonitorTab
-    {
-        get { lock (_gate) return _monitorTab; }
-    }
-
-    internal int SettingsCategory
-    {
-        get { lock (_gate) return _settingsCategory; }
-    }
-
     internal bool HasActiveModalBlocker
     {
         get { lock (_gate) return _hasActiveModalBlocker; }
-    }
-
-    internal bool HasTunnelDraft
-    {
-        get { lock (_gate) return _tunnelDraft.HasValue; }
     }
 
     internal WindowPlacementPreferences? WindowPlacement

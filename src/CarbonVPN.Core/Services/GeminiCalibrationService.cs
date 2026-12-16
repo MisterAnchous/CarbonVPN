@@ -974,7 +974,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
 
                     if (reachedTarget)
                     {
-                        try { waveCts.Cancel(); } catch { }
+                        BackgroundChecks.Cancel(waveCts);
                     }
                 }, ct))];
 
@@ -1537,7 +1537,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
 
                                 if (shouldCancelWave)
                                 {
-                                    try { waveCts.Cancel(); } catch { }
+                                    BackgroundChecks.Cancel(waveCts);
                                 }
 
                                 return;

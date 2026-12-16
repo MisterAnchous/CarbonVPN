@@ -10,7 +10,7 @@ public sealed record SubscriptionProfile
     public bool Enabled { get; init; } = true;
     public bool AutoUpdate { get; init; }
     public int IntervalHours { get; init; } = 12;
-    // Per-profile HWID consent state: "private" | "pseudonym" | "denied" | "legacy" (null on pre-Stage-12 profiles).
+    // Per-profile HWID consent state: "private" | "pseudonym" | "denied" | "legacy" (null in legacy profiles).
     public string? HwidMode { get; init; }
     // Normalized origin (scheme://host[:port]) approved for pseudonymous HWID.
     public string? HwidOrigin { get; init; }

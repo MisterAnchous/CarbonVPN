@@ -32,5 +32,22 @@ internal static class TestPaths
         return Path.Combine(AppContext.BaseDirectory, "runtime");
     }
 
-    public static string ResolveMihomoExe() => Path.Combine(ResolveRuntimeDir(), "mihomo.exe");
+    public static string ResolveMihomoExe()
+    {
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CARBONVPN_TEST_RUNTIME_DIR")))
+            return Path.Combine(ResolveRuntimeDir(), "mihomo.exe");
+
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            if (!File.Exists(Path.Combine(dir.FullName, "CarbonVPN.sln"))) continue;
+            var core = Path.Combine(dir.FullName, "artifacts", "core", "mihomo.exe");
+            if (File.Exists(core)) return core;
+            var app = Path.Combine(dir.FullName, "src", "CarbonVPN.App", "bin", "x64", "Release",
+                "net10.0-windows", "runtime", "mihomo.exe");
+            if (File.Exists(app)) return app;
+            break;
+        }
+
+        return Path.Combine(ResolveRuntimeDir(), "mihomo.exe");
+    }
 }

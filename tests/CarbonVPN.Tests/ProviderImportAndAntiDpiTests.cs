@@ -112,9 +112,7 @@ public sealed class ProviderImportAndAntiDpiTests
 
     private static int GetFreePort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
-    // -------------------------------------------------------------------------
     // Deep-link parsing, single-instance handoff, protocol registry
-    // -------------------------------------------------------------------------
 
     [Fact]
     public void DeepLinkParser_ParsesClashAndCarbonVpnLinks_IncludingEncodedAndRawInnerQueries()
@@ -283,9 +281,7 @@ public sealed class ProviderImportAndAntiDpiTests
         }
     }
 
-    // -------------------------------------------------------------------------
     // flclashx-* headers, renewal button URL, and device limits
-    // -------------------------------------------------------------------------
 
     [Fact]
     public void SubscriptionService_ParsesFlClashXHeaders_DeviceLimits_AndSanitizesUrls()
@@ -423,9 +419,7 @@ public sealed class ProviderImportAndAntiDpiTests
         }
     }
 
-    // -------------------------------------------------------------------------
     // Anti-DPI 2026 (TLS fragmentation, ECH, smux)
-    // -------------------------------------------------------------------------
 
     [Fact]
     public void AntiDpiSettings_ValidatesInputsAndAppliesOnlyToCompatibleProtocolsWithoutMutatingNodes()

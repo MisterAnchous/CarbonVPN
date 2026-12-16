@@ -317,7 +317,7 @@ public static class AntiDpiSettings
             ProtocolCapabilities caps = ProtocolCapabilities.Inspect(node);
             Dictionary<string, object?> clone = new(node.RawProxy, StringComparer.Ordinal);
 
-            // 1. TLS ClientHello fragmentation (per-node compatibility override takes precedence over global setting).
+            // TLS ClientHello fragmentation (per-node compatibility override takes precedence over global setting).
             if (nodeOverride?.TlsFragmentEnabled == false)
             {
                 clone.Remove("tls-fragment");
@@ -339,7 +339,7 @@ public static class AntiDpiSettings
                 }
             }
 
-            // 2. ECH (never weakens TLS verification or alters REALITY/ShadowTLS/Restls/JLS).
+            // ECH (never weakens TLS verification or alters REALITY/ShadowTLS/Restls/JLS).
             if (nodeOverride?.EchEnabled == false)
             {
                 if (caps.EchInPluginOpts)
@@ -391,7 +391,7 @@ public static class AntiDpiSettings
                 }
             }
 
-            // 3. smux (allows per-node disabling when global or subscription smux conflicts with server).
+            // smux (allows per-node disabling when global or subscription smux conflicts with server).
             if (nodeOverride?.SmuxEnabled == false)
             {
                 clone.Remove("smux");

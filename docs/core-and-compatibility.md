@@ -1,6 +1,6 @@
 # Форк mihomo, матрица возможностей и диагностика совместимости (Этап 14)
 
-Документ фиксирует архитектуру управляемого форка ядра `mihomo`, доработки сетевой надёжности Go-оверлея (`v1.19.34-carbon.6`), единую матрицу возможностей протоколов `ProtocolCapabilities`, диагностику совместимости с безопасным подбором режима и сравнительную матрицу с v2rayN.
+Документ фиксирует архитектуру управляемого форка ядра `mihomo`, доработки сетевой надёжности Go-оверлея (`v1.19.34-carbon.7`), единую матрицу возможностей протоколов `ProtocolCapabilities`, диагностику совместимости с безопасным подбором режима и сравнительную матрицу с v2rayN.
 
 ---
 
@@ -8,7 +8,7 @@
 
 Форк строится на минимальном наборе расхождений с upstream: закреплённый манифест [`core/upstream.json`](../core/upstream.json), минимальный патч [`core/hooks.patch`](../core/hooks.patch) и изолированный Go-оверлей [`core/overlay/`](../core/overlay/).
 
-- **Единый источник версии:** `core/upstream.json` хранит `upstreamRepo`, `upstreamTag`, `upstreamCommit`, `carbonRevision`, `version` (`v1.19.34-carbon.6`), `goVersion` (`1.26.11`), `minClientVersion` (`2.0.0`) и список обязательных хуков `requiredHooks`.
+- **Единый источник версии:** `core/upstream.json` хранит `upstreamRepo`, `upstreamTag`, `upstreamCommit`, `carbonRevision`, `version` (`v1.19.34-carbon.7`), `goVersion` (`1.26.11`), `minClientVersion` (`2.0.0`) и список обязательных хуков `requiredHooks`.
 - **Проверка нового upstream без пересборки:**
   ```powershell
   .\scripts\Build-CarbonCore.ps1 -CheckPatchOnly -Upstream <path-to-candidate> -AllowCandidateUpstream
@@ -18,6 +18,8 @@
 - **Автоматический gate при каждом обновлении (подключён в `.github/workflows/ci.yml`):** `.\scripts\Test-CarbonForkUpdate.ps1` проверяет согласованность версий клиента/ядра/CI/`BUILD.md`, чистоту патча, Go unit-тесты (`./component/carbon` и `./hub/route`), `mihomo.exe -v` и чёрноящичный loopback-прогон [`scripts/Test-CarbonCore.py`](../scripts/Test-CarbonCore.py) (REST hardening, `/carbon/traffic`, `/carbon/dns`, определение цепочек `/carbon/main` `id` vs `firstHop`, реальная TLS ClientHello фрагментация).
 
 ---
+
+Лимиты скорости в `carbon.7` применяются через авторизованный `PUT /carbon/limits` без перезагрузки конфигурации. Единица скорости — Мбит/с, ноль отключает ограничение направления. Замеры ниже относятся к предыдущей версии.
 
 ## 2. Надёжность Go-оверлея `v1.19.34-carbon.6` (14.2)
 
@@ -60,7 +62,7 @@
 | **HTTP / SOCKS5** (с TLS / без TLS) | TLS: Да | Нет | Нет | Нет | Нет | Нет | Нет | SOCKS5 | Да |
 | **SSH / Mieru / Snell / ShadowQUIC / Sudoku / OpenVPN** | По TLS-флагу | Нет | Нет | Нет | Нет | Нет | ShadowQUIC | Кроме SSH | Да |
 
-Все 23 представительные комбинации из матрицы автоматически проверяются тестами `Stage14CoreAndCapabilitiesTests` на реальном `mihomo.exe -t`.
+Все 23 представительные комбинации из матрицы автоматически проверяются тестами `CoreAndCapabilitiesTests` на реальном `mihomo.exe -t`.
 
 ---
 

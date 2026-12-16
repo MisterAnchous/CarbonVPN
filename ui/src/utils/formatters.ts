@@ -107,21 +107,8 @@ const ROUTE_MODE_KEYS: Record<TunnelRouteMode, TranslationKey> = {
   Block: 'routeMode.Block',
 };
 
-const ROUTE_MODE_SHORT_KEYS: Record<TunnelRouteMode, TranslationKey> = {
-  PinnedServer: 'routeModeShort.PinnedServer',
-  MoscowAuto: 'routeModeShort.MoscowAuto',
-  CountryAuto: 'routeModeShort.CountryAuto',
-  MainVpn: 'routeModeShort.MainVpn',
-  Direct: 'routeModeShort.Direct',
-  Block: 'routeModeShort.Block',
-};
-
 export function getRouteModeLabel(mode: TunnelRouteMode, lang?: Language): string {
   return translate(ROUTE_MODE_KEYS[mode], undefined, lang);
-}
-
-export function getRouteModeShortLabel(mode: TunnelRouteMode, lang?: Language): string {
-  return translate(ROUTE_MODE_SHORT_KEYS[mode], undefined, lang);
 }
 
 const PROTOCOL_LABELS: Record<string, string> = {

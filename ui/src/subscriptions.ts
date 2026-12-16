@@ -1,4 +1,4 @@
-import { formatNodeCount, translate } from './i18n';
+import { translate } from './i18n';
 import type {
   AppStateSnapshot,
   BridgeError,
@@ -8,8 +8,8 @@ import type {
   SubscriptionView,
 } from './types';
 
-export function nodeCount(n: number) {
-  return formatNodeCount(n);
+export function affectedImportNodes(report: SubscriptionImportReport | null) {
+  return (report?.nodeDetails ?? []).filter(node => node.status !== 'compatible');
 }
 
 export function extractPartialConfirmReport(ex: unknown): SubscriptionImportReport | null {
@@ -21,7 +21,7 @@ export function extractPartialConfirmReport(ex: unknown): SubscriptionImportRepo
   return details;
 }
 
-export function formatCompatibilityDifference(code: string, t: (key: any, params?: any) => string): string {
+export function formatCompatibilityDifference(code: string, t: typeof translate): string {
   const [base, detail] = code.split(':', 2);
   switch (base) {
     case 'xray_mux_disabled':

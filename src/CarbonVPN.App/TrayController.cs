@@ -516,31 +516,6 @@ public sealed class TrayController : IDisposable
         }
     }
 
-    internal static (TrayIconState IconState, string StatusText) ComputeVisualState(AppStateSnapshot snapshot)
-    {
-        var activeNode = snapshot.Servers.FirstOrDefault(node => node.Id == snapshot.ActiveMainNode);
-        var countryCode = activeNode?.CountryCode ?? snapshot.MainCountryCode;
-        var countryNameRu = activeNode?.CountryNameRu ?? countryCode;
-        var compact = new TrayState(
-            CoreRunning: snapshot.CoreRunning,
-            MainVpnEnabled: snapshot.MainVpnEnabled,
-            MainBlocked: snapshot.MainBlocked,
-            MainConfirmed: snapshot.MainConfirmed,
-            MainDirect: snapshot.MainDirect,
-            GuardEnabled: snapshot.GuardEnabled,
-            GuardState: snapshot.GuardState,
-            ConnectionMode: snapshot.ConnectionMode,
-            Language: snapshot.Language,
-            MainSelectionMode: snapshot.MainSelectionMode,
-            MainCountryCode: snapshot.MainCountryCode,
-            MainPinnedServer: snapshot.MainPinnedServer,
-            ActiveMainNode: snapshot.ActiveMainNode,
-            ActiveCountryCode: countryCode,
-            ActiveCountryNameRu: countryNameRu,
-            LastError: snapshot.LastError);
-        return ComputeVisualState(compact);
-    }
-
     internal static (TrayIconState IconState, string StatusText) ComputeVisualState(TrayState state)
     {
         bool guardLocked = state.GuardEnabled && state.GuardState != "connected";
@@ -574,20 +549,6 @@ public sealed class TrayController : IDisposable
     internal void ApplyTrayState(TrayState state)
     {
         var (nextIconState, statusText) = ComputeVisualState(state);
-
-        var icon = nextIconState switch
-        {
-            TrayIconState.MainActive => _emeraldIcon,
-            TrayIconState.CoreOnly => _cyanIcon,
-            _ => _grayIcon
-        };
-
-        _notifyIcon.Update(icon, statusText);
-    }
-
-    internal void ApplySnapshot(AppStateSnapshot snapshot)
-    {
-        var (nextIconState, statusText) = ComputeVisualState(snapshot);
 
         var icon = nextIconState switch
         {

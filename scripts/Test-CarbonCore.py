@@ -5,12 +5,14 @@ import secrets
 import socket
 import socketserver
 import struct
+import sys
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -66,7 +68,8 @@ class Socks(socketserver.BaseRequestHandler):
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
         with self.request as conn:
-            conn.sendall(exact(conn, len(PAYLOAD)))
+            data = exact(conn, len(PAYLOAD))
+            conn.sendall(data if data == PAYLOAD else b"d" * 1_000_000)
 
 
 class UdpEcho(socketserver.BaseRequestHandler):
@@ -97,6 +100,76 @@ def free_tcp_udp_port():
     raise RuntimeError("Could not allocate a free TCP+UDP loopback port")
 
 
+def test_speed_limits(mixed, direct, call):
+    # Warm up existing sockets first so a rule that only affects new flows fails.
+    name = Path(sys.executable).name.upper()
+
+    def apply(down, up):
+        call("carbon/limits", "PUT", body=[{"process": name, "download": down, "upload": up}])
+
+    def echo(conn, size):
+        # Drain replies between chunks even when the runner has small socket buffers.
+        while size:
+            block = b"x" * min(size, 65536)
+            conn.sendall(block)
+            assert exact(conn, len(block)) == block
+            size -= len(block)
+
+    with ExitStack() as stack, ThreadPoolExecutor(4) as pool:
+        connections = []
+        for _ in range(4):
+            conn = stack.enter_context(socket.create_connection((LOCAL, mixed), 6))
+            negotiate(conn)
+            conn.sendall(b"\x05\x01\x00" + addr(443))
+            assert exact(conn, 10)[:2] == b"\x05\x00"
+            echo(conn, 1)
+            connections.append(conn)
+
+        def transfer(size):
+            start = time.perf_counter()
+            list(pool.map(lambda conn: echo(conn, size), connections))
+            return time.perf_counter() - start
+
+        apply(60, 0)
+        elapsed = transfer(2_000_000)
+        mbps = 64 / elapsed
+        print(f"Four TCP downloads, shared cap 60 Mbps: {mbps:.2f} Mbps")
+        assert 35 < mbps < 65, mbps
+        apply(0, 8)
+        assert .8 < transfer(250_000) < 3
+        call("carbon/limits", "PUT", body=[])
+        assert transfer(250_000) < .8
+
+        apply(1, 0)
+        with socket.create_connection((LOCAL, mixed), 4) as control, socket.socket(type=socket.SOCK_DGRAM) as sock:
+            negotiate(control)
+            control.sendall(b"\x05\x03\x00" + addr(0))
+            assert exact(control, 10)[:2] == b"\x05\x00"
+            sock.bind((LOCAL, 0))
+            sock.settimeout(4)
+            request = b"\x00\x00\x00" + addr(443) + PAYLOAD[:1200]
+            start = time.perf_counter()
+            for _ in range(100):
+                sock.sendto(request, (LOCAL, mixed))
+                assert sock.recvfrom(4096)[0][10:] == PAYLOAD[:1200]
+            elapsed = time.perf_counter() - start
+            print(f"UDP download, cap 1 Mbps: {0.96 / elapsed:.2f} Mbps")
+            assert .9 < elapsed < 4, elapsed
+
+        with socket.create_connection((LOCAL, mixed), 4) as conn:
+            negotiate(conn)
+            conn.sendall(b"\x05\x01\x00" + addr(direct))
+            assert exact(conn, 10)[:2] == b"\x05\x00"
+            apply(8, 0)
+            start = time.perf_counter()
+            conn.sendall(b"d" * len(PAYLOAD))
+            assert exact(conn, 1_000_000) == b"d" * 1_000_000
+            elapsed = time.perf_counter() - start
+            print(f"DIRECT download, cap 8 Mbps: {8 / elapsed:.2f} Mbps")
+            assert .8 < elapsed < 3, elapsed
+        call("carbon/limits", "PUT", body=[])
+
+
 def test(root):
     with ExitStack() as stack:
         def serve(handler, udp=False):
@@ -118,6 +191,7 @@ def test(root):
         path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="CarbonVPN-Core-Test-")))
         secret = secrets.token_hex(24)
         config = {
+            "find-process-mode": "always",
             "mixed-port": mixed, "external-controller": f"{LOCAL}:{api}", "secret": secret,
             "allow-lan": False, "tun": {"enable": False}, "log-level": "error",
             "dns": {"enable": True, "nameserver": [f"udp://{LOCAL}:{resolver}"], "ipv6": False},
@@ -228,6 +302,11 @@ def test(root):
         print("TCP+UDP:", expected, "bytes each way. DIRECT ignored. Auth OK.")
         call("carbon/traffic", "DELETE")
         assert not call("carbon/traffic")["rows"]
+        expect_status("carbon/limits", (401,), method="PUT", auth=False, body=[])
+        expect_status("carbon/limits", (400,), method="PUT", body=[
+            {"process": "bad.exe", "download": -1}])
+        if sys.platform == "win32":
+            test_speed_limits(mixed, direct, call)
         token = call("carbon/dns", "POST")["watch"]
         endpoint = "carbon/dns?watch=" + token
         for _ in range(2):

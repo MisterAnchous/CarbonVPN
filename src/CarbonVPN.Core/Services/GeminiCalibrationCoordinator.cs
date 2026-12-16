@@ -268,7 +268,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                     {
                         // Preview calibration errors are recorded in GeminiCalibration.LastError.
                     }
-                });
+                }, CancellationToken.None);
             }
         }
     }
@@ -575,7 +575,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         }
 
         _disposed = true;
-        try { _disposeCts.Cancel(); } catch { }
+        BackgroundChecks.Cancel(_disposeCts);
         OnCoreStoppedOrCrashed();
 
         Task? bgTask;
@@ -583,8 +583,8 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         Task? reserveTask;
         lock (_reserveLock) { reserveTask = _reserveTask; }
 
-        try { bgTask?.Wait(TimeSpan.FromSeconds(1.5)); } catch { }
-        try { reserveTask?.Wait(TimeSpan.FromSeconds(1.5)); } catch { }
+        BackgroundChecks.WaitForStop(bgTask, TimeSpan.FromSeconds(1.5));
+        BackgroundChecks.WaitForStop(reserveTask, TimeSpan.FromSeconds(1.5));
 
         _geminiCalibration.Dispose();
         _disposeCts.Dispose();
@@ -820,19 +820,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             return;
         }
 
-        try
-        {
-            cts.Cancel();
-            task?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore cancellation wait errors.
-        }
-        finally
-        {
-            cts.Dispose();
-        }
+        BackgroundChecks.StopLoop(cts, task);
     }
 
     private CancellationTokenSource CreateRunCts(CancellationToken callerCt)
@@ -853,7 +841,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             _runCts = linked;
         }
 
-        try { previous?.Cancel(); } catch { }
+        BackgroundChecks.Cancel(previous);
         return linked;
     }
 
@@ -877,7 +865,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             _runCts = null;
         }
 
-        try { active?.Cancel(); } catch { }
+        BackgroundChecks.Cancel(active);
     }
 
     private (IGeminiNodeProber Prober, bool OwnsProber) CreateProber(
@@ -996,7 +984,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             _reserveCts = next;
         }
 
-        try { previous?.Cancel(); } catch { }
+        BackgroundChecks.Cancel(previous);
         return next;
     }
 
@@ -1020,7 +1008,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             _reserveCts = null;
         }
 
-        try { active?.Cancel(); } catch { }
+        BackgroundChecks.Cancel(active);
     }
 
     private void ScheduleStartupReserveCheck()

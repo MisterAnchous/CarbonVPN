@@ -67,6 +67,7 @@ public sealed class AppConfig
     public bool ChromeCompatibilityEnabled { get; set; } = true;
     public bool ProviderRulesEnabled { get; set; }
     public bool RuDirectEnabled { get; set; }
+    public AppSpeedLimit[] SpeedLimits { get; set; } = [];
     public bool AdBlockEnabled { get; set; }
     // Runtime lists stay out of settings, backups and WebView snapshots.
     internal SmartRuleLists SmartLists { get; set; } = new();
@@ -103,6 +104,10 @@ public sealed class AppConfig
     public string ApiSecret { get; set; } = string.Empty;
     public bool GeminiCalibrationEnabled { get; set; }
     public string? GeminiCalibrationActiveNode { get; set; }
+    // Settings edits replace scalar fields or the whole favorites list. Collections
+    // shared with the live profile must never be edited in place on this draft.
+    internal AppConfig CopyForSettings() => (AppConfig)MemberwiseClone();
+
     // A route edit owns only the tunnel graph. Preserve non-serialized session data
     // (Guard, smart lists, subscription hosts and ephemeral controller secret).
     internal AppConfig CopyForRoutes()

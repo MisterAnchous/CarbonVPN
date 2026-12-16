@@ -8,7 +8,7 @@
 .provider-toolbar, .profile-auto { justify-content:space-between; flex-wrap:wrap; }
 .provider-toolbar { padding:2px 3px 4px; }
 .provider-toolbar .muted, .profile-heading .muted { margin-top:3px; font-size:12px; }
-.profile-card, .backup-card {
+.profile-card {
   padding:20px;
   position:relative;
   font-size:13px;
@@ -228,7 +228,6 @@
 .profile-menu button.danger { background:transparent; color:#ffaaa5; }
 .profile-menu button.danger:hover { background:#ff7f7f10; }
 .backup-actions, .intro-methods { margin-top:18px; flex-wrap:wrap; gap:8px; }
-.backup-card>p { margin-top:13px; }
 .cloud-backup-box {
   margin-top:18px;
   padding:15px 16px;
