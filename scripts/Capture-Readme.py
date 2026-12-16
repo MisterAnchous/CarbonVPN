@@ -67,6 +67,7 @@ HOST = r"""
     mainSelectionMode: 'CountryAuto', mainCountryCode: 'NL', activeMainNode: 'Amsterdam',
     favoriteServers: ['Amsterdam'], autostartEnabled: true, startMinimizedToTray: true, autoPingEnabled: true,
     networkAdapters: [], configWarnings: [], foreignVpn: {hasConflict:false}, guardEnabled: false,
+    speedLimits: [{process:'chrome.exe', download:60, upload:0}],
     guardState: 'off', ruDirect: {enabled:false}, adBlock: {enabled:false, applied:false},
     subscription: {
       title: local('Demo', 'Демо', '演示'), hasSourceUrl: true, maskedSourceUrl: '',
@@ -163,6 +164,10 @@ def capture(browser, language):
         if nav == "radar":
             page.keyboard.press("Escape")
     page.locator('[data-settings-cat="3"]').click()
+    limits = page.get_by_test_id("speed-limits")
+    limits.get_by_text("chrome.exe", exact=True).wait_for()
+    assert "60" in limits.inner_text()
+    extra(page, language, "speed-limits", errors)
     page.locator('[data-testid="scenarios"]').click()
     page.locator('[data-testid="regional-dns-select"]').wait_for()
     extra(page, language, "scenarios", errors)
