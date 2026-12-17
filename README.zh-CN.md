@@ -88,6 +88,12 @@
 
 ![本地数据与网络请求](docs/screenshots/zh-CN/diagnostics.png)
 
+## 更新时保留订阅
+
+使用安装版时，请运行 Setup 并选择原安装目录。更新成功后可以删除下载的安装程序。便携版 2.1.3 及以上版本请使用应用内更新。将 ZIP 解压到其他目录会生成另一份程序。通过包管理器安装的用户请继续用原包管理器更新。
+
+请使用原来的 Windows 账户。如果登录后打开了旧版本，请在 **设置 → 常规** 中检查自启动设置。若节点消失，请先[检查本地数据](docs/guide.zh-CN.md#subscription-recovery)，再决定是否重新添加链接。
+
 ## 构建与校验
 
 v2.0.0 仅提供校验和。对于已签名的版本，请在运行安装程序前[验证分离式签名](SECURITY.md#verify-a-download-before-opening-it)。从 v2.1.0 开始，客户端使用内置公钥验证更新签名。参阅[构建指南](docs/build.md)和[签名指南](docs/release-signing.md)。

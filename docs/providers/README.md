@@ -84,6 +84,8 @@ When fallback is triggered, CarbonVPN records it in the subscription card's coll
 | `x-hwid-limit` | Numeric device quota (e.g. `5`) or legacy limit-reached flag (`true`) |
 | `routing` | Optional open Happ routing profile (`happ://routing/add/<b64>`, `happ://routing/onadd/<b64>`, or JSON); **applied only after user preview and explicit approval** |
 
+In 2.1.4 a numeric quota, including `1`, is informational. When `x-hwid-not-supported: true` arrives with the legacy `x-hwid-limit: true`, the client requests permission if the ID has yet to be sent. Use `x-hwid-max-devices-reached: true` alone to report an exhausted quota. Combining it with a missing ID signal produces a conflict. An explicit refusal takes precedence even over a parseable node in an HTTP 200 response.
+
 Compatible `flclashx-*` metadata aliases (e.g. `flclashx-device-limit`, `flclashx-devices-used`, `flclashx-renew-url`) remain supported.
 
 ---

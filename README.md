@@ -88,6 +88,12 @@ In **Settings → Updates → Export diagnostics**, review the exact JSON before
 
 ![Data and network requests](docs/screenshots/en/diagnostics.png)
 
+## Keep your subscriptions when updating
+
+For an installed copy, run Setup in the existing folder. You can delete the downloaded installer after a successful update. For Portable 2.1.3 or later, use the built-in updater. Extracting a ZIP to another folder creates a second copy. If you installed through a package manager, keep using that manager.
+
+Use the same Windows account. If an older copy opens at sign-in, check startup in **Settings → General**. If servers disappear, [check the saved files](docs/guide.md#subscription-recovery) before adding your link again.
+
 ## Build and verify
 
 v2.0.0 has checksums only. For signed builds, [verify the detached signature](SECURITY.md#verify-a-download-before-opening-it) before running Setup. From v2.1.0, the client verifies updates with embedded public keys. See [build instructions](docs/build.md) and [release signing](docs/release-signing.md).
