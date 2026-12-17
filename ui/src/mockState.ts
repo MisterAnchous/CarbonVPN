@@ -552,7 +552,7 @@ export const MOCK_APP_STATE: AppStateSnapshot = {
   uploadSpeedBps: 245_760,
   downloadSpeedBps: 1_820_400,
   appUpdate: {
-    currentVersion: '2.1.2',
+    currentVersion: '2.1.4',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',

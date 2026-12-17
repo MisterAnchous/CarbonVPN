@@ -30,7 +30,7 @@ export function UpdateSettings({
 }: Props) {
   const { t, language } = useI18n();
   const appUpdate = state.appUpdate ?? {
-    currentVersion: '2.1.2',
+    currentVersion: '2.1.4',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',

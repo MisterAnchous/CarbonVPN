@@ -1,7 +1,7 @@
 ; CarbonVPN Windows 10/11 (x64) Installer Script for Inno Setup 6
 
 #ifndef AppVersion
-  #define AppVersion "2.1.3"
+  #define AppVersion "2.1.4"
 #endif
 
 #ifndef SourceDir
@@ -27,6 +27,8 @@ AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}/issues
 AppUpdatesURL={#AppURL}/releases
 DefaultDirName={autopf}\{#AppName}
+UsePreviousAppDir=yes
+DisableDirPage=auto
 DefaultGroupName={#AppName}
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
@@ -74,7 +76,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "registerclash"; Description: "{cm:RegisterClashProtocol}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Registry]
-Root: HKLM; Subkey: "Software\Classes\carbonvpn"; ValueType: string; ValueName: ""; ValueData: "URL:CarbonVPN Protocol"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\carbonvpn"; ValueType: string; ValueName: ""; ValueData: "URL:CarbonVPN Protocol"
 Root: HKLM; Subkey: "Software\Classes\carbonvpn"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKLM; Subkey: "Software\Classes\carbonvpn\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"",0"
 Root: HKLM; Subkey: "Software\Classes\carbonvpn\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
@@ -95,12 +97,13 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; WorkingDir: "{ap
 Filename: "https://developer.microsoft.com/microsoft-edge/webview2/"; Description: "{cm:GetWebView}"; Flags: shellexec nowait postinstall skipifsilent runasoriginaluser; Check: not HasWebViewRuntime
 
 [UninstallRun]
-Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""CarbonVPN"" /F"; Flags: runhidden; RunOnceId: "DeleteCarbonVPNAutostartTask"
+; Reuse the legacy RunOnceId to supersede the unconditional schtasks deletion in older uninstall logs.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "{code:OwnedTaskCommand|remove}"; WorkingDir: "{app}"; Flags: runhidden; RunOnceId: "DeleteCarbonVPNAutostartTask"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\_work"
 Type: filesandordirs; Name: "{app}\probe_work"
-Type: filesandordirs; Name: "{commonappdata}\CarbonVPN"
+Type: filesandordirs; Name: "{commonappdata}\CarbonVPN"; Check: IsTrustedProgramFilesDir
 
 [Code]
 var
@@ -136,12 +139,34 @@ begin
     SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
 end;
 
+// The same ownership check runs for service migration and uninstall. Resolve
+// the executable via the working directory instead of quoting a user path
+// inside PowerShell code. A foreign task or an ambiguous identity is left alone.
+function OwnedTaskCommand(Operation: String): String;
+begin
+  Result := '-NoLogo -NoProfile -NonInteractive -Command "' +
+    '$ErrorActionPreference = ''Stop''; ' +
+    '$t = Get-ScheduledTask -TaskPath ''\'' -TaskName ''CarbonVPN'' -ErrorAction SilentlyContinue; ' +
+    'if (!$t -or $t.Description -cne ''CarbonVPN background TUN autostart'' -or ' +
+    '$t.Actions.Count -ne 1 -or $t.Triggers.Count -ne 1 -or ' +
+    '$t.Triggers[0].CimClass.CimClassName -ne ''MSFT_TaskLogonTrigger'' -or ' +
+    '$t.Actions[0].Execute -ine (Join-Path $pwd ''CarbonVPN.exe'') -or ' +
+    '$t.Actions[0].WorkingDirectory -ine $pwd.Path -or ' +
+    '$t.Actions[0].Arguments -notin ''--start-on-launch'',''--start-on-launch --minimized'') { exit 0 }; ' +
+    '$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; ' +
+    'foreach ($u in $t.Principal.UserId,$t.Triggers[0].UserId) { ' +
+    'if (!$u -or ($u -ne $me -and [Security.Principal.NTAccount]::new($u).Translate([Security.Principal.SecurityIdentifier]).Value -ne $me)) { exit 0 } }; ';
+  if Operation = 'remove' then
+    Result := Result + 'Unregister-ScheduledTask -InputObject $t -Confirm:$false"'
+  else
+    Result := Result + '$t.Principal.RunLevel = ''Limited''; Set-ScheduledTask -InputObject $t | Out-Null"';
+end;
+
 procedure DowngradeLegacyAutostartTask;
 var
   ExitCode: Integer;
 begin
-  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoLogo -NoProfile -NonInteractive -Command "$t = Get-ScheduledTask -TaskName ''CarbonVPN'' -ErrorAction SilentlyContinue; if ($t -and $t.Actions.Count -eq 1 -and $t.Actions[0].Execute -ieq (Join-Path $pwd ''CarbonVPN.exe'')) { $t.Actions[0].WorkingDirectory = $pwd.Path; $t.Principal.RunLevel = ''Limited''; Set-ScheduledTask -InputObject $t | Out-Null }"',
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), OwnedTaskCommand('migrate'),
     ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode);
 end;
 
@@ -189,11 +214,22 @@ begin
   Subkey := 'Software\Classes\' + Scheme;
   if RegQueryStringValue(RootKey, Subkey + '\shell\open\command', '', Cmd) then
   begin
-    if Pos(Lowercase(ExpectedExe), Lowercase(Cmd)) > 0 then
+    if CompareText(Cmd, '"' + ExpectedExe + '" "%1"') = 0 then
     begin
       RegDeleteKeyIncludingSubkeys(RootKey, Subkey);
     end;
   end;
+end;
+
+procedure RemoveOwnedRunEntry(AppExePath: String);
+var
+  Key, Cmd, Expected: String;
+begin
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Run';
+  Expected := '"' + AppExePath + '" --start-on-launch';
+  if RegQueryStringValue(HKCU, Key, 'CarbonVPN', Cmd) and
+     ((CompareText(Cmd, Expected) = 0) or (CompareText(Cmd, Expected + ' --minimized') = 0)) then
+    RegDeleteValue(HKCU, Key, 'CarbonVPN');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -209,7 +245,8 @@ begin
     RemoveOwnedProtocolScheme(HKLM, 'clash', AppExePath);
     RemoveOwnedProtocolScheme(HKCU, 'clash', AppExePath);
     RemoveOwnedProtocolScheme(HKCU, 'carbonvpn', AppExePath);
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'CarbonVPN');
+    RemoveOwnedProtocolScheme(HKLM, 'carbonvpn', AppExePath);
+    RemoveOwnedRunEntry(AppExePath);
     UserDataDir := ExpandConstant('{localappdata}\CarbonVPN');
     if DirExists(UserDataDir) and (not UninstallSilent) then
     begin

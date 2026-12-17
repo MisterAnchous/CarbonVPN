@@ -16,6 +16,7 @@ $baselineHashes = [ordered]@{
     '2.1.0' = 'e6555d2e70a39850e406e4949cc7964797f4c3622a7e8fc1306e0757634dea2d'
     '2.1.1' = 'dff366ac4dbb5435945382ac4a2a985ecb2efe47fac169132f48e1aaccb755bf'
     '2.1.2' = 'd0ed3a25484dfb49ddbf921097850ce9e3d099d296109292bde206bf701a3be8'
+    '2.1.3' = '27c3f6a28b695dbb7ea79220d59a29250943a8ce499015f399a71919e52a91a4'
 }
 
 function Test-Window([string]$Directory, [string]$Case, [switch]$ExpectFailure) {
@@ -28,6 +29,7 @@ function Test-Window([string]$Directory, [string]$Case, [switch]$ExpectFailure) 
     $psi.WorkingDirectory = $Directory
     $psi.UseShellExecute = $false
     $psi.WindowStyle = 'Hidden'
+    $psi.Environment.Remove('CARBONVPN_TEST_SUBSCRIPTION_FILE') | Out-Null
     $psi.Environment['CARBONVPN_DATA_DIR'] = Join-Path $scratch.FullName "data-$Case"
     $psi.Environment['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $scratch.FullName "web-$Case"
     foreach ($arg in '--self-test','--report',$report,'--screenshot',$shot) { $psi.ArgumentList.Add($arg) }
@@ -58,18 +60,27 @@ function Test-SetupUpgrade {
     $version = $release.version
     $exe = Join-Path $dir 'CarbonVPN.exe'
     $marker = Join-Path $dir 'keep.txt'
-    function Install-CarbonTestPackage([string]$path, [string]$expected) {
+    function Install-CarbonTestPackage([string]$path, [string]$expected, [switch]$ReusePath) {
       # Silent Setup skips UI launch. This custom path never installs the TUN service.
-      $process = Start-Process $path -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
-        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR="' + $dir + '"')
-      )
+      $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+      if (!$ReusePath) { $arguments += ('/DIR="' + $dir + '"') }
+      $process = Start-Process $path -WindowStyle Hidden -Wait -PassThru -ArgumentList $arguments
       if ($process.ExitCode -ne 0) { throw "Setup failed ($($process.ExitCode))." }
       $actual = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion.Split('+')[0]
       if ($actual -ne $expected) { throw "Expected $expected, found $actual." }
     }
     Install-CarbonTestPackage $old $baseline
     Set-Content -LiteralPath $marker -Value 'preserve'
-    Install-CarbonTestPackage (Resolve-Path (Join-Path $ReleaseDir "CarbonVPN-Setup-$version-win-x64.exe")).Path $version
+    $previousSetup = Join-Path $scratch.FullName 'CarbonVPN-Setup-2.1.3-win-x64.exe'
+    Invoke-WebRequest 'https://github.com/MisterAnchous/CarbonVPN/releases/download/v2.1.3/CarbonVPN-Setup-2.1.3-win-x64.exe' -OutFile $previousSetup -MaximumRetryCount 3
+    if ((Get-CarbonHash $previousSetup) -ne 'ad355b32295804bb886e177998cd405e23bb4cbaf1dec0d810f9d3e0dcbca323') {
+        throw 'Unexpected 2.1.3 installer.'
+    }
+    Install-CarbonTestPackage $previousSetup '2.1.3'
+    $candidate = (Resolve-Path (Join-Path $ReleaseDir "CarbonVPN-Setup-$version-win-x64.exe")).Path
+    Install-CarbonTestPackage $candidate $version -ReusePath
+    if ([IO.File]::ReadAllText((Join-Path $dir 'CarbonVPN.mode')) -cne 'installer') { throw 'Incorrect Setup mode.' }
+    Install-CarbonTestPackage $candidate $version
     if ((Get-Content -LiteralPath $marker) -ne 'preserve') { throw 'Unrelated file changed.' }
     if (@(Get-ChildItem -LiteralPath $dir -Recurse -Filter CarbonVPN.exe).Count -ne 1) { throw 'Duplicate client.' }
     $null = Read-CarbonPayload $dir
@@ -79,6 +90,7 @@ function Test-SetupUpgrade {
 try {
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $source)
     $expected = Read-CarbonPayload $source -Exact
+    if ([IO.File]::ReadAllText((Join-Path $source 'CarbonVPN.mode')) -cne 'portable') { throw 'Incorrect Portable mode.' }
     Test-Window $source 'clean'
     if ($TestSetup) { Test-SetupUpgrade }
     # A same-size edit outside the web root must fail even if the UI can still render.
@@ -116,12 +128,35 @@ try {
                 }
             } finally { $old.Dispose() }
         }
-        if ($v -eq '2.1.2') {
-            $flags = @('/E','/IS','/IT','/XJ')
-        } else { $flags = @('/MIR') }
         if (!$target.StartsWith($scratch.FullName + '\') -or !$target.EndsWith("upgrade-$case")) { throw 'Unexpected target.' }
-        & "$env:SystemRoot\System32\robocopy.exe" $source $target @flags /R:1 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
-        if ($LASTEXITCODE -ge 8) { throw "Legacy copy failed from $v" }
+        if ($v -eq '2.1.3') {
+            # Mirror the 2.1.3 updater's per-file transaction with user data alongside the client.
+            $prior = Read-CarbonPayload $target -Exact
+            $personal = @('profiles\local.dat','profiles\local.dat.bak','config.json','config.json.bak',
+                'hwid_seed.dat','hwid_seed.dat.bak','webdav.dat','keep.txt','wwwroot\assets\user.js')
+            [void][IO.Directory]::CreateDirectory((Join-Path $target 'profiles'))
+            foreach ($rel in $personal) { [IO.File]::WriteAllText((Join-Path $target $rel), 'preserve') }
+            foreach ($rel in $expected.Keys) {
+                $destination = Resolve-CarbonFile $target $rel
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+                [IO.File]::Copy((Resolve-CarbonFile $source $rel), $destination, $true)
+            }
+            foreach ($rel in $prior.Keys) {
+                if ($rel -notmatch '^wwwroot\\assets\\[a-zA-Z0-9._-]+-[a-zA-Z0-9_-]+\.(js|css)$' -or $expected.ContainsKey($rel)) { continue }
+                $file = Resolve-CarbonFile $target $rel
+                if ((Get-CarbonHash $file) -eq $prior[$rel]) { [IO.File]::Delete($file) }
+            }
+            foreach ($rel in $personal) {
+                if ([IO.File]::ReadAllText((Join-Path $target $rel)) -cne 'preserve') { throw "Changed $rel." }
+            }
+        } else {
+            if ($v -eq '2.1.2') { $flags = @('/E','/IS','/IT','/XJ') } else { $flags = @('/MIR') }
+            & "$env:SystemRoot\System32\robocopy.exe" $source $target @flags /R:1 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "Legacy copy failed from $v" }
+        }
+        if (@(Get-ChildItem -LiteralPath $target -Recurse -Filter CarbonVPN.exe).Count -ne 1) { throw 'Duplicate client.' }
+        $version = (Get-Item -LiteralPath (Join-Path $target 'CarbonVPN.exe')).VersionInfo.ProductVersion.Split('+')[0]
+        if ($version -ne $release.version) { throw 'Unexpected installed EXE version.' }
         $actual = Read-CarbonPayload $target
         if ($actual['CarbonVPN.sha256'] -ne $expected['CarbonVPN.sha256']) { throw 'Wrong installed release.' }
         Test-Window $target "from-$case"

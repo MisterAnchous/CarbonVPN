@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "2.1.3",
+    [string]$Version = "2.1.4",
     [string]$OutputDir = "",
     [switch]$SkipUiBuild,
     [switch]$FrameworkDependent,
@@ -184,6 +184,7 @@ try {
     Remove-NonRuntimeFiles $installerPublishDir
     Assert-PublishLayout $installerPublishDir ($installerSelfContained -eq "true")
 
+    [IO.File]::WriteAllText((Join-Path $installerPublishDir 'CarbonVPN.mode'), 'installer', [Text.Encoding]::ASCII)
     & "$PSScriptRoot/Write-UpdateInventory.ps1" -Root $installerPublishDir
 
     # Pin payload timestamps in the disposable staging tree only.
@@ -225,6 +226,7 @@ try {
 
         Remove-NonRuntimeFiles $portablePublishDir
         Assert-PublishLayout $portablePublishDir $true
+        [IO.File]::WriteAllText((Join-Path $portablePublishDir 'CarbonVPN.mode'), 'portable', [Text.Encoding]::ASCII)
         & "$PSScriptRoot/Write-UpdateInventory.ps1" -Root $portablePublishDir
 
         $portableZip = Join-Path $OutputDir "CarbonVPN-v$Version-win-x64.zip"

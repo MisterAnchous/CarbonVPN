@@ -75,7 +75,7 @@ public sealed class RunningAppInfo
 
 public sealed class AppUpdateInfo
 {
-    public string CurrentVersion { get; set; } = "2.1.2";
+    public string CurrentVersion { get; set; } = "2.1.4";
     public string? LatestVersion { get; set; }
     public bool UpdateAvailable { get; set; }
     public string Status { get; set; } = "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "verifying" | "ready" | "installing" | "error"

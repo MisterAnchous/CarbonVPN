@@ -122,7 +122,7 @@ public sealed partial class AppUpdateService : IDisposable
             return $"{asmVer.Major}.{asmVer.Minor}.{Math.Max(0, asmVer.Build)}";
         }
 
-        return "2.1.3";
+        return "2.1.4";
     }
 
     public static string NormalizeVersionString(string? raw)
@@ -165,6 +165,18 @@ public sealed partial class AppUpdateService : IDisposable
         if (Microsoft.Win32.Registry.GetValue(key, "InstallLocation", null) is string location &&
             Path.TrimEndingDirectorySeparator(location).Equals(dir, StringComparison.OrdinalIgnoreCase))
             return "installer";
+        // Since 2.1.4 both payloads include this file in the verified inventory.
+        // Legacy copies still rely on Inno's numbered uninstaller heuristic.
+        try
+        {
+            var marker = new FileInfo(Path.Combine(dir, "CarbonVPN.mode"));
+            if (marker.Exists && marker.Length is > 0 and <= 16 && !marker.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                string mode = File.ReadAllText(marker.FullName).Trim();
+                if (mode is "installer" or "portable") return mode;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         return Directory.Exists(dir) && Directory.EnumerateFiles(dir, "unins???.exe")
             .Any(file => Regex.IsMatch(Path.GetFileName(file), @"^unins[0-9]{3}\.exe$", RegexOptions.IgnoreCase))
             ? "installer" : "portable";

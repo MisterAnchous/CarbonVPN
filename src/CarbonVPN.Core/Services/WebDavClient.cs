@@ -463,7 +463,7 @@ internal sealed class WebDavClient
             using HttpRequestMessage request = requestFactory(currentUri);
             request.Headers.ExpectContinue = false;
             request.Headers.UserAgent.Clear();
-            request.Headers.UserAgent.ParseAdd("CarbonVPN-WebDAV/2.1.2");
+            request.Headers.UserAgent.ParseAdd($"CarbonVPN-WebDAV/{AppUpdateService.GetCurrentVersion(typeof(WebDavClient).Assembly)}");
             request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicToken);
 
             HttpResponseMessage response = await client

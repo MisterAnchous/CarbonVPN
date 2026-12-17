@@ -688,7 +688,7 @@ internal sealed class SubscriptionFetcher
         Version? ver = typeof(SubscriptionFetcher).Assembly.GetName().Version;
         if (ver is null || ver.Major <= 0)
         {
-            return "2.1.2";
+            return "2.1.4";
         }
 
         return $"{ver.Major}.{Math.Max(0, ver.Minor)}.{Math.Max(0, ver.Build)}";
