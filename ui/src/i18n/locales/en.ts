@@ -874,6 +874,7 @@ export const en: Record<TranslationKey, string> = {
   'updates.show': 'Show',
   'updates.interruption': 'VPN will briefly disconnect. CarbonVPN will try to reconnect after installation.',
   'updates.cancel': 'Cancel',
+  'profiles.customFolder': 'A custom data folder is in use. If you had a subscription, check CARBONVPN_DATA_DIR before adding it again.',
   'profiles.localRetry': 'Reopen saved copy',
   'profiles.localHeading': 'Subscription saved',
   'profiles.localMissing': 'Could not open the saved subscription',

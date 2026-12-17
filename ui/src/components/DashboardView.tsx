@@ -633,6 +633,8 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                 : t('dashboard.introStartWithSub')}
             </h1>
             <p>{t('dashboard.introSubtitle')}</p>
+            {state.customDataFolder && !state.isPreviewMode && !allProfiles.length &&
+              <p data-testid="custom-data-hint">{t('profiles.customFolder')}</p>}
             <form onSubmit={event => {
               event.preventDefault();
               const source = subUrlInput.trim();

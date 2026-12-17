@@ -886,6 +886,7 @@ export const ru = {
   'updates.show': 'Показать',
   'updates.interruption': 'VPN ненадолго отключится. После установки CarbonVPN попробует восстановить соединение.',
   'updates.cancel': 'Отменить',
+  'profiles.customFolder': 'Выбрана нестандартная папка данных. Если подписка уже была, проверьте CARBONVPN_DATA_DIR перед повторным добавлением.',
   'profiles.localRetry': 'Открыть снова',
   'profiles.localHeading': 'Подписка сохранена',
   'profiles.localMissing': 'Не удалось открыть сохранённую подписку',

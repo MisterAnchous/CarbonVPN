@@ -450,6 +450,7 @@ export interface AppStateSnapshot {
   sequence?: number;
   firstRun?: boolean;
   recoverableProfiles?: number;
+  customDataFolder?: boolean;
   language?: string;
   coreRunning: boolean;
   connectedSinceUtc?: string | null;

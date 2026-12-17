@@ -14,6 +14,7 @@ public static partial class AppLocalization
         ["sub.forbidden"] = "服务商拒绝访问（HTTP 403）。请在账户中检查订阅。",
         ["sub.providerError"] = "服务商服务器出错。请稍后重试。",
         ["sub.network"] = "无法连接到服务商。请检查网络连接并重试。",
+        ["config.absoluteDataPath"] = "请将 {0} 设为原数据目录的完整路径。相对路径取决于 CarbonVPN 的启动方式。已保存的数据未更改。",
         ["app.startup.error"] = "CarbonVPN 启动失败：\n{0}",
         ["app.webview.missingTitle"] = "CarbonVPN — 需要 WebView2 运行时",
         ["app.webview.missingBody"] = "此电脑未安装 Microsoft Edge WebView2 运行时，CarbonVPN 界面需要该组件才能运行。\n\n是否打开 Microsoft 官方下载页面？",

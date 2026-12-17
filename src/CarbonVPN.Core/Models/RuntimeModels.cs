@@ -169,7 +169,7 @@ public sealed class AppStateSnapshot
     public bool FirstRun { get; set; }
     public int RecoverableProfiles { get; set; }
     internal Services.SubscriptionCheck? LastSubscriptionCheck { get; set; }
-    internal bool CustomDataFolder { get; set; }
+    public bool CustomDataFolder { get; set; }
     public bool CoreRunning { get; set; }
     public string Language { get; set; } = AppLanguages.Ru;
     public DateTimeOffset? ConnectedSinceUtc { get; set; }

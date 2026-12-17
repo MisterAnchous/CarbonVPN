@@ -78,7 +78,7 @@ HOST = r"""
     downloadSpeedBps: 7040000, uploadSpeedBps: 920000,
   };
   const setup = window.firstLaunch;
-  const empty = {...state, firstRun:true, coreRunning:false, activeConnectionMode:null,
+  const empty = {...state, firstRun:true, customDataFolder:window.customDataFolder, coreRunning:false, activeConnectionMode:null,
     serviceModeAvailable: !window.portable, connectedSinceUtc:null, mainConfirmed:false, activeMainNode:null,
     servers:[], countries:[], subscriptions:[], tunnels:[], tunnelStatuses:{}, favoriteServers:[],
     subscription:{...state.subscription, hasSourceUrl:false, nodeCount:0, title:'', updatedAt:null}};
@@ -211,11 +211,18 @@ def first_launch(browser, language, method):
     page.route("**/*", lambda route: route.fulfill(path=FILES[route.request.url])
                if route.request.url in FILES else route.abort())
     portable = method != 'link'
-    page.add_init_script("window.firstLaunch=true;window.portable=" + str(portable).lower() + ";" + HOST)
+    custom = method == 'file'
+    page.add_init_script(f"window.firstLaunch=true;window.portable={str(portable).lower()};"
+                         f"window.customDataFolder={str(custom).lower()};" + HOST)
     page.set_default_timeout(5000)
     page.goto(URL)
     page.locator("dialog #source-input-field").wait_for()
     assert page.locator(".start-language select").input_value() == language
+    for parent in ('dialog', '.intro'):
+        hint = page.locator(parent + ' [data-testid="custom-data-hint"]')
+        assert hint.count() == int(custom)
+        if custom:
+            assert 'CARBONVPN_DATA_DIR' in hint.inner_text()
     if not portable:
         extra(page, language, "welcome", errors)
     submit = page.locator("dialog .primary")

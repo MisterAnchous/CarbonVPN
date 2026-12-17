@@ -977,7 +977,7 @@ export const App: React.FC = () => {
         </div>
 
         {welcome === 'source' ? (
-          <SourceDialog initialPreview={pendingDeepLink}
+          <SourceDialog initialPreview={pendingDeepLink} customDataFolder={state.customDataFolder && !state.isPreviewMode}
             edit={editSubscription}
             welcome={async token => {
               setState(await bridge.acceptImport(token));

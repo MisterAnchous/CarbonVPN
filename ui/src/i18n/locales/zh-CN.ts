@@ -850,6 +850,7 @@ export const zhCN: Record<TranslationKey, string> = {
   'updates.show': '显示',
   'updates.interruption': 'VPN 将短暂断开。安装后 CarbonVPN 会尝试重新连接。',
   'updates.cancel': '取消',
+  'profiles.customFolder': '当前使用自定义数据目录。如已有订阅，请先检查 CARBONVPN_DATA_DIR，再决定是否重新添加。',
   'profiles.localRetry': '重新打开本地副本',
   'profiles.localHeading': '订阅已保存',
   'profiles.localMissing': '无法打开已保存的订阅',

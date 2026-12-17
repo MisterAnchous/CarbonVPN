@@ -14,6 +14,7 @@ public static partial class AppLocalization
         ["sub.forbidden"] = "The provider denied access (HTTP 403). Check your subscription in your account.",
         ["sub.providerError"] = "The provider’s server returned an error. Try again later.",
         ["sub.network"] = "Could not reach the provider. Check your connection and try again.",
+        ["config.absoluteDataPath"] = "Set {0} to the full path of the original data folder. Relative paths depend on how CarbonVPN starts. Your saved data is unchanged.",
         ["app.startup.error"] = "CarbonVPN failed to start:\n{0}",
         ["app.webview.missingTitle"] = "CarbonVPN — WebView2 Runtime Required",
         ["app.webview.missingBody"] = "Microsoft Edge WebView2 Runtime is not installed on this PC and is required for the CarbonVPN interface.\n\nOpen Microsoft's official download page?",

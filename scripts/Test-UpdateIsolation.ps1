@@ -4,7 +4,7 @@ $source = Join-Path $PSScriptRoot 'Install-ProgramFiles.template.ps1'
 $tokens = $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($source), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-$allowed = @('Get-DeviceProof', 'Test-ProfileFiles', 'Save-ProfileForRollback', 'Restore-PreviousProfile', 'Get-StartupFailure', 'Wait-CarbonStartup')
+$allowed = @('Resolve-UpdateDataDirectory', 'Get-DeviceProof', 'Test-ProfileFiles', 'Save-ProfileForRollback', 'Restore-PreviousProfile', 'Get-StartupFailure', 'Wait-CarbonStartup')
 foreach ($requiredHelper in @('Invoke-ServiceMaintenance', 'Start-CarbonClientDeElevated')) {
     $helperDef = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $requiredHelper }, $true)
     if (-not $helperDef) { throw "Missing $requiredHelper" }
@@ -64,6 +64,16 @@ $dataDir = Join-Path $temp ('CarbonVPN-Rollback-' + [Guid]::NewGuid().ToString('
 if (Test-Path -LiteralPath $dataDir) { throw 'Directory already exists' }
 [void][IO.Directory]::CreateDirectory($dataDir)
 try {
+    $local = Join-Path $dataDir 'app data'
+    $custom = Join-Path $dataDir 'custom data'
+    $install = Join-Path $dataDir 'installation'
+    if ((Resolve-UpdateDataDirectory $local '' $install) -ne (Join-Path $local 'CarbonVPN') -or
+        (Resolve-UpdateDataDirectory $local " $custom " $install) -ne $custom) { throw 'Incorrect data folder.' }
+    foreach ($unsafe in 'relative', 'C:relative', 'C:\', '\relative', $install, (Join-Path $install 'data'), (Join-Path $install 'other\..\data')) {
+        $blocked = $false
+        try { $null = Resolve-UpdateDataDirectory $local $unsafe $install } catch { $blocked = $true }
+        if (!$blocked) { throw 'An ambiguous or replaceable data folder passed validation.' }
+    }
     $config = Join-Path $dataDir 'config.json'
     $legacy = Join-Path $dataDir 'subscription.dat'
     $cache = Join-Path $dataDir 'subscription_cache.yaml'

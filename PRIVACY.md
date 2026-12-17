@@ -4,7 +4,7 @@ CarbonVPN has no built-in analytics, advertising SDK, account service or automat
 
 ## On this computer
 
-Both packages default to `%LOCALAPPDATA%\CarbonVPN` for the current Windows user. Setting `CARBONVPN_DATA_DIR` overrides that location. A different or empty folder can show a different profile list and device identity.
+Both packages default to `%LOCALAPPDATA%\CarbonVPN` for the current Windows user. Setting `CARBONVPN_DATA_DIR` to a fully qualified path overrides that location. Relative values stop startup before a new profile store can be created. A different or empty folder can show a different profile list and device identity.
 
 | Data | Contents and limits |
 | --- | --- |

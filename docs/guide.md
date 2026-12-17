@@ -16,7 +16,7 @@ In **Settings → Subscriptions**, import a subscription URL, a server URI or a 
 
 1. Open **Settings → Subscriptions**. Enable the profile if it was disabled. If a file was busy, release the lock and choose **Reopen saved copy**. This reads local data without contacting the provider.
 2. If the backup list contains missing entries, choose **Restore as disabled**. Review and enable the profiles you want. Restored entries start with device sharing and automatic refresh off.
-3. Check your Windows account and data folder. Both packages default to `%LOCALAPPDATA%\CarbonVPN`. The `CARBONVPN_DATA_DIR` environment variable overrides it. Windows may be unable to decrypt files copied from a different PC or account. If both copies are gone, you will need your original link or file.
+3. Check your Windows account and data folder. Both packages default to `%LOCALAPPDATA%\CarbonVPN`. The `CARBONVPN_DATA_DIR` environment variable overrides it. Use a full path so shortcuts and startup open the same folder. Windows may be unable to decrypt files copied from a different PC or account. If both copies are gone, you will need your original link or file.
 4. If the provider requests an ID, check the address before granting permission. Replacing a lost ID can use another device slot. If the provider confirms the limit, check its device list. Withholding device information can prevent refresh.
 5. If Windows starts a different copy, open the desired version when you can interrupt the connection. In **Settings → General**, check both paths before selecting **Move startup here**. Review conflicting entries in Windows. For support, preview **Settings → Updates → Export diagnostics**. Keep the link, ID and profile files private.
 

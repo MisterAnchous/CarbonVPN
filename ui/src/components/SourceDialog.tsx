@@ -7,8 +7,9 @@ import { RefreshGlyph, useDeepSleepBlocker, usePresentationState } from '../moti
 import type { EditSubscription, ImportPreview, SubscriptionChange, SubscriptionView } from '../types';
 import { Dialog } from './Controls';
 
-export function SourceDialog({ welcome, edit, profile, close, available = [], initialPreview = null }: {
+export function SourceDialog({ welcome, customDataFolder, edit, profile, close, available = [], initialPreview = null }: {
   welcome?: (token: string) => Promise<void>;
+  customDataFolder?: boolean;
   edit: EditSubscription;
   profile?: SubscriptionView;
   close: () => void;
@@ -235,6 +236,7 @@ export function SourceDialog({ welcome, edit, profile, close, available = [], in
             </select>
           </div>
           <p className="muted">{t('start.help')}</p>
+          {customDataFolder && <p data-testid="custom-data-hint">{t('profiles.customFolder')}</p>}
         </>}
         {!welcome && <label>{t('profiles.nameLabel')} <span className="muted"> · {t('common.optional')}</span>
           <div className="field"><input value={title} autoComplete="off" maxLength={80}

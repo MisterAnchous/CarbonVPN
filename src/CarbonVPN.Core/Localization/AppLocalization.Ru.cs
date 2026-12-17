@@ -14,6 +14,7 @@ public static partial class AppLocalization
         ["sub.forbidden"] = "Провайдер отклонил запрос (HTTP 403). Проверьте доступ к подписке в личном кабинете.",
         ["sub.providerError"] = "На сервере провайдера произошла ошибка. Повторите попытку позже.",
         ["sub.network"] = "Не удалось связаться с провайдером. Проверьте подключение и повторите попытку.",
+        ["config.absoluteDataPath"] = "В переменной {0} укажите полный путь к прежней папке данных. Относительный путь зависит от способа запуска CarbonVPN. Сохранённые данные не изменены.",
         ["app.startup.error"] = "Ошибка запуска CarbonVPN:\n{0}",
         ["app.webview.missingTitle"] = "CarbonVPN — требуется WebView2 Runtime",
         ["app.webview.missingBody"] = "На этом ПК не установлен компонент Microsoft Edge WebView2 Runtime, необходимый для работы интерфейса CarbonVPN.\n\nОткрыть официальную страницу загрузки Microsoft?",

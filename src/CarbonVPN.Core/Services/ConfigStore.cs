@@ -48,14 +48,24 @@ public sealed class ConfigStore
         string? explicitDataDir = getEnvironmentVariable("CARBONVPN_DATA_DIR");
         if (!string.IsNullOrWhiteSpace(explicitDataDir))
         {
-            return explicitDataDir.Trim();
+            // The working directory varies between Explorer, a shortcut,
+            // Task Scheduler and a de-elevated update. Never create a new
+            // profile store relative to whichever one launched us.
+            return AbsoluteDataPath(explicitDataDir.Trim(), "CARBONVPN_DATA_DIR");
         }
 
         string? envLocalAppData = getEnvironmentVariable("LOCALAPPDATA");
         string localAppData = !string.IsNullOrWhiteSpace(envLocalAppData)
             ? envLocalAppData.Trim()
             : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(localAppData, "CarbonVPN");
+        return Path.Combine(AbsoluteDataPath(localAppData, "LOCALAPPDATA"), "CarbonVPN");
+
+        static string AbsoluteDataPath(string value, string variable)
+        {
+            if (!Path.IsPathFullyQualified(value))
+                throw new InvalidDataException(AppLocalization.F("config.absoluteDataPath", variable));
+            return Path.GetFullPath(value);
+        }
     }
 
     public string BaseDataDir => _dataDir;

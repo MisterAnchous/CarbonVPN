@@ -224,6 +224,17 @@ public sealed class SafetyAndDetectorTests
         Assert.DoesNotContain("abc", maskedWithQuery);
     }
 
+    [Theory]
+    [InlineData("CARBONVPN_DATA_DIR", @"profiles\mine")]
+    [InlineData("CARBONVPN_DATA_DIR", @"C:relative")]
+    [InlineData("CARBONVPN_DATA_DIR", @"\rooted")]
+    [InlineData("LOCALAPPDATA", @"..\profiles")]
+    public void ConfigStore_AmbiguousDataDirectoryNeverFollowsTheStartupWorkingDirectory(string variable, string path)
+    {
+        Assert.Throws<InvalidDataException>(() =>
+            ConfigStore.ResolveDefaultDataDirectory(name => name == variable ? path : null));
+    }
+
     [Fact]
     public void ConfigStore_ResolveDefaultDataDirectory_RespectsEnvOverrides()
     {

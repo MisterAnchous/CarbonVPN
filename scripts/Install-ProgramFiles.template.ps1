@@ -10,7 +10,7 @@ $installDir = Join-Path $env:ProgramFiles 'CarbonVPN'
 $newExe = Join-Path $installDir 'CarbonVPN.exe'
 $newCore = Join-Path $installDir 'runtime\mihomo.exe'
 $taskName = 'CarbonVPN'
-$dataDir = Join-Path $env:LOCALAPPDATA 'CarbonVPN'
+$dataDir = $null
 $script:step = 'подготовка'
 $script:taskBackupXml = $null
 $script:shortcutBackups = @()
@@ -75,6 +75,19 @@ function Test-InstallAcl {
         }
     }
     Log "Права: запись только у Administrators и SYSTEM ($($items.Count) объектов)."
+}
+
+# Match the client and refuse to swap the directory that holds its data.
+function Resolve-UpdateDataDirectory([string]$localAppData, [string]$customPath, [string]$destination) {
+    $path = if ([string]::IsNullOrWhiteSpace($customPath)) { Join-Path $localAppData.Trim() 'CarbonVPN' } else { $customPath.Trim() }
+    if ($path -notmatch '^[a-z]:[\\/]') { throw 'Для локального обновления нужен полный путь к папке данных на этом компьютере.' }
+    $full = [IO.Path]::GetFullPath($path).TrimEnd('\')
+    $root = [IO.Path]::GetFullPath($destination).TrimEnd('\')
+    if ($full.Length -le 2) { throw 'Для данных CarbonVPN нужна отдельная папка.' }
+    if ($full -eq $root -or $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Папка данных находится внутри заменяемой установки CarbonVPN. Сохраните её отдельно перед обновлением.'
+    }
+    return $full
 }
 
 function Get-DataAclViolations {
@@ -409,9 +422,16 @@ try {
     Test-TreeHashes $sourceDir 'Сборка'
 
     Step '2. Проверка подписки, настроек и их прав'
-    Test-ProfileFiles
+    $dataDir = Resolve-UpdateDataDirectory $env:LOCALAPPDATA $env:CARBONVPN_DATA_DIR $installDir
+    # The new client starts via Explorer, outside this process's environment.
+    $loginData = [Environment]::GetEnvironmentVariable('CARBONVPN_DATA_DIR', 'User')
+    if ($null -eq $loginData) { $loginData = [Environment]::GetEnvironmentVariable('CARBONVPN_DATA_DIR', 'Machine') }
+    if ((Resolve-UpdateDataDirectory $env:LOCALAPPDATA $loginData $installDir) -ne $dataDir) {
+        throw 'У обновлятора и Windows разные папки данных. Проверьте CARBONVPN_DATA_DIR и войдите в Windows заново.'
+    }
     $bad = @(Get-DataAclViolations)
     if ($bad.Count) { throw "Посторонний доступ к данным: $($bad -join '; ')" }
+    Test-ProfileFiles
     Log 'Настройки и подписки на месте. Проверка прав пройдена.'
     $script:serviceWasInstalled = $null -ne (Get-Service -Name 'CarbonVPNGuard' -ErrorAction SilentlyContinue)
     if ($script:serviceWasInstalled -and -not (Test-Path -LiteralPath (Join-Path $installDir 'guard\CarbonVPN.Guard.exe') -PathType Leaf)) {
