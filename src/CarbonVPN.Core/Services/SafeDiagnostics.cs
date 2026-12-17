@@ -3,13 +3,42 @@ using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
 
+internal enum SubscriptionCheckResult { Validated, Failed, Timeout, Cancelled, Review }
+
+internal sealed record SubscriptionCheck(SubscriptionCheckResult Result, SubscriptionIssue? Issue,
+    int? HttpStatus, bool IdentityRequested, bool? IdentitySent, bool CrossOrigin);
+
 // A closed schema. Never serialize the snapshot, logs, exception messages, user strings
 // or provider metadata, even if an earlier layer describes them as masked or safe.
 public static class SafeDiagnostics
 {
     public static string Render(AppStateSnapshot state) => JsonSerializer.Serialize(new
     {
-        schema = 2,
+        schema = 3,
+        customDataFolder = state.CustomDataFolder,
+        autostart = state.AutostartStatus switch
+        {
+            "off" or "current" or "otherRun" or "otherTask" or "conflict" or "unavailable" => state.AutostartStatus,
+            _ => "unknown"
+        },
+        lastSubscriptionCheck = state.LastSubscriptionCheck is { } check ? new
+        {
+            result = check.Issue?.ToString() ?? check.Result.ToString(),
+            httpStatus = check.HttpStatus,
+            deviceIdRequested = check.IdentityRequested,
+            deviceIdSent = check.IdentitySent,
+            crossOrigin = check.CrossOrigin
+        } : null,
+        storage = new
+        {
+            missing = state.Subscriptions.Count(p => p.StorageStatus == "missing"),
+            locked = state.Subscriptions.Count(p => p.StorageStatus == "locked"),
+            invalid = state.Subscriptions.Count(p => p.StorageStatus == "invalid"),
+            decryptionFailed = state.Subscriptions.Count(p => p.StorageStatus == "decryptionFailed"),
+            unlinked = state.Subscriptions.Count(p => p.NeedsSource),
+            disabled = state.Subscriptions.Count(p => !p.Enabled),
+            pendingRecovery = state.RecoverableProfiles
+        },
         installation = AppUpdateService.DetectInstallMode(AppContext.BaseDirectory),
         bundledRuntime = File.Exists(Path.Combine(AppContext.BaseDirectory, "coreclr.dll")),
         updateStage = state.AppUpdate?.Status switch

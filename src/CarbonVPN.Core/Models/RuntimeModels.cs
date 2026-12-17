@@ -168,6 +168,8 @@ public sealed class AppStateSnapshot
     public long Sequence { get; init; }
     public bool FirstRun { get; set; }
     public int RecoverableProfiles { get; set; }
+    internal Services.SubscriptionCheck? LastSubscriptionCheck { get; set; }
+    internal bool CustomDataFolder { get; set; }
     public bool CoreRunning { get; set; }
     public string Language { get; set; } = AppLanguages.Ru;
     public DateTimeOffset? ConnectedSinceUtc { get; set; }
@@ -193,6 +195,11 @@ public sealed class AppStateSnapshot
     public string? PreferredHotspotInterface { get; set; }
     public List<AdapterCandidate> NetworkAdapters { get; set; } = [];
     public bool AutostartEnabled { get; set; }
+    public string AutostartStatus { get; set; } = "off";
+    public string? AutostartPreviousPath { get; set; }
+    public string? AutostartPreviousVersion { get; set; }
+    public string? AutostartCurrentPath { get; set; }
+    public bool CanMoveAutostart { get; set; }
     public bool GuardEnabled { get; set; }
     public string GuardState { get; set; } = "off";
     public bool StartMinimizedToTray { get; set; } = true;

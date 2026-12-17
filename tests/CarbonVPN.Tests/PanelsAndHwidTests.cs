@@ -580,10 +580,22 @@ public sealed class PanelsAndHwidTests
             Assert.False(ask.PartialMeta.DeviceLimitReached);
             Assert.True(ask.PartialMeta.HwidConsentNeeded);
             Assert.Empty(controller.GetSnapshot().Subscriptions);
+            string diagnostics = SafeDiagnostics.Render(controller.GetSnapshot());
+            Assert.DoesNotContain(server.Origin, diagnostics);
+            using var report = JsonDocument.Parse(diagnostics);
+            var outcome = report.RootElement.GetProperty("lastSubscriptionCheck");
+            Assert.Equal("HWID_CONSENT_REQUIRED", outcome.GetProperty("result").GetString());
+            Assert.True(outcome.GetProperty("deviceIdRequested").GetBoolean());
+            Assert.False(outcome.GetProperty("deviceIdSent").GetBoolean());
+            Assert.Equal(status, outcome.GetProperty("httpStatus").GetInt32());
             Assert.Equal(1, hits);
 
             var after = await controller.ManageSubscriptionAsync(new("add", Source: server.Origin, HwidConsent: true));
             var meta = Assert.Single(after.Subscriptions).Meta;
+            using var accepted = JsonDocument.Parse(SafeDiagnostics.Render(after));
+            var check = accepted.RootElement.GetProperty("lastSubscriptionCheck");
+            Assert.Equal("Validated", check.GetProperty("result").GetString());
+            Assert.True(check.GetProperty("deviceIdSent").GetBoolean());
             Assert.Equal(1, meta.DeviceLimit);
             Assert.False(meta.DeviceLimitReached);
             Assert.False(meta.HwidConsentNeeded);

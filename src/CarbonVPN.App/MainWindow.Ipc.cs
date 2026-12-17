@@ -404,7 +404,8 @@ public partial class MainWindow
     {
         var enabled = GetRequiredBool(payload, "enabled");
         var startMinimized = GetOptionalBool(payload, "startMinimized") ?? true;
-        return _controller.SetAutostartAsync(enabled, startMinimized);
+        return _controller.SetAutostartAsync(enabled, startMinimized,
+            moveExisting: GetOptionalBool(payload, "moveExisting") ?? false);
     }
 
     private Task<AppStateSnapshot> SetConnectionModeAsync(JsonElement payload)

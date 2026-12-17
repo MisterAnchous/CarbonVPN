@@ -9,6 +9,14 @@ using CarbonVPN.Core.Models;
 
 namespace CarbonVPN.Core.Services;
 
+// Per request only. No raw headers, addresses, identifiers or body data.
+internal sealed class SubscriptionRequestTrace
+{
+    internal int? StatusCode { get; set; }
+    internal bool? IdentitySent { get; set; } = false;
+    internal bool CrossOrigin { get; set; }
+}
+
 internal sealed record UserAgentProfile(string Id, string UserAgent);
 
 internal sealed record SubscriptionFetchResult(
@@ -100,7 +108,8 @@ internal sealed class SubscriptionFetcher
         IReadOnlyDictionary<string, string>? identityHeaders,
         string? regionalDnsPreset,
         bool includePartial,
-        CancellationToken ct)
+        CancellationToken ct,
+        SubscriptionRequestTrace? trace = null)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(_requestTimeout);
@@ -164,7 +173,7 @@ internal sealed class SubscriptionFetcher
                 try
                 {
                     (HttpResponseMessage response, Uri finalUri, bool redirectedCrossOrigin) =
-                        await SendWithManualRedirectsAsync(client, initialUri, uaProfile.UserAgent, identityHeaders, ct).ConfigureAwait(false);
+                        await SendWithManualRedirectsAsync(client, initialUri, uaProfile.UserAgent, identityHeaders, ct, trace).ConfigureAwait(false);
                     using (response)
                     {
                         if (!response.IsSuccessStatusCode)
@@ -320,7 +329,7 @@ internal sealed class SubscriptionFetcher
         Uri initialUri,
         string userAgent,
         IReadOnlyDictionary<string, string>? identityHeaders,
-        CancellationToken ct)
+        CancellationToken ct, SubscriptionRequestTrace? trace)
     {
         Uri currentUri = initialUri;
         bool allowIdentityHeaders = identityHeaders is { Count: > 0 };
@@ -340,10 +349,18 @@ internal sealed class SubscriptionFetcher
                 }
             }
 
+            bool sendsId = request.Headers.Contains("x-hwid");
+            if (trace != null && sendsId && trace.IdentitySent != true)
+                trace.IdentitySent = null; // No response yet. Transmission is unknown.
             HttpResponseMessage response = await client
                 .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
                 .ConfigureAwait(false);
 
+            if (trace != null)
+            {
+                trace.StatusCode = (int)response.StatusCode;
+                if (sendsId) trace.IdentitySent = true;
+            }
             if (!IsRedirectStatus(response.StatusCode))
             {
                 return (response, currentUri, redirectedCrossOrigin);
@@ -378,6 +395,7 @@ internal sealed class SubscriptionFetcher
                 {
                     allowIdentityHeaders = false;
                     redirectedCrossOrigin = true;
+                    if (trace != null) trace.CrossOrigin = true;
                 }
 
                 currentUri = nextUri;

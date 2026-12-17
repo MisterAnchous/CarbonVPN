@@ -82,6 +82,8 @@ public sealed class FirstRunAndDiagnosticsTests
             PreferredHotspotInterface = privateText, ActiveMainNode = privateText,
             CustomDnsServers = [privateText], EchConfig = privateText,
             GuardState = privateText, ConnectionMode = privateText,
+            AutostartPreviousPath = privateText, AutostartCurrentPath = privateText,
+            AutostartPreviousVersion = privateText, AutostartStatus = privateText,
             Subscriptions = [new(privateText, privateText, true, false, 12, false, false,
                 new SubscriptionMeta { Title = privateText, SupportUrl = privateText }, HwidOrigin: privateText)]
         };
@@ -91,6 +93,7 @@ public sealed class FirstRunAndDiagnosticsTests
         Assert.Equal("unknown", doc.RootElement.GetProperty("mode").GetString());
         Assert.True(doc.RootElement.GetProperty("hasError").GetBoolean());
         Assert.Equal(1, doc.RootElement.GetProperty("profiles").GetInt32());
+        original.AutostartStatus = "invalid";
         original.GuardState = "invalid";
         original.ConnectionMode = "invalid";
         original.LastError = "other";

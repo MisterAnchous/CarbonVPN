@@ -307,8 +307,8 @@ class HostBridge {
   analyzeRoute = (request: RouteRequest) => this.invoke<RouteReport>('analyzeRoute', request);
   undoRoute = () => this.invoke<AppStateSnapshot>('undoRoute');
   reassignRadarItem = (params: Assignment) => this.invoke<AppStateSnapshot>('reassignRadarItem', params);
-  setAutostart = (enabled: boolean, startMinimized: boolean) =>
-    this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized });
+  setAutostart = (enabled: boolean, startMinimized: boolean, moveExisting?: boolean) =>
+    this.invoke<AppStateSnapshot>('setAutostart', { enabled, startMinimized, moveExisting });
   setGuard = (enabled: boolean) => this.invoke<AppStateSnapshot>('setGuard', { enabled }, 120000);
   setConnectionMode = (mode: ConnectionMode, startCore = false, bypassForeignCheck = false) =>
     this.invoke<AppStateSnapshot>('setConnectionMode', { mode, startCore, bypassForeignCheck });

@@ -475,6 +475,11 @@ export interface AppStateSnapshot {
   preferredHotspotInterface?: string | null;
   networkAdapters: AdapterCandidate[];
   autostartEnabled: boolean;
+  autostartStatus?: 'off' | 'current' | 'otherTask' | 'otherRun' | 'unavailable' | 'conflict';
+  autostartPreviousPath?: string | null;
+  autostartCurrentPath?: string | null;
+  autostartPreviousVersion?: string | null;
+  canMoveAutostart?: boolean;
   startMinimizedToTray: boolean;
   chromeCompatibilityEnabled: boolean;
   providerRulesEnabled: boolean;

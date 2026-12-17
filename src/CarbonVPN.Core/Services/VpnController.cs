@@ -17,6 +17,8 @@ public sealed partial class VpnController : IDisposable
     private readonly CoreSessionService _core;
     private readonly RoutingEngine _routing = new();
     private readonly SubscriptionCoordinator _subscriptions;
+    private readonly bool _customDataFolder;
+    private AutostartRegistration _autostart = new("off");
     private readonly SettingsBackupCoordinator _backup;
     private readonly WebDavBackupCoordinator _cloudBackup;
     private readonly PingOrchestrator _ping;
@@ -157,6 +159,10 @@ public sealed partial class VpnController : IDisposable
         _baseDataDir = string.IsNullOrWhiteSpace(baseDataDir)
             ? ConfigStore.ResolveDefaultDataDirectory()
             : baseDataDir;
+        _customDataFolder = !string.Equals(
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(_baseDataDir)),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CarbonVPN"),
+            StringComparison.OrdinalIgnoreCase);
         _configStore = new ConfigStore(_baseDataDir);
         _uiStore = new UiPreferencesStore(_baseDataDir);
         _cardOrder = _uiStore.Read().TunnelOrder ?? [];
@@ -344,6 +350,7 @@ public sealed partial class VpnController : IDisposable
             }
             await _updates.RestoreAsync(ct).ConfigureAwait(false);
             _cloudBackup.LoadStatus();
+            if (!IsPreviewMode && !IsSelfTestMode) _autostart = AutostartService.ReadRegistration();
             RunInStateLock(() =>
             {
                 _ruDirect.Set(_config, _ruDirect.Load());
@@ -356,12 +363,9 @@ public sealed partial class VpnController : IDisposable
                     _configStore.Save(_config);
                 }
 
-                (bool autoEnabled, bool startMin) = AutostartService.GetStatus();
-                _config.AutostartEnabled = autoEnabled;
-                if (autoEnabled)
-                {
-                    _config.StartMinimizedToTray = startMin;
-                }
+                _config.AutostartEnabled = _autostart.IsCurrent;
+                if (_autostart.IsCurrent || _autostart.IsOther)
+                    _config.StartMinimizedToTray = _autostart.Minimized;
 
                 _subscriptions.LoadCatalog(_configStore);
                 _gemini.RestorePersistedActiveNodeOnStartup(_config, _subscriptions.Nodes, _configStore);
@@ -541,6 +545,8 @@ public sealed partial class VpnController : IDisposable
             {
                 Sequence = ++_snapshotSequence,
                 RecoverableProfiles = _config.RecoveryCandidates?.Count ?? 0,
+                LastSubscriptionCheck = _subscriptions.LastCheck,
+                CustomDataFolder = _customDataFolder,
                 FirstRun = _firstRun && !IsSelfTestMode && !IsPreviewMode && !coreRunning &&
                     !_config.GuardEnabled && _subscriptions.Profiles.Length == 0 && _subscriptions.Nodes.Count == 0,
                 CoreRunning = coreRunning,
@@ -569,7 +575,13 @@ public sealed partial class VpnController : IDisposable
                 HotspotLteMode = _config.HotspotLteMode,
                 PreferredHotspotInterface = _config.PreferredHotspotInterface,
                 NetworkAdapters = [.. _adapters],
-                AutostartEnabled = _config.AutostartEnabled,
+                AutostartEnabled = _autostart.IsCurrent,
+                AutostartStatus = _autostart.Status,
+                AutostartPreviousPath = _autostart.PreviousPath,
+                AutostartPreviousVersion = _autostart.PreviousVersion,
+                AutostartCurrentPath = _autostart.IsOther ? Environment.ProcessPath : null,
+                CanMoveAutostart = _autostart.IsOther &&
+                    (IsSystemProxyMode ? _autostart.Status == "otherRun" : serviceModeAvailable),
                 GuardEnabled = _config.GuardEnabled,
                 GuardState = _guard.State,
                 StartMinimizedToTray = _config.StartMinimizedToTray,

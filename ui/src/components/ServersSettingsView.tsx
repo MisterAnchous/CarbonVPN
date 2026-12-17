@@ -4,7 +4,7 @@ import { LANGUAGE_META, SUPPORTED_LANGUAGES, useI18n } from '../i18n';
 import { SwitchThumb } from '../motion';
 import type { ConnectionMode, EditSubscription } from '../types';
 import { BackupCard } from './BackupCard';
-import { Appearance } from './Controls';
+import { Appearance, Dialog } from './Controls';
 import { GuardCard } from './GuardCard';
 import { Profiles } from './Profiles';
 import { useDnsSettings, type DnsSettingsProps } from './useDnsSettings';
@@ -20,7 +20,7 @@ interface ServersSettingsViewProps extends AdvancedSettingsProps, RoutingSetting
   lastRefresh?: string;
   editSubscription: EditSubscription;
   onSetConnectionMode: (mode: ConnectionMode, startCore?: boolean, bypassForeignCheck?: boolean) => Promise<void> | void;
-  onSetAutostart: (enabled: boolean, startMinimized: boolean) => void;
+  onSetAutostart: (enabled: boolean, startMinimized: boolean, moveExisting?: boolean) => void;
   onOpenSubscriptionUrl: (id: string, kind: 'renew' | 'support') => Promise<void> | void;
 }
 
@@ -57,6 +57,9 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
   onOpenReleasePage,
 }) => {
   const { t, language, setLanguage, savingLanguage } = useI18n();
+  const [confirmMove, setConfirmMove] = React.useState(false);
+  const otherCopy = state.autostartStatus === 'otherRun' || state.autostartStatus === 'otherTask';
+  const autostartConflict = otherCopy || state.autostartStatus === 'unavailable' || state.autostartStatus === 'conflict';
   const dns = useDnsSettings(state, onSetDnsSettings);
   const isSystemProxy = state.connectionMode === 'SystemProxy';
   const proxyModeBlockedByGuard = Boolean(state.guardEnabled);
@@ -115,16 +118,44 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
                 <Power size={17} aria-hidden />
                 <span>{t('settings.autostartWindows')}</span>
                 <button className="cv-toggle" type="button" role="switch"
-                  aria-label={t('settings.autostartWindows')} aria-checked={state.autostartEnabled}
+                  disabled={autostartConflict} aria-label={t('settings.autostartWindows')} aria-checked={state.autostartEnabled}
                   onClick={() => onSetAutostart(!state.autostartEnabled, state.startMinimizedToTray)}>
                   <SwitchThumb checked={state.autostartEnabled} />
                 </button>
               </label>
+              {autostartConflict && (
+                <div className="startup-conflict" data-testid="autostart-conflict">
+                  <p>{otherCopy
+                    ? t('settings.autostartOther', { version: state.autostartPreviousVersion ?? '' })
+                    : t('settings.autostartUnknown')}</p>
+                  {otherCopy && <p className="muted">{state.autostartPreviousPath}</p>}
+                  {state.canMoveAutostart ? (
+                    <button className="soft" type="button" onClick={() => setConfirmMove(true)}>
+                      {t('settings.autostartMove')}
+                    </button>
+                  ) : otherCopy && <p className="muted">{t('settings.autostartManual')}</p>}
+                </div>
+              )}
+              {confirmMove && state.canMoveAutostart && (
+                <Dialog title={t('settings.autostartMove')} close={() => setConfirmMove(false)}>
+                  <div className="source-form startup-conflict" data-testid="autostart-move">
+                    <p>{t('settings.autostartConfirm', { version: state.appUpdate?.currentVersion ?? '' })}</p>
+                    <p className="muted">{state.autostartCurrentPath}</p>
+                    <div className="dialog-actions">
+                      <button type="button" className="soft" onClick={() => setConfirmMove(false)}>{t('common.cancel')}</button>
+                      <button type="button" className="primary" onClick={() => {
+                        setConfirmMove(false);
+                        onSetAutostart(true, state.startMinimizedToTray, true);
+                      }}>{t('settings.autostartMove')}</button>
+                    </div>
+                  </div>
+                </Dialog>
+              )}
               <label className="preference-line" title={t('settings.autostartMinimizedDesc')}>
                 <PanelBottomClose size={17} aria-hidden />
                 <span>{t('settings.autostartMinimized')}</span>
                 <button className="cv-toggle" type="button" role="switch"
-                  aria-label={t('settings.autostartMinimized')} aria-checked={state.startMinimizedToTray}
+                  disabled={autostartConflict} aria-label={t('settings.autostartMinimized')} aria-checked={state.startMinimizedToTray}
                   onClick={() => onSetAutostart(state.autostartEnabled, !state.startMinimizedToTray)}>
                   <SwitchThumb checked={state.startMinimizedToTray} />
                 </button>

@@ -11,6 +11,13 @@ using Microsoft.Win32;
 
 namespace CarbonVPN.Core.Services;
 
+internal sealed record AutostartRegistration(string Status, bool Minimized = true,
+    string? PreviousPath = null, string? PreviousVersion = null)
+{
+    internal bool IsCurrent => Status == "current";
+    internal bool IsOther => Status is "otherRun" or "otherTask";
+}
+
 /// <summary>
 /// Manages CarbonVPN's elevated Windows Task Scheduler logon task ("CarbonVPN")
 /// so TUN starts silently without UAC prompts at sign-in, while cleaning up any legacy HKCU Run entry.
@@ -63,12 +70,8 @@ public static class AutostartService
     {
         minimized = false;
         if (string.IsNullOrWhiteSpace(command)) return false;
-        string prefix = $"\"{exe}\"";
-        if (!command.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
-        string[] args = command[prefix.Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (!args.Any(a => a.Equals("--start-on-launch", StringComparison.OrdinalIgnoreCase))) return false;
-        minimized = args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
-        return true;
+        minimized = string.Equals(command, BuildRunCommandLine(exe, true), StringComparison.OrdinalIgnoreCase);
+        return minimized || string.Equals(command, BuildRunCommandLine(exe, false), StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool TaskMatchesCurrentUserAndExecutable(string xml, string exe, out bool minimized)
@@ -77,6 +80,10 @@ public static class AutostartService
         try
         {
             XDocument doc = XDocument.Parse(xml);
+            if (doc.Root?.Name.LocalName != "Task" ||
+                doc.Descendants().SingleOrDefault(e => e.Name.LocalName == "Actions")?.Elements().SingleOrDefault()?.Name.LocalName != "Exec" ||
+                doc.Descendants().SingleOrDefault(e => e.Name.LocalName == "Triggers")?.Elements().SingleOrDefault()?.Name.LocalName != "LogonTrigger")
+                return false;
             XElement? trigger = doc.Descendants().SingleOrDefault(e => e.Name.LocalName == "LogonTrigger");
             XElement? principal = doc.Descendants().SingleOrDefault(e => e.Name.LocalName == "Principal");
             XElement? action = doc.Descendants().SingleOrDefault(e => e.Name.LocalName == "Exec");
@@ -101,24 +108,129 @@ public static class AutostartService
         catch { return false; }
     }
 
-    public static (bool Enabled, bool StartMinimized) GetStatus()
+    internal static AutostartRegistration ReadRegistration()
     {
-        string? exe = Environment.ProcessPath;
-        if (string.IsNullOrEmpty(exe)) return (false, true);
-        try
-        {
-            if (TryQueryTaskXml(out string xml) && TaskMatchesCurrentUserAndExecutable(xml, exe, out bool minimized))
-                return (true, minimized);
-        }
-        catch { }
+        if (string.IsNullOrEmpty(Environment.ProcessPath)) return new("unavailable");
         try
         {
             using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-            if (RunEntryMatchesExecutable(key?.GetValue(ValueName) as string, exe, out bool minimized))
-                return (true, minimized);
+            object? run = key?.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            if (run != null && (run is not string || key!.GetValueKind(ValueName) != RegistryValueKind.String))
+                return new("conflict");
+            bool task = TryQueryTaskXml(out string xml);
+            if (!task && TaskExists()) return new("unavailable");
+            return Describe(Environment.ProcessPath, run as string, task ? xml : null, OtherVersion);
         }
-        catch { }
-        return (false, true);
+        catch { return new("unavailable"); }
+    }
+
+    internal static AutostartRegistration Describe(string exe, string? run, string? taskXml,
+        Func<string, string?> otherVersion)
+    {
+        if (taskXml == null && run == null) return new("off");
+        if (taskXml != null && run != null) return new("conflict");
+        string path;
+        bool minimized;
+        if (taskXml != null)
+        {
+            if (TaskMatchesCurrentUserAndExecutable(taskXml, exe, out minimized)) return new("current", minimized);
+            try
+            {
+                var xml = XDocument.Parse(taskXml);
+                string? Field(string name) => xml.Descendants().SingleOrDefault(e => e.Name.LocalName == name)?.Value.Trim();
+                path = Field("Command")?.Trim('"') ?? "";
+                if (Field("Description") != "CarbonVPN background TUN autostart" ||
+                    !TaskMatchesCurrentUserAndExecutable(taskXml, path, out minimized) ||
+                    !string.Equals(Path.GetDirectoryName(path), Field("WorkingDirectory"), StringComparison.OrdinalIgnoreCase))
+                    return new("conflict");
+            }
+            catch { return new("conflict"); }
+        }
+        else
+        {
+            if (RunEntryMatchesExecutable(run, exe, out minimized)) return new("current", minimized);
+            int end = run!.IndexOf('"', Math.Min(1, run.Length));
+            if (end < 2) return new("conflict");
+            path = run[1..end];
+            if (!RunEntryMatchesExecutable(run, path, out minimized)) return new("conflict");
+        }
+        if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal) ||
+            !string.Equals(Path.GetFileName(path), "CarbonVPN.exe", StringComparison.OrdinalIgnoreCase) ||
+            otherVersion(path) is not { } version)
+            return new("conflict");
+        return new(taskXml == null ? "otherRun" : "otherTask", minimized, path, version);
+    }
+
+    private static string? OtherVersion(string path)
+    {
+        // Inspect only version resources in a local installation. Never execute
+        // another copy or load assemblies from it to decide ownership.
+        if (!ValidateBasicLocalExecutablePath(path, out _) ||
+            !string.Equals(path, Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase) ||
+            new DriveInfo(Path.GetPathRoot(path)!).DriveType != DriveType.Fixed ||
+            (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+        string folder = Path.GetDirectoryName(path)!;
+        if (!File.Exists(Path.Combine(folder, "CarbonVPN.Core.dll")) ||
+            !File.Exists(Path.Combine(folder, "wwwroot", "index.html"))) return null;
+        var info = FileVersionInfo.GetVersionInfo(path);
+        var app = FileVersionInfo.GetVersionInfo(Path.Combine(folder, "CarbonVPN.dll"));
+        if (info.ProductName != "CarbonVPN" || info.CompanyName != "MisterAnchous" ||
+            info.OriginalFilename != "CarbonVPN.dll" || app.CompanyName != info.CompanyName ||
+            app.ProductName != info.ProductName || app.FileVersion != info.FileVersion) return null;
+        return $"{info.FileMajorPart}.{info.FileMinorPart}.{info.FileBuildPart}";
+    }
+
+    // Migrations only target a normal, current-user Run entry. Neither the old
+    // path nor any executable name is accepted from the WebView.
+    internal static void MoveToCurrent(AutostartRegistration expected, bool useServiceMode, bool systemProxy)
+    {
+        string? exe = Environment.ProcessPath;
+        if (!expected.IsOther || exe == null || !ValidateBasicLocalExecutablePath(exe, out _) ||
+            !systemProxy && (!useServiceMode || !ValidateElevatedExecutablePath(exe, out _)) ||
+            systemProxy && expected.Status == "otherTask")
+            throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
+        string? ReadRun()
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
+            return key?.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+        }
+        MoveVerified(expected, exe, ReadRegistration, ReadRun, WriteUserRunEntry, RemoveLegacyRunEntry, () =>
+        {
+            if (!TryQueryTaskXml(out string xml) || Describe(exe, null, xml, OtherVersion) != expected)
+                throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
+            RunSchtasks($"/Delete /TN \"{TaskName}\" /F");
+        });
+    }
+
+    internal static void MoveVerified(AutostartRegistration expected, string exe, Func<AutostartRegistration> read,
+        Func<string?> readRun, Action<string> write, Action clearRun, Action removeTask)
+    {
+        if (!expected.IsOther || expected.PreviousPath == null || read() != expected)
+            throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
+
+        string command = BuildRunCommandLine(exe, expected.Minimized);
+        write(command);
+        try
+        {
+            if (readRun() != command)
+                throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
+            if (expected.Status == "otherTask") removeTask();
+            var result = read();
+            if (!result.IsCurrent || result.Minimized != expected.Minimized)
+                throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
+        }
+        catch
+        {
+            // Do not roll back over someone else's concurrent change. If the
+            // previous task was already removed, keep the verified Run entry.
+            if (readRun() != command) throw;
+            if (expected.Status == "otherRun") write(BuildRunCommandLine(expected.PreviousPath, expected.Minimized));
+            else if (read().Status == "conflict") clearRun();
+            else throw new InvalidOperationException(AppLocalization.T("autostart.rollbackFailed"));
+            if (read() != expected)
+                throw new InvalidOperationException(AppLocalization.T("autostart.rollbackFailed"));
+            throw;
+        }
     }
 
     public static void SetAutostart(
@@ -629,15 +741,8 @@ public static class AutostartService
 
     private static void RemoveLegacyRunEntry()
     {
-        try
-        {
-            using RegistryKey? key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
-            key?.DeleteValue(ValueName, throwOnMissingValue: false);
-        }
-        catch
-        {
-            // Best-effort cleanup of legacy Run entry.
-        }
+        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
+        key?.DeleteValue(ValueName, throwOnMissingValue: false);
     }
 
     private static bool TaskExists()
@@ -680,8 +785,11 @@ public static class AutostartService
             }
         };
         proc.Start();
-        string output = proc.StandardOutput.ReadToEnd();
-        proc.WaitForExit(5000);
+        var stdout = proc.StandardOutput.ReadToEndAsync();
+        var stderr = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(5000) || !Task.WaitAll([stdout, stderr], 1000))
+            throw new TimeoutException(AppLocalization.T("autostart.schedulerLaunchFailed"));
+        string output = stdout.GetAwaiter().GetResult();
         if (proc.ExitCode == 0 && output.Contains("<Task", StringComparison.OrdinalIgnoreCase))
         {
             xml = output;
@@ -707,9 +815,12 @@ public static class AutostartService
                 }
             };
             proc.Start();
-            string stdout = proc.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit(15000);
+            var output = proc.StandardOutput.ReadToEndAsync();
+            var error = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(15000) || !Task.WaitAll([output, error], 1000))
+                throw new TimeoutException(AppLocalization.T("autostart.schedulerLaunchFailed"));
+            string stdout = output.GetAwaiter().GetResult();
+            string stderr = error.GetAwaiter().GetResult();
             if (proc.ExitCode != 0)
             {
                 string detail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
@@ -730,7 +841,7 @@ public static class AutostartService
                 WindowStyle = ProcessWindowStyle.Hidden
             }) ?? throw new InvalidOperationException(AppLocalization.T("autostart.schedulerLaunchFailed"));
 
-            proc.WaitForExit(15000);
+            if (!proc.WaitForExit(15000)) throw new TimeoutException(AppLocalization.T("autostart.schedulerLaunchFailed"));
             if (proc.ExitCode != 0)
             {
                 throw new InvalidOperationException(

@@ -58,17 +58,21 @@ public sealed partial class VpnController
     public async Task<AppStateSnapshot> SetAutostartAsync(
         bool enabled,
         bool startMinimized,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool moveExisting = false)
     {
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (IsPreviewMode)
+            if (IsPreviewMode || IsSelfTestMode)
             {
                 EmitToast("info", AppLocalization.T("controller.previewAutostartIgnored"));
                 return EmitState();
             }
 
+            var registration = _autostart;
+            if (moveExisting && (!enabled || !registration.IsOther || startMinimized != registration.Minimized))
+                throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
             bool unprivilegedUserMode = IsSystemProxyMode;
             bool useServiceMode = !unprivilegedUserMode &&
                                   CoreServiceClient.IsInstalledInProgramFiles() &&
@@ -80,11 +84,22 @@ public sealed partial class VpnController
             _configStore.SaveProfileJson(draft);
             try
             {
-                AutostartService.SetAutostart(enabled, startMinimized,
-                    useServiceMode: useServiceMode, unprivilegedUserMode: unprivilegedUserMode);
+                _autostart = await Task.Run(() =>
+                {
+                    if (moveExisting)
+                        AutostartService.MoveToCurrent(registration, useServiceMode, unprivilegedUserMode);
+                    else
+                        AutostartService.SetAutostart(enabled, startMinimized,
+                            useServiceMode: useServiceMode, unprivilegedUserMode: unprivilegedUserMode);
+                    var actual = AutostartService.ReadRegistration();
+                    if (enabled ? !actual.IsCurrent || actual.Minimized != startMinimized : actual.Status != "off")
+                        throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
+                    return actual;
+                }, ct).ConfigureAwait(false);
             }
             catch
             {
+                _autostart = await Task.Run(AutostartService.ReadRegistration).ConfigureAwait(false);
                 _configStore.SaveProfileJson(previous);
                 throw;
             }

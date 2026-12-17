@@ -430,3 +430,8 @@
   max-height: min(45vh, 390px); overflow:auto; user-select:text; white-space:pre-wrap;
 }
 .source-form [role="status"], .source-form .qr-success p { overflow-wrap:anywhere; }
+
+.startup-conflict { display:grid; gap:8px; overflow-wrap:anywhere; }
+.general-app > .startup-conflict { padding:8px 0 14px 28px; font-size:13px; }
+.startup-conflict > .soft { justify-self:start; }
+.startup-conflict .muted { font-size:12px; }

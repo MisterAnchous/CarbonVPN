@@ -51,6 +51,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
     private readonly SemaphoreSlim _profileLock = new(1, 1);
     private readonly object _autoSubUpdateLoopLock = new();
 
+    private volatile SubscriptionCheck? _lastCheck;
+    internal SubscriptionCheck? LastCheck => _lastCheck;
     private volatile CatalogEntry[] _profiles = [];
     private volatile List<ServerNode> _nodes = [];
     private volatile List<CountrySummary> _countries = [];
@@ -819,14 +821,55 @@ internal sealed class SubscriptionCoordinator : IDisposable
     }
 
     private async Task<CatalogEntry> FetchProfileAsync(
+        SubscriptionProfile profile, string source, bool changing, bool? hwidConsent, CancellationToken ct,
+        bool includePartial, bool interactiveConfirmPartial, bool renewHwid)
+    {
+        SubscriptionRequestTrace trace = new();
+        var result = SubscriptionCheckResult.Failed;
+        SubscriptionIssue? issue = null;
+        bool requested = hwidConsent == true && !renewHwid;
+        try
+        {
+            var entry = await ReadProfileAsync(profile, source, changing, hwidConsent, ct, trace,
+                includePartial, interactiveConfirmPartial, renewHwid).ConfigureAwait(false);
+            await ValidateProfileAsync(entry, ct).ConfigureAwait(false);
+            result = SubscriptionCheckResult.Validated;
+            return entry;
+        }
+        catch (SubscriptionAccessException ex)
+        {
+            issue = ex.Issue;
+            requested |= ex.Issue is SubscriptionIssue.HWID_CONSENT_REQUIRED or SubscriptionIssue.HWID_REJECTED
+                or SubscriptionIssue.HWID_REDIRECT;
+            if (issue == SubscriptionIssue.HWID_CONSENT_REQUIRED)
+            {
+                if (_host.GetConfig().HideDeviceHwid) issue = SubscriptionIssue.HWID_BLOCKED;
+                else if (profile.HwidMode == SubscriptionHwidModes.Denied) issue = SubscriptionIssue.HWID_DECLINED;
+            }
+            throw;
+        }
+        catch (SubscriptionPartialConfirmRequiredException) { result = SubscriptionCheckResult.Review; throw; }
+        catch (OperationCanceledException)
+        {
+            result = ct.IsCancellationRequested ? SubscriptionCheckResult.Cancelled : SubscriptionCheckResult.Timeout;
+            throw;
+        }
+        finally
+        {
+            _lastCheck = new SubscriptionCheck(result, issue, trace.StatusCode, requested, trace.IdentitySent, trace.CrossOrigin);
+        }
+    }
+
+    private async Task<CatalogEntry> ReadProfileAsync(
         SubscriptionProfile profile,
         string source,
         bool changing,
         bool? hwidConsent,
         CancellationToken ct,
-        bool includePartial = false,
-        bool interactiveConfirmPartial = false,
-        bool renewHwid = false)
+        SubscriptionRequestTrace trace,
+        bool includePartial,
+        bool interactiveConfirmPartial,
+        bool renewHwid)
     {
         var input = SubscriptionCatalog.Inspect(source);
         if (input.Local)
@@ -895,7 +938,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             identityHeaders: identityHeaders,
             regionalDnsPreset: config.RegionalDnsPreset,
             ct: ct,
-            includePartial: includePartial).ConfigureAwait(false);
+            includePartial: includePartial, trace: trace).ConfigureAwait(false);
 
         if (interactiveConfirmPartial && !includePartial && sub.Meta.ImportReport is { PartialNodes: > 0 } remoteReport)
         {
@@ -1072,7 +1115,6 @@ internal sealed class SubscriptionCoordinator : IDisposable
                         includePartial: old.Profile.AllowPartialNodes,
                         interactiveConfirmPartial: false,
                         renewHwid: interactiveSingle && renewHwid).ConfigureAwait(false);
-                    await ValidateProfileAsync(updated, token).ConfigureAwait(false);
                     result[index] = updated.Source == old.Source ? old with { Profile = updated.Profile } : updated;
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
@@ -1194,7 +1236,6 @@ internal sealed class SubscriptionCoordinator : IDisposable
                     includePartial: includePartial,
                     interactiveConfirmPartial: interactiveConfirmPartial,
                     renewHwid: change.RenewHwid).ConfigureAwait(false);
-                await ValidateProfileAsync(updated, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (SubscriptionPartialConfirmRequiredException) { throw; }

@@ -265,6 +265,7 @@ public static partial class AppLocalization
         ["sub.hwidUnavailable"] = "无法读取已保存的设备标识符。请检查 Windows 账户并稍后重试。",
         ["sub.hwidRenew"] = "原设备标识符不可用。请检查 Windows 账户或在订阅中确认新标识符。",
         ["config.changedElsewhere"] = "另一个 CarbonVPN 实例已更改设置。请重新打开应用以加载最新数据。",
+        ["autostart.rollbackFailed"] = "无法确认自启动设置已还原。请在 Windows 中检查。",
         ["sub.fetchOrVerifyFailed"] = "无法获取或校验节点。请检查链接与网络连接。",
         ["sub.noneToRefresh"] = "没有可刷新的订阅。",
         ["sub.notFound"] = "未找到该订阅。",

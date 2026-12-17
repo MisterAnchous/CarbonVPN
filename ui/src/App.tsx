@@ -478,9 +478,9 @@ export const App: React.FC = () => {
     return true;
   }, [handleSaveTunnel, isNative, runAction]);
 
-  const handleSetAutostart = useCallback((enabled: boolean, startMinimized: boolean) => {
+  const handleSetAutostart = useCallback((enabled: boolean, startMinimized: boolean, moveExisting?: boolean) => {
     if (isNative) {
-      void runAction(() => bridge.setAutostart(enabled, startMinimized));
+      void runAction(() => bridge.setAutostart(enabled, startMinimized, moveExisting));
     } else {
       setState((prev) => ({
         ...prev,

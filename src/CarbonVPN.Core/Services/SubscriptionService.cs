@@ -157,7 +157,8 @@ public sealed class SubscriptionService
         IReadOnlyDictionary<string, string>? identityHeaders,
         string? regionalDnsPreset,
         CancellationToken ct,
-        bool includePartial = false)
+        bool includePartial = false,
+        SubscriptionRequestTrace? trace = null)
     {
         if (string.IsNullOrWhiteSpace(subscriptionUrl))
         {
@@ -166,7 +167,7 @@ public sealed class SubscriptionService
 
         string trimmedUrl = subscriptionUrl.Trim();
         SubscriptionFetchResult fetched = await (fetcher ?? SubscriptionFetcher.Default)
-            .FetchAsync(trimmedUrl, localProxyPort, identityHeaders, regionalDnsPreset, includePartial, ct)
+            .FetchAsync(trimmedUrl, localProxyPort, identityHeaders, regionalDnsPreset, includePartial, ct, trace)
             .ConfigureAwait(false);
 
         SubscriptionMeta meta = SubscriptionMetadataExtractor.CloneMeta(existingMeta, trimmedUrl);
