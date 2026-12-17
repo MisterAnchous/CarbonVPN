@@ -979,6 +979,9 @@ export const ru = {
   'profiles.hwidResetDeny': 'Сбросить запрет ID',
   'profiles.hwidNeededRow': 'Провайдер запросил ID устройства для обновления',
   'profiles.hwidConfirmBtn': 'Подтвердить ID',
+  'profiles.hwidRenewTitle': 'Прежний ID устройства недоступен',
+  'profiles.hwidRenewDesc': 'Проверьте, что вошли в ту же учётную запись Windows. Если продолжить, провайдер может посчитать этот компьютер новым устройством. Для остальных подписок смена ID потребует отдельного разрешения.',
+  'profiles.hwidRenewAllow': 'Разрешить новый ID',
   'profiles.hwidConsentTitle': 'Источник просит ID устройства',
   'profiles.hwidConsentOrigin': 'Источник: {origin}',
   'profiles.hwidConsentDesc':

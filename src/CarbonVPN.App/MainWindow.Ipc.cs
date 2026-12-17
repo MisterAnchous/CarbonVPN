@@ -66,7 +66,7 @@ public partial class MainWindow
         catch (SubscriptionHwidConsentRequiredException ex)
         {
             return new IpcResponse(id, false, Error: MihomoConfigGenerator.SanitizeUiError(ex.Message),
-                Code: "HWID_CONSENT_REQUIRED", Details: new
+                Code: ex.Issue.ToString(), Details: new
                 {
                     origin = ex.Origin,
                     profileId = ex.ProfileId,
@@ -515,9 +515,18 @@ public partial class MainWindow
         return new { ok = true };
     }
 
-    private static SubscriptionChange ReadSubscriptionChange(JsonElement payload) =>
-        payload.Deserialize<SubscriptionChange>(JsonOptions)
-            ?? throw new InvalidDataException(AppLocalization.T("app.invalidSubscriptionPayload"));
+    private static SubscriptionChange ReadSubscriptionChange(JsonElement payload)
+    {
+        if (payload.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException(AppLocalization.T("app.invalidSubscriptionPayload"));
+        var change = payload.Deserialize<SubscriptionChange>(JsonOptions);
+        if (change == null || change.Action is not ("add" or "replace" or "remove" or "edit" or "link" or "refresh") ||
+            change.RenewHwid && change.HwidConsent != true ||
+            change.HwidConsent.HasValue && !(change.Action is "add" or "replace" ||
+                change.Action == "refresh" && !string.IsNullOrEmpty(change.Id)))
+            throw new InvalidDataException(AppLocalization.T("app.invalidSubscriptionPayload"));
+        return change;
+    }
 
     private static string[] ReadPriority(JsonElement payload) =>
         payload.GetProperty("ids").Deserialize<string[]>(JsonOptions) ?? [];

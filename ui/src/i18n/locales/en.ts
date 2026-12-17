@@ -966,6 +966,9 @@ export const en: Record<TranslationKey, string> = {
   'profiles.hwidResetDeny': 'Reset device ID block',
   'profiles.hwidNeededRow': 'Provider requested a device ID to refresh',
   'profiles.hwidConfirmBtn': 'Review ID request',
+  'profiles.hwidRenewTitle': 'Previous device ID unavailable',
+  'profiles.hwidRenewDesc': 'Check that you are using the same Windows account. If you continue, the provider may count this PC as a new device. Other subscriptions will need separate approval to change their IDs.',
+  'profiles.hwidRenewAllow': 'Allow new ID',
   'profiles.hwidConsentTitle': 'Provider requests a device ID',
   'profiles.hwidConsentOrigin': 'Source: {origin}',
   'profiles.hwidConsentDesc':

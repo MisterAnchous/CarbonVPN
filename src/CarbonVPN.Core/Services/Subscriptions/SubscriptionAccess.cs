@@ -15,6 +15,8 @@ public enum SubscriptionIssue
     HWID_REDIRECT,
     HWID_BLOCKED,
     HWID_DECLINED,
+    HWID_RENEW_REQUIRED,
+    HWID_UNAVAILABLE,
     SUBSCRIPTION_INACTIVE,
     SUBSCRIPTION_RATE_LIMIT
 }
@@ -35,6 +37,8 @@ public class SubscriptionAccessException : InvalidOperationException
         SubscriptionIssue.HWID_REDIRECT => "sub.hwidRedirect",
         SubscriptionIssue.HWID_BLOCKED => "sub.hwidBlockedGlobally",
         SubscriptionIssue.HWID_DECLINED => "sub.hwidDeclined",
+        SubscriptionIssue.HWID_RENEW_REQUIRED => "sub.hwidRenew",
+        SubscriptionIssue.HWID_UNAVAILABLE => "sub.hwidUnavailable",
         SubscriptionIssue.SUBSCRIPTION_INACTIVE => "sub.inactive",
         SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT => "sub.rateLimited",
         _ => "sub.fetchOrVerifyFailed"

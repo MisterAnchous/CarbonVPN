@@ -14,6 +14,8 @@ public sealed record SubscriptionProfile
     public string? HwidMode { get; init; }
     // Normalized origin (scheme://host[:port]) approved for pseudonymous HWID.
     public string? HwidOrigin { get; init; }
+    // Local only. Binds an approval to the same seed and profile across launches.
+    public string? HwidBinding { get; init; }
     // SHA-256 fingerprint of a user-approved routing header / Happ routing profile subset.
     public string? ApprovedRoutingFingerprint { get; init; }
     // User explicitly confirmed importing partially compatible nodes (e.g. from Xray/sing-box JSON).
@@ -30,7 +32,7 @@ public sealed record SubscriptionChange(string Action, string? Id = null, string
     string? Title = null, bool? Enabled = null, bool? AutoUpdate = null, int? IntervalHours = null,
     string? ImportToken = null, string? MatchId = null,
     bool? HwidConsent = null, string? HwidMode = null, string? ApproveRoutingFingerprint = null,
-    string? PartialMode = null);
+    string? PartialMode = null, bool RenewHwid = false);
 
 public sealed record ImportPreview(
     string Token,

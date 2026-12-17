@@ -139,6 +139,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
         if (config.Profiles is not null)
         {
             _profiles = [.. config.Profiles.Select(_catalog.Load)];
+            if (_profiles.Any(p => p.Profile.HwidMode == SubscriptionHwidModes.Pseudonym))
+                _hwidStore.EnsureBackup();
         }
         else
         {
@@ -436,7 +438,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
         {
             var before = _profiles;
             var entries = await ChangeEntriesAsync(before, new("add", Source: change.Source,
-                Title: change.Title, HwidConsent: change.HwidConsent, PartialMode: change.PartialMode), ct)
+                Title: change.Title, HwidConsent: change.HwidConsent, PartialMode: change.PartialMode, RenewHwid: change.RenewHwid), ct)
                 .ConfigureAwait(false);
             return new ReviewedImport(before, entries);
         }, ct);
@@ -498,7 +500,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             bool reload;
             if (change.Action is "refresh" or "scheduled")
             {
-                (candidates, reload) = await RefreshEntriesAsync(current, change.Id, automatic, change.HwidConsent, ct).ConfigureAwait(false);
+                (candidates, reload) = await RefreshEntriesAsync(current, change.Id, automatic, change.HwidConsent, ct, change.RenewHwid).ConfigureAwait(false);
                 if (ReferenceEquals(candidates, current)) return false;
             }
             else
@@ -725,33 +727,32 @@ internal sealed class SubscriptionCoordinator : IDisposable
         SubscriptionProfile profile,
         string url,
         bool? hwidConsent,
+        bool renewHwid,
         out string effectiveHwidMode,
-        out string? effectiveHwidOrigin)
+        out string? effectiveHwidOrigin,
+        out string? binding)
     {
+        binding = null;
         string normalizedMode = SubscriptionHwidModes.Normalize(profile.HwidMode);
         string? origin = HwidPrivacyStore.NormalizeOrigin(url);
 
         if (config.HideDeviceHwid)
         {
+            binding = profile.HwidBinding;
             effectiveHwidMode = normalizedMode;
             effectiveHwidOrigin = normalizedMode == SubscriptionHwidModes.Pseudonym ? profile.HwidOrigin : null;
             return null;
         }
 
-        if (hwidConsent == true && origin is not null)
+        bool approved = normalizedMode == SubscriptionHwidModes.Pseudonym &&
+            string.Equals(profile.HwidOrigin, origin, StringComparison.OrdinalIgnoreCase);
+        if (origin != null && (hwidConsent == true || approved))
         {
             effectiveHwidMode = SubscriptionHwidModes.Pseudonym;
             effectiveHwidOrigin = origin;
-            return _hwidStore.BuildPseudonymHeaders(origin);
-        }
-
-        if (normalizedMode == SubscriptionHwidModes.Pseudonym &&
-            origin is not null &&
-            string.Equals(profile.HwidOrigin, origin, StringComparison.OrdinalIgnoreCase))
-        {
-            effectiveHwidMode = SubscriptionHwidModes.Pseudonym;
-            effectiveHwidOrigin = origin;
-            return _hwidStore.BuildPseudonymHeaders(origin);
+            bool previousApproval = approved || _profiles.Any(p => p.Profile.HwidMode == SubscriptionHwidModes.Pseudonym);
+            return _hwidStore.BuildPseudonymHeaders(origin, profile, previousApproval,
+                renewHwid && hwidConsent == true, out binding);
         }
 
         if (normalizedMode == SubscriptionHwidModes.Legacy)
@@ -775,7 +776,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
         bool? hwidConsent,
         CancellationToken ct,
         bool includePartial = false,
-        bool interactiveConfirmPartial = false)
+        bool interactiveConfirmPartial = false,
+        bool renewHwid = false)
     {
         var input = SubscriptionCatalog.Inspect(source);
         if (input.Local)
@@ -810,6 +812,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             {
                 HwidMode = SubscriptionHwidModes.Private,
                 HwidOrigin = null,
+                HwidBinding = null,
                 AllowPartialNodes = includePartial && safeReport.PartialNodes > 0
             };
             return SubscriptionCatalog.Create(
@@ -830,8 +833,10 @@ internal sealed class SubscriptionCoordinator : IDisposable
             profile,
             input.Source,
             hwidConsent,
+            renewHwid,
             out string effectiveHwidMode,
-            out string? effectiveHwidOrigin);
+            out string? effectiveHwidOrigin,
+            out string? binding);
 
         var (body, rawRoutingHeader, sub) = await SubscriptionService.DownloadDetailedAsync(
             input.Source,
@@ -866,6 +871,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 : profile.IntervalHours,
             HwidMode = effectiveHwidMode,
             HwidOrigin = effectiveHwidOrigin,
+            HwidBinding = binding,
             AllowPartialNodes = includePartial && (sub.Meta.ImportReport?.PartialNodes ?? 0) > 0
         };
         return SubscriptionCatalog.Create(
@@ -909,7 +915,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
     }
 
     private async Task<(CatalogEntry[] Entries, bool Reload)> RefreshEntriesAsync(
-        CatalogEntry[] original, string? id, bool dueOnly, bool? hwidConsent, CancellationToken ct)
+        CatalogEntry[] original, string? id, bool dueOnly, bool? hwidConsent, CancellationToken ct,
+        bool renewHwid = false)
     {
         var result = original.ToArray();
         var now = DateTimeOffset.UtcNow;
@@ -936,6 +943,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 {
                     HwidMode = SubscriptionHwidModes.Denied,
                     HwidOrigin = null,
+                    HwidBinding = null,
                     Meta = old.Profile.Meta with
                     {
                         HwidConsentNeeded = false,
@@ -962,7 +970,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
                         hwidConsent: interactiveSingle ? hwidConsent : null,
                         token,
                         includePartial: old.Profile.AllowPartialNodes,
-                        interactiveConfirmPartial: false).ConfigureAwait(false);
+                        interactiveConfirmPartial: false,
+                        renewHwid: interactiveSingle && renewHwid).ConfigureAwait(false);
                     await ValidateProfileAsync(updated, token).ConfigureAwait(false);
                     result[index] = updated.Source == old.Source ? old with { Profile = updated.Profile } : updated;
                 }
@@ -970,17 +979,19 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 catch (SubscriptionHwidConsentRequiredException hwidEx)
                 {
                     bool alreadyDenied = string.Equals(old.Profile.HwidMode, SubscriptionHwidModes.Denied, StringComparison.OrdinalIgnoreCase);
-                    if (interactiveSingle && !config.HideDeviceHwid && !alreadyDenied && hwidConsent is null)
+                    bool renewal = hwidEx.Issue == SubscriptionIssue.HWID_RENEW_REQUIRED;
+                    if (interactiveSingle && !config.HideDeviceHwid && !alreadyDenied &&
+                        (hwidConsent is null || renewal && !renewHwid))
                     {
                         throw new SubscriptionHwidConsentRequiredException(
                             hwidEx.Message,
                             hwidEx.Origin,
                             old.Profile.Id,
-                            hwidEx.PartialMeta);
+                            hwidEx.PartialMeta, renewal);
                     }
 
                     var issue = config.HideDeviceHwid ? SubscriptionIssue.HWID_BLOCKED
-                        : alreadyDenied ? SubscriptionIssue.HWID_DECLINED : SubscriptionIssue.HWID_CONSENT_REQUIRED;
+                        : alreadyDenied ? SubscriptionIssue.HWID_DECLINED : hwidEx.Issue;
                     SubscriptionMeta merged = old.Profile.Meta with
                     {
                         AccessIssue = issue.ToString(),
@@ -1067,6 +1078,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             {
                 HwidMode = SubscriptionHwidModes.Private,
                 HwidOrigin = null,
+                HwidBinding = null,
                 ApprovedRoutingFingerprint = null,
                 AllowPartialNodes = includePartial
             };
@@ -1080,7 +1092,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
                     change.HwidConsent,
                     ct,
                     includePartial: includePartial,
-                    interactiveConfirmPartial: interactiveConfirmPartial).ConfigureAwait(false);
+                    interactiveConfirmPartial: interactiveConfirmPartial,
+                    renewHwid: change.RenewHwid).ConfigureAwait(false);
                 await ValidateProfileAsync(updated, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -1089,6 +1102,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             {
                 if (_host.GetConfig().HideDeviceHwid)
                     throw new SubscriptionAccessException(SubscriptionIssue.HWID_BLOCKED);
+                if (hwidEx.Issue == SubscriptionIssue.HWID_RENEW_REQUIRED && !change.RenewHwid) throw;
                 if (change.HwidConsent == true)
                     throw new SubscriptionAccessException(SubscriptionIssue.HWID_REJECTED);
                 throw new SubscriptionHwidConsentRequiredException(hwidEx.Message, hwidEx.Origin, entry?.Profile.Id, hwidEx.PartialMeta);
@@ -1103,13 +1117,14 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 string requestedHwidMode = change.HwidMode.Trim().ToLowerInvariant();
                 if (requestedHwidMode is not (SubscriptionHwidModes.Private or SubscriptionHwidModes.Denied))
                     throw new InvalidOperationException(AppLocalization.T("sub.unknownAction"));
-                bool clearHwidError = requestedHwidMode == SubscriptionHwidModes.Private &&
-                    (string.Equals(profile.Meta.LastError, AppLocalization.T("sub.hwidDeclined"), StringComparison.Ordinal) ||
-                     string.Equals(profile.Meta.LastError, AppLocalization.T("sub.hwidRequiredHint"), StringComparison.Ordinal));
+                bool clearHwidError = profile.Meta.AccessIssue?.StartsWith("HWID_", StringComparison.Ordinal) == true ||
+                    profile.Meta.LastError == AppLocalization.T("sub.hwidDeclined") ||
+                    profile.Meta.LastError == AppLocalization.T("sub.hwidRequiredHint");
                 profile = profile with
                 {
                     HwidMode = requestedHwidMode,
                     HwidOrigin = null,
+                    HwidBinding = null,
                     Meta = profile.Meta with
                     {
                         HwidConsentNeeded = false,

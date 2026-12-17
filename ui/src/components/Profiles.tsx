@@ -163,7 +163,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
     try { await edit(change); close(); }
     catch (ex) {
       const consent = extractHwidConsentRequest(ex);
-      if (consent && change.action === 'refresh' && change.id && change.hwidConsent === undefined) {
+      if (consent && change.action === 'refresh' && change.id && (consent.renewal ? !change.renewHwid : change.hwidConsent === undefined)) {
         const target = profileForConsent ?? profiles.find(p => p.id === change.id);
         setDialog({ mode: 'hwidConsent', profile: target, hwidConsent: consent });
         return;
@@ -203,10 +203,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
       const expiringSoon = !expired && meta.expireUnix > 0 && meta.expireUnix * 1000 - nowMs <= 7 * 86400 * 1000;
       const trafficAlmostOut = meta.totalBytes > 0 && used / meta.totalBytes >= 0.9;
       const hasDeviceInfo = meta.deviceLimit != null || meta.activeDevices != null || Boolean(meta.deviceLimitReached);
-      const deviceAtLimit = Boolean(
-        meta.deviceLimitReached ||
-        (meta.deviceLimit != null && meta.deviceLimit > 0 && meta.activeDevices != null && meta.activeDevices >= meta.deviceLimit)
-      );
+      const deviceAtLimit = !!meta.deviceLimitReached;
       const renewUrgent = expired || expiringSoon || trafficAlmostOut || Boolean(meta.deviceLimitReached);
       const deviceText = meta.activeDevices != null && meta.deviceLimit != null
         ? t('profiles.devicesCount', { active: meta.activeDevices, limit: meta.deviceLimit })

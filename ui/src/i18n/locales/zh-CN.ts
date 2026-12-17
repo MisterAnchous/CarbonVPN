@@ -936,6 +936,9 @@ export const zhCN: Record<TranslationKey, string> = {
   'profiles.hwidResetDeny': '重置设备标识限制',
   'profiles.hwidNeededRow': '服务商要求提供设备标识才能更新',
   'profiles.hwidConfirmBtn': '确认设备标识',
+  'profiles.hwidRenewTitle': '原设备标识符不可用',
+  'profiles.hwidRenewDesc': '请确认您登录的是同一 Windows 账户。如果继续，服务商可能会将此电脑视为新设备。更改其他订阅的标识符需要单独授权。',
+  'profiles.hwidRenewAllow': '允许新标识符',
   'profiles.hwidConsentTitle': '来源请求设备标识',
   'profiles.hwidConsentOrigin': '来源：{origin}',
   'profiles.hwidConsentDesc':

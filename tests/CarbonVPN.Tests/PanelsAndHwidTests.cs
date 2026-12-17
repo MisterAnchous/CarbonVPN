@@ -350,6 +350,108 @@ public sealed class PanelsAndHwidTests
         }
     }
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("damaged")]
+    [InlineData("backup")]
+    [InlineData("legacy")]
+    [InlineData("locked")]
+    public async Task PseudonymSurvivesRestartAndSingleFileFailure(string problem)
+    {
+        List<string?> sent = [];
+        using LocalHttpServer panel = new((_, headers) =>
+        {
+            sent.Add(headers.GetValueOrDefault("x-hwid"));
+            return (200, "OK", [], Encoding.UTF8.GetBytes(SyntheticYaml));
+        });
+        var dir = CreateTempDir("same-device");
+        try
+        {
+            var seed = Path.Combine(dir, "hwid_seed.dat");
+            using (var app = new VpnController(dir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true })
+            {
+                await app.InitializeAsync();
+                await app.ManageSubscriptionAsync(new("add", Source: panel.Origin, HwidConsent: true));
+            }
+            Assert.NotNull(Assert.Single(sent));
+            var original = File.ReadAllBytes(seed);
+            Assert.Equal(original, File.ReadAllBytes(seed + ".bak"));
+            if (problem == "missing") File.Delete(seed);
+            if (problem == "damaged") File.WriteAllBytes(seed, [0]);
+            if (problem == "backup") File.WriteAllBytes(seed + ".bak", [0]);
+            if (problem == "legacy")
+            {
+                File.Delete(seed + ".bak");
+                var store = new ConfigStore(dir);
+                var config = store.Load();
+                config.Profiles![0] = config.Profiles[0] with { HwidBinding = null };
+                store.Save(config);
+            }
+
+            using var reopened = new VpnController(dir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
+            await reopened.InitializeAsync();
+            if (problem == "locked")
+            {
+                using var locked = File.Open(seed, FileMode.Open, FileAccess.Read, FileShare.None);
+                var failed = await reopened.ManageSubscriptionAsync(new("refresh"));
+                Assert.Single(failed.Servers);
+                Assert.Equal("HWID_UNAVAILABLE", Assert.Single(failed.Subscriptions).Meta.AccessIssue);
+                Assert.Single(sent);
+            }
+            Assert.Equal(original, File.ReadAllBytes(seed));
+            Assert.Equal(original, File.ReadAllBytes(seed + ".bak"));
+            var result = await reopened.ManageSubscriptionAsync(new("refresh"));
+            Assert.Null(Assert.Single(result.Subscriptions).Meta.LastError);
+            Assert.Equal(2, sent.Count);
+            Assert.True(sent[0] == sent[1]);
+        }
+        finally { CleanupDir(dir); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LostPseudonymNeedsNewPermissionForEachProfile(bool damaged)
+    {
+        int sent = 0;
+        using LocalHttpServer panel = new((_, _) =>
+        {
+            Interlocked.Increment(ref sent);
+            return (200, "OK", [], Encoding.UTF8.GetBytes(SyntheticYaml));
+        });
+        var dir = CreateTempDir("lost-id");
+        try
+        {
+            using var app = new VpnController(dir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
+            await app.InitializeAsync();
+            var a = await app.ManageSubscriptionAsync(new("add", Source: panel.Origin + "/a", HwidConsent: true));
+            var id = Assert.Single(a.Subscriptions).Id;
+            var b = await app.ManageSubscriptionAsync(new("add", Source: panel.Origin + "/b", HwidConsent: true));
+            var other = b.Subscriptions.Single(p => p.Id != id).Id;
+            var path = Path.Combine(dir, "hwid_seed.dat");
+            foreach (var file in new[] { path, path + ".bak" })
+                if (damaged) File.WriteAllBytes(file, [1, 2, 3]); else File.Delete(file);
+
+            var quiet = await app.ManageSubscriptionAsync(new("refresh"));
+            Assert.All(quiet.Subscriptions, p => Assert.Equal("HWID_RENEW_REQUIRED", p.Meta.AccessIssue));
+            Assert.Equal(2, quiet.Servers.Count);
+            var prompt = await Assert.ThrowsAsync<SubscriptionHwidConsentRequiredException>(() =>
+                app.ManageSubscriptionAsync(new("refresh", Id: id)));
+            Assert.Equal(SubscriptionIssue.HWID_RENEW_REQUIRED, prompt.Issue);
+            Assert.Equal(2, sent);
+            if (damaged) Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path));
+            else Assert.False(File.Exists(path));
+
+            await app.ManageSubscriptionAsync(new("refresh", Id: id, HwidConsent: true, RenewHwid: true));
+            Assert.Equal(3, sent);
+            var next = await app.ManageSubscriptionAsync(new("refresh"));
+            Assert.Null(next.Subscriptions.Single(p => p.Id == id).Meta.LastError);
+            Assert.Equal("HWID_RENEW_REQUIRED", next.Subscriptions.Single(p => p.Id == other).Meta.AccessIssue);
+            Assert.Equal(4, sent);
+        }
+        finally { CleanupDir(dir); }
+    }
+
     [Fact]
     public async Task LegacyProfileMigration_PreservesLegacyHwidWithoutDuplicatingDevice()
     {

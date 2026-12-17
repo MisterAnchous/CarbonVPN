@@ -238,12 +238,14 @@ export interface SubscriptionChange {
   importToken?: string;
   matchId?: string;
   hwidConsent?: boolean;
+  renewHwid?: boolean;
   hwidMode?: 'private' | 'denied';
   approveRoutingFingerprint?: string;
   partialMode?: 'include' | 'compatible-only';
 }
 
 export interface HwidConsentRequest {
+  renewal?: boolean;
   origin: string;
   profileId?: string | null;
   deviceLimit?: number | null;

@@ -14,7 +14,7 @@ export type ImportPrompt = { change: SubscriptionChange } & (
 // trigger at most one retry, even if the provider repeats the same request.
 export function importPrompt(change: SubscriptionChange, error: unknown): ImportPrompt | null {
   const consent = extractHwidConsentRequest(error);
-  if (consent && change.hwidConsent === undefined) return { kind: 'identity', change, consent };
+  if (consent && (consent.renewal ? !change.renewHwid : change.hwidConsent === undefined)) return { kind: 'identity', change, consent };
   const report = extractPartialConfirmReport(error);
   if (report && change.partialMode === undefined) return { kind: 'partial', change, report };
   return null;
@@ -35,11 +35,11 @@ export function ImportConfirmation({ prompt, busy, cancel, submit }: {
         <div className="hwid-consent-head">
           <Fingerprint size={20} />
           <div>
-            <strong>{t('profiles.hwidConsentTitle')}</strong>
+            <strong>{t(hwidConsent.renewal ? 'profiles.hwidRenewTitle' : 'profiles.hwidConsentTitle')}</strong>
             <p className="muted">{t('profiles.hwidConsentOrigin', { origin: hwidConsent.origin })}</p>
           </div>
         </div>
-        <p>{t('profiles.hwidConsentDesc')}</p>
+        <p>{t(hwidConsent.renewal ? 'profiles.hwidRenewDesc' : 'profiles.hwidConsentDesc')}</p>
         {hwidConsent.deviceLimit != null && hwidConsent.deviceLimit > 0 && (
           <p className="muted">{t('profiles.devicesLimit', { limit: hwidConsent.deviceLimit })}</p>
         )}
@@ -58,10 +58,10 @@ export function ImportConfirmation({ prompt, busy, cancel, submit }: {
             className="primary"
             disabled={busy}
             data-testid="hwid-consent-allow"
-            onClick={() => submit({ ...change, hwidConsent: true })}
+            onClick={() => submit({ ...change, hwidConsent: true, renewHwid: hwidConsent.renewal })}
           >
             {busy ? <RefreshGlyph busy /> : <Check size={16} />}
-            {busy ? t('sourceDialog.checking') : t('profiles.hwidConsentAllow')}
+            {busy ? t('sourceDialog.checking') : t(hwidConsent.renewal ? 'profiles.hwidRenewAllow' : 'profiles.hwidConsentAllow')}
           </button>
         </div>
       </div>

@@ -106,12 +106,13 @@ export function formatCompatibilityDifference(code: string, t: typeof translate)
 export function extractHwidConsentRequest(ex: unknown): HwidConsentRequest | null {
   if (!ex || typeof ex !== 'object') return null;
   const err = ex as BridgeError;
-  if (err.code !== 'HWID_CONSENT_REQUIRED') return null;
+  if (err.code !== 'HWID_CONSENT_REQUIRED' && err.code !== 'HWID_RENEW_REQUIRED') return null;
   const details = err.details as { origin?: unknown; profileId?: unknown; deviceLimit?: unknown } | undefined;
   const origin = typeof details?.origin === 'string' && details.origin.trim() ? details.origin.trim() : '';
   if (!origin) return null;
   return {
     origin,
+    renewal: err.code === 'HWID_RENEW_REQUIRED',
     profileId: typeof details?.profileId === 'string' ? details.profileId : null,
     deviceLimit: typeof details?.deviceLimit === 'number' ? details.deviceLimit : null,
   };
