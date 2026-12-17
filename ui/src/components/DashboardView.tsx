@@ -1,4 +1,5 @@
 import { serverId, serverLabel, targetLabel } from '../utils/servers';
+import { ImportConfirmation, importPrompt, type ImportPrompt } from './ImportConfirmation';
 import { SourceDialog } from './SourceDialog';
 import { CompatibilityDialog } from './CompatibilityDialog';
 import { profilesOf } from '../subscriptions';
@@ -25,7 +26,7 @@ import {
   Square,
   Wifi,
 } from 'lucide-react';
-import type { AppStateSnapshot, ConnectionMode, EditSubscription, ServerNodeDto } from '../types';
+import type { AppStateSnapshot, ConnectionMode, EditSubscription, SubscriptionChange, ServerNodeDto } from '../types';
 import { matchesCountryQuery, useI18n } from '../i18n';
 import { formatDuration, formatPing, formatProtocolLabel, getPingTone, stripFlagEmojis } from '../utils/formatters';
 import { CountryFlag } from './CountryFlag';
@@ -61,7 +62,6 @@ interface DashboardViewProps {
   openProfiles: () => void;
   error: string;
   onSetFavoriteServers: (serverNames: string[]) => Promise<void> | void;
-  onSetSubscriptionUrl: (url: string) => Promise<boolean>;
   onRefreshSubscription: () => Promise<void> | void;
   onSyncState?: (snapshot: AppStateSnapshot) => void;
 }
@@ -209,7 +209,6 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   view,
   error,
   onSetFavoriteServers,
-  onSetSubscriptionUrl,
   onRefreshSubscription,
   editSubscription,
   openProfiles,
@@ -250,7 +249,8 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   const suppressRowClickUntilRef = useRef<number>(0);
   const [subUrlInput, setSubUrlInput] = useState('');
   useDeepSleepBlocker(Boolean(subUrlInput.trim()));
-  const [subError, setSubError] = useState(false);
+  const [subError, setSubError] = useState('');
+  const [prompt, setPrompt] = useState<ImportPrompt | null>(null);
   const [isSavingSub, setIsSavingSub] = useState(false);
 
   const handleRecheckEnv = async () => {
@@ -461,18 +461,18 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
     window.addEventListener('pointercancel', onUp);
   };
 
-  const handleSaveSubscription = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = subUrlInput.trim();
-    if (!trimmed || isSavingSub) return;
+  const saveSubscription = async (change: SubscriptionChange) => {
+    if (isSavingSub) return;
     setIsSavingSub(true);
+    setSubError('');
     try {
-      setSubError(false);
-      if (!(await onSetSubscriptionUrl(trimmed))) {
-        setSubError(true);
-        return;
-      }
+      await editSubscription(change);
       setSubUrlInput('');
+      setPrompt(null);
+    } catch (ex) {
+      const next = importPrompt(change, ex);
+      setPrompt(next);
+      if (!next) setSubError(ex instanceof Error ? ex.message : t('app.loadSubFailed'));
     } finally {
       setIsSavingSub(false);
     }
@@ -610,38 +610,45 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                 : t('dashboard.introStartWithSub')}
             </h1>
             <p>{t('dashboard.introSubtitle')}</p>
-            <form onSubmit={handleSaveSubscription}>
+            <form onSubmit={event => {
+              event.preventDefault();
+              const source = subUrlInput.trim();
+              if (source && !prompt) void saveSubscription({ action: 'add', source });
+            }}>
               <div className="field">
                 <input
                   aria-label={t('dashboard.subLinkPlaceholder')}
                   autoComplete="off"
                   type="password"
                   placeholder={t('dashboard.subLinkPlaceholder')}
-                  aria-invalid={subError}
+                  aria-invalid={!!subError}
+                  disabled={isSavingSub}
                   value={subUrlInput}
                   onChange={(e) => {
                     setSubUrlInput(e.target.value);
-                    setSubError(false);
+                    setSubError('');
                   }}
                 />
                 <button
                   type="button"
+                  disabled={isSavingSub}
                   onClick={async () => {
                     try {
-                      setSubUrlInput(await navigator.clipboard.readText());
-                      setSubError(false);
+                      const text = await navigator.clipboard.readText();
+                      if (!text.trim()) { setSubError(t('dashboard.pasteError')); return; }
+                      setSubUrlInput(text);
+                      setSubError('');
                     } catch {
-                      setSubError(true);
+                      setSubError(t('dashboard.pasteError'));
                     }
                   }}
                 >
                   {t('dashboard.paste')}
                 </button>
               </div>
-              {subError && !state.subscription.lastError && (
-                <span role="alert">{t('dashboard.pasteError')}</span>
+              {(subError || state.subscription.lastError) && (
+                <span role="alert">{subError || state.subscription.lastError}</span>
               )}
-              {state.subscription.lastError && <span role="alert">{state.subscription.lastError}</span>}
               <button className="primary" disabled={!subUrlInput.trim() || isSavingSub}>
                 <SaveLabel busy={isSavingSub}>
                   {isSavingSub ? t('dashboard.loadingSub') : t('dashboard.addSubscription')}
@@ -667,6 +674,15 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                 </button>
               )}
             </div>
+            {prompt && (
+              <Dialog title={t('sourceDialog.titleAdd')} close={() => { if (!isSavingSub) setPrompt(null); }}>
+                <ImportConfirmation prompt={prompt} busy={isSavingSub} submit={saveSubscription}
+                  cancel={() => {
+                    setPrompt(null);
+                    if (prompt.kind === 'identity') setSubError(t('profiles.hwidConsentDeclined'));
+                  }} />
+              </Dialog>
+            )}
             {importing && <SourceDialog edit={editSubscription} close={() => setImporting(false)} />}
           </section>
         </div>

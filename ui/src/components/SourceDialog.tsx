@@ -1,11 +1,10 @@
-import { CompatibilityList } from './CompatibilityList';
+import { ImportConfirmation, importPrompt, type ImportPrompt } from './ImportConfirmation';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Camera, Check, Clipboard, FileCode2, FileImage, FileText, Fingerprint, Link2, LockKeyhole, ScanLine, ScanQrCode, SlidersHorizontal, X } from 'lucide-react';
+import { Camera, Check, Clipboard, FileCode2, FileImage, FileText, Link2, LockKeyhole, ScanLine, ScanQrCode, X } from 'lucide-react';
 import { bridge } from '../bridge';
 import { LANGUAGE_META, SUPPORTED_LANGUAGES, translate, useI18n } from '../i18n';
 import { RefreshGlyph, useDeepSleepBlocker, usePresentationState } from '../motion';
-import { affectedImportNodes, extractHwidConsentRequest, extractPartialConfirmReport } from '../subscriptions';
-import type { EditSubscription, HwidConsentRequest, ImportPreview, SubscriptionChange, SubscriptionImportReport, SubscriptionView } from '../types';
+import type { EditSubscription, ImportPreview, SubscriptionChange, SubscriptionView } from '../types';
 import { Dialog } from './Controls';
 
 export function SourceDialog({ welcome, edit, profile, close, available = [], initialPreview = null }: {
@@ -27,9 +26,7 @@ export function SourceDialog({ welcome, edit, profile, close, available = [], in
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [camera, setCamera] = useState(false);
-  const [hwidConsent, setHwidConsent] = useState<HwidConsentRequest | null>(null);
-  const [partialConfirm, setPartialConfirm] = useState<SubscriptionImportReport | null>(null);
-  const [pendingChange, setPendingChange] = useState<SubscriptionChange | null>(null);
+  const [prompt, setPrompt] = useState<ImportPrompt | null>(null);
   const video = useRef<HTMLVideoElement>(null);
   const live = useRef(true);
   const { visible } = usePresentationState();
@@ -47,9 +44,7 @@ export function SourceDialog({ welcome, edit, profile, close, available = [], in
     if (initialPreview) {
       setPreview(initialPreview);
       setReview(null);
-      setPendingChange(null);
-      setHwidConsent(null);
-      setPartialConfirm(null);
+      setPrompt(null);
       setSource('');
       setError('');
       if (initialPreview.suggestedTitle) {
@@ -153,35 +148,15 @@ export function SourceDialog({ welcome, edit, profile, close, available = [], in
     try {
       if (welcome) {
         setReview(await bridge.reviewImport(payload));
-        setPartialConfirm(null);
-        setHwidConsent(null);
-        setPendingChange(null);
+        setPrompt(null);
         return;
       }
       await edit(payload);
-      setHwidConsent(null);
-      setPartialConfirm(null);
-      setPendingChange(null);
       close();
     } catch (ex) {
-      const partial = extractPartialConfirmReport(ex);
-      if (partial && payload.partialMode === undefined) {
-        setPendingChange(payload);
-        setHwidConsent(null);
-        setPartialConfirm(partial);
-        return;
-      }
-      const consent = extractHwidConsentRequest(ex);
-      if (consent && payload.hwidConsent === undefined) {
-        setPendingChange(payload);
-        setPartialConfirm(null);
-        setHwidConsent(consent);
-      } else {
-        setHwidConsent(null);
-        setPartialConfirm(null);
-        setPendingChange(null);
-        fail(ex);
-      }
+      const next = importPrompt(payload, ex);
+      setPrompt(next);
+      if (!next) fail(ex);
     } finally {
       setBusy(false);
     }
@@ -216,11 +191,6 @@ export function SourceDialog({ welcome, edit, profile, close, available = [], in
     await executeChange(payload);
   };
 
-  const partialAffectedNodes = affectedImportNodes(partialConfirm);
-  const partialCompatibleCount = partialConfirm?.compatibleNodes ?? 0;
-  const partialCount = partialConfirm?.partialNodes ?? 0;
-  const incompatibleCount = partialConfirm?.incompatibleNodes ?? 0;
-
   return <Dialog
     title={
       welcome ? t(review ? 'start.result' : preview ? 'start.source' : 'start.welcome') :
@@ -235,119 +205,19 @@ export function SourceDialog({ welcome, edit, profile, close, available = [], in
     close={() => { if (!busy) close(); }}>
     <form className="source-form" onSubmit={e => {
       e.preventDefault();
-      if (!busy && !camera && !hwidConsent && !partialConfirm && (source.trim() || link || preview)) void submit();
+      if (!busy && !camera && !prompt && (source.trim() || link || preview)) void submit();
     }}
       onPaste={e => {
-        if (!busy && !camera && !hwidConsent && !partialConfirm && !review && !preview && e.clipboardData.files[0]?.type.startsWith('image/')) {
+        if (!busy && !camera && !prompt && !review && !preview && e.clipboardData.files[0]?.type.startsWith('image/')) {
           e.preventDefault(); void scan('clipboard');
         }
       }}>
-      {partialConfirm && pendingChange ? (
-        <div className="hwid-consent-box" data-testid="partial-compat-box">
-          <div className="hwid-consent-head">
-            <SlidersHorizontal size={20} />
-            <div>
-              <strong>{t('sourceDialog.partialTitle')}</strong>
-              <p className="muted">{t('sourceDialog.partialLead')}</p>
-            </div>
-          </div>
-          <div className="compat-summary-grid">
-            <div className="compat-stat" data-kind="compatible">
-              <span>{t('compat.statCompatible')}</span>
-              <strong>{partialCompatibleCount}</strong>
-            </div>
-            <div className="compat-stat" data-kind="partial">
-              <span>{t('compat.statPartial')}</span>
-              <strong>{partialCount}</strong>
-            </div>
-            <div className="compat-stat" data-kind="incompatible">
-              <span>{t('compat.statIncompatible')}</span>
-              <strong>{incompatibleCount}</strong>
-            </div>
-          </div>
-          {partialAffectedNodes.length > 0 && (
-            <CompatibilityList nodes={partialAffectedNodes} testId="partial-compat-nodes" />
-          )}
-          {(partialConfirm.ignoredClientSections ?? 0) > 0 && (
-            <p className="muted">{t('sourceDialog.partialIgnoredSections', { count: partialConfirm.ignoredClientSections ?? 0 })}</p>
-          )}
-          {error && <p role="alert" className="error-box">{error}</p>}
-          <div className="dialog-actions">
-            <button
-              type="button"
-              className="soft"
-              disabled={busy}
-              data-testid="partial-compat-cancel"
-              onClick={() => {
-                setPartialConfirm(null);
-                setPendingChange(null);
-                setError('');
-              }}
-            >
-              {t('common.cancel')}
-            </button>
-            {partialCompatibleCount > 0 && (
-              <button
-                type="button"
-                className="soft"
-                disabled={busy}
-                data-testid="partial-compat-only"
-                onClick={() => void executeChange({ ...pendingChange, partialMode: 'compatible-only' })}
-              >
-                {t('sourceDialog.partialOnlyCompatibleBtn', { count: partialCompatibleCount })}
-              </button>
-            )}
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              data-testid="partial-compat-include"
-              onClick={() => void executeChange({ ...pendingChange, partialMode: 'include' })}
-            >
-              {busy ? <RefreshGlyph busy /> : <Check size={16} />}
-              {busy ? t('sourceDialog.checking') : t('sourceDialog.partialIncludeBtn')}
-            </button>
-          </div>
-        </div>
-      ) : hwidConsent && pendingChange ? (
-        <div className="hwid-consent-box" data-testid="hwid-consent-box">
-          <div className="hwid-consent-head">
-            <Fingerprint size={20} />
-            <div>
-              <strong>{t('profiles.hwidConsentTitle')}</strong>
-              <p className="muted">{t('profiles.hwidConsentOrigin', { origin: hwidConsent.origin })}</p>
-            </div>
-          </div>
-          <p>{t('profiles.hwidConsentDesc')}</p>
-          {hwidConsent.deviceLimit != null && hwidConsent.deviceLimit > 0 && (
-            <p className="muted">{t('profiles.devicesLimit', { limit: hwidConsent.deviceLimit })}</p>
-          )}
-          <div className="dialog-actions">
-            <button
-              type="button"
-              className="soft"
-              disabled={busy}
-              data-testid="hwid-consent-deny"
-              onClick={() => {
-                setHwidConsent(null);
-                setPendingChange(null);
-                setError(t('profiles.hwidConsentDeclined'));
-              }}
-            >
-              {t('profiles.hwidConsentDeny')}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              data-testid="hwid-consent-allow"
-              onClick={() => void executeChange({ ...pendingChange, hwidConsent: true })}
-            >
-              {busy ? <RefreshGlyph busy /> : <Check size={16} />}
-              {busy ? t('sourceDialog.checking') : t('profiles.hwidConsentAllow')}
-            </button>
-          </div>
-        </div>
+      {prompt ? (
+        <ImportConfirmation prompt={prompt} busy={busy} submit={executeChange}
+          cancel={() => {
+            setPrompt(null);
+            setError(prompt.kind === 'identity' ? t('profiles.hwidConsentDeclined') : '');
+          }} />
       ) : <>
       {profile?.needsSource && available.length > 0 && <label>{t('sourceDialog.matchLabel')}
         <select value={link} onChange={e => { setLink(e.target.value); setError(''); setCamera(false); }}>
@@ -419,12 +289,14 @@ export function SourceDialog({ welcome, edit, profile, close, available = [], in
                 className="source-textarea"
                 data-testid="source-config-textarea"
                 spellCheck={false}
+                disabled={busy}
                 value={source}
                 onChange={e => { setError(''); setSource(e.target.value); }}
                 placeholder={t('sourceDialog.textPlaceholder')}
               />
             ) : (
               <div className="field"><Link2 size={16} /><input id="source-input-field" type="password" autoComplete="off" spellCheck={false}
+                disabled={busy}
                 value={source}
                 onPaste={e => {
                   const pasted = e.clipboardData.getData('text');

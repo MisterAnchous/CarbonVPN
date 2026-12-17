@@ -73,6 +73,10 @@ public partial class MainWindow
                     deviceLimit = ex.PartialMeta.DeviceLimit
                 });
         }
+        catch (SubscriptionAccessException ex)
+        {
+            return new IpcResponse(id, false, Error: ex.Message, Code: ex.Issue.ToString());
+        }
         catch (Exception ex)
         {
             return new IpcResponse(id, false, Error: MihomoConfigGenerator.SanitizeUiError(ex.Message));

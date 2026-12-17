@@ -17,6 +17,7 @@ import type {
 } from '../types';
 import { formatBytes, formatExpireDate, formatUpdatedTime } from '../utils/formatters';
 import { Dialog } from './Controls';
+import { ImportConfirmation } from './ImportConfirmation';
 import { SourceDialog } from './SourceDialog';
 
 function Toggle({ label, checked, onChange, disabled = false }: {
@@ -162,10 +163,13 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
     try { await edit(change); close(); }
     catch (ex) {
       const consent = extractHwidConsentRequest(ex);
-      if (consent && change.action === 'refresh' && change.id) {
+      if (consent && change.action === 'refresh' && change.id && change.hwidConsent === undefined) {
         const target = profileForConsent ?? profiles.find(p => p.id === change.id);
         setDialog({ mode: 'hwidConsent', profile: target, hwidConsent: consent });
         return;
+      }
+      if (change.action === 'refresh') {
+        setDialog(undefined);
       }
       setError(ex instanceof Error ? ex.message : t('profiles.changeError'));
     }
@@ -502,34 +506,12 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
       );
     })()}
     {dialog?.mode === 'hwidConsent' && selected && dialog.hwidConsent && (
-      <Dialog title={t('profiles.hwidConsentTitle')} close={close}>
+      <Dialog title={selected.title} close={() => { if (!busy) close(); }}>
         <div className="source-form" data-testid="hwid-consent-dialog">
-          <p>{t('profiles.hwidConsentOrigin', { origin: dialog.hwidConsent.origin })}</p>
-          <p className="muted">{t('profiles.hwidConsentDesc')}</p>
-          {dialog.hwidConsent.deviceLimit != null && dialog.hwidConsent.deviceLimit > 0 && (
-            <p className="muted">{t('profiles.devicesLimit', { limit: dialog.hwidConsent.deviceLimit })}</p>
-          )}
-          {error && <p role="alert" className="error-box">{error}</p>}
-          <div className="dialog-actions">
-            <button
-              type="button"
-              className="soft"
-              disabled={!!busy}
-              data-testid="hwid-consent-deny"
-              onClick={() => void submit({ action: 'refresh', id: selected.id, hwidConsent: false })}
-            >
-              {t('profiles.hwidConsentDeny')}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={!!busy}
-              data-testid="hwid-consent-allow"
-              onClick={() => void submit({ action: 'refresh', id: selected.id, hwidConsent: true })}
-            >
-              {t('profiles.hwidConsentAllow')}
-            </button>
-          </div>
+          <ImportConfirmation busy={!!busy}
+            prompt={{ kind: 'identity', consent: dialog.hwidConsent, change: { action: 'refresh', id: selected.id } }}
+            cancel={() => void submit({ action: 'refresh', id: selected.id, hwidConsent: false })}
+            submit={submit} />
         </div>
       </Dialog>
     )}

@@ -29,6 +29,7 @@ public sealed record SubscriptionMeta
     public DateTimeOffset? UpdatedAt { get; set; }
     public int NodeCount { get; set; }
     public string? LastError { get; set; }
+    public string? AccessIssue { get; set; }
     public string? ProviderWebPageUrl { get; set; }
     public string? SupportUrl { get; set; }
     public string? RenewLabel { get; set; }

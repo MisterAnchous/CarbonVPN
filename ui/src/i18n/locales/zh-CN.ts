@@ -284,7 +284,7 @@ export const zhCN: Record<TranslationKey, string> = {
   'dashboard.introSubtitle': '粘贴您的 VPN 服务商提供的订阅链接。',
   'dashboard.subLinkPlaceholder': '订阅链接',
   'dashboard.paste': '粘贴',
-  'dashboard.pasteError': '请检查链接，或按 Ctrl+V 手动粘贴。',
+  'dashboard.pasteError': '无法读取剪贴板。请按 Ctrl+V 粘贴链接。',
   'dashboard.loadingSub': '加载中…',
   'dashboard.addSubscription': '添加订阅',
   'dashboard.retryDownload': '重新拉取',

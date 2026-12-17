@@ -10,12 +10,12 @@ public sealed record SubscriptionLoadResult(
     List<ServerNode> Nodes,
     SubscriptionMeta Meta);
 
-public sealed class SubscriptionDeviceLimitException : InvalidOperationException
+public sealed class SubscriptionDeviceLimitException : SubscriptionAccessException
 {
     public SubscriptionMeta PartialMeta { get; }
 
     public SubscriptionDeviceLimitException(string message, SubscriptionMeta partialMeta)
-        : base(message)
+        : base(SubscriptionIssue.DEVICE_LIMIT, message)
     {
         PartialMeta = partialMeta;
     }

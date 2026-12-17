@@ -664,7 +664,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
 
     public static string ProfileError(Exception ex) => ex switch
     {
-        SubscriptionDeviceLimitException devEx => devEx.Message,
+        SubscriptionAccessException denied => denied.Message,
         SubscriptionSizeLimitException sizeEx => sizeEx.Message,
         SubscriptionRedirectException redirEx => redirEx.Message,
         InvalidDataException dataEx when !string.IsNullOrWhiteSpace(dataEx.Message) &&
@@ -822,7 +822,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
         AppConfig config = _host.GetConfig();
         if (hwidConsent == true && config.HideDeviceHwid)
         {
-            throw new InvalidOperationException(AppLocalization.T("sub.hwidBlockedGlobally"));
+            throw new SubscriptionAccessException(SubscriptionIssue.HWID_BLOCKED);
         }
 
         IReadOnlyDictionary<string, string>? identityHeaders = ResolveIdentityHeaders(
@@ -939,6 +939,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
                     Meta = old.Profile.Meta with
                     {
                         HwidConsentNeeded = false,
+                        AccessIssue = nameof(SubscriptionIssue.HWID_DECLINED),
+                        DeviceLimitReached = false,
                         LastError = AppLocalization.T("sub.hwidDeclined")
                     }
                 }
@@ -977,8 +979,12 @@ internal sealed class SubscriptionCoordinator : IDisposable
                             hwidEx.PartialMeta);
                     }
 
+                    var issue = config.HideDeviceHwid ? SubscriptionIssue.HWID_BLOCKED
+                        : alreadyDenied ? SubscriptionIssue.HWID_DECLINED : SubscriptionIssue.HWID_CONSENT_REQUIRED;
                     SubscriptionMeta merged = old.Profile.Meta with
                     {
+                        AccessIssue = issue.ToString(),
+                        DeviceLimitReached = false,
                         HwidActive = true,
                         HwidConsentNeeded = !config.HideDeviceHwid && !alreadyDenied,
                         DeviceLimit = hwidEx.PartialMeta.DeviceLimit ?? old.Profile.Meta.DeviceLimit,
@@ -986,11 +992,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
                         ProviderWebPageUrl = hwidEx.PartialMeta.ProviderWebPageUrl ?? old.Profile.Meta.ProviderWebPageUrl,
                         SupportUrl = hwidEx.PartialMeta.SupportUrl ?? old.Profile.Meta.SupportUrl,
                         RenewLabel = hwidEx.PartialMeta.RenewLabel ?? old.Profile.Meta.RenewLabel,
-                        LastError = config.HideDeviceHwid
-                            ? AppLocalization.T("sub.hwidBlockedGlobally")
-                            : alreadyDenied
-                                ? AppLocalization.T("sub.hwidDeclined")
-                                : AppLocalization.T("sub.hwidRequiredHint")
+                        LastError = SubscriptionAccessException.Describe(issue)
                     };
                     result[index] = old with { Profile = old.Profile with { Meta = merged } };
                 }
@@ -998,6 +1000,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 {
                     SubscriptionMeta merged = old.Profile.Meta with
                     {
+                        AccessIssue = devEx.Issue.ToString(),
                         DeviceLimitReached = true,
                         HwidConsentNeeded = false,
                         DeviceLimit = devEx.PartialMeta.DeviceLimit ?? old.Profile.Meta.DeviceLimit,
@@ -1012,7 +1015,14 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 catch (Exception ex)
                 {
                     // Never propagate an exception containing a raw URL or YAML.
-                    result[index] = old with { Profile = old.Profile with { Meta = old.Profile.Meta with { LastError = ProfileError(ex) } } };
+                    SubscriptionMeta failed = old.Profile.Meta with
+                    {
+                        AccessIssue = (ex as SubscriptionAccessException)?.Issue.ToString(),
+                        HwidConsentNeeded = false,
+                        DeviceLimitReached = false,
+                        LastError = ProfileError(ex)
+                    };
+                    result[index] = old with { Profile = old.Profile with { Meta = failed } };
                 }
             }).ConfigureAwait(false);
         return (result, selected.Any(i => original[i].Profile.Enabled && result[i].Source != original[i].Source));
@@ -1037,7 +1047,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
         if (change.Action is "add" or "replace")
         {
             if (change.HwidConsent == false)
-                throw new InvalidOperationException(AppLocalization.T("sub.hwidDeclined"));
+                throw new SubscriptionAccessException(SubscriptionIssue.HWID_DECLINED);
 
             var input = SubscriptionCatalog.Inspect(change.Source ?? "");
             string? localHash = input.Local ? SourcePayload.ComputeBodyHash(input.Source) : null;
@@ -1078,12 +1088,12 @@ internal sealed class SubscriptionCoordinator : IDisposable
             catch (SubscriptionHwidConsentRequiredException hwidEx)
             {
                 if (_host.GetConfig().HideDeviceHwid)
-                    throw new InvalidOperationException(AppLocalization.T("sub.hwidBlockedGlobally"));
+                    throw new SubscriptionAccessException(SubscriptionIssue.HWID_BLOCKED);
                 if (change.HwidConsent == true)
-                    throw new InvalidOperationException(AppLocalization.T("sub.hwidRequiredHint"));
+                    throw new SubscriptionAccessException(SubscriptionIssue.HWID_REJECTED);
                 throw new SubscriptionHwidConsentRequiredException(hwidEx.Message, hwidEx.Origin, entry?.Profile.Id, hwidEx.PartialMeta);
             }
-            catch (InvalidOperationException) when (change.HwidConsent == true && _host.GetConfig().HideDeviceHwid) { throw; }
+            catch (SubscriptionAccessException) { throw; }
             catch (Exception ex) { throw new InvalidOperationException(ProfileError(ex)); }
         }
         else if (change.Action == "edit" && entry != null)
@@ -1103,6 +1113,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
                     Meta = profile.Meta with
                     {
                         HwidConsentNeeded = false,
+                        AccessIssue = clearHwidError ? null : profile.Meta.AccessIssue,
                         LastError = clearHwidError ? null : profile.Meta.LastError
                     }
                 };

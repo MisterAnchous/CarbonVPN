@@ -286,7 +286,7 @@ export const ru = {
   'dashboard.introSubtitle': 'Вставьте ссылку, которую вы получили у своего VPN-провайдера.',
   'dashboard.subLinkPlaceholder': 'Ссылка подписки',
   'dashboard.paste': 'Вставить',
-  'dashboard.pasteError': 'Проверьте ссылку или вставьте её вручную через Ctrl+V.',
+  'dashboard.pasteError': 'Не удалось прочитать буфер обмена. Вставьте ссылку через Ctrl+V.',
   'dashboard.loadingSub': 'Загружаем…',
   'dashboard.addSubscription': 'Добавить подписку',
   'dashboard.retryDownload': 'Повторить загрузку',

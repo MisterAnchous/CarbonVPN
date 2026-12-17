@@ -450,6 +450,118 @@ public sealed class PanelsAndHwidTests
         Assert.False(okRes.Meta.DeviceLimitReached);
     }
 
+    [Theory]
+    [InlineData(200, true)]
+    [InlineData(200, false)]
+    [InlineData(403, false)]
+    [InlineData(404, false)]
+    public async Task CompatibilityLimitWithMissingIdRequiresConsentEvenWithParseableNodes(int status, bool hasNodes)
+    {
+        int hits = 0;
+        using LocalHttpServer server = new((_, headers) =>
+        {
+            Interlocked.Increment(ref hits);
+            if (headers.ContainsKey("x-hwid"))
+                return (200, "OK", new() { ["x-hwid-active"] = "true", ["x-hwid-limit"] = "1" }, Encoding.UTF8.GetBytes(SyntheticYaml));
+            return (status, "Test", new()
+            {
+                ["x-hwid-active"] = "true", ["x-hwid-limit"] = "true", ["x-hwid-not-supported"] = "true"
+            }, hasNodes ? Encoding.UTF8.GetBytes(SyntheticVlessUri) : []);
+        });
+        var dir = CreateTempDir("compat");
+        try
+        {
+            using var controller = new VpnController(dir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
+            await controller.InitializeAsync();
+            var ask = await Assert.ThrowsAsync<SubscriptionHwidConsentRequiredException>(() =>
+                controller.ManageSubscriptionAsync(new("add", Source: server.Origin)));
+            Assert.False(ask.PartialMeta.DeviceLimitReached);
+            Assert.True(ask.PartialMeta.HwidConsentNeeded);
+            Assert.Empty(controller.GetSnapshot().Subscriptions);
+            Assert.Equal(1, hits);
+
+            var after = await controller.ManageSubscriptionAsync(new("add", Source: server.Origin, HwidConsent: true));
+            var meta = Assert.Single(after.Subscriptions).Meta;
+            Assert.Equal(1, meta.DeviceLimit);
+            Assert.False(meta.DeviceLimitReached);
+            Assert.False(meta.HwidConsentNeeded);
+            Assert.Equal(2, hits);
+        }
+        finally { CleanupDir(dir); }
+    }
+
+    [Theory]
+    [InlineData(403, "X-HWID required for device limit verification", SubscriptionIssue.HWID_CONSENT_REQUIRED)]
+    [InlineData(404, "HWID missing, device limit not reached", SubscriptionIssue.HWID_CONSENT_REQUIRED)]
+    [InlineData(404, "HWID required", SubscriptionIssue.HWID_CONSENT_REQUIRED)]
+    [InlineData(403, "Rate limit exceeded - HWID required", SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT)]
+    [InlineData(429, "HWID required", SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT)]
+    [InlineData(403, "Your subscription expired", SubscriptionIssue.SUBSCRIPTION_INACTIVE)]
+    [InlineData(403, "HWID device limit exceeded", SubscriptionIssue.DEVICE_LIMIT)]
+    [InlineData(403, "Превышен лимит устройств", SubscriptionIssue.DEVICE_LIMIT)]
+    [InlineData(404, "Not found", null)]
+    [InlineData(500, "HWID required", null)]
+    public void QuotaAndStatusTextDoNotImplyCapacityDenial(int status, string message, SubscriptionIssue? expected)
+    {
+        using var response = new HttpResponseMessage((System.Net.HttpStatusCode)status);
+        response.Headers.TryAddWithoutValidation("x-hwid-limit", "1");
+        response.Headers.TryAddWithoutValidation("x-hwid-active", "true");
+        Assert.Equal(expected, SubscriptionAccess.Classify(response.Headers, response.StatusCode, message));
+    }
+
+    [Theory]
+    [InlineData(true, false, 200, SubscriptionIssue.HWID_REJECTED)]
+    [InlineData(true, true, 200, SubscriptionIssue.HWID_CONFLICT)]
+    [InlineData(false, true, 200, SubscriptionIssue.DEVICE_LIMIT)]
+    [InlineData(false, true, 401, SubscriptionIssue.DEVICE_LIMIT)]
+    public async Task DeniedResponseNeverReplacesSavedNodes(bool missing, bool full, int status, SubscriptionIssue issue)
+    {
+        int hits = 0;
+        using LocalHttpServer server = new((_, _) =>
+        {
+            if (Interlocked.Increment(ref hits) == 1) return (200, "OK", [], Encoding.UTF8.GetBytes(SyntheticYaml));
+            return (status, "Test", new()
+            {
+                ["x-hwid-not-supported"] = missing.ToString(), ["x-hwid-max-devices-reached"] = full.ToString(),
+                ["x-hwid-limit"] = "true"
+            }, Encoding.UTF8.GetBytes(SyntheticVlessUri));
+        });
+        var dir = CreateTempDir("preserve");
+        try
+        {
+            using (var app = new VpnController(dir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true })
+            {
+                await app.InitializeAsync();
+                var initial = await app.ManageSubscriptionAsync(new("add", Source: server.Origin, HwidConsent: true));
+                var profile = Assert.Single(initial.Subscriptions);
+                var after = await app.ManageSubscriptionAsync(new("refresh", Id: profile.Id));
+                Assert.Equal(Assert.Single(initial.Servers).Name, Assert.Single(after.Servers).Name);
+                var meta = Assert.Single(after.Subscriptions).Meta;
+                Assert.Equal(issue.ToString(), meta.AccessIssue);
+                Assert.Equal(issue == SubscriptionIssue.DEVICE_LIMIT, meta.DeviceLimitReached);
+                Assert.False(meta.HwidConsentNeeded);
+                Assert.NotNull(meta.LastError);
+            }
+            using var reopened = new VpnController(dir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
+            await reopened.InitializeAsync();
+            Assert.NotNull(Assert.Single(reopened.GetSnapshot().Subscriptions).Meta.LastError);
+            Assert.Equal(2, hits);
+        }
+        finally { CleanupDir(dir); }
+    }
+
+    [Fact]
+    public async Task RedirectCannotRequestConsentForTheOriginalProvider()
+    {
+        using LocalHttpServer target = new((_, _) => (404, "No ID",
+            new() { ["x-hwid-not-supported"] = "true" }, []));
+        using LocalHttpServer server = new((_, _) => (302, "Redirect",
+            new() { ["Location"] = target.Origin }, []));
+        var error = await Assert.ThrowsAsync<SubscriptionAccessException>(() =>
+            SubscriptionService.DownloadDetailedAsync(server.Origin, null, null, null, null, null, CancellationToken.None));
+        Assert.Equal(SubscriptionIssue.HWID_REDIRECT, error.Issue);
+    }
+
     [Fact]
     public void HappDeepLinks_OpenAddAccepted_CryptHintLocalized_ControlIgnored_LegacyPreserved()
     {

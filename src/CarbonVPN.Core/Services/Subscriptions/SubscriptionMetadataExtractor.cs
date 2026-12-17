@@ -207,8 +207,9 @@ internal static partial class SubscriptionMetadataExtractor
         string? contentDispositionFileName = null,
         SubscriptionMeta? yamlMeta = null)
     {
+        var headers = rawHeaders.ToArray();
         Dictionary<string, string> map = new(StringComparer.OrdinalIgnoreCase);
-        foreach (KeyValuePair<string, IEnumerable<string>> kv in rawHeaders)
+        foreach (KeyValuePair<string, IEnumerable<string>> kv in headers)
         {
             string joined = string.Join("; ", kv.Value).Trim();
             if (!string.IsNullOrEmpty(joined))
@@ -310,13 +311,8 @@ internal static partial class SubscriptionMetadataExtractor
             ApplyDeviceSpecHeader(devicesSpec, meta);
         }
 
-        string[] deviceLimitHeaders =
-        [
-            "flclashx-device-limit", "flclashx-hwid-limit", "flclashx-max-devices", "flclashx-devices-limit",
-            "hwid-device-limit", "x-device-limit", "device-limit", "max-devices", "x-hwid-limit"
-        ];
         bool limitSetFromHeader = false;
-        foreach (string headerName in deviceLimitHeaders)
+        foreach (string headerName in SubscriptionAccess.QuotaHeaders)
         {
             string? limitHeader = FirstHeader(headerName);
             if (limitHeader is null)
@@ -330,12 +326,6 @@ internal static partial class SubscriptionMetadataExtractor
             {
                 meta.DeviceLimit = limitVal;
                 limitSetFromHeader = true;
-            }
-            else if (limitHeader.Equals("true", StringComparison.OrdinalIgnoreCase) ||
-                     limitHeader.Equals("exceeded", StringComparison.OrdinalIgnoreCase) ||
-                     limitHeader.Equals("reached", StringComparison.OrdinalIgnoreCase))
-            {
-                meta.DeviceLimitReached = true;
             }
         }
         if (!limitSetFromHeader && yamlMeta?.DeviceLimit is > 0)
@@ -357,23 +347,14 @@ internal static partial class SubscriptionMetadataExtractor
             meta.ActiveDevices = yamlMeta.ActiveDevices;
         }
 
-        string? limitReachedHeader = FirstHeader(
-            "flclashx-hwid-limit-reached", "flclashx-device-limit-exceeded",
-            "x-hwid-limit-reached", "x-device-limit-exceeded", "x-hwid-max-devices-reached");
-        if (limitReachedHeader is not null && IsTruthyHeaderValue(limitReachedHeader))
-        {
-            meta.DeviceLimitReached = true;
-        }
+        var issue = SubscriptionAccess.Classify(headers, HttpStatusCode.OK);
+        meta.DeviceLimitReached = issue == SubscriptionIssue.DEVICE_LIMIT;
+        meta.HwidConsentNeeded = issue == SubscriptionIssue.HWID_CONSENT_REQUIRED;
 
         string? hwidActiveHeader = FirstHeader("x-hwid-active");
         if (hwidActiveHeader is not null && IsTruthyHeaderValue(hwidActiveHeader))
         {
             meta.HwidActive = true;
-        }
-
-        if (meta.DeviceLimit is > 0 && meta.ActiveDevices is > 0 && meta.ActiveDevices > meta.DeviceLimit)
-        {
-            meta.DeviceLimitReached = true;
         }
 
         string? updateIntervalRaw = FirstHeader("Profile-Update-Interval", "flclashx-update-interval");
@@ -417,123 +398,9 @@ internal static partial class SubscriptionMetadataExtractor
             docMeta?.ToPartialMeta());
     }
 
-    public static bool IsDeviceLimitErrorResponse(HttpResponseMessage response, string? shortBody, bool allowSuccessStatus = false)
-    {
-        bool isErrorStatus = response.StatusCode is
-            HttpStatusCode.BadRequest or
-            HttpStatusCode.Forbidden or
-            HttpStatusCode.NotFound or
-            HttpStatusCode.Conflict or
-            HttpStatusCode.TooManyRequests;
-
-        if (!isErrorStatus && !allowSuccessStatus)
-        {
-            return false;
-        }
-
-        foreach (string header in new[]
-        {
-            "flclashx-hwid-limit-reached", "flclashx-device-limit-exceeded",
-            "x-hwid-limit-reached", "x-device-limit-exceeded", "x-hwid-max-devices-reached"
-        })
-        {
-            if (TryGetHeader(response.Headers, header, out string? v) && IsTruthyHeaderValue(v))
-            {
-                return true;
-            }
-        }
-
-        // Capacity/hybrid headers like x-hwid-limit: 3 or flclashx-device-limit: 5 report the plan's
-        // device quota even on unrelated 403/404/429 responses; only explicit status words mean exceeded.
-        foreach (string header in new[]
-        {
-            "x-hwid-limit", "flclashx-hwid-limit",
-            "x-device-limit", "flclashx-device-limit", "hwid-device-limit"
-        })
-        {
-            if (TryGetHeader(response.Headers, header, out string? v) && !string.IsNullOrWhiteSpace(v))
-            {
-                string norm = v.Trim();
-                if (norm.Equals("true", StringComparison.OrdinalIgnoreCase) ||
-                    norm.Equals("exceeded", StringComparison.OrdinalIgnoreCase) ||
-                    norm.Equals("reached", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
-
-        if (isErrorStatus && !string.IsNullOrWhiteSpace(shortBody))
-        {
-            string lower = shortBody.ToLowerInvariant();
-            if (lower.Contains("hwid", StringComparison.Ordinal) &&
-                (lower.Contains("limit", StringComparison.Ordinal) || lower.Contains("лимит", StringComparison.Ordinal) ||
-                 lower.Contains("max device", StringComparison.Ordinal)))
-            {
-                return true;
-            }
-
-            if (lower.Contains("device limit", StringComparison.Ordinal) ||
-                lower.Contains("devices limit", StringComparison.Ordinal) ||
-                lower.Contains("max devices", StringComparison.Ordinal) ||
-                lower.Contains("лимит устройств", StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    public static bool IsHwidMissingResponse(HttpResponseMessage response, string? shortBody, bool sentDeviceIdentity, bool allowSuccessStatus = false)
-    {
-        if (sentDeviceIdentity)
-        {
-            return false;
-        }
-
-        // Never confuse an explicit device-limit-reached response with missing HWID.
-        if (IsDeviceLimitErrorResponse(response, shortBody, allowSuccessStatus: true))
-        {
-            return false;
-        }
-
-        if (TryGetHeader(response.Headers, "x-hwid-not-supported", out string? notSupported) &&
-            IsTruthyHeaderValue(notSupported))
-        {
-            return true;
-        }
-
-        bool isErrorStatus = response.StatusCode is
-            HttpStatusCode.BadRequest or
-            HttpStatusCode.Forbidden or
-            HttpStatusCode.NotAcceptable or
-            HttpStatusCode.PreconditionRequired;
-
-        if ((isErrorStatus || allowSuccessStatus) &&
-            TryGetHeader(response.Headers, "x-hwid-active", out string? hwidActive) &&
-            IsTruthyHeaderValue(hwidActive))
-        {
-            return true;
-        }
-
-        if (isErrorStatus && !string.IsNullOrWhiteSpace(shortBody))
-        {
-            string lower = shortBody.ToLowerInvariant();
-            if ((lower.Contains("x-hwid", StringComparison.Ordinal) || lower.Contains("hwid", StringComparison.Ordinal)) &&
-                (lower.Contains("required", StringComparison.Ordinal) ||
-                 lower.Contains("missing", StringComparison.Ordinal) ||
-                 lower.Contains("not supported", StringComparison.Ordinal) ||
-                 lower.Contains("not provided", StringComparison.Ordinal) ||
-                 lower.Contains("обязател", StringComparison.Ordinal) ||
-                 lower.Contains("требует", StringComparison.Ordinal)))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    public static bool IsDeviceLimitErrorResponse(HttpResponseMessage response, string? shortBody) =>
+        !response.IsSuccessStatusCode &&
+        SubscriptionAccess.Classify(response.Headers, response.StatusCode, shortBody) == SubscriptionIssue.DEVICE_LIMIT;
 
     internal static bool IsTruthyHeaderValue(string? raw)
     {
@@ -588,18 +455,6 @@ internal static partial class SubscriptionMetadataExtractor
         }
 
         return meta;
-    }
-
-    internal static bool TryGetHeader(HttpResponseHeaders headers, string name, out string? value)
-    {
-        if (headers.TryGetValues(name, out IEnumerable<string>? values))
-        {
-            value = string.Join("; ", values);
-            return true;
-        }
-
-        value = null;
-        return false;
     }
 
     private static void ApplyDeviceSpecHeader(string raw, SubscriptionMeta meta)

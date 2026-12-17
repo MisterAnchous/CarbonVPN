@@ -286,7 +286,7 @@ export const en: Record<TranslationKey, string> = {
   'dashboard.introSubtitle': 'Paste the subscription link from your VPN provider.',
   'dashboard.subLinkPlaceholder': 'Subscription link',
   'dashboard.paste': 'Paste',
-  'dashboard.pasteError': 'Check the link or paste it manually with Ctrl+V.',
+  'dashboard.pasteError': 'Could not read the clipboard. Paste the link with Ctrl+V.',
   'dashboard.loadingSub': 'Loading…',
   'dashboard.addSubscription': 'Add subscription',
   'dashboard.retryDownload': 'Retry download',

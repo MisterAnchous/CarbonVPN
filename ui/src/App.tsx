@@ -1,3 +1,4 @@
+import { Dialog } from './components/Controls';
 import { checkDemoUpdate, installDemoUpdate, runDemoGeminiCalibration } from './demoActions';
 import { editDemoProfile } from './subscriptions';
 import { serverId } from './utils/servers';
@@ -22,6 +23,7 @@ import { ToastStack } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
 import { GuardNotice } from './components/GuardCard';
 import { FirstConnection } from './components/FirstConnection';
+import { ImportConfirmation, importPrompt, type ImportPrompt } from './components/ImportConfirmation';
 import { SourceDialog } from './components/SourceDialog';
 import { TunnelsView } from './components/TunnelsView';
 import { MOCK_APP_STATE, MOCK_RADAR_ITEMS, MOCK_RUNNING_APPS } from './mockState';
@@ -77,6 +79,7 @@ export const App: React.FC = () => {
   const [profileBusy, setProfileBusy] = useState<string | null>(null);
   const profileBusyRef = useRef(profileBusy);
   profileBusyRef.current = profileBusy;
+  const [refreshPrompt, setRefreshPrompt] = useState<ImportPrompt | null>(null);
   const [lastRefresh, setLastRefresh] = useState<string>();
   const [pendingDeepLink, setPendingDeepLink] = useState<ImportPreview | null>(null);
   const [isInitialLoading, setIsInitialLoading] = useState(isNative);
@@ -224,7 +227,7 @@ export const App: React.FC = () => {
         ? await bridge.manageSubscription(change)
         : editDemoProfile(stateRef.current, change);
       setState(result);
-      if (change.action === 'refresh') {
+      if (change.action === 'refresh' && change.hwidConsent !== false) {
         const failed = result.subscriptions?.filter(p =>
           (change.id ? p.id === change.id : p.enabled) && p.meta.lastError);
         if (failed?.length) throw new Error(failed.map(p => p.title + ' — ' + p.meta.lastError).join(' · '));
@@ -237,15 +240,21 @@ export const App: React.FC = () => {
     }
   }, [isNative]);
 
-  const handleRefreshSubscription = useCallback(async () => {
-    try { await editSubscription({ action: 'refresh' }); }
-    catch (err) { showError(err instanceof Error ? err.message : translate('app.refreshSubsFailed')); }
+  const refreshProfiles = useCallback(async (change: SubscriptionChange) => {
+    try {
+      await editSubscription(change);
+      setRefreshPrompt(null);
+    } catch (err) {
+      const next = importPrompt(change, err);
+      setRefreshPrompt(next);
+      if (!next) showError(err instanceof Error ? err.message : translate('app.refreshSubsFailed'));
+    }
   }, [editSubscription, showError]);
 
-  const handleSetSubscriptionUrl = useCallback(async (source: string) => {
-    try { await editSubscription({ action: 'add', source }); return true; }
-    catch (err) { showError(err instanceof Error ? err.message : translate('app.loadSubFailed')); return false; }
-  }, [editSubscription, showError]);
+  const handleRefreshSubscription = useCallback(() => {
+    const active = stateRef.current.subscriptions?.filter(p => p.enabled && !p.isLocal && !p.needsSource);
+    return refreshProfiles({ action: 'refresh', id: active?.length === 1 ? active[0].id : undefined });
+  }, [refreshProfiles]);
 
   const handlePingServer = useCallback(async (name: string) => {
     if (isNative) {
@@ -867,7 +876,6 @@ export const App: React.FC = () => {
                   onSetFavoriteServers={handleSetFavoriteServers}
                   editSubscription={editSubscription}
                   openProfiles={handleOpenProfiles}
-                  onSetSubscriptionUrl={handleSetSubscriptionUrl}
                   onRefreshSubscription={handleRefreshSubscription}
                   onSyncState={setState}
                 />
@@ -987,6 +995,12 @@ export const App: React.FC = () => {
           />
         )}
 
+        {refreshPrompt && (
+          <Dialog title={t('profiles.title')} close={() => { if (!profileBusy) setRefreshPrompt(null); }}>
+            <ImportConfirmation prompt={refreshPrompt} busy={!!profileBusy} submit={refreshProfiles}
+              cancel={() => void refreshProfiles({ ...refreshPrompt.change, hwidConsent: false })} />
+          </Dialog>
+        )}
         <ToastStack
           toasts={visibleToasts}
           onDismiss={dismissToast}

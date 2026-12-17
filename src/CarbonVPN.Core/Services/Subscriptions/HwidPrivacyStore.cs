@@ -28,7 +28,7 @@ public static class SubscriptionHwidModes
 /// requires HWID (e.g., Remnawave <c>x-hwid-not-supported: true</c>) and the user has not
 /// yet approved sending a per-provider device pseudonym to this origin.
 /// </summary>
-public sealed class SubscriptionHwidConsentRequiredException : InvalidOperationException
+public sealed class SubscriptionHwidConsentRequiredException : SubscriptionAccessException
 {
     public string Origin { get; }
     public string? ProfileId { get; }
@@ -39,7 +39,7 @@ public sealed class SubscriptionHwidConsentRequiredException : InvalidOperationE
         string origin,
         string? profileId,
         SubscriptionMeta partialMeta)
-        : base(message)
+        : base(SubscriptionIssue.HWID_CONSENT_REQUIRED, message)
     {
         Origin = origin;
         ProfileId = profileId;

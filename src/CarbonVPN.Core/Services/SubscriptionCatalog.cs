@@ -320,7 +320,14 @@ internal sealed class SubscriptionCatalog(string dataDir)
             {
                 ImportReport = profile.Meta.ImportReport ?? normalized.ToSafeReport()
             };
-            return Create(profile, compactSource, nodes, loadedMeta);
+            var entry = Create(profile, compactSource, nodes, loadedMeta);
+            // Recreate only known access messages in the current language. Never
+            // surface an arbitrary string or a stale file-lock error from disk.
+            var meta = entry.Profile.Meta;
+            if (Enum.TryParse<SubscriptionIssue>(meta.AccessIssue, out var issue) &&
+                Enum.IsDefined(issue) && issue.ToString() == meta.AccessIssue)
+                meta.LastError = SubscriptionAccessException.Describe(issue);
+            return entry;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

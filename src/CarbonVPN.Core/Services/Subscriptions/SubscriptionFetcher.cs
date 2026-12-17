@@ -115,7 +115,7 @@ internal sealed class SubscriptionFetcher
 
         string initialOrigin = HwidPrivacyStore.NormalizeOrigin(url)
             ?? $"{initialUri.Scheme.ToLowerInvariant()}://{initialUri.Authority.ToLowerInvariant()}";
-        bool sentDeviceIdentity = identityHeaders is { Count: > 0 };
+        bool sentDeviceIdentity = identityHeaders?.ContainsKey("x-hwid") == true;
 
         List<FetchStrategy> attempts = [];
         bool loopback = initialUri.IsLoopback;
@@ -170,7 +170,7 @@ internal sealed class SubscriptionFetcher
                         if (!response.IsSuccessStatusCode)
                         {
                             string? errSnippet = await TryReadErrorSnippetAsync(response, ct).ConfigureAwait(false);
-                            ThrowIfHwidSignalError(response, errSnippet, sentDeviceIdentity && !redirectedCrossOrigin, initialOrigin, allowSuccessStatus: false);
+                            ThrowIfAccessDenied(response, errSnippet, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
 
                             lastException = new HttpRequestException(
                                 $"HTTP {(int)response.StatusCode} ({response.ReasonPhrase})",
@@ -191,6 +191,8 @@ internal sealed class SubscriptionFetcher
                             break;
                         }
 
+                        // An explicit refusal takes priority over any parseable placeholder.
+                        ThrowIfAccessDenied(response, null, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
                         receivedAnyHttp200 = true;
                         string body = await ReadResponseBodyBoundedAsync(response, ct).ConfigureAwait(false);
                         NormalizedSubscription normalized = _pipeline.Parse(body, _limits, includePartial);
@@ -220,9 +222,7 @@ internal sealed class SubscriptionFetcher
                                 RawRoutingHeader: rawRouting);
                         }
 
-                        // Remnawave may return HTTP 200 with empty or placeholder-only body alongside HWID headers.
-                        string snippet = body.Length > 512 ? body[..512] : body;
-                        ThrowIfHwidSignalError(response, snippet, sentDeviceIdentity && !redirectedCrossOrigin, initialOrigin, allowSuccessStatus: true);
+                        ThrowIfAccessDenied(response, body, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
 
                         bool isHtml = normalized.Format.Kind == SubscriptionFormatKind.Html || FormatDetector.LooksLikeHtml(body);
                         if (isHtml)
@@ -236,11 +236,7 @@ internal sealed class SubscriptionFetcher
                         }
                     }
                 }
-                catch (SubscriptionDeviceLimitException)
-                {
-                    throw;
-                }
-                catch (SubscriptionHwidConsentRequiredException)
+                catch (SubscriptionAccessException)
                 {
                     throw;
                 }
@@ -283,33 +279,35 @@ internal sealed class SubscriptionFetcher
             lastException);
     }
 
-    private static void ThrowIfHwidSignalError(
-        HttpResponseMessage response,
-        string? shortBody,
-        bool sentDeviceIdentity,
-        string origin,
-        bool allowSuccessStatus)
+    private static void ThrowIfAccessDenied(HttpResponseMessage response, string? errorText,
+        bool sentIdentity, bool crossOrigin, string origin)
     {
-        if (SubscriptionMetadataExtractor.IsDeviceLimitErrorResponse(response, shortBody, allowSuccessStatus))
+        var issue = SubscriptionAccess.Classify(response.Headers, response.StatusCode,
+            errorText, sentIdentity && !crossOrigin, crossOrigin);
+        if (issue is null) return;
+        if (issue == SubscriptionIssue.DEVICE_LIMIT)
         {
             SubscriptionMeta partial = new() { DeviceLimitReached = true };
             SubscriptionMetadataExtractor.ApplyHeadersToMeta(response.Headers, response.Content.Headers, partial);
             partial.DeviceLimitReached = true;
+            partial.HwidConsentNeeded = false;
             string limitMsg = partial.DeviceLimit is > 0
                 ? AppLocalization.F("sub.deviceLimitWithMax", partial.DeviceLimit)
                 : AppLocalization.T("sub.deviceLimitGeneric");
             throw new SubscriptionDeviceLimitException(limitMsg, partial);
         }
 
-        if (SubscriptionMetadataExtractor.IsHwidMissingResponse(response, shortBody, sentDeviceIdentity, allowSuccessStatus))
+        if (issue == SubscriptionIssue.HWID_CONSENT_REQUIRED)
         {
             SubscriptionMeta partial = new() { HwidActive = true, HwidConsentNeeded = true };
             SubscriptionMetadataExtractor.ApplyHeadersToMeta(response.Headers, response.Content.Headers, partial);
             partial.HwidActive = true;
+            partial.DeviceLimitReached = false;
             partial.HwidConsentNeeded = true;
             string msg = AppLocalization.F("sub.hwidConsentRequired", origin);
             throw new SubscriptionHwidConsentRequiredException(msg, origin, profileId: null, partial);
         }
+        throw new SubscriptionAccessException(issue.Value);
     }
 
     internal static bool IsSameOrigin(Uri left, Uri right) =>
