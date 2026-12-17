@@ -104,6 +104,22 @@ try {
 
     & $signTool -Action GenerateManifest -Version '2.1.0' -ReleaseDir $releaseDir -IssuedAtUtc '2026-12-14T10:00:00Z' -ValidDays 90 | Out-Null
 
+    # The detached signature covers the exact bytes. Independent PowerShell
+    # processes can randomize ordinary hashtables even for the same release.
+    $generated = Join-Path $releaseDir 'release.json'
+    $originalHash = (Get-FileHash -LiteralPath $generated -Algorithm SHA256).Hash
+    $pwsh = Join-Path $PSHOME 'pwsh.exe'
+    & $pwsh -NoLogo -NoProfile -NonInteractive -File $signTool -Action GenerateManifest -Version '2.1.0' `
+        -ReleaseDir $releaseDir -IssuedAtUtc '2026-12-14T10:00:00Z' -ValidDays 90 | Out-Null
+    if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $generated -Algorithm SHA256).Hash -cne $originalHash) {
+        throw 'Manifest bytes changed in a second PowerShell process.'
+    }
+    $entries = (Get-Content -Raw -LiteralPath $generated | ConvertFrom-Json).files
+    if (($entries.kind -join ',') -cne 'installer,portable,core-source,checksums') { throw 'Unexpected release asset order.' }
+    foreach ($entry in $entries) {
+        if (($entry.PSObject.Properties.Name -join ',') -cne 'name,kind,size,sha256') { throw 'Unexpected manifest field order.' }
+    }
+
     # 5. Sign with encrypted primary key and verify cleanly against temp ReleaseTrustKeys.cs.
     $signOutput = (& $signTool -Action Sign -ReleaseDir $releaseDir -PrivateKeyPath $primaryPriv -KeyId 'test-primary-2026' -PassphraseEnv $passEnvName -TargetCsPath $tempCs -NowUtc '2026-12-14T12:00:00Z') -join "`n"
     if ($signOutput -match 'BEGIN [A-Z ]*PRIVATE KEY') {

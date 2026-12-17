@@ -639,8 +639,10 @@ function Invoke-GenerateManifest {
         $sumsMap[$Matches[2]] = $Matches[1]
     }
 
-    $entries = [System.Collections.Generic.List[hashtable]]::new()
-    foreach ($item in ($catalog | Sort-Object { $_.Name })) {
+    # Keep the fixed catalog order and the ordered JSON fields. A list of
+    # hashtables silently discards insertion order when it converts the entry.
+    $entries = [System.Collections.Generic.List[System.Collections.Specialized.OrderedDictionary]]::new()
+    foreach ($item in $catalog) {
         $fullPath = Join-Path $dir $item.Name
         if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
             if ($item.Required) {
