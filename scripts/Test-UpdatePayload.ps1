@@ -49,6 +49,9 @@ try {
         [string[]]$flags = if ($mode -eq 'mirror') { '/MIR' } else { '/E','/IS','/IT' }
         $result = & "$env:SystemRoot\System32\robocopy.exe" $staged $target @flags /XJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP
         if ($LASTEXITCODE -ge 8) { throw "Legacy copy failed ($LASTEXITCODE). $result" }
+        # GitHub's pwsh wrapper propagates the last native exit code. Robocopy
+        # reports successful copies with nonzero codes. Verify the bytes below.
+        $global:LASTEXITCODE = 0
         foreach ($file in 'CarbonVPN.exe', 'wwwroot\index.html') {
             if ([IO.File]::ReadAllText((Join-Path $target $file)) -ne 'new') { throw "$mode skipped $file." }
         }
