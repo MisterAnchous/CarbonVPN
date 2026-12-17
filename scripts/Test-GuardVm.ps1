@@ -187,7 +187,7 @@ function Assert-Locked {
         throw 'Physical-interface IPv6 TCP connection was not blocked.'
     }
     if ($TestDnsAddress -and -not (Test-LabUdpBlocked $TestDnsAddress 53)) {
-        throw 'Physical-interface UDP/53 DNS probe was not blocked by WFP.'
+        throw 'UDP/53 send returned without a socket error. Verify delivery using a paired packet capture before concluding that DNS escaped.'
     }
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     try {
@@ -202,9 +202,9 @@ function Invoke-ServiceCrashRecoveryCheck {
     $oldPid = [int]$svcProc.ProcessId
     Stop-Process -Id $oldPid -Force
     Assert-Locked
-    $deadline = [Environment]::TickCount64 + 15000
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     $restarted = $false
-    while ([Environment]::TickCount64 -lt $deadline) {
+    while ($timer.ElapsedMilliseconds -lt 15000) {
         $cur = Get-CimInstance Win32_Service -Filter "Name='CarbonVPNGuard'"
         if ($cur -and $cur.State -eq 'Running' -and [int]$cur.ProcessId -ne $oldPid -and [int]$cur.ProcessId -gt 0) {
             $restarted = $true

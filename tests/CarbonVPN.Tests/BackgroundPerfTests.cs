@@ -464,7 +464,8 @@ public sealed class BackgroundPerfTests
             }
         });
 
-        Task pipeTask = Task.Run(async () =>
+        // Create the first pipe before the client can start its connection timeout.
+        async Task ServePipeAsync()
         {
             while (!cts.IsCancellationRequested)
             {
@@ -512,8 +513,9 @@ public sealed class BackgroundPerfTests
 
                 await CoreProtocol.WriteMessageAsync(server, resp, CoreProtocol.MaxResponseBytes, cts.Token);
             }
-        });
+        }
 
+        Task pipeTask = ServePipeAsync();
         try
         {
             using var supervisor = new MihomoProcessSupervisor
@@ -621,7 +623,8 @@ public sealed class BackgroundPerfTests
             }
         });
 
-        Task pipeTask = Task.Run(async () =>
+        // Create the first pipe before the client can start its connection timeout.
+        async Task ServePipeAsync()
         {
             while (!cts.IsCancellationRequested)
             {
@@ -650,8 +653,9 @@ public sealed class BackgroundPerfTests
                         LastExitCode: alive ? null : 99);
                 }
             }
-        });
+        }
 
+        Task pipeTask = ServePipeAsync();
         try
         {
             using var supervisor = new MihomoProcessSupervisor

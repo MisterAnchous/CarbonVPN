@@ -1,5 +1,6 @@
 """Black-box test of the packaged core. All servers and clients are loopback-only.
 No external DNS, real proxy, credentials, elevation, or TUN adapter are used."""
+import http.client
 import json
 import secrets
 import socket
@@ -221,13 +222,25 @@ def test(root):
                 return json.loads(resp.read() or b"null")
 
         def expect_status(route, expected_codes, method="GET", auth=True, body=None, headers=None):
+            # Some requests are rejected before the server reads their body.
+            # Keep HTTP/1.1 open until the rejection has been read. urllib's
+            # Connection: close can race the body write and reset the socket on Windows.
+            request_headers = dict(headers or {})
+            if auth:
+                request_headers["Authorization"] = "Bearer " + secret
+            if body is not None:
+                request_headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode() if body is not None else None
+            client = http.client.HTTPConnection(LOCAL, api, timeout=4)
             try:
-                call(route, method=method, auth=auth, body=body, headers=headers)
-                raise AssertionError(f"Expected HTTP {expected_codes} for {method} /{route}, succeeded")
-            except urllib.error.HTTPError as ex:
-                assert ex.code in expected_codes, f"{method} /{route}: expected {expected_codes}, got {ex.code}"
-                assert not ex.headers.get("Access-Control-Allow-Origin"), f"Unexpected CORS header on {route}"
-                assert not ex.headers.get("Access-Control-Allow-Private-Network"), f"Unexpected PNA header on {route}"
+                client.request(method, "/" + route, data, request_headers)
+                with client.getresponse() as response:
+                    assert response.status in expected_codes, f"{method} /{route}: expected {expected_codes}, got {response.status}"
+                    assert not response.headers.get("Access-Control-Allow-Origin"), f"Unexpected CORS header on {route}"
+                    assert not response.headers.get("Access-Control-Allow-Private-Network"), f"Unexpected PNA header on {route}"
+                    response.read()
+            finally:
+                client.close()
 
         for _ in range(120):
             try:
