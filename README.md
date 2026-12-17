@@ -76,7 +76,7 @@ Import [Xray and sing-box JSON](docs/json-import-compatibility.md), [WireGuard o
 | Package | Best for | Requirements |
 | :--- | :--- | :--- |
 | **Setup** | System VPN (TUN) | Approve installation in the default Program Files folder. Setup includes .NET and installs the background service. The UI runs as a standard user. |
-| **Portable ZIP** | A PC without admin rights | Extract the archive, open `CarbonVPN.exe` and select **System Proxy** in **Settings → General**. Requires [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). Portable TUN requires elevation. |
+| **Portable ZIP** | A PC without admin rights | Extract the archive, open `CarbonVPN.exe` and select **System Proxy** in **Settings → General**. Both packages include the .NET 10 Desktop Runtime. Portable TUN requires elevation. |
 
 ![General settings with the connection mode selector, Enhanced VPN Guard and Backup & Restore](docs/screenshots/en/settings.png)
 

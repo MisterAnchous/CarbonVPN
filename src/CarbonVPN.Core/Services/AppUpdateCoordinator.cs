@@ -18,14 +18,38 @@ internal sealed class AppUpdateCoordinator : IDisposable
 
     private AppUpdateInfo _appUpdate = new() { CurrentVersion = AppUpdateService.GetCurrentVersion() };
     private bool _disposed;
+    private CancellationTokenSource? _transfer;
+    private readonly string _cache;
+    private static string Mode => AppUpdateService.DetectInstallMode(AppContext.BaseDirectory);
+
+    public async Task RestoreAsync(CancellationToken ct)
+    {
+        if (_isPreviewMode() || _isSelfTestMode() || !Directory.Exists(_cache)) return;
+        if (!await _updateLock.WaitAsync(0, ct).ConfigureAwait(false)) return;
+        try
+        {
+            var restored = await _updateService.RestoreAsync(_cache, AppUpdateService.GetCurrentVersion(), Mode, ct)
+                .ConfigureAwait(false);
+            if (restored != null) _appUpdate = restored;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // Access to an optional update must not prevent the client from opening.
+            _appUpdate.Status = "error";
+            _appUpdate.Error = AppLocalization.T("update.checkFailed");
+        }
+        finally { _updateLock.Release(); }
+    }
 
     public AppUpdateCoordinator(
         Func<bool> isPreviewMode,
         Func<bool> isSelfTestMode,
         Func<bool> isCoreRunning,
         Func<int?> getRunningMixedPort,
-        Func<AppStateSnapshot> emitState)
+        Func<AppStateSnapshot> emitState,
+        string? dataDirectory = null)
     {
+        _cache = Path.Combine(dataDirectory ?? ConfigStore.ResolveDefaultDataDirectory(), "updates", "ready");
         _isPreviewMode = isPreviewMode;
         _isSelfTestMode = isSelfTestMode;
         _isCoreRunning = isCoreRunning;
@@ -37,7 +61,8 @@ internal sealed class AppUpdateCoordinator : IDisposable
 
     public async Task<AppStateSnapshot> CheckForUpdatesAsync(CancellationToken ct = default)
     {
-        await _updateLock.WaitAsync(ct).ConfigureAwait(false);
+        if (!await _updateLock.WaitAsync(0, ct).ConfigureAwait(false)) return _emitState();
+        var previous = _appUpdate;
         try
         {
             if (_appUpdate.Status is "downloading" or "installing")
@@ -54,17 +79,32 @@ internal sealed class AppUpdateCoordinator : IDisposable
             _emitState();
 
             int? localPort = _getRunningMixedPort();
-            _appUpdate = await _updateService
+            var result = await _updateService
                 .CheckForUpdatesAsync(currentVersion, AppContext.BaseDirectory, localPort, ct)
                 .ConfigureAwait(false);
+            if (previous.Status == "ready" && (result.Status == "error" ||
+                result.UpdateAvailable && result.ExpectedSha256 == previous.ExpectedSha256))
+            {
+                previous.Error = result.Error;
+                previous.CheckedAt = result.CheckedAt;
+                _appUpdate = previous;
+            }
+            else _appUpdate = result;
             return _emitState();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            _appUpdate = previous;
+            _emitState();
             throw;
         }
         catch (Exception ex)
         {
+            if (previous.Status == "ready")
+            {
+                _appUpdate = previous;
+                return RetryInstall(ex.Message);
+            }
             _appUpdate = new AppUpdateInfo
             {
                 CurrentVersion = AppUpdateService.GetCurrentVersion(),
@@ -80,77 +120,89 @@ internal sealed class AppUpdateCoordinator : IDisposable
         }
     }
 
+    public AppStateSnapshot CancelDownload()
+    {
+        try { Volatile.Read(ref _transfer)?.Cancel(); }
+        catch (ObjectDisposedException) { /* completion won the race */ }
+        return _emitState();
+    }
+
+    public async Task<AppStateSnapshot> DownloadAsync(CancellationToken ct)
+    {
+        if (_isPreviewMode() || _isSelfTestMode())
+            return MarkUpdateFailed(AppLocalization.T("update.disabledInPreview"));
+        if (!await _updateLock.WaitAsync(0, ct).ConfigureAwait(false)) return _emitState();
+        using var transfer = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            if (_appUpdate.Status is "ready" or "installing") return _emitState();
+            if (!_appUpdate.UpdateAvailable) throw new InvalidOperationException(AppLocalization.T("update.noneCheckFirst"));
+            Volatile.Write(ref _transfer, transfer);
+            _appUpdate.Status = "downloading";
+            _appUpdate.Error = null;
+            _appUpdate.DownloadProgress = 0;
+            _appUpdate.DownloadedBytes = 0;
+            _emitState();
+            await _updateService.DownloadToCacheAsync(_appUpdate.Clone(), _cache, Mode,
+                _getRunningMixedPort(), (pct, bytes, total) =>
+                {
+                    _appUpdate.DownloadProgress = pct;
+                    _appUpdate.DownloadedBytes = bytes;
+                    _appUpdate.TotalBytes = total;
+                    if (pct == 100) _appUpdate.Status = "verifying";
+                    _emitState();
+                }, transfer.Token).ConfigureAwait(false);
+            _appUpdate.Status = "ready";
+            return _emitState();
+        }
+        catch (OperationCanceledException) when (transfer.IsCancellationRequested)
+        {
+            _appUpdate.Status = "available";
+            _appUpdate.DownloadProgress = null;
+            return _emitState();
+        }
+        catch (Exception ex) { return MarkUpdateFailed(ex.Message); }
+        finally
+        {
+            Volatile.Write(ref _transfer, null);
+            _updateLock.Release();
+        }
+    }
+
     public async Task<PreparedAppUpdate?> PrepareAppUpdateAsync(CancellationToken ct = default)
     {
         if (_isPreviewMode() || _isSelfTestMode())
         {
-            _appUpdate.Status = "error";
-            _appUpdate.Error = AppLocalization.T("update.disabledInPreview");
-            _emitState();
+            MarkUpdateFailed(AppLocalization.T("update.disabledInPreview"));
             return null;
         }
-
-        await _updateLock.WaitAsync(ct).ConfigureAwait(false);
+        if (!await _updateLock.WaitAsync(0, ct).ConfigureAwait(false)) return null;
         try
         {
-            if (!_appUpdate.UpdateAvailable || string.IsNullOrWhiteSpace(_appUpdate.DownloadUrl))
-            {
+            if (_appUpdate.Status == "installing") return null;
+            if (_appUpdate.Status != "ready" || _appUpdate.AssetName is null)
                 throw new InvalidOperationException(AppLocalization.T("update.noneCheckFirst"));
-            }
-
-            AppUpdateInfo targetUpdate = _appUpdate.Clone();
-            _appUpdate.Status = "downloading";
-            _appUpdate.DownloadProgress = 0;
-            _appUpdate.DownloadedBytes = 0;
             _appUpdate.Error = null;
-            _emitState();
-
-            int? localPort = _getRunningMixedPort();
-            bool coreWasRunning = _isCoreRunning();
-
-            PreparedAppUpdate prepared = await _updateService.DownloadAndPrepareUpdateAsync(
-                targetUpdate,
-                AppContext.BaseDirectory,
-                coreWasRunning,
-                Environment.ProcessId,
-                localPort,
-                (pct, downloaded, total) =>
-                {
-                    _appUpdate.DownloadProgress = pct;
-                    _appUpdate.DownloadedBytes = downloaded;
-                    if (total > 0)
-                    {
-                        _appUpdate.TotalBytes = total;
-                    }
-
-                    _emitState();
-                },
-                ct).ConfigureAwait(false);
-
             _appUpdate.Status = "installing";
-            _appUpdate.DownloadProgress = 100;
             _emitState();
-            return prepared;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            _appUpdate.Status = _appUpdate.UpdateAvailable ? "available" : "idle";
-            _appUpdate.DownloadProgress = null;
-            _emitState();
-            throw;
+            AppUpdateService.RequireSpace(AppContext.BaseDirectory, Math.Max(512L << 20, _appUpdate.TotalBytes * 6));
+            return await _updateService.PrepareAsync(_appUpdate.Clone(), AppContext.BaseDirectory,
+                _isCoreRunning(), Environment.ProcessId, _getRunningMixedPort(), null,
+                Path.Combine(_cache, _appUpdate.AssetName), ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _appUpdate.Status = "error";
-            _appUpdate.DownloadProgress = null;
-            _appUpdate.Error = ex.Message;
-            _emitState();
+            MarkUpdateFailed(ex.Message);
             throw;
         }
-        finally
-        {
-            _updateLock.Release();
-        }
+        finally { _updateLock.Release(); }
+    }
+
+    public AppStateSnapshot RetryInstall(string error)
+    {
+        _appUpdate.Status = "ready";
+        _appUpdate.Error = error;
+        return _emitState();
     }
 
     public AppStateSnapshot MarkUpdateFailed(string errorMessage)
@@ -169,6 +221,8 @@ internal sealed class AppUpdateCoordinator : IDisposable
         }
 
         _disposed = true;
-        _updateLock.Dispose();
+        try { Volatile.Read(ref _transfer)?.Cancel(); }
+        catch (ObjectDisposedException) { /* download already completed */ }
+        _updateService.Dispose();
     }
 }

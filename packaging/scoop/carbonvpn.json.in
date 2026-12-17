@@ -16,7 +16,7 @@
         ["CarbonVPN.exe", "CarbonVPN"]
     ],
     "notes": [
-        "Requires .NET 10 Desktop Runtime x64 and Microsoft Edge WebView2 Runtime.",
+        "Includes .NET 10 Desktop Runtime x64. Requires Microsoft Edge WebView2 Runtime.",
         "Use System Proxy without elevation. Portable TUN requires elevation.",
         "Use Scoop to update this copy. Client: MIT. Separate mihomo core: GPLv3."
     ],

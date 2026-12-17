@@ -6,6 +6,26 @@ namespace CarbonVPN.Core.Services;
 
 public sealed partial class VpnController
 {
+    private int _connectionRequests;
+
+    // An explicit stop or another start supersedes the pending logon retry.
+    public async Task RetryOfflineStartupAsync(CancellationToken ct)
+    {
+        int initial = Volatile.Read(ref _connectionRequests);
+        foreach (int seconds in new[] { 2, 4, 8, 16, 30 })
+        {
+            await Task.Delay(TimeSpan.FromSeconds(seconds), ct).ConfigureAwait(false);
+            if (initial != Volatile.Read(ref _connectionRequests) || IsCoreEffectivelyRunning || _disposed) return;
+            if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) continue;
+            try { await StartCoreCoreAsync(false, ct, initial).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // StartCoreCoreAsync already records and reports the failure.
+            }
+            return;
+        }
+    }
+
     public Task<AppStateSnapshot> StartCoreAsync(bool bypassForeignCheck = false, CancellationToken ct = default) =>
         StartCoreCoreAsync(bypassForeignCheck, ct).ContinueWith(
             t =>
@@ -23,14 +43,16 @@ public sealed partial class VpnController
         return GetTrayState();
     }
 
-    private async Task StartCoreCoreAsync(bool bypassForeignCheck, CancellationToken ct)
+    private async Task StartCoreCoreAsync(bool bypassForeignCheck, CancellationToken ct, int? retryFor = null, bool lockHeld = false)
     {
         bool shouldTriggerInitialGeminiCalibration = false;
         bool shouldScheduleStartupReserveCheck = false;
 
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        if (!lockHeld) await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (retryFor.HasValue && retryFor != Volatile.Read(ref _connectionRequests)) return;
+            Interlocked.Increment(ref _connectionRequests);
             if (IsPreviewMode)
             {
                 _core.StartPreview(_config);
@@ -107,7 +129,7 @@ public sealed partial class VpnController
         }
         finally
         {
-            _opLock.Release();
+            if (!lockHeld) _opLock.Release();
             _gemini.ExecutePostStartActions(shouldTriggerInitialGeminiCalibration, shouldScheduleStartupReserveCheck);
         }
     }
@@ -124,9 +146,10 @@ public sealed partial class VpnController
         return GetTrayState();
     }
 
-    private async Task StopCoreCoreAsync(CancellationToken ct)
+    private async Task StopCoreCoreAsync(CancellationToken ct, bool lockHeld = false)
     {
-        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        Interlocked.Increment(ref _connectionRequests);
+        if (!lockHeld) await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (IsPreviewMode)
@@ -140,14 +163,33 @@ public sealed partial class VpnController
             }
 
             // Restore Windows System Proxy BEFORE stopping mihomo so apps never hit a dead loopback port.
-            _core.RestoreSystemProxyBestEffort();
+            try { _core.RestoreSystemProxy(); }
+            catch (InvalidOperationException failure)
+            {
+                RunInStateLock(() => _lastError = failure.Message);
+                EmitToast("error", failure.Message);
+                NotifyStateChanged();
+                throw;
+            }
             await _guard.StopAsync().ConfigureAwait(false);
             await _ping.EndPingAsync(AppLocalization.T("ping.reason.coreStopped")).ConfigureAwait(false);
             _gemini.OnCoreStoppedOrCrashed();
             _ping.StopAutoPingLoop();
             _radar.StopPolling();
             await _insights.CollectTrafficAsync(CancellationToken.None, final: true).ConfigureAwait(false);
-            await _core.StopCoreProcessAsync().ConfigureAwait(false);
+            try { await _core.StopCoreProcessAsync().ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                _lastError = AppLocalization.T("controller.stopFailed");
+                if (_core.IsRunning)
+                {
+                    _guard.Start();
+                    _radar.StartPolling();
+                    if (_config.AutoPingEnabled) _ping.StartAutoPingLoop();
+                }
+                NotifyStateChanged();
+                throw new InvalidOperationException(_lastError, ex);
+            }
             _radar.ResetSpeeds();
             _lastError = null;
             EmitToast("info", AppLocalization.T("controller.stopped"));
@@ -155,7 +197,7 @@ public sealed partial class VpnController
         }
         finally
         {
-            _opLock.Release();
+            if (!lockHeld) _opLock.Release();
         }
     }
 
@@ -267,23 +309,11 @@ public sealed partial class VpnController
             var adapters = await ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
             var draft = _config.CopyForSettings();
             bool needsReload = RoutingEngine.ApplyHotspotLte(draft, adapters, enabled, interfaceName);
-            _configStore.SaveProfileJson(draft);
-            RunInStateLock(() =>
-            {
-                _adapters = adapters;
-                _config.HotspotLteMode = draft.HotspotLteMode;
-                _config.PreferredHotspotInterface = draft.PreferredHotspotInterface;
-            });
             await _ping.EndPingAsync(AppLocalization.T("ping.reason.adapterChanged")).ConfigureAwait(false);
-
-            if (!needsReload)
-            {
-                return EmitState();
-            }
-
-            GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(
-                ct,
-                reprobeTunInterface: true).ConfigureAwait(false);
+            bool interfaceUp = RoutingEngine.IsPreferredHotspotInterfaceUp(draft, adapters);
+            var generated = await CommitRoutingSettingsAsync(draft, ct, interfaceUp).ConfigureAwait(false);
+            RunInStateLock(() => _adapters = adapters);
+            if (!needsReload) return EmitState();
             await _routing.CloseMainConnectionsBestEffortAsync(
                 _core.ApiClient,
                 _core.IsRunning,
@@ -313,8 +343,6 @@ public sealed partial class VpnController
         }
 
         string normalized = ConnectionModes.Normalize(mode);
-        bool restartCore = false;
-        bool shouldStartCore = false;
 
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -334,90 +362,96 @@ public sealed partial class VpnController
                 return EmitState();
             }
 
-            string currentMode = ConnectionModes.Normalize(_config.ConnectionMode);
-            bool modeChanged = !string.Equals(currentMode, normalized, StringComparison.Ordinal);
-
-            if (!modeChanged && !startCore)
-            {
-                if (normalized == ConnectionModes.SystemProxy)
-                {
-                    _core.ClearFallbackSuggestion();
-                }
-
-                return EmitState();
-            }
-
-            if (_core.IsRunning)
-            {
-                if (!modeChanged)
-                {
-                    return EmitState();
-                }
-
-                restartCore = true;
-            }
-            else
-            {
-                SaveSetting(config => config.ConnectionMode = normalized);
-                _core.ClearFallbackSuggestion();
-                _lastError = null;
-                UpdatePreviewGeneratedStatus();
-                if (!startCore)
-                {
-                    EmitToast("info", normalized == ConnectionModes.SystemProxy
-                        ? AppLocalization.T("controller.modeSystemProxy")
-                        : AppLocalization.T("controller.modeTun"));
-                    return EmitState();
-                }
-
-                shouldStartCore = true;
-            }
-        }
-        finally
-        {
-            _opLock.Release();
-        }
-
-        if (restartCore)
-        {
-            await StopCoreAsync(ct).ConfigureAwait(false);
-            await _opLock.WaitAsync(ct).ConfigureAwait(false);
+            var previous = _config.ConnectionMode;
+            bool running = _core.IsRunning;
+            if (previous == normalized && (running || !startCore)) return EmitState();
+            if (running) await StopCoreCoreAsync(ct, lockHeld: true).ConfigureAwait(false);
             try
             {
-                SaveSetting(config => config.ConnectionMode = normalized);
+                ct.ThrowIfCancellationRequested();
+                RunInStateLock(() => _config.ConnectionMode = normalized);
                 _core.ClearFallbackSuggestion();
                 _lastError = null;
-                EmitState();
+                if (running || startCore)
+                {
+                    await StartCoreCoreAsync(bypassForeignCheck, ct, lockHeld: true).ConfigureAwait(false);
+                    if (!_core.IsRunning) throw new InvalidOperationException(_lastError);
+                }
+                else UpdatePreviewGeneratedStatus();
+                _configStore.SaveProfileJson(_config);
             }
-            finally
+            catch (Exception failure)
             {
-                _opLock.Release();
+                var message = CoreErrorSanitizer.SanitizeUiError(failure.Message);
+                try
+                {
+                    if (_core.IsRunning) await StopCoreCoreAsync(CancellationToken.None, lockHeld: true).ConfigureAwait(false);
+                    RunInStateLock(() => _config.ConnectionMode = previous);
+                    if (running)
+                    {
+                        await StartCoreCoreAsync(bypassForeignCheck, CancellationToken.None, lockHeld: true).ConfigureAwait(false);
+                        if (!_core.IsRunning) throw new InvalidOperationException(_lastError);
+                    }
+                    else UpdatePreviewGeneratedStatus();
+                }
+                catch (Exception rollback)
+                {
+                    _lastError = AppLocalization.T("controller.modeRollbackFailed");
+                    NotifyStateChanged();
+                    throw new InvalidOperationException(_lastError, new AggregateException(failure, rollback));
+                }
+                _lastError = message;
+                NotifyStateChanged();
+                throw;
             }
-
-            return await StartCoreAsync(bypassForeignCheck, ct).ConfigureAwait(false);
+            return EmitState();
         }
-
-        if (shouldStartCore)
-        {
-            return await StartCoreAsync(bypassForeignCheck, ct).ConfigureAwait(false);
-        }
-
-        return GetSnapshot();
+        finally { _opLock.Release(); }
     }
 
-    public void RestoreSystemProxySyncBestEffort() => _core.RestoreSystemProxyBestEffort();
-
-    private async Task ApplyMainSelectionAsync(AppConfig draft, CancellationToken ct)
+    private async Task<GeneratedMihomoConfig> CommitRoutingSettingsAsync(AppConfig draft, CancellationToken ct,
+        bool? interfaceUp = null)
     {
-        bool wasMonitoring = _guard.IsMonitoring;
-        await _guard.StopAsync(required: true).ConfigureAwait(false);
+        var next = GenerateConfigForCurrentRuntime(draft, interfaceUp);
+        bool running = _core.IsRunning;
+        bool oldInterface = _core.RunningPreferredHotspotInterfaceIsUp;
+        var previous = running ? GenerateConfigForCurrentRuntime() : null;
+        bool attempted = false;
+        bool monitoring = _guard.IsMonitoring;
         try
         {
+            if (running)
+            {
+                if (monitoring) await _guard.StopAsync(required: true).ConfigureAwait(false);
+                attempted = true;
+                if (interfaceUp.HasValue || _routing.NeedsFullReloadForMainSelection(draft, next, _core.CoreStartedWithVpnDns))
+                    await ReloadRoutesAsync(draft, next, null, ct, interfaceUp).ConfigureAwait(false);
+                else
+                {
+                    var targets = next.MainSelectorTargets(draft.Tunnels);
+                    var api = _core.ApiClient ?? throw new InvalidOperationException();
+                    foreach (var (group, target) in targets)
+                        await _core.SwitchSelectorAsync(group, target, ct).ConfigureAwait(false);
+                    var actual = await api.GetSelectorTargetsAsync(ct).ConfigureAwait(false);
+                    if (!_core.IsRunning || targets.Any(pair => actual.GetValueOrDefault(pair.Key) != pair.Value))
+                        throw new InvalidOperationException(AppLocalization.T("controller.routeEditFailed"));
+                }
+            }
+            ct.ThrowIfCancellationRequested();
             _configStore.SaveProfileJson(draft);
         }
-        catch
+        catch (Exception failure)
         {
-            if (wasMonitoring) _guard.Start();
+            if (attempted)
+            {
+                try { await ReloadRoutesAsync(_config, previous!, null, CancellationToken.None, oldInterface).ConfigureAwait(false); }
+                catch (Exception rollback)
+                {
+                    await FailClosedAsync().ConfigureAwait(false);
+                    throw new InvalidOperationException(_lastError, new AggregateException(failure, rollback));
+                }
+            }
+            if (monitoring) _guard.Start();
             throw;
         }
 
@@ -427,42 +461,27 @@ public sealed partial class VpnController
             _config.MainCountryCode = draft.MainCountryCode;
             _config.MainSelectionMode = draft.MainSelectionMode;
             _config.MainPinnedServer = draft.MainPinnedServer;
+            _config.HotspotLteMode = draft.HotspotLteMode;
+            _config.PreferredHotspotInterface = draft.PreferredHotspotInterface;
+            _config.ChromeCompatibilityEnabled = draft.ChromeCompatibilityEnabled;
         });
-        GeneratedMihomoConfig generated = GenerateConfigForCurrentRuntime();
-        if (!_core.IsRunning)
+        _routing.UpdateGeneratedStatus(next, draft, _subscriptions.Nodes, _subscriptions.Countries);
+        if (running)
         {
-            _routing.UpdateGeneratedStatus(generated, _config, _subscriptions.Nodes, _subscriptions.Countries);
-            return;
+            _guard.Start();
+            await _routing.RefreshActiveNodeFromApiAsync(_core, draft, _subscriptions.Nodes, _subscriptions.Countries,
+                CancellationToken.None).ConfigureAwait(false);
         }
+        return next;
+    }
 
-        Dictionary<string, string> targets = generated.MainSelectorTargets(_config.Tunnels);
-        bool needsReload = _routing.NeedsFullReloadForMainSelection(_config, generated, _core.CoreStartedWithVpnDns);
-        if (!needsReload)
-        {
-            try
-            {
-                foreach ((string group, string target) in targets)
-                {
-                    await _core.SwitchSelectorAsync(group, target, ct).ConfigureAwait(false);
-                }
-            }
-            catch (InvalidOperationException) when (!ct.IsCancellationRequested)
-            {
-                // A selector may lack a new option until the full config is applied.
-                needsReload = true;
-            }
-        }
+    public void RestoreSystemProxySyncBestEffort() => _core.RestoreSystemProxyBestEffort();
 
-        if (needsReload)
-        {
-            await RegenerateAndHotReloadIfRunningAsync(ct, generated).ConfigureAwait(false);
-        }
-        else
-        {
-            await UpdateGeneratedAndRefreshActiveAsync(generated, ct).ConfigureAwait(false);
-        }
-
-        _guard.Start();
+    private async Task ApplyMainSelectionAsync(AppConfig draft, CancellationToken ct)
+    {
+        var generated = await CommitRoutingSettingsAsync(draft, ct).ConfigureAwait(false);
+        if (!_core.IsRunning) return;
+        var targets = generated.MainSelectorTargets(draft.Tunnels);
         await _routing.CloseMainConnectionsBestEffortAsync(_core.ApiClient, _core.IsRunning, _config, targets, ct)
             .ConfigureAwait(false);
         _radar.NotifyRouteChanged();

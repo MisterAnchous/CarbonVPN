@@ -137,14 +137,19 @@ internal sealed class CoreSessionService : IDisposable
         }
     }
 
+    public void RestoreSystemProxy()
+    {
+        if (IsPreviewMode) return;
+        try { _systemProxy.RestoreIfApplied(); }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(AppLocalization.T("proxy.restoreFailed"), ex);
+        }
+    }
+
     public void RestoreSystemProxyBestEffort()
     {
-        if (IsPreviewMode)
-        {
-            return;
-        }
-
-        _systemProxy.RestoreBestEffort();
+        if (!IsPreviewMode) _systemProxy.RestoreBestEffort();
     }
 
     public void ClearFallbackSuggestion() => _suggestSystemProxyFallback = false;
@@ -327,8 +332,8 @@ internal sealed class CoreSessionService : IDisposable
 
     public async Task StopCoreProcessAsync()
     {
-        Interlocked.Increment(ref _sessionGeneration);
         await _supervisor.StopAsync().ConfigureAwait(false);
+        Interlocked.Increment(ref _sessionGeneration);
         ResetActiveRuntimeState();
     }
 
@@ -352,7 +357,7 @@ internal sealed class CoreSessionService : IDisposable
     public void ResetAfterUnexpectedExit()
     {
         // Immediately restore Windows System Proxy so a core crash never leaves the user without internet.
-        _systemProxy.RestoreBestEffort();
+        RestoreSystemProxyBestEffort();
         ResetActiveRuntimeState();
     }
 
@@ -637,7 +642,7 @@ internal sealed class CoreSessionService : IDisposable
         }
 
         _disposed = true;
-        _systemProxy.RestoreBestEffort();
+        RestoreSystemProxyBestEffort();
         _supervisor.UnexpectedExit -= OnSupervisorUnexpectedExit;
         _supervisor.Dispose();
     }

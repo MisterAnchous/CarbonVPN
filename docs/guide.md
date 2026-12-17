@@ -29,9 +29,13 @@ With the main VPN connected, the first matching rule wins. Protection and your t
 
 - **Home** offers an LTE hotspot mode for compatible nodes. Under **Settings → Routes → Additional scenarios**, automatic Google Gemini selection can use a separate server while keeping the main route intact.
 - **Advanced** includes custom DNS (DoH or DoT), Chrome compatibility and a switch to withhold device information such as `x-hwid` when refreshing subscriptions. Device limits may require that header.
-- **Updates** checks GitHub releases and verifies the signed release manifest and SHA-256 digest before applying it. If you installed via a package manager, keep using that channel for updates.
+- **Updates** checks GitHub releases and verifies the signed release manifest and SHA-256 digest before applying it. Download first, then install and restart when you can interrupt the connection. You can postpone installation and reopen the app without downloading the verified package again. If you installed via a package manager, keep using that channel for updates.
+
+- If the interface fails to load, choose **Reopen window**. This keeps the VPN connection running. If the button is missing or the problem persists, reinstall the latest Setup over the existing installation or extract the entire portable ZIP into a new empty folder. Keep your profile data.
 
 ## Local data and backups
+
+New backups include per-app speed limits. Restoring a version 1 backup keeps your current limits.
 
 Under `%LOCALAPPDATA%\CarbonVPN`, Windows DPAPI protects subscription links and responses in `profiles` and WebDAV settings in `webdav.dat` for the current Windows user. The `rules` folder caches lists. The `traffic.sqlite` database holds dates, source identifiers, app or service names and byte counts. Clear it from Statistics.
 

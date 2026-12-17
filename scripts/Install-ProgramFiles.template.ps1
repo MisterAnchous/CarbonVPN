@@ -98,17 +98,34 @@ function Get-DataAclViolations {
 }
 
 function Test-ProfileFiles {
-    if (-not (Test-Path -LiteralPath (Join-Path $dataDir 'config.json') -PathType Leaf)) {
-        throw 'Не найдены настройки CarbonVPN.'
-    }
-    if (Test-Path -LiteralPath (Join-Path $dataDir 'subscription.dat') -PathType Leaf) { return }
+    try {
+        $settings = [IO.File]::ReadAllText((Join-Path $dataDir 'config.json')) | ConvertFrom-Json -ErrorAction Stop
+    } catch { throw 'Не удалось прочитать настройки CarbonVPN. Восстановите их перед обновлением.' }
+    if ($null -eq $settings.profiles -and (Test-Path -LiteralPath (Join-Path $dataDir 'subscription.dat') -PathType Leaf)) { return }
+    Add-Type -AssemblyName System.Security
     $profiles = Join-Path $dataDir 'profiles'
-    if (Test-Path -LiteralPath $profiles -PathType Container) {
-        $saved = @(Get-ChildItem -LiteralPath $profiles -File -Filter '*.dat' |
-            Where-Object { $_.Name -match '^[0-9a-f]{32}\.dat$' -and $_.Length -gt 0 })
-        if ($saved.Count) { return }
+    $linked = 0
+    foreach ($profile in $settings.profiles) {
+        if ($profile.id -notmatch '^[0-9a-f]{32}$') { throw 'Неверная запись профиля CarbonVPN.' }
+        if ($null -eq $profile.revision) { continue }
+        if ($profile.revision -notmatch '^[0-9a-f]{32}$') { throw 'Неверная версия профиля CarbonVPN.' }
+        $path = Join-Path $profiles ($profile.revision + '.dat')
+        $readable = $false
+        foreach ($candidate in @($path, "$path.bak")) {
+            $plain = $null
+            try {
+                if (-not [IO.File]::Exists($candidate)) { continue }
+                if ([IO.File]::GetAttributes($candidate) -band [IO.FileAttributes]::ReparsePoint) { continue }
+                $plain = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($candidate), $null, 'CurrentUser')
+                if ($plain.Length -gt 0) { $readable = $true; break }
+            } catch {
+                # The matching revision may still have a readable backup. Never log profile contents.
+            } finally { if ($null -ne $plain) { [Array]::Clear($plain, 0, $plain.Length) } }
+        }
+        if (-not $readable) { throw 'Не удаётся прочитать один из профилей CarbonVPN и его резервную копию.' }
+        $linked++
     }
-    throw 'Не найдены сохранённые подписки. Обновление остановлено до замены файлов.'
+    if (-not $linked) { throw 'Не найдены сохранённые подписки. Обновление остановлено до замены файлов.' }
 }
 
 # Keep a rollback copy only in this process, never in the installation,
@@ -117,10 +134,10 @@ function Save-ProfileForRollback {
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
     $snapshot = [ordered]@{}
     $profiles = Join-Path $dataDir 'profiles'
-    $files = @('subscription.dat', 'subscription_cache.yaml')
+    $files = @('subscription.dat', 'subscription_cache.yaml', 'config.json.bak', 'config.json.sha256')
     if (Test-Path -LiteralPath $profiles -PathType Container) {
-        $files += @(Get-ChildItem -LiteralPath $profiles -File -Filter '*.dat' |
-            Where-Object { $_.Name -match '^[0-9a-f]{32}\.dat$' } | ForEach-Object { 'profiles\' + $_.Name })
+        $files += @(Get-ChildItem -LiteralPath $profiles -File -Filter '*.dat*' |
+            Where-Object { $_.Name -match '^[0-9a-f]{32}\.dat(\.bak)?$' } | ForEach-Object { 'profiles\' + $_.Name })
     }
     foreach ($rel in ($files + 'config.json')) {
         $path = Join-Path $dataDir $rel
@@ -134,7 +151,7 @@ function Restore-PreviousProfile {
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
     if (-not $script:previousProfile) { return }
     foreach ($rel in $script:previousProfile.Keys) {
-        if ($rel -notmatch '^(config\.json|subscription\.dat|subscription_cache\.yaml|profiles\\[0-9a-f]{32}\.dat)$') {
+        if ($rel -notmatch '^(config\.json(\.bak|\.sha256)?|subscription\.dat|subscription_cache\.yaml|profiles\\[0-9a-f]{32}\.dat(\.bak)?)$') {
             throw 'Недопустимое имя файла при восстановлении.'
         }
         $path = Join-Path $dataDir $rel
@@ -150,6 +167,9 @@ function Restore-PreviousProfile {
             else { [IO.File]::Move($tmp, $path) }
         }
         finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+    }
+    foreach ($rel in 'config.json.bak', 'config.json.sha256') {
+        if (-not $script:previousProfile.Contains($rel)) { [IO.File]::Delete((Join-Path $dataDir $rel)) }
     }
     Log 'Настройки и подписки прежней версии восстановлены.'
 }
@@ -191,12 +211,13 @@ function Start-CarbonClientDeElevated([string]$exe, [string]$workDir, [string[]]
 }
 
 function Get-StartupFailure([int]$clientId) {
-    # Only failures can be signalled by the UI. Success always requires independent OS checks.
+    # A ready signal supplements the independent OS checks below.
     $reasons = @{
         Access = 'Клиенту отказано в доступе или не удалось подтвердить подлинность службы CarbonVPN.'
         Core = 'Клиент сообщил об ошибке запуска ядра mihomo.'
         Blocked = 'Запуск ядра заблокирован. Проверьте, нет ли другого активного VPN.'
         App = 'Ошибка инициализации клиента CarbonVPN.'
+        Ui = 'Интерфейс CarbonVPN не загрузился.'
     }
     foreach ($key in $reasons.Keys) {
         $signal = $null
@@ -215,9 +236,15 @@ function Wait-CarbonStartup {
     while ((Get-Date) -lt $deadline) {
         $svc = Get-CimInstance Win32_Service -Filter "Name='CarbonVPNGuard' AND State='Running'"
         $app = @(Get-CimInstance Win32_Process -Filter "Name='CarbonVPN.exe'" | Where-Object { $_.ExecutablePath -ieq $newExe })
+        $ready = $false
         foreach ($client in $app) {
             $failure = Get-StartupFailure $client.ProcessId
             if ($failure) { throw $failure }
+            $signal = $null
+            if ([Threading.EventWaitHandle]::TryOpenExisting("Local\CarbonVPN.Ready.$($client.ProcessId)", [ref]$signal)) {
+                try { $ready = $ready -or $signal.WaitOne(0) }
+                finally { $signal.Dispose() }
+            }
         }
         $core = @(Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" | Where-Object {
             $_.ExecutablePath -ieq $newCore -and $_.SessionId -eq 0 -and $svc -and $_.ParentProcessId -eq $svc.ProcessId
@@ -229,7 +256,7 @@ function Wait-CarbonStartup {
             $lastState = $state
             $stable = 0
         }
-        if ($svc -and $app.Count -and $core.Count -and $tun) { $stable++ } else { $stable = 0 }
+        if ($svc -and $app.Count -and $ready -and $core.Count -and $tun) { $stable++ } else { $stable = 0 }
         if ($stable -ge 3) { return }
         Start-Sleep -Seconds 1
     }
@@ -462,7 +489,7 @@ try {
     Register-ProtocolHandlers $newExe
 
     Step '7. Запуск новой копии без прав администратора и проверка службы и CarbonVPN-TUN'
-    Start-CarbonClientDeElevated $newExe $installDir @('--start-on-launch', '--minimized')
+    Start-CarbonClientDeElevated $newExe $installDir @('--start-on-launch', '--after-update')
     Wait-CarbonStartup
     $foreign = @(Get-OtherClientProcesses)
     if ($foreign.Count) { throw "Работает посторонняя копия: $($foreign[0].ExecutablePath)" }

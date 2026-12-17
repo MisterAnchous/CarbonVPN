@@ -10,6 +10,7 @@
   }
 
   body {
+    --carbon-ui: 1;
     font-family: 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
     background-color: #09090b;
     color: #f4f4f5;

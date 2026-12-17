@@ -89,6 +89,7 @@ public partial class MainWindow
             "setLanguage" => await SetLanguageAsync(payload),
             "getState" => GetInitialState(),
             "uiReady" => UiReady(),
+            "uiFailed" => ShowUiFailure(),
 
             "startCore" => await _startCoreHandler(GetOptionalBool(payload, "bypassForeignCheck") ?? false),
             "stopCore" => await _controller.StopCoreAsync(),
@@ -188,6 +189,8 @@ public partial class MainWindow
             "setSubscriptionUrl" => await _controller.SetSubscriptionUrlAsync(GetRequiredString(payload, "url")),
 
             "checkAppUpdate" => await _controller.CheckForUpdatesAsync(),
+            "downloadAppUpdate" => await _controller.DownloadAppUpdateAsync(),
+            "cancelAppUpdate" => _controller.CancelAppUpdate(),
             "installAppUpdate" => await InstallAppUpdateAsync(),
             "openReleasePage" => OpenReleasePage(payload),
             "windowAction" => ApplyWindowAction(payload),
@@ -229,8 +232,11 @@ public partial class MainWindow
 
     private object UiReady()
     {
+        if (!_firstGetStateTcs.Task.IsCompletedSuccessfully || _uiFailed || _closingDisposed)
+            throw new InvalidOperationException(AppLocalization.T("app.webview.failed"));
         UiReadyReceived = true;
-        RevealWebViewAndHideSplash();
+        if (_navigationCompletedTcs.Task.IsCompletedSuccessfully && _navigationCompletedTcs.Task.Result)
+            RevealWebViewAndHideSplash();
         return new { ok = true };
     }
 

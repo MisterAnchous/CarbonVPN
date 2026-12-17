@@ -53,14 +53,23 @@ public sealed partial class VpnController
             bool useServiceMode = !unprivilegedUserMode &&
                                   CoreServiceClient.IsInstalledInProgramFiles() &&
                                   CoreServiceClient.IsServiceRegistered();
-            AutostartService.SetAutostart(
-                enabled,
-                startMinimized,
-                useServiceMode: useServiceMode,
-                unprivilegedUserMode: unprivilegedUserMode);
+            var previous = _config.CopyForSettings();
+            var draft = _config.CopyForSettings();
+            draft.AutostartEnabled = enabled;
+            draft.StartMinimizedToTray = startMinimized;
+            _configStore.SaveProfileJson(draft);
+            try
+            {
+                AutostartService.SetAutostart(enabled, startMinimized,
+                    useServiceMode: useServiceMode, unprivilegedUserMode: unprivilegedUserMode);
+            }
+            catch
+            {
+                _configStore.SaveProfileJson(previous);
+                throw;
+            }
             _config.AutostartEnabled = enabled;
             _config.StartMinimizedToTray = startMinimized;
-            _configStore.Save(_config);
             return EmitState();
         }
         finally
@@ -240,22 +249,9 @@ public sealed partial class VpnController
             bool previous = _config.ChromeCompatibilityEnabled;
             if (previous == enabled) return EmitState();
 
-            _config.ChromeCompatibilityEnabled = enabled;
-            try
-            {
-                _configStore.Save(_config);
-                if (_core.IsRunning && _config.MainVpnEnabled && !IsPreviewMode && !IsSelfTestMode)
-                {
-                    await _core.SwitchSelectorAsync(MihomoConfigGenerator.ChromeUdpGroup,
-                        MihomoConfigGenerator.ChromeTarget(_config.MainVpnEnabled, enabled), ct).ConfigureAwait(false);
-                }
-            }
-            catch
-            {
-                _config.ChromeCompatibilityEnabled = previous;
-                _configStore.Save(_config);
-                throw;
-            }
+            var draft = _config.CopyForSettings();
+            draft.ChromeCompatibilityEnabled = enabled;
+            await CommitRoutingSettingsAsync(draft, ct).ConfigureAwait(false);
             return EmitState();
         }
         finally { _opLock.Release(); }

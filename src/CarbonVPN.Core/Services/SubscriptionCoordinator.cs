@@ -241,6 +241,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
         var id = _nodes.FirstOrDefault(n => n.Name == activeMainNode)?.ProviderId;
         var entry = _profiles.FirstOrDefault(e => e.Profile.Id == id && e.Profile.Enabled)
             ?? _profiles.FirstOrDefault(e => e.Profile.Enabled && e.Source != null) ?? _profiles[0];
+        if (entry.StorageStatus != null && entry.Source == null) return entry.Profile.Meta;
         if (!entry.Profile.Enabled || entry.Source == null)
             return new SubscriptionMeta { Title = entry.Source == null ? AppLocalization.T("sub.linkRequired") : AppLocalization.T("sub.disabledTitle") };
         return entry.Profile.Meta with { Title = providers[entry.Profile.Id] };
@@ -474,7 +475,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             var current = _profiles;
             if (change.Action == "link")
             {
-                var slot = current.SingleOrDefault(e => e.Profile.Id == change.Id && e.Source == null);
+                var slot = current.SingleOrDefault(e => e.Profile.Id == change.Id && e.Source == null && e.Profile.Revision == null);
                 var target = current.SingleOrDefault(e => e.Profile.Id == change.MatchId && e.Source != null);
                 if (slot == null || target == null) throw new InvalidOperationException(AppLocalization.T("sub.selectAvailable"));
                 await _host.AcquireOpLockAsync(ct).ConfigureAwait(false);

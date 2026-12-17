@@ -20,7 +20,10 @@ public sealed record GitHubReleaseAsset(
     string Name,
     string DownloadUrl,
     long Size,
-    string? Digest);
+    string? Digest)
+{
+    internal long? Id { get; init; }
+}
 
 public sealed record PreparedAppUpdate(
     string Version,
@@ -40,7 +43,7 @@ public sealed record PreparedAppUpdate(
 /// Enforces trusted HTTPS GitHub-only domains with zero HTTP downgrade, SHA-256 verification,
 /// and a TOCTOU-free elevation boundary (re-verifying releases inside an Admins/SYSTEM-only staging dir).
 /// </summary>
-public sealed class AppUpdateService
+public sealed partial class AppUpdateService : IDisposable
 {
     private static void DeleteStagingDirectory(string path)
     {
@@ -62,6 +65,7 @@ public sealed class AppUpdateService
     private const string RepoReleasesPathPrefix = $"/{RepositoryOwner}/{RepositoryName}/releases/";
     private const string RepoReleasesDownloadPathPrefix = $"/{RepositoryOwner}/{RepositoryName}/releases/download/";
     private const string RepoReleasesApiPathPrefix = $"/repos/{RepositoryOwner}/{RepositoryName}/releases";
+    private const string AssetApiPrefix = $"https://api.github.com{RepoReleasesApiPathPrefix}/assets/";
     private const long MaxStagedAssetBytes = 512L * 1024 * 1024;
     private const int MaxRedirects = 5;
 
@@ -118,7 +122,7 @@ public sealed class AppUpdateService
             return $"{asmVer.Major}.{asmVer.Minor}.{Math.Max(0, asmVer.Build)}";
         }
 
-        return "2.1.1";
+        return "2.1.3";
     }
 
     public static string NormalizeVersionString(string? raw)
@@ -152,13 +156,18 @@ public sealed class AppUpdateService
 
     public static string DetectInstallMode(string appBaseDir)
     {
-        if (!string.IsNullOrWhiteSpace(appBaseDir) &&
-            File.Exists(Path.Combine(appBaseDir, "unins000.exe")))
-        {
-            return "installer";
-        }
+        if (string.IsNullOrWhiteSpace(appBaseDir)) return "portable";
+        var dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appBaseDir));
+        string systemInstall = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "CarbonVPN");
+        if (dir.Equals(systemInstall, StringComparison.OrdinalIgnoreCase)) return "installer";
 
-        return "portable";
+        const string key = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F3D4B7A-9C21-4E56-A81E-3B9D74C52E10}_is1";
+        if (Microsoft.Win32.Registry.GetValue(key, "InstallLocation", null) is string location &&
+            Path.TrimEndingDirectorySeparator(location).Equals(dir, StringComparison.OrdinalIgnoreCase))
+            return "installer";
+        return Directory.Exists(dir) && Directory.EnumerateFiles(dir, "unins???.exe")
+            .Any(file => Regex.IsMatch(Path.GetFileName(file), @"^unins[0-9]{3}\.exe$", RegexOptions.IgnoreCase))
+            ? "installer" : "portable";
     }
 
     internal static bool IsTrustedGitHubUri(Uri? uri, bool allowAssetCdnHosts)
@@ -178,13 +187,16 @@ public sealed class AppUpdateService
 
         if (string.Equals(host, "api.github.com", StringComparison.OrdinalIgnoreCase))
         {
-            return !allowAssetCdnHosts &&
-                   path.StartsWith(RepoReleasesApiPathPrefix, StringComparison.OrdinalIgnoreCase);
+            if (!allowAssetCdnHosts) return uri.AbsoluteUri == LatestReleaseApiUrl;
+            return uri.AbsoluteUri.StartsWith(AssetApiPrefix, StringComparison.Ordinal) &&
+                   long.TryParse(uri.AbsoluteUri.AsSpan(AssetApiPrefix.Length), System.Globalization.NumberStyles.None,
+                       System.Globalization.CultureInfo.InvariantCulture, out long id) && id > 0;
         }
 
         if (string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase))
         {
-            return path.StartsWith(RepoReleasesPathPrefix, StringComparison.OrdinalIgnoreCase);
+            return path.StartsWith(allowAssetCdnHosts ? RepoReleasesDownloadPathPrefix : RepoReleasesPathPrefix,
+                StringComparison.OrdinalIgnoreCase);
         }
 
         if (allowAssetCdnHosts && TrustedAssetCdnHosts.Contains(host))
@@ -328,22 +340,11 @@ public sealed class AppUpdateService
             return null;
         }
 
-        GitHubReleaseAsset? setupExe = assets.FirstOrDefault(a =>
-            a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-            a.Name.Contains("setup", StringComparison.OrdinalIgnoreCase) &&
-            a.Name.Contains("x64", StringComparison.OrdinalIgnoreCase))
-            ?? assets.FirstOrDefault(a => a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
-
-        GitHubReleaseAsset? portableZip = assets.FirstOrDefault(a =>
-            a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
-            a.Name.Contains("x64", StringComparison.OrdinalIgnoreCase))
-            ?? assets.FirstOrDefault(a =>
-                a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
-                !a.Name.Contains("source", StringComparison.OrdinalIgnoreCase));
-
-        return string.Equals(installMode, "installer", StringComparison.OrdinalIgnoreCase)
-            ? (setupExe ?? portableZip)
-            : (portableZip ?? setupExe);
+        bool installed = installMode.Equals("installer", StringComparison.OrdinalIgnoreCase);
+        var pattern = installed ? @"^CarbonVPN-Setup-\d+\.\d+\.\d+-win-x64\.exe$"
+                                : @"^CarbonVPN-v\d+\.\d+\.\d+-win-x64\.zip$";
+        var matches = assets.Where(asset => Regex.IsMatch(asset.Name, pattern, RegexOptions.CultureInvariant)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
     }
 
     internal static AppUpdateInfo ParseReleaseJson(
@@ -401,7 +402,11 @@ public sealed class AppUpdateService
                 // Ignore any asset pointing outside trusted HTTPS GitHub release domains.
                 if (!string.IsNullOrWhiteSpace(name) && IsTrustedDownloadUrl(dlUrl))
                 {
-                    assets.Add(new GitHubReleaseAsset(name, dlUrl, size, digest));
+                    assets.Add(new GitHubReleaseAsset(name, dlUrl, size, digest)
+                    {
+                        Id = item.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number &&
+                             id.TryGetInt64(out long value) && value > 0 ? value : null
+                    });
                 }
             }
         }
@@ -424,12 +429,15 @@ public sealed class AppUpdateService
             CurrentVersion = NormalizeVersionString(currentVersion),
             LatestVersion = latestVersion,
             UpdateAvailable = isNewer && selected is not null,
-            Status = isNewer && selected is not null ? "available" : "up_to_date",
+            Status = !isNewer ? "up_to_date" : selected is null ? "error" : "available",
             TotalBytes = selected?.Size ?? 0,
             AssetName = selected?.Name,
             AssetKind = assetKind,
             DownloadUrl = selected?.DownloadUrl,
             ExpectedSha256 = sha256,
+            PackageAssetId = selected?.Id,
+            ManifestAssetId = manifestAsset?.Id,
+            SignatureAssetId = signatureAsset?.Id,
             ManifestUrl = manifestAsset?.DownloadUrl,
             SignatureUrl = signatureAsset?.DownloadUrl,
             ReleaseUrl = releaseUrl,
@@ -442,77 +450,152 @@ public sealed class AppUpdateService
         };
     }
 
+    // Keep at most one verified release's connections warm between Check and Install.
+    // Transfers take exclusive ownership. A port or version change always starts a fresh session.
+    private sealed class UpdateSession(string version, int? port, HttpClient[] clients) : IDisposable
+    {
+        public string Version { get; } = version;
+        public int? Port { get; } = port;
+        public HttpClient[] Clients { get; } = clients;
+
+        public bool ApiLimited { get; set; }
+
+        public void Prefer(int index) => (Clients[0], Clients[index]) = (Clients[index], Clients[0]);
+
+        public IEnumerable<(int Index, long? Id)> AssetAttempts(long? id, int limit)
+        {
+            // Prefer the existing API connection, then try the browser download URL.
+            // A shared exit may exhaust its API quota between discovery and the first asset.
+            for (int attempt = 0; attempt < limit;)
+            {
+                for (int i = 0; i < Clients.Length && attempt < limit; i++)
+                {
+                    if (id.HasValue && !ApiLimited)
+                    {
+                        attempt++;
+                        yield return (i, id);
+                    }
+                    if (attempt < limit)
+                    {
+                        attempt++;
+                        yield return (i, null);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (var client in Clients) client.Dispose();
+        }
+    }
+
+    private UpdateSession? _pendingDownload;
+
+    public void Dispose() => Interlocked.Exchange(ref _pendingDownload, null)?.Dispose();
+
+    private UpdateSession OpenSession(string version, int? port)
+    {
+        var pending = Interlocked.Exchange(ref _pendingDownload, null);
+        if (pending is not null)
+        {
+            if (pending.Port == port && pending.Version == version) return pending;
+            pending.Dispose();
+        }
+
+        if (port is not (> 0 and <= 65535))
+            return new UpdateSession(version, port, [CreateClient(null, version)]);
+
+        var primary = CreateClient(new WebProxy($"http://127.0.0.1:{port}"), version);
+        try
+        {
+            return new UpdateSession(version, port, [primary, CreateClient(null, version)]);
+        }
+        catch
+        {
+            primary.Dispose();
+            throw;
+        }
+    }
+
     public async Task<AppUpdateInfo> CheckForUpdatesAsync(
         string currentVersion,
         string appBaseDir,
         int? localProxyPort,
         CancellationToken ct = default)
     {
+        // The desktop bridge waits 45 seconds. Discovery and both signed files share one deadline.
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(CheckTimeout);
         string mode = DetectInstallMode(appBaseDir);
-        Exception? lastError = null;
-        bool limited = false;
-        foreach (var proxy in BuildProxyAttempts(localProxyPort))
+        UpdateSession? session = OpenSession(currentVersion, localProxyPort);
+        try
         {
-            using var client = CreateClient(proxy, currentVersion, allowAssetCdnHosts: false);
-            if (!limited)
+            var info = await FindReleaseAsync(session, currentVersion, mode, budget.Token).ConfigureAwait(false);
+            if (!info.UpdateAvailable) return info;
+
+            // Once we know the tag, retry only the missing file. Never restart discovery on a CDN failure.
+            var verified = await VerifyAndBindSignedReleaseAsync(info, currentVersion, mode, session, budget.Token)
+                .ConfigureAwait(false);
+            Interlocked.Exchange(ref _pendingDownload, session)?.Dispose();
+            session = null;
+            return verified;
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(AppLocalization.T("update.checkFailed"), ex);
+        }
+        finally
+        {
+            session?.Dispose();
+        }
+    }
+
+    internal TimeSpan CheckTimeout { get; init; } = TimeSpan.FromSeconds(38);
+
+    private async Task<AppUpdateInfo> FindReleaseAsync(
+        UpdateSession session, string currentVersion, string mode, CancellationToken ct)
+    {
+        Exception? lastError = null;
+        var clients = session.Clients;
+        foreach (bool useApi in new[] { true, false })
+        {
+            // One extra API attempt after transient transport failures. Quota errors go straight to Releases.
+            int attempts = clients.Length + (useApi ? 1 : 0);
+            for (int attempt = 0; attempt < attempts; attempt++)
             {
+                int i = attempt % clients.Length;
+                ct.ThrowIfCancellationRequested();
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(useApi ? 7 : 12));
                 try
                 {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    timeout.CancelAfter(TimeSpan.FromSeconds(6));
-                    using var request = new HttpRequestMessage(HttpMethod.Get, LatestReleaseApiUrl);
-                    request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-                    request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
-                    using var response = await client.SendAsync(request, timeout.Token).ConfigureAwait(false);
-                    limited = response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests;
-                    response.EnsureSuccessStatusCode();
-                    var info = ParseReleaseJson(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false),
-                        currentVersion, mode, _utcNowProvider());
-                    if (info.Error is not null)
+                    AppUpdateInfo info;
+                    if (useApi)
                     {
-                        return info;
+                        using var request = new HttpRequestMessage(HttpMethod.Get, LatestReleaseApiUrl);
+                        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+                        request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+                        using var response = await clients[i].SendAsync(request, timeout.Token).ConfigureAwait(false);
+                        if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
+                            break;
+                        response.EnsureSuccessStatusCode();
+                        info = ParseReleaseJson(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false),
+                            currentVersion, mode, _utcNowProvider());
+                    }
+                    else
+                    {
+                        info = await CheckReleasePageAsync(clients[i], currentVersion, mode, timeout.Token).ConfigureAwait(false);
                     }
 
-                    if (!info.UpdateAvailable)
-                    {
-                        return info;
-                    }
-
-                    return await VerifyAndBindSignedReleaseAsync(info, currentVersion, mode, localProxyPort, ct)
-                        .ConfigureAwait(false);
+                    session.Prefer(i);
+                    return info;
                 }
-                catch (ReleaseVerificationException)
-                {
-                    throw;
-                }
-                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or InvalidDataException)
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
                 {
                     ct.ThrowIfCancellationRequested();
                     lastError = ex;
                 }
-            }
-
-            try
-            {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeout.CancelAfter(TimeSpan.FromSeconds(12));
-                var pageInfo = await CheckReleasePageAsync(client, currentVersion, mode, timeout.Token).ConfigureAwait(false);
-                if (!pageInfo.UpdateAvailable)
-                {
-                    return pageInfo;
-                }
-
-                return await VerifyAndBindSignedReleaseAsync(pageInfo, currentVersion, mode, localProxyPort, ct)
-                    .ConfigureAwait(false);
-            }
-            catch (ReleaseVerificationException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or InvalidDataException)
-            {
-                ct.ThrowIfCancellationRequested();
-                lastError = ex;
             }
         }
         throw new InvalidOperationException(AppLocalization.T("update.checkFailed"), lastError);
@@ -522,7 +605,7 @@ public sealed class AppUpdateService
         AppUpdateInfo candidate,
         string currentVersion,
         string installMode,
-        int? localProxyPort,
+        UpdateSession session,
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(candidate.LatestVersion))
@@ -556,17 +639,17 @@ public sealed class AppUpdateService
 
         byte[] manifestBytes = await DownloadBytesWithFallbackAsync(
             candidate.ManifestUrl,
-            currentVersion,
+            candidate.ManifestAssetId,
             ReleaseManifestVerifier.MaxManifestBytes,
-            localProxyPort,
+            session,
             ReleaseVerificationError.MissingManifest,
             ct).ConfigureAwait(false);
 
         byte[] signatureBytes = await DownloadBytesWithFallbackAsync(
             candidate.SignatureUrl,
-            currentVersion,
+            candidate.SignatureAssetId,
             ReleaseManifestVerifier.MaxSignatureBytes,
-            localProxyPort,
+            session,
             ReleaseVerificationError.MissingSignature,
             ct).ConfigureAwait(false);
 
@@ -635,13 +718,19 @@ public sealed class AppUpdateService
         return candidate;
     }
 
-    public async Task<PreparedAppUpdate> DownloadAndPrepareUpdateAsync(
+    public Task<PreparedAppUpdate> DownloadAndPrepareUpdateAsync(
+        AppUpdateInfo update, string appBaseDir, bool coreWasRunning, int currentPid, int? localProxyPort,
+        Action<int, long, long>? onProgress, CancellationToken ct = default) =>
+        PrepareAsync(update, appBaseDir, coreWasRunning, currentPid, localProxyPort, onProgress, null, ct);
+
+    internal async Task<PreparedAppUpdate> PrepareAsync(
         AppUpdateInfo update,
         string appBaseDir,
         bool coreWasRunning,
         int currentPid,
         int? localProxyPort,
         Action<int, long, long>? onProgress,
+        string? cachedFile,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(update);
@@ -666,11 +755,9 @@ public sealed class AppUpdateService
 
         string installDir = Path.GetFullPath(appBaseDir).TrimEnd('\\', '/');
         string installMode = DetectInstallMode(installDir);
-        string expectedKind = string.Equals(update.AssetKind, "installer", StringComparison.OrdinalIgnoreCase) ||
-                              string.Equals(installMode, "installer", StringComparison.OrdinalIgnoreCase) ||
-                              update.AssetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-            ? "installer"
-            : "portable";
+        string expectedKind = installMode;
+        if (update.AssetKind != expectedKind)
+            throw new InvalidOperationException(AppLocalization.T("update.manifestMismatch"));
 
         string normalizedCurrent = NormalizeVersionString(update.CurrentVersion);
         string? expectedTag = string.IsNullOrWhiteSpace(update.LatestVersion)
@@ -720,14 +807,15 @@ public sealed class AppUpdateService
         {
             string downloadedPath = Path.Combine(workDir, safeAssetName);
 
-            await DownloadFileWithFallbackAsync(
-                update.DownloadUrl,
-                downloadedPath,
-                normalizedCurrent,
-                expectedSize,
-                localProxyPort,
-                onProgress,
-                ct).ConfigureAwait(false);
+            if (cachedFile is null)
+                await DownloadFileWithFallbackAsync(update.DownloadUrl, downloadedPath, normalizedCurrent,
+                    expectedSize, localProxyPort, onProgress, ct, update.PackageAssetId).ConfigureAwait(false);
+            else if (!await TryCopyAndVerifyStagedAssetAsync(cachedFile, downloadedPath, expectedSize,
+                expectedSha256, MinPackageBytes, ct).ConfigureAwait(false))
+                throw new InvalidDataException(AppLocalization.T("update.sha256Mismatch"));
+
+            await File.WriteAllBytesAsync(Path.Combine(workDir, ReleaseManifestVerifier.ManifestFileName), update.ManifestBytes, ct);
+            await File.WriteAllBytesAsync(Path.Combine(workDir, ReleaseManifestVerifier.SignatureFileName), update.SignatureBytes, ct);
 
             await ReleaseManifestVerifier.VerifyFileAgainstManifestAsync(
                 downloadedPath,
@@ -756,8 +844,6 @@ public sealed class AppUpdateService
 
             string stagedManifestPath = Path.Combine(workDir, ReleaseManifestVerifier.ManifestFileName);
             string stagedSignaturePath = Path.Combine(workDir, ReleaseManifestVerifier.SignatureFileName);
-            await File.WriteAllBytesAsync(stagedManifestPath, update.ManifestBytes, ct).ConfigureAwait(false);
-            await File.WriteAllBytesAsync(stagedSignaturePath, update.SignatureBytes, ct).ConfigureAwait(false);
 
             // Re-verify directly from staged files right before generating apply-update.ps1.
             byte[] stagedManifestBytes = await File.ReadAllBytesAsync(stagedManifestPath, ct).ConfigureAwait(false);
@@ -787,6 +873,7 @@ public sealed class AppUpdateService
                 workDir: workDir,
                 expectedSha256: finalTarget.Sha256,
                 expectedSize: finalTarget.Size,
+                expectedVersion: safeVersion,
                 isElevated: isElevated,
                 ct: ct).ConfigureAwait(false);
 
@@ -838,7 +925,7 @@ public sealed class AppUpdateService
 
     /// <summary>
     /// Runs inside the elevated trusted CarbonVPN.exe (--apply-update) process.
-    /// Independently queries GitHub Releases over trusted HTTPS domains, cryptographically verifies
+    /// Independently verifies the selected signed bundle without resolving latest again. Verifies
     /// release.json + release.json.sig using compiled-in public keys, copies/downloads the release
     /// into an Admins/SYSTEM-only staging directory, repeats full signature + size + SHA-256 verification
     /// inside that protected directory immediately before install, spawns the elevated PowerShell runner
@@ -851,6 +938,10 @@ public sealed class AppUpdateService
         int? localProxyPort,
         CancellationToken ct = default)
     {
+        if (string.IsNullOrEmpty(candidateStagedFile) ||
+            !Path.GetFileName(candidateStagedFile).StartsWith("CarbonVPN-", StringComparison.OrdinalIgnoreCase))
+            return Task.FromResult(25);
+
         var context = new ElevatedStagerContext(
             IsElevated: IsCurrentProcessElevated,
             GetSelfPath: () => Environment.ProcessPath,
@@ -894,8 +985,13 @@ public sealed class AppUpdateService
         AppUpdateInfo authoritative;
         try
         {
-            authoritative = await CheckForUpdatesAsync(currentVersion, installDir, localProxyPort, ct)
-                .ConfigureAwait(false);
+            // Older callers without a signed bundle still need a fresh verified download.
+            authoritative = candidateStagedFile is not null &&
+                Path.GetFileName(candidateStagedFile).StartsWith("CarbonVPN-", StringComparison.OrdinalIgnoreCase)
+                ? ReadBundle(Path.GetDirectoryName(Path.GetFullPath(candidateStagedFile))!, currentVersion, installMode)
+                : await CheckForUpdatesAsync(currentVersion, installDir, localProxyPort, ct).ConfigureAwait(false);
+            if (authoritative.Status == "ready" && Path.GetFileName(candidateStagedFile) != authoritative.AssetName)
+                return 25;
         }
         catch (ReleaseVerificationException ex)
         {
@@ -950,6 +1046,11 @@ public sealed class AppUpdateService
 
             if (!verifiedCandidate)
             {
+                if (authoritative.Status == "ready")
+                {
+                    DeleteStagingDirectory(adminWorkDir);
+                    return 25;
+                }
                 await DownloadFileWithFallbackAsync(
                     authoritative.DownloadUrl,
                     protectedAssetPath,
@@ -957,7 +1058,8 @@ public sealed class AppUpdateService
                     authoritative.TotalBytes,
                     localProxyPort,
                     onProgress: null,
-                    ct).ConfigureAwait(false);
+                    ct,
+                    authoritative.PackageAssetId).ConfigureAwait(false);
             }
 
             // Final independent cryptographic verification inside the protected Admins/SYSTEM-only directory
@@ -997,6 +1099,7 @@ public sealed class AppUpdateService
                 workDir: adminWorkDir,
                 expectedSha256: finalTarget.Sha256,
                 expectedSize: finalTarget.Size,
+                expectedVersion: finalVerified.Version,
                 isElevated: true,
                 ct: ct).ConfigureAwait(false);
 
@@ -1105,6 +1208,7 @@ public sealed class AppUpdateService
         string workDir,
         string expectedSha256,
         long expectedSize,
+        string expectedVersion,
         bool isElevated,
         CancellationToken ct)
     {
@@ -1120,7 +1224,7 @@ public sealed class AppUpdateService
                 expectedSha256: expectedSha256,
                 helperPid: helperPid,
                 isElevated: isElevated,
-                expectedSize: expectedSize);
+                expectedSize: expectedSize, expectedVersion: expectedVersion);
             await File.WriteAllTextAsync(helperPs1Path, ps1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
                 .ConfigureAwait(false);
             return helperPs1Path;
@@ -1148,7 +1252,7 @@ public sealed class AppUpdateService
             expectedSha256: expectedSha256,
             helperPid: helperPid,
             isElevated: isElevated,
-            expectedSize: expectedSize);
+            expectedSize: expectedSize, expectedVersion: expectedVersion);
         await File.WriteAllTextAsync(helperPs1Path, portablePs1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct)
             .ConfigureAwait(false);
         return helperPs1Path;
@@ -1324,352 +1428,6 @@ public sealed class AppUpdateService
             ?? throw new InvalidOperationException(AppLocalization.T("update.launchProcessFailed"));
     }
 
-    internal static string BuildInstallerHelperScript(
-        string installerPath,
-        string installDir,
-        int parentPid,
-        bool relaunchWithStartOnLaunch,
-        string workDir,
-        string? expectedSha256 = null,
-        int? helperPid = null,
-        bool isElevated = true,
-        long expectedSize = 0)
-    {
-        string escInstaller = EscapePsSingleQuoted(installerPath);
-        string escInstallDir = EscapePsSingleQuoted(installDir);
-        string escWorkDir = EscapePsSingleQuoted(workDir);
-        string escHash = EscapePsSingleQuoted(expectedSha256 ?? string.Empty);
-        string launchArgs = relaunchWithStartOnLaunch ? "'--start-on-launch'" : "@()";
-        string waitPidsLiteral = helperPid.HasValue && helperPid.Value > 0
-            ? $"@({parentPid}, {helperPid.Value})"
-            : $"@({parentPid})";
-        string elevatedFlag = isElevated ? "$true" : "$false";
-        string expectedSizeLiteral = expectedSize.ToString(System.Globalization.CultureInfo.InvariantCulture);
-
-        return $$"""
-            $ErrorActionPreference = 'Stop'
-            $logPath = Join-Path '{{escWorkDir}}' 'CarbonVPN-SelfUpdate.log'
-            $installerPath = '{{escInstaller}}'
-            $installDir = '{{escInstallDir}}'
-            $workDir = '{{escWorkDir}}'
-            $expectedSha256 = '{{escHash}}'
-            $expectedSize = [int64]{{expectedSizeLiteral}}
-            $waitPids = {{waitPidsLiteral}}
-            $isElevated = {{elevatedFlag}}
-
-            function Write-Log([string]$msg) {
-                $line = '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $msg
-                Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
-            }
-
-            function Start-CarbonDeElevated([string]$filePath, [string[]]$argList, [string]$workingDir) {
-                $argString = if ($argList -and $argList.Count -gt 0) { $argList -join ' ' } else { '' }
-                try {
-                    $task = Get-ScheduledTask -TaskName 'CarbonVPN' -ErrorAction SilentlyContinue
-                    if ($task -and $task.State -ne 'Disabled' -and $task.Principal.RunLevel -eq 'Limited' -and
-                        $task.Actions.Count -gt 0 -and $task.Actions[0].Execute -ieq $filePath -and $task.Actions[0].Arguments -eq $argString) {
-                        Start-ScheduledTask -TaskName 'CarbonVPN'
-                        return
-                    }
-                } catch {
-                    Write-Log "De-elevated task launch unavailable: $($_.Exception.Message)"
-                }
-                try {
-                    $explorer = New-Object -ComObject Shell.Application
-                    $hwnd = 0
-                    $desktop = $explorer.Windows().FindWindowSW(0, 0, 8, [ref]$hwnd, 1)
-                    if ($desktop -and $desktop.Document -and $desktop.Document.Application) {
-                        $desktop.Document.Application.ShellExecute($filePath, $argString, $workingDir, 'open', 1)
-                        return
-                    }
-                } catch {
-                    Write-Log "De-elevated shell launch unavailable: $($_.Exception.Message)"
-                }
-                if (-not $isElevated) {
-                    if ($argList -and $argList.Count -gt 0) {
-                        Start-Process -FilePath $filePath -ArgumentList $argList -WorkingDirectory $workingDir
-                    } else {
-                        Start-Process -FilePath $filePath -WorkingDirectory $workingDir
-                    }
-                } else {
-                    Write-Log "Skipping elevated UI relaunch fallback to keep WebView2 unprivileged."
-                }
-            }
-
-            try {
-                Set-Content -LiteralPath $logPath -Value '' -Encoding UTF8
-                Write-Log "Self-update (installer) started. Waiting for PIDs $($waitPids -join ', ')..."
-
-                $deadline = (Get-Date).AddSeconds(25)
-                while ((Get-Date) -lt $deadline) {
-                    $alive = $false
-                    foreach ($pidToWait in $waitPids) {
-                        if ($pidToWait -gt 0 -and (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {
-                            $alive = $true
-                            break
-                        }
-                    }
-                    if (-not $alive) { break }
-                    Start-Sleep -Milliseconds 200
-                }
-
-                if ($expectedSize -gt 0) {
-                    $actualSize = (Get-Item -LiteralPath $installerPath).Length
-                    if ($actualSize -ne $expectedSize) {
-                        throw "Installer size verification failed before launch ($actualSize != $expectedSize)."
-                    }
-                }
-
-                if ($expectedSha256) {
-                    $actualHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash
-                    if ($actualHash -ine $expectedSha256) {
-                        throw "Installer SHA-256 verification failed before launch."
-                    }
-                }
-
-                Write-Log "Running silent installer: $installerPath"
-                $args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/SP-', ('/DIR="' + $installDir + '"'))
-                $proc = Start-Process -FilePath $installerPath -ArgumentList $args -Wait -PassThru
-                Write-Log "Installer exited with code $($proc.ExitCode)"
-                if ($proc.ExitCode -ne 0) {
-                    throw "Installer exited with code $($proc.ExitCode)"
-                }
-
-                $exePath = Join-Path $installDir 'CarbonVPN.exe'
-                if (Test-Path -LiteralPath $exePath -PathType Leaf) {
-                    Write-Log "Relaunching $exePath"
-                    $relaunchArgs = {{launchArgs}}
-                    Start-CarbonDeElevated $exePath $relaunchArgs $installDir
-                }
-                Write-Log 'Self-update (installer) completed.'
-            }
-            catch {
-                Write-Log "[ERROR] $($_.Exception.Message)"
-                exit 1
-            }
-            finally {
-                Start-Sleep -Seconds 2
-                try { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-            }
-            """;
-    }
-
-    internal static string BuildPortableHelperScript(
-        string sourceDir,
-        string installDir,
-        int parentPid,
-        bool relaunchWithStartOnLaunch,
-        string workDir,
-        string? archivePath = null,
-        string? expectedSha256 = null,
-        int? helperPid = null,
-        bool isElevated = false,
-        long expectedSize = 0)
-    {
-        string escSource = EscapePsSingleQuoted(sourceDir);
-        string escInstallDir = EscapePsSingleQuoted(installDir);
-        string escWorkDir = EscapePsSingleQuoted(workDir);
-        string escArchive = EscapePsSingleQuoted(archivePath ?? string.Empty);
-        string escHash = EscapePsSingleQuoted(expectedSha256 ?? string.Empty);
-        string launchArgs = relaunchWithStartOnLaunch ? "'--start-on-launch'" : "@()";
-        string waitPidsLiteral = helperPid.HasValue && helperPid.Value > 0
-            ? $"@({parentPid}, {helperPid.Value})"
-            : $"@({parentPid})";
-        string elevatedFlag = isElevated ? "$true" : "$false";
-        string expectedSizeLiteral = expectedSize.ToString(System.Globalization.CultureInfo.InvariantCulture);
-
-        return $$"""
-            $ErrorActionPreference = 'Stop'
-            $logPath = Join-Path '{{escWorkDir}}' 'CarbonVPN-SelfUpdate.log'
-            $sourceDir = '{{escSource}}'
-            $installDir = '{{escInstallDir}}'
-            $workDir = '{{escWorkDir}}'
-            $backupDir = Join-Path $workDir 'rollback-backup'
-            $archivePath = '{{escArchive}}'
-            $expectedSha256 = '{{escHash}}'
-            $expectedSize = [int64]{{expectedSizeLiteral}}
-            $waitPids = {{waitPidsLiteral}}
-            $isElevated = {{elevatedFlag}}
-            $exePath = Join-Path $installDir 'CarbonVPN.exe'
-            $corePath = Join-Path $installDir 'runtime\mihomo.exe'
-            $guardPath = Join-Path $installDir 'guard\CarbonVPN.Guard.exe'
-            $resumeGuard = $false
-            $didMirror = $false
-            function Invoke-GuardMaintenance([string]$mode) {
-                $proc = Start-Process -FilePath $guardPath -ArgumentList $mode -WorkingDirectory $installDir -Wait -PassThru -WindowStyle Hidden
-                if ($proc.ExitCode -ne 0) { throw 'CarbonVPN Guard maintenance failed.' }
-            }
-            $requiredFiles = @(
-                'CarbonVPN.exe', 'CarbonVPN.dll', 'CarbonVPN.Core.dll',
-                'CarbonVPN.deps.json', 'CarbonVPN.runtimeconfig.json', 'wwwroot\index.html', 'runtime\mihomo.exe'
-            )
-
-            function Write-Log([string]$msg) {
-                $line = '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $msg
-                Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
-            }
-
-            function Start-CarbonDeElevated([string]$filePath, [string[]]$argList, [string]$workingDir) {
-                $argString = if ($argList -and $argList.Count -gt 0) { $argList -join ' ' } else { '' }
-                try {
-                    $task = Get-ScheduledTask -TaskName 'CarbonVPN' -ErrorAction SilentlyContinue
-                    if ($task -and $task.State -ne 'Disabled' -and $task.Principal.RunLevel -eq 'Limited' -and
-                        $task.Actions.Count -gt 0 -and $task.Actions[0].Execute -ieq $filePath -and $task.Actions[0].Arguments -eq $argString) {
-                        Start-ScheduledTask -TaskName 'CarbonVPN'
-                        return
-                    }
-                } catch {
-                    Write-Log "De-elevated task launch unavailable: $($_.Exception.Message)"
-                }
-                try {
-                    $explorer = New-Object -ComObject Shell.Application
-                    $hwnd = 0
-                    $desktop = $explorer.Windows().FindWindowSW(0, 0, 8, [ref]$hwnd, 1)
-                    if ($desktop -and $desktop.Document -and $desktop.Document.Application) {
-                        $desktop.Document.Application.ShellExecute($filePath, $argString, $workingDir, 'open', 1)
-                        return
-                    }
-                } catch {
-                    Write-Log "De-elevated shell launch unavailable: $($_.Exception.Message)"
-                }
-                if (-not $isElevated) {
-                    if ($argList -and $argList.Count -gt 0) {
-                        Start-Process -FilePath $filePath -ArgumentList $argList -WorkingDirectory $workingDir
-                    } else {
-                        Start-Process -FilePath $filePath -WorkingDirectory $workingDir
-                    }
-                } else {
-                    Write-Log "Skipping elevated UI relaunch fallback to keep WebView2 unprivileged."
-                }
-            }
-
-            try {
-                Set-Content -LiteralPath $logPath -Value '' -Encoding UTF8
-                Write-Log "Self-update (portable) started. Waiting for PIDs $($waitPids -join ', ')..."
-
-                $deadline = (Get-Date).AddSeconds(25)
-                while ((Get-Date) -lt $deadline) {
-                    $alive = $false
-                    foreach ($pidToWait in $waitPids) {
-                        if ($pidToWait -gt 0 -and (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {
-                            $alive = $true
-                            break
-                        }
-                    }
-                    if (-not $alive) { break }
-                    Start-Sleep -Milliseconds 200
-                }
-
-                if ($archivePath -and $expectedSize -gt 0) {
-                    $actualSize = (Get-Item -LiteralPath $archivePath).Length
-                    if ($actualSize -ne $expectedSize) {
-                        throw "Archive size verification failed before extraction ($actualSize != $expectedSize)."
-                    }
-                }
-
-                if ($archivePath -and $expectedSha256) {
-                    $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
-                    if ($actualHash -ine $expectedSha256) {
-                        throw 'Archive SHA-256 verification failed before extraction.'
-                    }
-                }
-
-                foreach ($rel in $requiredFiles) {
-                    if (-not (Test-Path -LiteralPath (Join-Path $sourceDir $rel) -PathType Leaf)) {
-                        throw "Staged update is missing required file: $rel"
-                    }
-                }
-
-                # Ensure no leftover process from target directory still holds file locks
-                foreach ($target in @($exePath, $corePath)) {
-                    $name = [IO.Path]::GetFileName($target)
-                    Get-CimInstance Win32_Process -Filter "Name='$name'" -ErrorAction SilentlyContinue |
-                        Where-Object { $_.ExecutablePath -eq $target } |
-                        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-                }
-
-                if ($installDir -ieq (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CarbonVPN') -and
-                    (Get-Service -Name 'CarbonVPNGuard' -ErrorAction SilentlyContinue)) {
-                    if (-not (Test-Path -LiteralPath (Join-Path $sourceDir 'guard\CarbonVPN.Guard.exe'))) {
-                        throw 'This update lacks CarbonVPN Guard.'
-                    }
-                    Invoke-GuardMaintenance '--prepare-update'
-                    $resumeGuard = $true
-                    $requiredFiles += 'guard\CarbonVPN.Guard.exe', 'CarbonVPN.Guard.dll'
-                }
-                $lockDeadline = (Get-Date).AddSeconds(15)
-                do {
-                    $locked = $null
-                    foreach ($rel in $requiredFiles) {
-                        $full = Join-Path $installDir $rel
-                        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
-                        try {
-                            $fs = [IO.File]::Open($full, 'Open', 'ReadWrite', 'None')
-                            $fs.Dispose()
-                        } catch [IO.IOException] {
-                            $locked = $full
-                            break
-                        }
-                    }
-                    if ($locked) { Start-Sleep -Milliseconds 300 }
-                } while ($locked -and (Get-Date) -lt $lockDeadline)
-
-                if ($locked) {
-                    throw "File remains locked: $locked"
-                }
-
-                if (Test-Path -LiteralPath $installDir -PathType Container) {
-                    Write-Log "Backing up existing installation to $backupDir"
-                    & "$env:SystemRoot\System32\robocopy.exe" $installDir $backupDir /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview /XF config.json subscription.dat subscription.txt | Out-Null
-                    if ($LASTEXITCODE -ge 8) {
-                        throw "Backup of existing installation failed with code $LASTEXITCODE"
-                    }
-                }
-
-                $didMirror = $true
-                Write-Log "Mirroring files from $sourceDir to $installDir"
-                & "$env:SystemRoot\System32\robocopy.exe" $sourceDir $installDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview /XF config.json subscription.dat subscription.txt |
-                    ForEach-Object { if ($_ -and $_.Trim().Length -gt 0) { Write-Log $_ } }
-                if ($LASTEXITCODE -ge 8) {
-                    throw "Robocopy failed with code $LASTEXITCODE"
-                }
-
-                foreach ($rel in $requiredFiles) {
-                    if (-not (Test-Path -LiteralPath (Join-Path $installDir $rel) -PathType Leaf)) {
-                        throw "Post-update verification failed: missing $rel"
-                    }
-                }
-
-                if ($resumeGuard) {
-                    Invoke-GuardMaintenance '--resume'
-                    $resumeGuard = $false
-                }
-                Write-Log "Relaunching $exePath"
-                $relaunchArgs = {{launchArgs}}
-                Start-CarbonDeElevated $exePath $relaunchArgs $installDir
-                Write-Log 'Self-update (portable) completed.'
-            }
-            catch {
-                Write-Log "[ERROR] $($_.Exception.Message)"
-                if ($didMirror -and (Test-Path -LiteralPath $backupDir -PathType Container)) {
-                    try {
-                        Write-Log "Restoring previous working installation from $backupDir"
-                        & "$env:SystemRoot\System32\robocopy.exe" $backupDir $installDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview /XF config.json subscription.dat subscription.txt | Out-Null
-                        Write-Log "Rollback completed (robocopy exit code $LASTEXITCODE)."
-                    } catch {
-                        Write-Log "[ROLLBACK ERROR] $($_.Exception.Message)"
-                    }
-                }
-                exit 1
-            }
-            finally {
-                if ($resumeGuard) { try { Invoke-GuardMaintenance '--resume' } catch { Write-Log 'Could not restart CarbonVPN Guard.' } }
-                Start-Sleep -Seconds 2
-                try { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-            }
-            """;
-    }
-
     private static string ResolveExtractedPayloadDir(string extractDir)
     {
         if (File.Exists(Path.Combine(extractDir, "CarbonVPN.exe")))
@@ -1686,11 +1444,15 @@ public sealed class AppUpdateService
         return extractDir;
     }
 
-    private HttpClient CreateClient(IWebProxy? proxy, string version, bool allowAssetCdnHosts)
+    private HttpClient CreateClient(IWebProxy? proxy, string version)
     {
         HttpMessageHandler inner = _handlerFactory(proxy);
-        var guarded = new TrustedGitHubRedirectHandler(inner, allowAssetCdnHosts);
-        var client = new HttpClient(guarded) { Timeout = Timeout.InfiniteTimeSpan };
+        var guarded = new TrustedGitHubRedirectHandler(inner);
+        var client = new HttpClient(guarded)
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+            MaxResponseContentBufferSize = 2 * 1024 * 1024
+        };
         client.DefaultRequestHeaders.UserAgent.ParseAdd($"CarbonVPN/{NormalizeVersionString(version)}");
         return client;
     }
@@ -1759,34 +1521,39 @@ public sealed class AppUpdateService
         return result;
     }
 
-    private async Task<byte[]> DownloadBytesWithFallbackAsync(
+    private static HttpRequestMessage AssetRequest(string url, long? assetId)
+    {
+        if (assetId is not > 0) return new HttpRequestMessage(HttpMethod.Get, url);
+        var request = new HttpRequestMessage(HttpMethod.Get, AssetApiPrefix + assetId.Value);
+        request.Headers.Accept.ParseAdd("application/octet-stream");
+        return request;
+    }
+
+    private static async Task<byte[]> DownloadBytesWithFallbackAsync(
         string url,
-        string currentVersion,
+        long? assetId,
         int maxBytes,
-        int? localProxyPort,
+        UpdateSession session,
         ReleaseVerificationError missingError,
         CancellationToken ct)
     {
         ValidateTrustedDownloadUrl(url);
-
-        var proxies = BuildProxyAttempts(localProxyPort);
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(TimeSpan.FromSeconds(25));
         Exception? lastError = null;
-
-        for (int attempt = 0; attempt < Math.Max(2, proxies.Count); attempt++)
+        int attempts = assetId.HasValue && !session.ApiLimited ? 2 * session.Clients.Length : 2;
+        foreach (var (index, id) in session.AssetAttempts(assetId, attempts))
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
-                if (attempt > 0) await Task.Delay(250 * attempt, budget.Token).ConfigureAwait(false);
-                using var client = CreateClient(proxies[attempt % proxies.Count], currentVersion, allowAssetCdnHosts: true);
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                using var idle = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
-                idle.CancelAfter(TimeSpan.FromSeconds(12));
-                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token)
+                using var request = AssetRequest(url, id);
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                idle.CancelAfter(TimeSpan.FromSeconds(9));
+                using var response = await session.Clients[index].SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token)
                     .ConfigureAwait(false);
 
-                if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+                if (id.HasValue && response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
+                    session.ApiLimited = true;
+                if (!id.HasValue && response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
                 {
                     throw new ReleaseVerificationException(
                         missingError,
@@ -1829,21 +1596,13 @@ public sealed class AppUpdateService
                     ms.Write(buffer, 0, read);
                 }
 
+                session.Prefer(index);
                 return ms.ToArray();
-            }
-            catch (ReleaseVerificationException)
-            {
-                throw;
-            }
-            catch (InvalidDataException)
-            {
-                throw;
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
             {
                 ct.ThrowIfCancellationRequested();
                 lastError = ex;
-                if (budget.IsCancellationRequested) break;
             }
         }
 
@@ -1852,29 +1611,34 @@ public sealed class AppUpdateService
 
     internal async Task DownloadFileWithFallbackAsync(
         string url, string destinationPath, string currentVersion, long expectedSize,
-        int? localProxyPort, Action<int, long, long>? onProgress, CancellationToken ct)
+        int? localProxyPort, Action<int, long, long>? onProgress, CancellationToken ct, long? assetId = null)
     {
         // Strictly restrict initial download URL to trusted HTTPS GitHub domains before connecting.
         ValidateTrustedDownloadUrl(url);
 
-        var proxies = BuildProxyAttempts(localProxyPort);
+        using var session = OpenSession(currentVersion, localProxyPort);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromMinutes(10));
         Exception? lastError = null;
         long total = expectedSize;
-        for (int attempt = 0; attempt < 4; attempt++)
+        long offset = 0;
+        int attempt = 0;
+        bool triedRanges = false;
+        foreach (var (index, id) in session.AssetAttempts(assetId, 4))
         {
             try
             {
                 if (attempt > 0) await Task.Delay(400 * attempt, budget.Token).ConfigureAwait(false);
-                using var client = CreateClient(proxies[attempt % proxies.Count], currentVersion, allowAssetCdnHosts: true);
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                long offset = attempt > 0 && File.Exists(destinationPath) ? new FileInfo(destinationPath).Length : 0;
+                attempt++;
+                var client = session.Clients[index];
+                using var request = AssetRequest(url, id);
                 if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
                 idle.CancelAfter(TimeSpan.FromSeconds(20));
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token)
                     .ConfigureAwait(false);
+                if (id.HasValue && response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
+                    session.ApiLimited = true;
                 response.EnsureSuccessStatusCode();
                 var headers = response.Content.Headers;
                 if (response.StatusCode == HttpStatusCode.PartialContent)
@@ -1896,11 +1660,18 @@ public sealed class AppUpdateService
                     throw new HttpRequestException(AppLocalization.T("update.responseSizeMismatch"));
 
                 await using var input = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
-                await using var output = new FileStream(destinationPath, offset == 0 ? FileMode.Create : FileMode.Append,
+                await using var output = new FileStream(destinationPath, offset == 0 ? FileMode.Create : FileMode.Open,
                     FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                if (offset > 0)
+                {
+                    output.SetLength(offset);
+                    output.Position = offset;
+                }
                 byte[] buffer = new byte[81920];
+                long initialOffset = offset;
                 long downloaded = offset;
-                long lastReport = Environment.TickCount64 - 250;
+                long started = Environment.TickCount64;
+                long lastReport = started - 250;
                 while (total <= 0 || downloaded < total)
                 {
                     idle.CancelAfter(TimeSpan.FromSeconds(12));
@@ -1909,6 +1680,23 @@ public sealed class AppUpdateService
                     downloaded += count;
                     if (total > 0 && downloaded > total) throw new InvalidDataException(AppLocalization.T("update.fileLargerThanExpected"));
                     await output.WriteAsync(buffer.AsMemory(0, count), budget.Token).ConfigureAwait(false);
+                    offset = downloaded;
+                    // Avoid extra requests on fast links. Split only a slow transfer with enough data left
+                    // to amortize the extra round trips, and only when the server advertises byte ranges.
+                    long elapsed = Environment.TickCount64 - started;
+                    if (!triedRanges && attempt < 4 && elapsed >= 1500 &&
+                        (downloaded - initialOffset) * 1000 < 3L * 1024 * 1024 * elapsed &&
+                        total - downloaded >= 8 * 1024 * 1024 && response.Headers.AcceptRanges.Contains("bytes") &&
+                        response.RequestMessage?.RequestUri is { } source && IsTrustedDownloadUri(source))
+                    {
+                        triedRanges = true;
+                        response.Dispose();
+                        await output.FlushAsync(budget.Token).ConfigureAwait(false);
+                        await DownloadRemainingRangesAsync(client, source, output, downloaded, total, onProgress, budget.Token)
+                            .ConfigureAwait(false);
+                        downloaded = total;
+                        break;
+                    }
                     if (Environment.TickCount64 - lastReport >= 250 && downloaded != total)
                     {
                         lastReport = Environment.TickCount64;
@@ -1937,16 +1725,64 @@ public sealed class AppUpdateService
         throw new InvalidOperationException(AppLocalization.T("update.downloadInterruptedHint"), lastError);
     }
 
-    private static List<IWebProxy?> BuildProxyAttempts(int? localProxyPort)
+    private static async Task DownloadRemainingRangesAsync(
+        HttpClient client, Uri source, FileStream output, long prefix, long total,
+        Action<int, long, long>? onProgress, CancellationToken ct)
     {
-        List<IWebProxy?> attempts = [];
-        if (localProxyPort is > 0 and <= 65535)
+        const int parts = 4;
+        long remaining = total - prefix;
+        long downloaded = prefix;
+        long lastReport = Environment.TickCount64;
+        object progressLock = new();
+        var options = new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = parts };
+        try
         {
-            attempts.Add(new WebProxy($"http://127.0.0.1:{localProxyPort.Value}"));
-        }
+            await Parallel.ForEachAsync(Enumerable.Range(0, parts), options, async (part, token) =>
+            {
+                long position = prefix + remaining * part / parts;
+                long end = prefix + remaining * (part + 1) / parts;
+                using var request = new HttpRequestMessage(HttpMethod.Get, source);
+                request.Headers.Range = new RangeHeaderValue(position, end - 1);
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
+                idle.CancelAfter(TimeSpan.FromSeconds(12));
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token)
+                    .ConfigureAwait(false);
+                var headers = response.Content.Headers;
+                var range = headers.ContentRange;
+                if (response.StatusCode != HttpStatusCode.PartialContent || range?.Unit != "bytes" ||
+                    range.From != position || range.To != end - 1 || range.Length != total ||
+                    (headers.ContentLength is long length && length != end - position))
+                    throw new HttpRequestException(AppLocalization.T("update.invalidRange"));
 
-        attempts.Add(null); // Direct without proxy
-        return attempts;
+                await using var stream = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
+                byte[] buffer = new byte[81920];
+                while (position < end)
+                {
+                    idle.CancelAfter(TimeSpan.FromSeconds(12));
+                    int count = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(end - position, buffer.Length)),
+                        idle.Token).ConfigureAwait(false);
+                    if (count == 0) throw new HttpRequestException(AppLocalization.T("update.downloadInterrupted"));
+                    await RandomAccess.WriteAsync(output.SafeFileHandle, buffer.AsMemory(0, count), position, token)
+                        .ConfigureAwait(false);
+                    position += count;
+                    lock (progressLock)
+                    {
+                        downloaded += count;
+                        if (Environment.TickCount64 - lastReport >= 250 && downloaded < total)
+                        {
+                            lastReport = Environment.TickCount64;
+                            onProgress?.Invoke((int)(downloaded * 100 / total), downloaded, total);
+                        }
+                    }
+                }
+            }).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Later ranges may have left holes. Resume only from the known contiguous prefix.
+            output.SetLength(prefix);
+            throw;
+        }
     }
 
     private static SocketsHttpHandler CreateHttpHandler(IWebProxy? proxy)
@@ -1955,6 +1791,8 @@ public sealed class AppUpdateService
         {
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             ConnectTimeout = TimeSpan.FromSeconds(10),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60),
+            UseCookies = false,
             // Redirects are validated hop-by-hop by TrustedGitHubRedirectHandler (HTTPS-only, trusted GitHub hosts).
             AllowAutoRedirect = false,
             SslOptions =
@@ -1980,13 +1818,22 @@ public sealed class AppUpdateService
     /// Enforces HTTPS-only, trusted GitHub host allowlists across the initial request and every redirect hop,
     /// explicitly blocking HTTPS->HTTP downgrades and off-domain redirects.
     /// </summary>
-    private sealed class TrustedGitHubRedirectHandler(HttpMessageHandler innerHandler, bool allowAssetCdnHosts)
+    private sealed class TrustedGitHubRedirectHandler(HttpMessageHandler innerHandler)
         : DelegatingHandler(innerHandler)
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Uri? currentUri = request.RequestUri;
+            bool isAsset = IsTrustedDownloadUri(currentUri) ||
+                (currentUri is not null && currentUri.AbsoluteUri.StartsWith(AssetApiPrefix, StringComparison.Ordinal));
+            void ValidateHopUri(Uri? uri)
+            {
+                if (!IsTrustedGitHubUri(uri, isAsset))
+                    throw new InvalidDataException(AppLocalization.T("update.untrustedUrl"));
+            }
             ValidateHopUri(currentUri);
+            request.Version = HttpVersion.Version20;
+            request.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
 
             HttpRequestMessage currentRequest = request;
             bool ownsCurrentRequest = false;
@@ -2040,14 +1887,6 @@ public sealed class AppUpdateService
             }
         }
 
-        private void ValidateHopUri(Uri? uri)
-        {
-            if (!IsTrustedGitHubUri(uri, allowAssetCdnHosts))
-            {
-                throw new InvalidDataException(AppLocalization.T("update.untrustedUrl"));
-            }
-        }
-
         private static bool IsRedirectStatus(HttpStatusCode status) =>
             status is HttpStatusCode.MovedPermanently
                 or HttpStatusCode.Found
@@ -2058,7 +1897,7 @@ public sealed class AppUpdateService
         private static HttpRequestMessage CloneRedirectRequest(HttpRequestMessage original, Uri nextUri, HttpStatusCode status)
         {
             HttpMethod method = status == HttpStatusCode.SeeOther ? HttpMethod.Get : original.Method;
-            HttpRequestMessage clone = new(method, nextUri);
+            HttpRequestMessage clone = new(method, nextUri) { Version = original.Version, VersionPolicy = original.VersionPolicy };
             foreach (KeyValuePair<string, IEnumerable<string>> header in original.Headers)
             {
                 if (string.Equals(header.Key, "Authorization", StringComparison.OrdinalIgnoreCase) &&

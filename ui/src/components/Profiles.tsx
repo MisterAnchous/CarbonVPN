@@ -192,7 +192,8 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
     {profiles.map(p => {
       const { meta, id } = p;
       const used = meta.uploadBytes + meta.downloadBytes;
-      const active = p.enabled && !p.needsSource;
+      const unreadable = !!p.storageStatus && p.storageStatus !== 'recovered';
+      const active = p.enabled && !p.needsSource && !unreadable;
       const nowMs = Date.now();
       const expired = meta.expireUnix > 0 && meta.expireUnix * 1000 < nowMs;
       const expiringSoon = !expired && meta.expireUnix > 0 && meta.expireUnix * 1000 - nowMs <= 7 * 86400 * 1000;
@@ -226,7 +227,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
               {state.coreRunning && current === id && <span>{t('dashboard.mainVpnTitle')}</span>}
             </div>
             <p className="muted">
-              {p.needsSource
+              {unreadable ? meta.lastError : p.storageStatus === 'recovered' ? t('profiles.recovered') : p.needsSource
                 ? t('profiles.needsLink')
                 : !active
                   ? t('common.disabled')
@@ -235,7 +236,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
           </div>
           {p.needsSource ?
             <button className="soft" disabled={!!busy} onClick={() => open('source')}>{t('profiles.connectBtn')}</button> : <>
-              {!p.isLocal && <button className="icon-btn" disabled={!!busy}
+              {!unreadable && !p.isLocal && <button className="icon-btn" disabled={!!busy}
                 aria-label={t('profiles.refreshAria', { title: p.title })} title={t('profiles.refreshTitle')}
                 onClick={() => void submit({ action: 'refresh', id }, p)}>
                 <ActionIcon busy={busy === id || (busy === '*' && active)}
@@ -413,7 +414,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
             </details>
           );
         })()}
-        <Disclosure open={!!meta.lastError}><div className="inline-warning"><AlertCircle size={16} />{meta.lastError}</div></Disclosure>
+        <Disclosure open={!unreadable && !!meta.lastError}><div className="inline-warning"><AlertCircle size={16} />{meta.lastError}</div></Disclosure>
       </article>;
     })}
     {protocolStatus && !protocolStatus.clashRegistered && (

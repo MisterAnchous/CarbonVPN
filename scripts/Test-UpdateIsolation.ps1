@@ -38,10 +38,16 @@ function Get-CimInstance($ClassName, $Filter) {
 }
 function Get-NetAdapter($Name, $ErrorAction) { [pscustomobject]@{ Status = 'Up' } }
 function Start-Sleep($Seconds) { }
-Wait-CarbonStartup
+# Processes and an adapter can be healthy while the actual window is blank.
+$missing = $null
+try { Wait-CarbonStartup } catch { $missing = $_.Exception.Message }
+if ($missing -ne 'Readiness never detected.') { throw 'Accepted a client that never rendered the UI.' }
+$script:poll = 0
+$ready = [Threading.EventWaitHandle]::new($true, 'ManualReset', "Local\CarbonVPN.Ready.$PID")
+try { Wait-CarbonStartup } finally { $ready.Dispose() }
 if ($script:poll -ne 9) { throw 'Accepted an unrelated or unstable core.' }
 if (Get-StartupFailure $PID) { throw 'Unexpected startup failure without a signal.' }
-foreach ($category in 'Access', 'Core', 'Blocked', 'App') {
+foreach ($category in 'Access', 'Core', 'Blocked', 'App', 'Ui') {
     $signal = [Threading.EventWaitHandle]::new($true, 'ManualReset', "Local\CarbonVPN.StartFailed.$PID.$category")
     try {
         if (-not (Get-StartupFailure $PID)) { throw "Missed startup failure: $category" }
@@ -75,22 +81,44 @@ try {
     Save-ProfileForRollback
     [IO.File]::Delete($legacy)
     [IO.File]::Delete($cache)
-    [IO.File]::WriteAllText($config, '{"format":2}')
+    $current = '{"profiles":[{"id":"123456789abcdef0123456789abcdef0","revision":"0123456789abcdef0123456789abcdef"}]}'
+    [IO.File]::WriteAllText($config, $current)
     [void][IO.Directory]::CreateDirectory($folder)
-    [IO.File]::WriteAllText($payload, 'synthetic-payload')
+    Add-Type -AssemblyName System.Security
+    $plain = [Text.Encoding]::UTF8.GetBytes('{"Url":"","Body":"synthetic"}')
+    $sealed = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'CurrentUser')
+    $orphan = Join-Path $folder '11111111111111111111111111111111.dat'
+    [IO.File]::WriteAllBytes($orphan, $sealed)
+    foreach ($corrupt in @($false, $true)) {
+        if ($corrupt) { [IO.File]::WriteAllText($payload, 'bad data') }
+        $blocked = $false
+        try { Test-ProfileFiles } catch { $blocked = $true }
+        if (-not $blocked) { throw 'An unrelated or unreadable profile passed validation.' }
+    }
+    [IO.File]::WriteAllBytes("$payload.bak", $sealed)
+    Test-ProfileFiles
+    [IO.File]::WriteAllBytes($payload, $sealed)
     Test-ProfileFiles
     Restore-PreviousProfile
     if ([IO.File]::ReadAllText($config) -ne '{"format":1}' -or [IO.File]::ReadAllText($legacy) -ne 'synthetic-link' -or
         [IO.File]::ReadAllText($cache) -ne 'synthetic-cache') { throw 'Legacy rollback failed.' }
     [IO.File]::Delete($legacy)
     [IO.File]::Delete($cache)
-    [IO.File]::WriteAllText($config, '{"format":2}')
+    [IO.File]::WriteAllText($config, $current)
+    [IO.File]::WriteAllText("$config.bak", $current)
+    [IO.File]::WriteAllText("$config.sha256", ('a' * 64))
     Save-ProfileForRollback
     [IO.File]::Delete($payload)
+    [IO.File]::Delete("$payload.bak")
+    [IO.File]::WriteAllText("$config.bak", '{}')
+    [IO.File]::WriteAllText("$config.sha256", ('b' * 64))
     [IO.File]::WriteAllText($config, '{}')
     Restore-PreviousProfile
     Test-ProfileFiles
-    if ([IO.File]::ReadAllText($config) -ne '{"format":2}' -or [IO.File]::ReadAllText($payload) -ne 'synthetic-payload') {
+    if ([IO.File]::ReadAllText($config) -ne $current -or [IO.File]::ReadAllText("$config.bak") -ne $current -or
+        [IO.File]::ReadAllText("$config.sha256") -ne ('a' * 64) -or
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($payload)) -ne [Convert]::ToBase64String($sealed) -or
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes("$payload.bak")) -ne [Convert]::ToBase64String($sealed)) {
         throw 'Multiple profile rollback failed.'
     }
     'Startup checks, failure signals, CheckOnly isolation, both profile formats and atomic rollback passed.'

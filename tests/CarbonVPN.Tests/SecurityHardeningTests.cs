@@ -407,6 +407,7 @@ public sealed class SecurityHardeningTests : IDisposable
         public bool WfpInstalled { get; set; } = true;
         public bool GuardRequestedFlag { get; set; } = true;
         public bool FailureRecoveryEnabled { get; set; } = true;
+        public Exception? ThrowOnRestore { get; set; }
         public Exception? ThrowOnStop { get; set; }
         public Exception? ThrowOnStart { get; set; }
         public Exception? ThrowOnSetBaseline { get; set; }
@@ -428,8 +429,9 @@ public sealed class SecurityHardeningTests : IDisposable
         }
         public void RestoreFailureRecovery()
         {
-            FailureRecoveryEnabled = true;
             Log.Add("restore-recovery");
+            if (ThrowOnRestore is not null) throw ThrowOnRestore;
+            FailureRecoveryEnabled = true;
         }
         public void StartServiceAndVerifyRunning()
         {
@@ -477,11 +479,55 @@ public sealed class SecurityHardeningTests : IDisposable
 
         Assert.Throws<TimeoutException>(() => maintenance.TearDownAll(removeWorkRoot: true));
 
-        // Failure recovery was disabled first, stop failed loudly, and NEITHER WFP nor SCM service nor workDir was touched!
-        Assert.Equal(["disable-recovery", "stop-verify"], ops.Log);
+        Assert.Equal(["disable-recovery", "stop-verify", "restore-recovery"], ops.Log);
+        Assert.True(ops.FailureRecoveryEnabled);
         Assert.True(ops.ServiceExists);
         Assert.True(ops.WfpInstalled);
         Assert.True(ops.GuardRequestedFlag);
+    }
+
+    [Fact]
+    public void GuardMaintenance_FailedPrepareRestoresRecoveryWithoutChangingGuard()
+    {
+        var ops = new FakeMaintenanceOps { ThrowOnStop = new TimeoutException() };
+        var maintenance = new GuardMaintenance(ops);
+        Assert.Same(ops.ThrowOnStop, Assert.Throws<TimeoutException>(maintenance.PrepareUpdate));
+        Assert.True(ops.FailureRecoveryEnabled);
+        Assert.True(ops.GuardRequestedFlag);
+        Assert.True(ops.WfpInstalled);
+        Assert.Equal(["disable-recovery", "stop-verify", "restore-recovery"], ops.Log);
+
+        ops.ThrowOnStop = null;
+        maintenance.PrepareUpdate();
+        Assert.False(ops.FailureRecoveryEnabled);
+        Assert.False(ops.Running);
+        maintenance.ResumeService();
+        Assert.True(ops.FailureRecoveryEnabled);
+        Assert.True(ops.Running);
+    }
+
+    [Fact]
+    public void GuardMaintenance_FailedTeardownRestoresRecoveryOnlyForTrustedService()
+    {
+        var ops = new FakeMaintenanceOps { ThrowOnSetBaseline = new IOException() };
+        var maintenance = new GuardMaintenance(ops);
+        Assert.Throws<IOException>(() => maintenance.TearDownAll(removeWorkRoot: true));
+        Assert.True(ops.FailureRecoveryEnabled);
+        Assert.True(ops.GuardRequestedFlag);
+        Assert.True(ops.ServiceExists);
+        ops.TrustedImage = false;
+        ops.Log.Clear();
+        Assert.Throws<IOException>(() => maintenance.TearDownAll(removeWorkRoot: true));
+        Assert.DoesNotContain("restore-recovery", ops.Log);
+    }
+
+    [Fact]
+    public void GuardMaintenance_FailedPrepareReportsBothStopAndRecoveryErrors()
+    {
+        var ops = new FakeMaintenanceOps { ThrowOnStop = new TimeoutException(), ThrowOnRestore = new IOException() };
+        var failure = Assert.Throws<AggregateException>(new GuardMaintenance(ops).PrepareUpdate);
+        Assert.Equal([ops.ThrowOnStop, ops.ThrowOnRestore], failure.InnerExceptions);
+        Assert.True(ops.WfpInstalled);
     }
 
     [Fact]

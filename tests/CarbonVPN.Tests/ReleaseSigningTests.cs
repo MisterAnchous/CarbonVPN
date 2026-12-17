@@ -680,6 +680,53 @@ public sealed class ReleaseSigningTests
     }
 
     [Fact]
+    public async Task SignedCacheSurvivesRestartAndElevationWithoutRediscovery()
+    {
+        using EphemeralKeyRing keys = new();
+        var store = keys.CreateInitialTrustStore();
+        var dir = Directory.CreateTempSubdirectory("CarbonVPN test-");
+        try
+        {
+            byte[] setup = BuildSyntheticSetupBytes();
+            byte[] zip = BuildSyntheticPortableZip("2.1.2");
+            byte[] manifest = BuildManifestBytes("2.1.2", setup, zip);
+            byte[] signature = TestManifestSigner.Sign(manifest, keys.Primary, keys.PrimaryId);
+            const string name = "CarbonVPN-Setup-2.1.2-win-x64.exe";
+            var info = new AppUpdateInfo
+            {
+                CurrentVersion = "2.1.1", LatestVersion = "2.1.2", AssetKind = "installer", AssetName = name,
+                DownloadUrl = $"{ReleasesBase}/download/v2.1.2/{name}", ManifestBytes = manifest, SignatureBytes = signature
+            };
+            var cache = Path.Combine(dir.FullName, "ready");
+            using (var online = CreateService(store, req => new(HttpStatusCode.OK) { Content = new ByteArrayContent(setup) }))
+            {
+                await online.DownloadToCacheAsync(info, cache, "installer", null, (_, _, _) => { }, default);
+            }
+            using var offline = CreateService(store, _ => throw new InvalidOperationException("Unexpected network access"));
+            var restored = await offline.RestoreAsync(cache, "2.1.1", "installer", default);
+            Assert.Equal("ready", restored?.Status);
+            Assert.Null(await offline.RestoreAsync(cache, "2.1.2", "installer", default));
+            Assert.Null(await offline.RestoreAsync(cache, "2.1.1", "portable", default));
+            await File.WriteAllTextAsync(Path.Combine(dir.FullName, "unins002.exe"), "");
+            bool launched = false;
+            var context = new AppUpdateService.ElevatedStagerContext(() => true,
+                () => Path.Combine(dir.FullName, "CarbonVPN.exe"), _ => true, () => "2.1.1",
+                () => dir.CreateSubdirectory(Guid.NewGuid().ToString("N")).FullName,
+                (script, _) => launched = File.ReadAllText(script).Contains("2.1.2", StringComparison.Ordinal));
+            string file = Path.Combine(cache, name);
+            Assert.Equal(0, await offline.RunElevatedUpdateStagerCoreAsync(0, file, false, null, context));
+            Assert.True(launched);
+            launched = false;
+            setup[63] ^= 1;
+            await File.WriteAllBytesAsync(file, setup);
+            Assert.Null(await offline.RestoreAsync(cache, "2.1.1", "installer", default));
+            Assert.NotEqual(0, await offline.RunElevatedUpdateStagerCoreAsync(0, file, false, null, context));
+            Assert.False(launched);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public async Task ElevatedStager_EnforcesElevationAndPathGuards_AndRejectsTamperedCandidateWithFreshVerifiedDownload()
     {
         using EphemeralKeyRing keys = new();
@@ -821,6 +868,7 @@ public sealed class ReleaseSigningTests
 
             int rcA = await RunWindowsPowerShellScriptAsync(ps1PathA);
             Assert.NotEqual(0, rcA);
+            Assert.Contains("Archive SHA-256 verification failed", await File.ReadAllTextAsync(Path.Combine(workDirA, "CarbonVPN-SelfUpdate.log")));
             foreach (var (rel, expected) in originalFiles)
             {
                 Assert.Equal(expected, await File.ReadAllTextAsync(Path.Combine(installDir, rel)));
@@ -834,6 +882,8 @@ public sealed class ReleaseSigningTests
             {
                 await File.WriteAllTextAsync(Path.Combine(sourceDirB, rel), "BROKEN-NEW-V2.1.0");
             }
+            await File.WriteAllTextAsync(Path.Combine(sourceDirB, "new-only.dll"), "NEW");
+            await File.WriteAllTextAsync(Path.Combine(installDir, "personal.txt"), "keep");
             string validZipPath = Path.Combine(workDirB, "CarbonVPN-v2.1.0-win-x64.zip");
             byte[] zipBytes = Encoding.UTF8.GetBytes("VALID-ZIP-BYTES-FOR-ROLLBACK-TEST");
             await File.WriteAllBytesAsync(validZipPath, zipBytes);
@@ -857,6 +907,11 @@ public sealed class ReleaseSigningTests
 
             int rcB = await RunWindowsPowerShellScriptAsync(ps1PathB);
             Assert.NotEqual(0, rcB);
+            string log = await File.ReadAllTextAsync(Path.Combine(workDirB, "CarbonVPN-SelfUpdate.log"));
+            Assert.Contains("Simulated post-mirror failure", log);
+            Assert.Contains("Previous files restored.", log);
+            Assert.False(File.Exists(Path.Combine(installDir, "new-only.dll")));
+            Assert.Equal("keep", await File.ReadAllTextAsync(Path.Combine(installDir, "personal.txt")));
             foreach (var (rel, expected) in originalFiles)
             {
                 Assert.Equal(expected, await File.ReadAllTextAsync(Path.Combine(installDir, rel)));
@@ -866,6 +921,36 @@ public sealed class ReleaseSigningTests
         {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task InstallerFailureRestoresOldFilesAndPreservesUnrelatedFiles()
+    {
+        var dir = Directory.CreateTempSubdirectory("Обновление с пробелами-");
+        try
+        {
+            string target = dir.CreateSubdirectory("app").FullName;
+            string work = dir.CreateSubdirectory("work").FullName;
+            string exe = Path.Combine(target, "CarbonVPN.exe");
+            await File.WriteAllTextAsync(exe, "OLD");
+            string script = AppUpdateService.BuildInstallerHelperScript("synthetic", target, 0, false, work)
+                .Replace("$proc = Start-Process -FilePath $installerPath -ArgumentList $args -Wait -PassThru",
+                    """
+                    [IO.File]::WriteAllText($exePath, 'NEW')
+                    [IO.File]::WriteAllText((Join-Path $installDir 'new.dll'), 'NEW')
+                    [IO.File]::WriteAllText((Join-Path $installDir 'CarbonVPN.files'), ('CarbonVPN.exe' + [Environment]::NewLine + 'new.dll'))
+                    [IO.File]::WriteAllText((Join-Path $installDir 'user.txt'), 'USER')
+                    throw 'Simulated setup failure'
+                    """, StringComparison.Ordinal);
+            string ps1 = Path.Combine(dir.FullName, "test.ps1");
+            await File.WriteAllTextAsync(ps1, script, new UTF8Encoding(true));
+            Assert.NotEqual(0, await RunWindowsPowerShellScriptAsync(ps1));
+            Assert.Contains("Simulated setup failure", await File.ReadAllTextAsync(Path.Combine(work, "CarbonVPN-SelfUpdate.log")));
+            Assert.Equal("OLD", await File.ReadAllTextAsync(exe));
+            Assert.Equal("USER", await File.ReadAllTextAsync(Path.Combine(target, "user.txt")));
+            Assert.False(File.Exists(Path.Combine(target, "new.dll")));
+        }
+        finally { dir.Delete(true); }
     }
 
     private static async Task<int> RunWindowsPowerShellScriptAsync(string scriptPath)

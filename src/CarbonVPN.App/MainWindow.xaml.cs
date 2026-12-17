@@ -58,6 +58,7 @@ public partial class MainWindow : Window
     private bool MotionAllowed => SystemParameters.ClientAreaAnimation;
     private bool WindowActive => IsVisible && WindowState != WindowState.Minimized;
     private bool _uiRevealed;
+    private bool _uiFailed;
     private bool _closingDisposed;
     private volatile bool _ipcActive;
     private bool _lastWindowActive;
@@ -356,6 +357,7 @@ public partial class MainWindow : Window
         core.NavigationStarting += OnCoreNavigationStarting;
         core.PermissionRequested += OnPermissionRequested;
         core.NavigationCompleted += OnNavigationCompleted;
+        core.ProcessFailed += OnProcessFailed;
         core.NewWindowRequested += OnCoreNewWindowRequested;
 
         core.Navigate(EntryUrl);
@@ -417,28 +419,15 @@ public partial class MainWindow : Window
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
         await EnsureWebViewInitializedAsync().WaitAsync(cts.Token);
-        await Task.WhenAll(
-            _navigationCompletedTcs.Task.WaitAsync(cts.Token),
-            _firstGetStateTcs.Task.WaitAsync(cts.Token),
-            _uiReadyTcs.Task.WaitAsync(cts.Token));
+        if (!await _uiReadyTcs.Task.WaitAsync(cts.Token) || !UiReadyReceived || _uiFailed)
+            throw new InvalidOperationException(AppLocalization.T("app.webview.failed"));
     }
 
     public async Task WaitForSelfTestReadyAsync(TimeSpan timeout)
     {
         using var cts = new CancellationTokenSource(timeout);
-
-        await EnsureWebViewInitializedAsync().WaitAsync(cts.Token);
-
-        var navSuccess = await _navigationCompletedTcs.Task.WaitAsync(cts.Token);
-        if (!navSuccess)
-        {
-            throw new InvalidOperationException("WebView2 navigation to app.carbonvpn.local failed.");
-        }
-
-        await Task.WhenAll(
-            _firstGetStateTcs.Task.WaitAsync(cts.Token),
-            _uiReadyTcs.Task.WaitAsync(cts.Token),
-            _splashHiddenTcs.Task.WaitAsync(cts.Token));
+        await WaitForUiReadyAsync(timeout, cts.Token);
+        await _splashHiddenTcs.Task.WaitAsync(cts.Token);
 
         while (!cts.Token.IsCancellationRequested)
         {
@@ -532,18 +521,9 @@ public partial class MainWindow : Window
                 Close();
             }
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            _splashFallbackTimer?.Stop();
-            _navigationCompletedTcs.TrySetException(ex);
-            if (!_controller.IsSelfTestMode)
-            {
-                System.Windows.MessageBox.Show(
-                    AppLocalization.F("app.webview.initError", ex.Message),
-                    "CarbonVPN",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-            }
+            ShowUiFailure();
         }
     }
 
@@ -648,6 +628,7 @@ public partial class MainWindow : Window
                 core.NavigationStarting -= OnCoreNavigationStarting;
                 core.PermissionRequested -= OnPermissionRequested;
                 core.NavigationCompleted -= OnNavigationCompleted;
+                core.ProcessFailed -= OnProcessFailed;
                 core.NewWindowRequested -= OnCoreNewWindowRequested;
             }
         }
@@ -674,20 +655,40 @@ public partial class MainWindow : Window
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
         _navigationCompletedTcs.TrySetResult(e.IsSuccess);
-        if (_uiRevealed || _closingDisposed)
-        {
-            return;
-        }
-
-        if (!e.IsSuccess)
-        {
-            RevealWebViewAndHideSplash();
-            return;
-        }
-
-        // Guard against hung JS boot: always reveal WebView2 within 5.5s after navigation.
-        ArmSplashFallbackTimer(TimeSpan.FromSeconds(5.5));
+        if (!e.IsSuccess) ShowUiFailure();
+        else if (UiReadyReceived) RevealWebViewAndHideSplash();
+        else ArmSplashFallbackTimer(TimeSpan.FromSeconds(15));
     }
+
+    private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited
+            or CoreWebView2ProcessFailedKind.RenderProcessExited
+            or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+            ShowUiFailure();
+    }
+
+    private object ShowUiFailure()
+    {
+        if (!_closingDisposed && !_uiFailed)
+        {
+            _uiFailed = true;
+            _uiRevealed = false;
+            UiReadyReceived = false;
+            _splashFallbackTimer?.Stop();
+            _uiReadyTcs.TrySetResult(false);
+            _splashHiddenTcs.TrySetResult(false);
+            WebView.Visibility = Visibility.Hidden;
+            SplashOverlay.BeginAnimation(OpacityProperty, null);
+            StopSplashLoadingAnimation();
+            SplashOverlay.Visibility = Visibility.Visible;
+            SplashProgress.Visibility = SplashLoadingText.Visibility = Visibility.Collapsed;
+            RecoveryPanel.Visibility = Visibility.Visible;
+        }
+        return new { ok = true };
+    }
+
+    private void RetryUiButton_Click(object sender, RoutedEventArgs e) => _lifecycleCallbacks?.OnRetry(this);
 
     private void ApplyAccent(string value)
     {
@@ -699,6 +700,8 @@ public partial class MainWindow : Window
     private void ApplyLocalizedChrome()
     {
         _appliedLanguage = _controller.Language;
+        RetryUiButton.Content = AppLocalization.T("app.webview.retry");
+        RecoveryText.Text = AppLocalization.T("app.webview.failed");
         SplashLoadingText.Text = AppLocalization.T("app.splash.loading");
         SplashMinimizeButton.ToolTip = AppLocalization.T("app.splash.minimize");
         SplashCloseButton.ToolTip = AllowClose
@@ -1026,7 +1029,7 @@ public partial class MainWindow : Window
 
     private void StartSplashLoadingAnimation()
     {
-        if (SplashProgressThumb.HasAnimatedProperties) return;
+        if (_uiFailed || SplashProgressThumb.HasAnimatedProperties) return;
         SplashShield.BeginAnimation(System.Windows.Shapes.Shape.StrokeDashOffsetProperty,
             new DoubleAnimation(60, 0, TimeSpan.FromMilliseconds(520))
             {
@@ -1054,7 +1057,7 @@ public partial class MainWindow : Window
 
     private void ArmSplashFallbackTimer(TimeSpan delay)
     {
-        if (_uiRevealed || _closingDisposed)
+        if (_uiRevealed || _closingDisposed || _uiFailed)
         {
             return;
         }
@@ -1070,7 +1073,7 @@ public partial class MainWindow : Window
     private void OnSplashFallbackTimerTick(object? sender, EventArgs e)
     {
         _splashFallbackTimer?.Stop();
-        RevealWebViewAndHideSplash();
+        if (!_uiRevealed) ShowUiFailure();
     }
 
     private void RevealWebViewAndHideSplash()
@@ -1081,7 +1084,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_uiRevealed || _closingDisposed)
+        if (_uiRevealed || _closingDisposed || _uiFailed)
         {
             return;
         }
@@ -1120,6 +1123,7 @@ public partial class MainWindow : Window
 
         fadeOut.Completed += (_, _) =>
         {
+            if (_uiFailed) return;
             StopSplashLoadingAnimation();
             SplashOverlay.Visibility = Visibility.Collapsed;
             _splashHiddenTcs.TrySetResult(true);
@@ -1404,17 +1408,6 @@ public partial class MainWindow : Window
         if (File.Exists(Path.Combine(baseDirWwwRoot, "index.html")))
         {
             return baseDirWwwRoot;
-        }
-
-        var current = new DirectoryInfo(AppContext.BaseDirectory);
-        for (var i = 0; i < 6 && current is not null; i++)
-        {
-            var candidate = Path.Combine(current.FullName, "src", "CarbonVPN.App", "wwwroot");
-            if (File.Exists(Path.Combine(candidate, "index.html")))
-            {
-                return candidate;
-            }
-            current = current.Parent;
         }
 
         throw new FileNotFoundException(

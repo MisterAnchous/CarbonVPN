@@ -1,10 +1,13 @@
 ﻿# Собирает одноразовый самоудаляющийся Update-CarbonVPN.bat с манифестом SHA-256 текущей Release-сборки.
 param(
-    [string]$OutputPath = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Update-CarbonVPN.bat')
+    [string]$OutputPath = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Update-CarbonVPN.bat'),
+    # A verified release can be frozen next to the build output while development continues.
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]*$')]
+    [string]$ReleaseFolder = 'net10.0-windows'
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$releaseDir = Join-Path $repoRoot 'src\CarbonVPN.App\bin\x64\Release\net10.0-windows'
+$releaseDir = Join-Path $repoRoot "src\CarbonVPN.App\bin\x64\Release\$ReleaseFolder"
 $template = Join-Path $PSScriptRoot 'Install-ProgramFiles.template.ps1'
 
 foreach ($f in 'CarbonVPN.exe', 'CarbonVPN.dll', 'CarbonVPN.Core.dll', 'wwwroot\index.html', 'runtime\mihomo.exe',

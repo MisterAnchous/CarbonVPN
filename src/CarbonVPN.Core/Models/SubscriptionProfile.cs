@@ -24,7 +24,7 @@ public sealed record SubscriptionProfile
 
 public sealed record SubscriptionView(string Id, string Title, bool Enabled, bool AutoUpdate,
     int IntervalHours, bool NeedsSource, bool IsLocal, SubscriptionMeta Meta,
-    string HwidMode = "private", string? HwidOrigin = null, bool AllowPartialNodes = false);
+    string HwidMode = "private", string? HwidOrigin = null, bool AllowPartialNodes = false, string? StorageStatus = null);
 
 public sealed record SubscriptionChange(string Action, string? Id = null, string? Source = null,
     string? Title = null, bool? Enabled = null, bool? AutoUpdate = null, int? IntervalHours = null,

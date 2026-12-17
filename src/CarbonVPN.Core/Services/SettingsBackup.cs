@@ -26,7 +26,7 @@ public sealed record SettingsBackup(
     bool Ech = false, string? EchQueryServerName = null, string? EchConfig = null,
     bool Smux = false, string? SmuxProtocol = null, int? SmuxMaxConnections = null,
     bool? SmuxPadding = null, bool SmuxOnlyTcp = false, bool RuDirect = false, bool AdBlock = false,
-    string? Language = null, UserChain[]? UserChains = null)
+    string? Language = null, UserChain[]? UserChains = null, AppSpeedLimit[]? SpeedLimits = null)
 {
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {
@@ -43,7 +43,7 @@ public sealed record SettingsBackup(
         string? language = AppLanguages.TryNormalize(config.Language, out string normalizedLanguage)
             ? normalizedLanguage
             : null;
-        return new(1, DateTimeOffset.UtcNow, accent, config.ChromeCompatibilityEnabled, config.AutoPingEnabled,
+        return new(2, DateTimeOffset.UtcNow, accent, config.ChromeCompatibilityEnabled, config.AutoPingEnabled,
             config.HotspotLteMode, config.GeminiCalibrationEnabled, config.FaceitMoscowWhitelistEnabled,
             config.FaceitMoscowServer, config.FaceitFarServer, config.MainSelectionMode,
             config.MainCountryCode, config.MainPinnedServer, [.. config.FavoriteServers],
@@ -67,7 +67,7 @@ public sealed record SettingsBackup(
             AntiDpiSettings.NormalizeSmuxProtocol(config.SmuxProtocol),
             AntiDpiSettings.NormalizeSmuxMaxConnections(config.SmuxMaxConnections),
             config.SmuxPadding,
-            config.SmuxOnlyTcp, config.RuDirectEnabled, config.AdBlockEnabled, language, [.. config.UserChains]);
+            config.SmuxOnlyTcp, config.RuDirectEnabled, config.AdBlockEnabled, language, [.. config.UserChains], [.. config.SpeedLimits]);
     }
 
     private const int SizeLimit = 8 * 1024 * 1024;
@@ -82,9 +82,10 @@ public sealed record SettingsBackup(
             && !s.Contains("://", StringComparison.Ordinal);
         static bool Server(string? key) => key is null or "" || Services.UserChains.IsChain(key) || Regex.IsMatch(key, @"^cvpn-[a-f0-9]{32}-[a-f0-9]{24}\z");
 
-        if (Version != 1) throw new InvalidDataException(AppLocalization.T("backup.unsupportedVersion"));
+        if (Version is not (1 or 2)) throw new InvalidDataException(AppLocalization.T("backup.unsupportedVersion"));
         Check(UiPreferences.ColorOf(Accent) != null && CreatedAt != default && Text(Country, 12) &&
             Regex.IsMatch(Country, @"^[A-Za-z0-9_-]+$") && SelectionMode is "CountryAuto" or "PinnedServer");
+        Check(Version == 1 ? SpeedLimits is null : AppSpeedLimit.ValidRules(SpeedLimits));
         if (Language is not null) Check(AppLanguages.IsSupported(Language));
         if (UserChains != null)
             Check(UserChains.Length <= 128 && UserChains.All(c => c != null && Services.UserChains.ValidReferences(c)) &&
@@ -200,6 +201,7 @@ public sealed record SettingsBackup(
         cfg.MainSelectionMode = SelectionMode;
         cfg.MainCountryCode = Country;
         cfg.MainPinnedServer = Pinned;
+        if (SpeedLimits is not null) cfg.SpeedLimits = [.. SpeedLimits];
         cfg.UserChains = [.. UserChains ?? []];
         cfg.FavoriteServers = [.. Favorites];
         cfg.Tunnels = [.. Tunnels.Select(t => t.Clone())];
@@ -246,7 +248,7 @@ public sealed record SettingsBackup(
                 Enabled = slot.Enabled, AutoUpdate = slot.AutoUpdate, IntervalHours = slot.IntervalHours,
                 Alias = AppLocalization.IsDefaultSubscriptionSlotName(slot.Name, entries.Count + 1) && match?.Source != null ? "" : slot.Name
             };
-            entries.Add(new(profile, match?.Source, match?.Nodes ?? []));
+            entries.Add(new(profile, match?.Source, match?.Nodes ?? [], match?.StorageStatus));
         }
         // Never allow an imported settings file to erase unrelated credentials.
         entries.AddRange(existing.Where(e => e.Profile.Revision != null && Profiles.All(s => s.Id != e.Profile.Id)));

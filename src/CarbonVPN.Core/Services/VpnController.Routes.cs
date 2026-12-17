@@ -256,9 +256,10 @@ public sealed partial class VpnController
         }
     }
 
-    private async Task ReloadRoutesAsync(AppConfig config, GeneratedMihomoConfig generated, Func<Task>? before, CancellationToken ct)
+    private async Task ReloadRoutesAsync(AppConfig config, GeneratedMihomoConfig generated, Func<Task>? before,
+        CancellationToken ct, bool? interfaceUp = null)
     {
-        await _core.ValidateAndHotReloadAsync(generated, config, false, false, false, before, ct).ConfigureAwait(false);
+        await _core.ValidateAndHotReloadAsync(generated, config, interfaceUp ?? false, interfaceUp.HasValue, false, before, ct).ConfigureAwait(false);
         var api = _core.ApiClient ?? throw new InvalidOperationException();
         var actual = await api.GetRulesAsync(ct).ConfigureAwait(false);
         var planned = generated.Plan.Rules;

@@ -218,6 +218,8 @@ public sealed class MihomoApiClient : IDisposable
 
     public async Task<Dictionary<string, MihomoProxyInfo>> GetProxiesAsync(CancellationToken ct = default)
     {
+        using var deadline = ResponseDeadline(ct);
+        ct = deadline.Token;
         using HttpResponseMessage resp = await _http.GetAsync("/proxies", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -277,6 +279,8 @@ public sealed class MihomoApiClient : IDisposable
     /// </summary>
     public async Task<Dictionary<string, string>> GetSelectorTargetsAsync(CancellationToken ct = default)
     {
+        using var deadline = ResponseDeadline(ct);
+        ct = deadline.Token;
         using HttpResponseMessage resp = await _http.GetAsync("/proxies", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -486,8 +490,17 @@ public sealed class MihomoApiClient : IDisposable
         }
     }
 
+    private CancellationTokenSource ResponseDeadline(CancellationToken caller)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(caller);
+        deadline.CancelAfter(_http.Timeout);
+        return deadline;
+    }
+
     public async Task<MihomoConnectionsSnapshot> GetConnectionsAsync(CancellationToken ct = default)
     {
+        using var deadline = ResponseDeadline(ct);
+        ct = deadline.Token;
         using HttpResponseMessage resp = await _http.GetAsync("/connections", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);

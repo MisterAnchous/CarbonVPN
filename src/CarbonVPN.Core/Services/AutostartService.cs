@@ -59,61 +59,66 @@ public static class AutostartService
         | GenericWriteMask
         | GenericAllMask;
 
-    public static (bool Enabled, bool StartMinimized) GetStatus()
+    internal static bool RunEntryMatchesExecutable(string? command, string exe, out bool minimized)
     {
+        minimized = false;
+        if (string.IsNullOrWhiteSpace(command)) return false;
+        string prefix = $"\"{exe}\"";
+        if (!command.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+        string[] args = command[prefix.Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (!args.Any(a => a.Equals("--start-on-launch", StringComparison.OrdinalIgnoreCase))) return false;
+        minimized = args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
+        return true;
+    }
+
+    internal static bool TaskMatchesCurrentUserAndExecutable(string xml, string exe, out bool minimized)
+    {
+        minimized = false;
         try
         {
-            if (TryQueryTaskXml(out string xml))
+            XDocument doc = XDocument.Parse(xml);
+            XElement? trigger = doc.Descendants().SingleOrDefault(e => e.Name.LocalName == "LogonTrigger");
+            XElement? principal = doc.Descendants().SingleOrDefault(e => e.Name.LocalName == "Principal");
+            XElement? action = doc.Descendants().SingleOrDefault(e => e.Name.LocalName == "Exec");
+            if (trigger is null || principal is null || action is null) return false;
+            string? Child(XElement element, string name) => element.Elements().SingleOrDefault(e => e.Name.LocalName == name)?.Value.Trim();
+            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            string? sid = identity.User?.Value;
+            bool UserMatches(string? value)
             {
-                XDocument doc = XDocument.Parse(xml);
-                XElement? taskEnabled = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Settings")
-                    ?.Elements()
-                    .FirstOrDefault(e => e.Name.LocalName == "Enabled");
-                if (taskEnabled is not null &&
-                    string.Equals(taskEnabled.Value.Trim(), "false", StringComparison.OrdinalIgnoreCase))
-                {
-                    return (false, true);
-                }
-
-                XElement? triggerEnabled = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "LogonTrigger")
-                    ?.Elements()
-                    .FirstOrDefault(e => e.Name.LocalName == "Enabled");
-                if (triggerEnabled is not null &&
-                    string.Equals(triggerEnabled.Value.Trim(), "false", StringComparison.OrdinalIgnoreCase))
-                {
-                    return (false, true);
-                }
-
-                string args = doc.Descendants()
-                    .FirstOrDefault(e => e.Name.LocalName == "Arguments")
-                    ?.Value ?? string.Empty;
-                bool minimized = args.Contains("--minimized", StringComparison.OrdinalIgnoreCase);
-                return (true, minimized);
+                if (string.IsNullOrWhiteSpace(value) || sid is null) return false;
+                try { return ((SecurityIdentifier)new NTAccount(value).Translate(typeof(SecurityIdentifier))).Value == sid; }
+                catch { return string.Equals(value, sid, StringComparison.OrdinalIgnoreCase); }
             }
+            if (!UserMatches(Child(trigger, "UserId")) || !UserMatches(Child(principal, "UserId"))) return false;
+            if (!string.Equals(Child(action, "Command")?.Trim('"'), exe, StringComparison.OrdinalIgnoreCase)) return false;
+            if (string.Equals(Child(trigger, "Enabled"), "false", StringComparison.OrdinalIgnoreCase)) return false;
+            XElement? settings = doc.Descendants().SingleOrDefault(e => e.Name.LocalName == "Settings");
+            if (settings is null || string.Equals(Child(settings, "Enabled"), "false", StringComparison.OrdinalIgnoreCase)) return false;
+            string args = Child(action, "Arguments") ?? string.Empty;
+            return RunEntryMatchesExecutable($"\"{exe}\" {args}", exe, out minimized);
         }
-        catch
-        {
-            // Fall through to legacy HKCU Run check.
-        }
+        catch { return false; }
+    }
 
+    public static (bool Enabled, bool StartMinimized) GetStatus()
+    {
+        string? exe = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe)) return (false, true);
+        try
+        {
+            if (TryQueryTaskXml(out string xml) && TaskMatchesCurrentUserAndExecutable(xml, exe, out bool minimized))
+                return (true, minimized);
+        }
+        catch { }
         try
         {
             using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-            string? val = key?.GetValue(ValueName) as string;
-            if (string.IsNullOrWhiteSpace(val))
-            {
-                return (false, true);
-            }
-
-            bool minimized = val.Contains("--minimized", StringComparison.OrdinalIgnoreCase);
-            return (true, minimized);
+            if (RunEntryMatchesExecutable(key?.GetValue(ValueName) as string, exe, out bool minimized))
+                return (true, minimized);
         }
-        catch
-        {
-            return (false, true);
-        }
+        catch { }
+        return (false, true);
     }
 
     public static void SetAutostart(
@@ -123,13 +128,18 @@ public static class AutostartService
         bool useServiceMode = false,
         bool unprivilegedUserMode = false)
     {
+        string? currentExe = executablePath ?? Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentExe)) throw new InvalidOperationException(InvalidPathErrorMessage);
         if (!enabled)
         {
-            RemoveLegacyRunEntry();
+            EnsureEntriesOwned(currentExe);
+            if (unprivilegedUserMode && TaskExists())
+                throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
             if (!unprivilegedUserMode && TaskExists())
             {
                 RunSchtasks($"/Delete /TN \"{TaskName}\" /F");
             }
+            RemoveLegacyRunEntry();
             return;
         }
 
@@ -144,6 +154,9 @@ public static class AutostartService
                 throw new InvalidOperationException(basicError);
             }
 
+            EnsureEntriesOwned(exePath);
+            if (TaskExists()) throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
+
             // System Proxy mode never elevates and never touches a privileged service,
             // so a standard per-user HKCU\Run entry has zero privilege-escalation surface.
             WriteUserRunEntry(BuildRunCommandLine(Path.GetFullPath(exePath), startMinimized));
@@ -155,17 +168,18 @@ public static class AutostartService
             throw new InvalidOperationException(validationError);
         }
 
+        EnsureEntriesOwned(exePath);
         string normalizedExePath = Path.GetFullPath(exePath);
 
         if (useServiceMode)
         {
             // With the CarbonVPN Windows service running at boot, the UI starts silently
             // as a standard user via HKCU\Run — zero UAC prompts and no elevated WebView2.
-            WriteUserRunEntry(BuildRunCommandLine(normalizedExePath, startMinimized));
             if (TaskExists())
             {
                 RunSchtasks($"/Delete /TN \"{TaskName}\" /F");
             }
+            WriteUserRunEntry(BuildRunCommandLine(normalizedExePath, startMinimized));
             return;
         }
 
@@ -591,6 +605,19 @@ public static class AutostartService
               </Actions>
             </Task>
             """;
+    }
+
+    private static void EnsureEntriesOwned(string exe)
+    {
+        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
+        object? value = key?.GetValue(ValueName);
+        if (value is not null && !RunEntryMatchesExecutable(value as string, exe, out _))
+            throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
+        if (TaskExists())
+        {
+            if (!TryQueryTaskXml(out string xml) || !TaskMatchesCurrentUserAndExecutable(xml, exe, out _))
+                throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
+        }
     }
 
     private static void WriteUserRunEntry(string commandLine)

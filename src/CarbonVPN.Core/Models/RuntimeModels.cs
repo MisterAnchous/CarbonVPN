@@ -75,10 +75,10 @@ public sealed class RunningAppInfo
 
 public sealed class AppUpdateInfo
 {
-    public string CurrentVersion { get; set; } = "2.1.1";
+    public string CurrentVersion { get; set; } = "2.1.2";
     public string? LatestVersion { get; set; }
     public bool UpdateAvailable { get; set; }
-    public string Status { get; set; } = "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "installing" | "error"
+    public string Status { get; set; } = "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "verifying" | "ready" | "installing" | "error"
     public int? DownloadProgress { get; set; }
     public long DownloadedBytes { get; set; }
     public long TotalBytes { get; set; }
@@ -88,6 +88,9 @@ public sealed class AppUpdateInfo
     public string? ExpectedSha256 { get; set; }
     public string? ManifestUrl { get; set; }
     public string? SignatureUrl { get; set; }
+    internal long? PackageAssetId { get; set; }
+    internal long? ManifestAssetId { get; set; }
+    internal long? SignatureAssetId { get; set; }
     public string? VerifiedKeyId { get; set; }
     public DateTimeOffset? ManifestExpiresAt { get; set; }
     [JsonIgnore]
@@ -115,6 +118,9 @@ public sealed class AppUpdateInfo
         ExpectedSha256 = ExpectedSha256,
         ManifestUrl = ManifestUrl,
         SignatureUrl = SignatureUrl,
+        PackageAssetId = PackageAssetId,
+        ManifestAssetId = ManifestAssetId,
+        SignatureAssetId = SignatureAssetId,
         VerifiedKeyId = VerifiedKeyId,
         ManifestExpiresAt = ManifestExpiresAt,
         ManifestBytes = ManifestBytes is null ? null : (byte[])ManifestBytes.Clone(),
@@ -159,6 +165,7 @@ public sealed class GeminiCalibrationStatus
 
 public sealed class AppStateSnapshot
 {
+    public long Sequence { get; init; }
     public bool FirstRun { get; set; }
     public bool CoreRunning { get; set; }
     public string Language { get; set; } = AppLanguages.Ru;

@@ -323,7 +323,16 @@ public sealed class MihomoProcessSupervisor : IDisposable
         }
     }
 
+    private readonly SemaphoreSlim _stopGate = new(1, 1);
+
     public async Task StopAsync()
+    {
+        await _stopGate.WaitAsync().ConfigureAwait(false);
+        try { await StopOwnedProcessAsync().ConfigureAwait(false); }
+        finally { _stopGate.Release(); }
+    }
+
+    private async Task StopOwnedProcessAsync()
     {
         Process? proc;
         MihomoApiClient? api;
@@ -337,14 +346,34 @@ public sealed class MihomoProcessSupervisor : IDisposable
 
         lock (_gate)
         {
+            remotePipe = _remotePipeName;
+            remoteVerifier = _remoteVerifier;
+        }
+        // Keep ownership, monitoring and the API until the service confirms a stop.
+        if (remotePipe != null)
+        {
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                if (remoteVerifier == null) throw new InvalidOperationException();
+                var reply = await CoreServiceClient.StopCoreAsync(remotePipe, remoteVerifier, timeout.Token).ConfigureAwait(false);
+                if (!reply.Ok || reply.CoreRunning) throw new InvalidOperationException();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (!_disposed && IsRunning)
+                    throw new InvalidOperationException(AppLocalization.T("controller.stopFailed"), ex);
+            }
+        }
+
+        lock (_gate)
+        {
             _intentionalStop = true;
             _startupCompleted = false;
             proc = _process;
             api = _apiClient;
             job = _jobHandle;
             localConfigPath = _remotePipeName is null ? _activeConfigPath : null;
-            remotePipe = _remotePipeName;
-            remoteVerifier = _remoteVerifier;
             portableHelper = _portableHelper;
             monitorCts = _remoteMonitorCts;
             monitorTask = _remoteMonitorTask;
@@ -381,19 +410,6 @@ public sealed class MihomoProcessSupervisor : IDisposable
         }
 
         api?.Dispose();
-
-        if (!string.IsNullOrWhiteSpace(remotePipe) && remoteVerifier is not null)
-        {
-            try
-            {
-                using CancellationTokenSource stopCts = new(TimeSpan.FromSeconds(4));
-                await CoreServiceClient.StopCoreAsync(remotePipe, remoteVerifier, stopCts.Token).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Best effort stop via service/helper pipe.
-            }
-        }
 
         portableHelper?.Dispose();
 

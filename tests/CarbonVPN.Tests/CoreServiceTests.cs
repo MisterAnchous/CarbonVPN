@@ -362,6 +362,16 @@ public sealed class CoreServiceTests
             Assert.Equal(0, otherStatus.CorePid);
             Assert.Null(otherStatus.ConfigPath);
 
+            // Refusing a stop must leave the session and API available for an owner retry.
+            var api = supervisor.ApiClient;
+            int? pid = supervisor.ProcessId;
+            await Assert.ThrowsAsync<InvalidOperationException>(supervisor.StopAsync);
+            Assert.True(supervisor.IsRunning);
+            Assert.True(supervisor.IsServiceManaged);
+            Assert.Equal(pid, supervisor.ProcessId);
+            Assert.Same(api, supervisor.ApiClient);
+            Assert.NotNull(await api!.GetVersionAsync());
+
             // 6. Owner hot-reloads config via IPC WriteConfig + PUT /configs
             simulatedClientPid = currentPid;
             GeneratedMihomoConfig cfg2 = GenerateSampleConfig(
@@ -407,11 +417,13 @@ public sealed class CoreServiceTests
                 enforceProtectedAcl: false,
                 cleanupWorkDirOnDispose: false);
 
+            int refusals = 0;
             using var server = new CorePipeServer(
                 pipeName,
                 CorePipeSecurity.CreateServicePipeSecurity(),
                 host,
-                _ => new CoreClientIdentity(currentPid, 1, GuardProtocol.Client, "S-1-5-21-test"));
+                _ => new CoreClientIdentity(Interlocked.Exchange(ref refusals, 0) > 0 ? currentPid + 100_000 : currentPid,
+                    1, GuardProtocol.Client, "S-1-5-21-test"));
             server.Start();
 
             using var controller = new VpnController(dataDir, TestPaths.ResolveRuntimeDir())
@@ -437,6 +449,33 @@ public sealed class CoreServiceTests
             Assert.True(reloaded.CoreRunning);
             Assert.Equal(2, reloaded.Servers.Count);
 
+            using var api = new MihomoApiClient(controller.ActiveApiPort!.Value, controller.ActiveApiSecret!);
+            var original = File.ReadAllBytes(store.ConfigPath);
+            var main = (await api.GetSelectorTargetsAsync())["MAIN-VPN"];
+            foreach (var change in new Func<Task>[]
+            {
+                () => controller.ToggleMainVpnAsync(false),
+                () => controller.ToggleHotspotLteAsync(true, "test-adapter"),
+            })
+            {
+                Interlocked.Exchange(ref refusals, 1);
+                await Assert.ThrowsAsync<InvalidOperationException>(change);
+                Assert.Equal(original, File.ReadAllBytes(store.ConfigPath));
+                var state = controller.GetSnapshot();
+                Assert.True(state.CoreRunning);
+                Assert.True(state.MainVpnEnabled);
+                Assert.False(state.HotspotLteMode);
+                Assert.Equal(main, (await api.GetSelectorTargetsAsync())["MAIN-VPN"]);
+                Assert.Equal(started.ConnectedSinceUtc, state.ConnectedSinceUtc);
+            }
+
+            Interlocked.Exchange(ref refusals, 1);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => controller.StopCoreAsync());
+            var failed = controller.GetSnapshot();
+            Assert.NotNull(failed.LastError);
+            Assert.True(failed.CoreRunning);
+            Assert.True(host.IsRunning);
+            Assert.Equal(started.ConnectedSinceUtc, failed.ConnectedSinceUtc);
             AppStateSnapshot stopped = await controller.StopCoreAsync(cts.Token);
             Assert.False(stopped.CoreRunning);
             Assert.False(host.IsRunning);
@@ -542,7 +581,7 @@ public sealed class CoreServiceTests
             expectedSha256: hash);
 
         Assert.Contains(hash, installerScript, StringComparison.Ordinal);
-        Assert.Contains("Get-FileHash", installerScript, StringComparison.Ordinal);
+        Assert.Contains("$actualHash = Get-CarbonHash $installerPath", installerScript, StringComparison.Ordinal);
         Assert.Contains("Start-CarbonDeElevated", installerScript, StringComparison.Ordinal);
         Assert.Contains("FindWindowSW", installerScript, StringComparison.Ordinal);
 

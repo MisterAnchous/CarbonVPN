@@ -171,6 +171,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed to install playwright" }
           python -m playwright install chromium
           if ($LASTEXITCODE -ne 0) { throw "Failed to install Chromium for Playwright" }
+          python scripts/Test-UiStartup.py
+          if ($LASTEXITCODE) { throw "UI startup tests failed" }
           python scripts/Test-UiFeatures.py
           if ($LASTEXITCODE -ne 0) { throw "Test-UiFeatures.py failed ($LASTEXITCODE)" }
           python scripts/Test-UiMotion.py
@@ -185,6 +187,7 @@ jobs:
           dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated" --results-directory artifacts/test-results --logger "trx;LogFileName=isolated-tests.trx"
           if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
           .\scripts\Test-UpdateIsolation.ps1
+          .\scripts\Test-UpdatePayload.ps1
           .\scripts\Test-ReleaseSigningIsolation.ps1
           .\scripts\Test-GuardVmIsolation.ps1
           .\scripts\Test-PerfBenchIsolation.ps1
@@ -195,6 +198,7 @@ jobs:
           $version = '${{ steps.meta.outputs.version }}'
           $outDir = Join-Path (Get-Location).Path "out\$version"
           .\scripts\Build-Installer.ps1 -Version $version -OutputDir $outDir -SkipUiBuild -ExpectedInnoSetupVersion $env:INNO_SETUP_VERSION
+          .\scripts\Test-PackageUpgrade.ps1 -ReleaseDir $outDir -TestSetup
 
       - name: Verify SHA256SUMS.txt, unsigned release.json, and release bundle completeness
         run: |
@@ -362,6 +366,14 @@ jobs:
           $outDir = Join-Path (Get-Location).Path "out\$version"
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
+          if ($env:GITHUB_REF -cne "refs/tags/$tag") { throw "Publish from the version tag." }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$runId" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $run.conclusion -ne 'success' -or
+              $run.path -cne '.github/workflows/release.yml' -or
+              $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or
+              $run.head_sha -ne $env:GITHUB_SHA) {
+            throw "Release build must succeed on the same repository and commit as the version tag."
+          }
           gh run download $runId --name "carbonvpn-$tag-win-x64" --dir $outDir
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to download workflow artifact carbonvpn-$tag-win-x64 from run $runId."

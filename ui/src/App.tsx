@@ -64,7 +64,10 @@ export const App: React.FC = () => {
     setRadarItemsStore(isNative ? [] : MOCK_RADAR_ITEMS);
   }
 
-  const [state, setState] = useState<AppStateSnapshot>(MOCK_APP_STATE);
+  const [state, setState] = React.useReducer((current: AppStateSnapshot, update: React.SetStateAction<AppStateSnapshot>) => {
+    const next = typeof update === 'function' ? update(current) : update;
+    return (next.sequence ?? 0) < (current.sequence ?? 0) ? current : next;
+  }, MOCK_APP_STATE);
   const stateRef = useRef(state);
   stateRef.current = state;
   const { toasts, pushToast, dismissToast, showError } = useToasts();
@@ -83,7 +86,7 @@ export const App: React.FC = () => {
     activeTab, setActiveTab, navigate, direction, mainRef, dashboardView,
     category, setCategory, monitor, setMonitor, tunnelDraft, setTunnelDraft,
     adjustModalBlocker, flushSession,
-  } = useUiSession(presentation, pendingDeepLink !== null, isInitialLoading);
+  } = useUiSession(presentation, pendingDeepLink !== null, isInitialLoading || !loaded);
   React.useLayoutEffect(() => {
     const page = pageRef.current;
     if (!page) return;
@@ -167,9 +170,12 @@ export const App: React.FC = () => {
       .getState()
       .then((snapshot) => {
         if (active) {
+          if (!snapshot?.subscription || !Array.isArray(snapshot.servers) || !Array.isArray(snapshot.tunnels)
+            || typeof snapshot.coreRunning !== 'boolean') throw new Error(translate('app.loadStateFailed'));
           setState(snapshot);
-          if (snapshot.firstRun) setWelcome('source');
-          if (snapshot.appUpdate && snapshot.appUpdate.status !== 'idle' && !presentation.initialSession?.tunnelDraft) {
+          const current = (snapshot.sequence ?? 0) >= (stateRef.current.sequence ?? 0);
+          if (current && snapshot.firstRun) setWelcome('source');
+          if (current && snapshot.appUpdate && snapshot.appUpdate.status !== 'idle' && !presentation.initialSession?.tunnelDraft) {
             setCategory(4);
             setActiveTab('settings');
           }
@@ -177,6 +183,8 @@ export const App: React.FC = () => {
         }
       })
       .catch((err: unknown) => {
+        if (!active) return;
+        bridge.notifyUiFailed();
         const msg = err instanceof Error ? err.message : translate('app.loadStateFailed');
         pushToast({ kind: 'error', message: msg });
       })
@@ -946,6 +954,8 @@ export const App: React.FC = () => {
                   onSetGeminiCalibrationSettings={handleSetGeminiCalibrationSettings}
                   onRunGeminiCalibration={handleRunGeminiCalibration}
                   onCheckAppUpdate={handleCheckAppUpdate}
+                  onDownloadAppUpdate={() => { void runAction(() => bridge.downloadAppUpdate()); }}
+                  onCancelAppUpdate={() => { void runAction(() => bridge.cancelAppUpdate()); }}
                   onInstallAppUpdate={handleInstallAppUpdate}
                   onOpenReleasePage={handleOpenReleasePage}
                 />

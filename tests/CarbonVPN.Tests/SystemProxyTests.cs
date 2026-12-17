@@ -25,6 +25,8 @@ public sealed class SystemProxyTests
         public int WriteCount { get; private set; }
         public int NotifyCount { get; private set; }
         public bool ThrowOnNextWrite { get; set; }
+        public bool IgnoreNextWrite { get; set; }
+        public bool FailNotifications { get; set; }
         public List<SystemProxyState> History { get; } = [];
 
         public FakeSystemProxyBackend(SystemProxyState? initial = null)
@@ -50,6 +52,11 @@ public sealed class SystemProxyTests
                     throw new IOException("Simulated registry write failure");
                 }
 
+                if (IgnoreNextWrite)
+                {
+                    IgnoreNextWrite = false;
+                    return;
+                }
                 Current = state;
                 WriteCount++;
                 History.Add(state);
@@ -61,6 +68,7 @@ public sealed class SystemProxyTests
             lock (_lock)
             {
                 NotifyCount++;
+                if (FailNotifications) throw new IOException("Simulated notification failure");
             }
         }
     }
@@ -304,6 +312,180 @@ public sealed class SystemProxyTests
     }
 
     [Fact]
+    public void PreviewExitPreservesExistingProxyRecoveryAndWorkFiles()
+    {
+        var root = Directory.CreateTempSubdirectory("preview-restore-");
+        try
+        {
+            var live = new SystemProxyManager(root.FullName, new FakeSystemProxyBackend());
+            live.Enable(28757);
+            var backup = File.ReadAllBytes(live.BackupFilePath);
+            string[] workFiles = ["work/config.yaml", "probe_work/config.yaml", "work/config.yaml.tmp.sample"];
+            foreach (var file in workFiles)
+            {
+                var path = Path.Combine(root.FullName, file);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, "preserve");
+            }
+
+            using (var preview = new CoreSessionService(root.FullName) { IsPreviewMode = true })
+            {
+                preview.ConfigureStartupBackends();
+                preview.StartPreview(new());
+                preview.StopPreview();
+                preview.RestoreSystemProxyBestEffort();
+            }
+
+            Assert.True(File.Exists(live.BackupFilePath));
+            Assert.Equal(backup, File.ReadAllBytes(live.BackupFilePath));
+            foreach (var file in workFiles) Assert.Equal("preserve", File.ReadAllText(Path.Combine(root.FullName, file)));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public void ProxyEnableRequiresReadbackAndRestoresOriginalWhenIgnored()
+    {
+        var root = Directory.CreateTempSubdirectory("proxy-enable-");
+        try
+        {
+            var backend = new FakeSystemProxyBackend { IgnoreNextWrite = true };
+            var proxy = new SystemProxyManager(root.FullName, backend);
+            Assert.Throws<InvalidOperationException>(() => proxy.Enable(28757));
+            Assert.False(proxy.IsApplied);
+            Assert.False(backend.Current.ProxyEnable);
+            Assert.False(File.Exists(proxy.BackupFilePath));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ProxyRestoreKeepsBackupUntilWriteAndNotificationAreConfirmed(bool ignoredWrite)
+    {
+        var root = Directory.CreateTempSubdirectory("proxy-restore-");
+        try
+        {
+            var original = new SystemProxyState(true, "example.invalid:8000", "<local>", null);
+            var backend = new FakeSystemProxyBackend(original);
+            var proxy = new SystemProxyManager(root.FullName, backend);
+            proxy.Enable(28757);
+            backend.IgnoreNextWrite = ignoredWrite;
+            backend.FailNotifications = !ignoredWrite;
+            Assert.False(proxy.RestoreBestEffort());
+            Assert.True(proxy.IsApplied);
+            Assert.Equal(28757, proxy.AppliedPort);
+            Assert.True(File.Exists(proxy.BackupFilePath));
+            backend.FailNotifications = false;
+            Assert.True(proxy.RestoreIfApplied());
+            Assert.Equal(original, backend.Current);
+            Assert.False(proxy.IsApplied);
+            Assert.False(File.Exists(proxy.BackupFilePath));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public async Task FailedProxyRestoreKeepsCoreAndBackupUntilRetry()
+    {
+        var root = Directory.CreateTempSubdirectory("proxy-stop-");
+        try
+        {
+            var backend = new FakeSystemProxyBackend();
+            using var controller = new VpnController(root.FullName, TestPaths.ResolveRuntimeDir())
+            {
+                IsSelfTestMode = true,
+                SystemProxyBackendOverride = backend,
+                ProbeAdaptersAsync = (_, _) => Task.FromResult(new List<AdapterCandidate>())
+            };
+            await controller.InitializeAsync();
+            await controller.ManageSubscriptionAsync(new("add", Source: SampleDeVlessUri, Title: "TestSub"));
+            var before = await controller.SetConnectionModeAsync(ConnectionModes.SystemProxy, startCore: true, bypassForeignCheck: true);
+            Assert.True(before.SystemProxyActive);
+            controller.SimulateUnexpectedExitForTests(42);
+            await controller.WaitForPendingUnexpectedExitForTestsAsync();
+            Assert.True(backend.Current.ProxyEnable);
+            Assert.True(controller.GetSnapshot().SystemProxyActive);
+            backend.ThrowOnNextWrite = true;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => controller.StopCoreAsync());
+            var failed = controller.GetSnapshot();
+            Assert.True(failed.CoreRunning);
+            Assert.True(failed.SystemProxyActive);
+            Assert.Equal(before.SystemProxyPort, failed.SystemProxyPort);
+            Assert.NotNull(failed.LastError);
+            Assert.True(File.Exists(Path.Combine(root.FullName, SystemProxyManager.BackupFileName)));
+
+            var stopped = await controller.StopCoreAsync();
+            Assert.False(stopped.CoreRunning);
+            Assert.False(stopped.SystemProxyActive);
+            Assert.Null(stopped.LastError);
+            Assert.False(backend.Current.ProxyEnable);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedModeChangeKeepsOriginalProfileAndCanRetry(bool running)
+    {
+        var root = Directory.CreateTempSubdirectory("proxy-restart-");
+        try
+        {
+            var backend = new FakeSystemProxyBackend();
+            using var controller = new VpnController(root.FullName, TestPaths.ResolveRuntimeDir())
+            {
+                IsSelfTestMode = true,
+                SystemProxyBackendOverride = backend,
+                ProbeAdaptersAsync = (_, _) => Task.FromResult(new List<AdapterCandidate>())
+            };
+            await controller.InitializeAsync();
+            await controller.ManageSubscriptionAsync(new("add", Source: SampleDeVlessUri));
+            if (running) await controller.StartCoreAsync(bypassForeignCheck: true);
+            var store = new ConfigStore(root.FullName);
+            var previous = File.ReadAllBytes(store.ConfigPath);
+            backend.ThrowOnNextWrite = true;
+
+            await Assert.ThrowsAnyAsync<Exception>(() => controller.SetConnectionModeAsync(
+                ConnectionModes.SystemProxy, startCore: !running, bypassForeignCheck: true));
+            var failed = controller.GetSnapshot();
+            Assert.Equal(ConnectionModes.Tun, failed.ConnectionMode);
+            Assert.Equal(previous, File.ReadAllBytes(store.ConfigPath));
+            Assert.Equal(running, failed.CoreRunning);
+            Assert.Equal(running ? ConnectionModes.Tun : null, failed.ActiveConnectionMode);
+            Assert.NotNull(failed.LastError);
+            Assert.False(backend.Current.ProxyEnable);
+
+            var changed = await controller.SetConnectionModeAsync(ConnectionModes.SystemProxy,
+                startCore: true, bypassForeignCheck: true);
+            Assert.True(changed.SystemProxyActive);
+            Assert.Equal(ConnectionModes.SystemProxy, store.Load().ConnectionMode);
+            await controller.StopCoreAsync();
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public void FailedProxyEnableAndRollbackReportBothFailuresAndAllowRecovery()
+    {
+        var root = Directory.CreateTempSubdirectory("proxy-rollback-");
+        try
+        {
+            var backend = new FakeSystemProxyBackend { FailNotifications = true };
+            var proxy = new SystemProxyManager(root.FullName, backend);
+            var failure = Assert.Throws<InvalidOperationException>(() => proxy.Enable(28757));
+            Assert.Equal(2, Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions.Count);
+            Assert.True(File.Exists(proxy.BackupFilePath));
+            backend.FailNotifications = false;
+            Assert.True(new SystemProxyManager(root.FullName, backend).RecoverStaleOnStartup());
+            Assert.False(File.Exists(proxy.BackupFilePath));
+            Assert.False(backend.Current.ProxyEnable);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public void ConfigStore_NormalizesAndPersistsConnectionMode()
     {
         string dir = CreateTempDir("cfgstore");
@@ -390,8 +572,10 @@ public sealed class SystemProxyTests
         }
     }
 
-    [Fact]
-    public async Task VpnController_SystemProxyMode_RestoresProxyImmediatelyWhenMihomoCrashes()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VpnController_SystemProxyMode_RestoresProxyImmediatelyWhenMihomoCrashes(bool failNotification)
     {
         string dataDir = CreateTempDir("real_crash");
         try
@@ -401,6 +585,7 @@ public sealed class SystemProxyTests
 
             using VpnController controller = new(dataDir, TestPaths.ResolveRuntimeDir())
             {
+                IsSelfTestMode = true,
                 SystemProxyBackendOverride = backend
             };
             await controller.InitializeAsync();
@@ -421,6 +606,7 @@ public sealed class SystemProxyTests
                 }
             };
 
+            backend.FailNotifications = failNotification;
             // Kill ONLY this test's isolated mihomo.exe process
             using (Process testCore = Process.GetProcessById(corePid))
             {
@@ -430,6 +616,14 @@ public sealed class SystemProxyTests
 
             AppStateSnapshot afterCrash = await exitTcs.Task.WaitAsync(TimeSpan.FromSeconds(8));
             Assert.False(afterCrash.CoreRunning);
+            if (failNotification)
+            {
+                Assert.True(afterCrash.SystemProxyActive);
+                Assert.Equal(started.SystemProxyPort, afterCrash.SystemProxyPort);
+                Assert.True(File.Exists(Path.Combine(dataDir, SystemProxyManager.BackupFileName)));
+                backend.FailNotifications = false;
+                afterCrash = await controller.StopCoreAsync();
+            }
             Assert.False(afterCrash.SystemProxyActive);
             Assert.Equal(original, backend.Current);
             Assert.False(File.Exists(Path.Combine(dataDir, SystemProxyManager.BackupFileName)));

@@ -51,6 +51,8 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
   onSetGeminiCalibrationSettings,
   onRunGeminiCalibration,
   onCheckAppUpdate,
+  onDownloadAppUpdate,
+  onCancelAppUpdate,
   onInstallAppUpdate,
   onOpenReleasePage,
 }) => {
@@ -192,6 +194,8 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
           active={category === 4}
           state={state}
           onCheckAppUpdate={onCheckAppUpdate}
+          onDownloadAppUpdate={onDownloadAppUpdate}
+          onCancelAppUpdate={onCancelAppUpdate}
           onInstallAppUpdate={onInstallAppUpdate}
           onOpenReleasePage={onOpenReleasePage}
         />

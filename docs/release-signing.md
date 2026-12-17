@@ -17,7 +17,7 @@ Every signed release adds two small metadata files alongside the four build arti
 
 - **Compiled-in trust store:** Public keys (primary + pre-trusted reserve backup) are compiled into `src/CarbonVPN.Core/Services/ReleaseTrustKeys.cs`. Private keys never enter Git, logs, test artifacts, or GitHub Actions.
 - **No key substitution over the network:** Unknown JSON fields (including `publicKey`, `jwk`, `x5c`) and duplicate JSON properties are rejected fail-closed in both `release.json` and `release.json.sig`. Clients never accept public keys from network responses, config files, environment variables, or CLI flags.
-- **Double verification across the elevation boundary:** The unprivileged client verifies `release.json` + `release.json.sig` + downloaded file size and SHA-256 before handoff. For Program Files installations, the trusted elevated `CarbonVPN.exe --apply-update` process independently fetches and re-verifies the detached signature, expiration, version monotonicity, and copied package bytes inside an `Administrators`/`SYSTEM`-only staging directory before launching the installer.
+- **Double verification across the elevation boundary:** The unprivileged client verifies `release.json` + `release.json.sig` + downloaded file size and SHA-256 before handoff. For Program Files installations, the trusted elevated `CarbonVPN.exe --apply-update` process uses the selected bundle without querying Latest again. It independently re-verifies the detached signature, expiration, version monotonicity, and copied package bytes inside an `Administrators`/`SYSTEM`-only staging directory before launching the installer.
 - **Strict fail-closed gates:** Unsigned releases, missing manifests/signatures, invalid signatures, untrusted or revoked keys, expired manifests (`now > expiresAtUtc`), tag/project/architecture mismatches, and automatic version downgrades (`candidate <= current`) are blocked unconditionally.
 - **Preservation on failure:** If verification fails, the existing working installation is untouched. Portable self-updates also create an automatic rollback backup before mirroring files and restore it on copy or post-check failure.
 
@@ -48,7 +48,8 @@ Review `git diff src/CarbonVPN.Core/Services/ReleaseTrustKeys.cs` to confirm onl
 1. **Build & Attest in CI (`.github/workflows/release.yml`):**
    - Push tag `vX.Y.Z` (or dispatch `release.yml` with `publish_release=false`).
    - CI builds with exact pinned Go `1.26.11`, Node `24.15.0`, .NET `10.0.405`, and **Inno Setup `6.7.3`**, creates the separate reproducible `mihomo-carbon-source.zip`, generates `SHA256SUMS.txt` and unsigned `release.json`, attaches **GitHub Artifact Attestations** (`actions/attest-build-provenance`) on public repository builds, and uploads the workflow artifact `carbonvpn-vX.Y.Z-win-x64`.
-   - No GitHub Release is published yet.
+   - The Windows runner verifies the staged inventory, tests upgrades from older portable releases, checks the window and tests Setup in a disposable directory. Keep a verified offline copy of the 2.1.2 archive for the additional mixed-installation test in `scripts/Test-PackageUpgrade.ps1 -Baselines`.
+   - No GitHub Release is published yet. Publish from the matching version tag, using a successful Release build of the same commit.
 
 2. **Inspect & Sign Locally:**
    Download the workflow artifact into `out/X.Y.Z/` (for example via `gh run download <RUN_ID> -n carbonvpn-vX.Y.Z-win-x64 -D out/X.Y.Z`), verify build provenance (`gh attestation verify`), and optionally compare with a local rebuild. Then sign `release.json` offline:

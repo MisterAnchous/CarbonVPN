@@ -1,7 +1,7 @@
 ; CarbonVPN Windows 10/11 (x64) Installer Script for Inno Setup 6
 
 #ifndef AppVersion
-  #define AppVersion "2.1.1"
+  #define AppVersion "2.1.3"
 #endif
 
 #ifndef SourceDir
@@ -58,6 +58,8 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
+russian.GetWebView=Открыть страницу Microsoft для установки WebView2 Runtime, необходимого для запуска CarbonVPN
+english.GetWebView=Open Microsoft's download page for the WebView2 Runtime required by CarbonVPN
 russian.LaunchApp=Запустить {#AppName} после установки
 english.LaunchApp=Launch {#AppName} after installation
 russian.CreateDesktopIcon=Создать ярлык на Рабочем столе
@@ -89,7 +91,8 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: 
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: HasWebViewRuntime
+Filename: "https://developer.microsoft.com/microsoft-edge/webview2/"; Description: "{cm:GetWebView}"; Flags: shellexec nowait postinstall skipifsilent runasoriginaluser; Check: not HasWebViewRuntime
 
 [UninstallRun]
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""CarbonVPN"" /F"; Flags: runhidden; RunOnceId: "DeleteCarbonVPNAutostartTask"
@@ -102,6 +105,17 @@ Type: filesandordirs; Name: "{commonappdata}\CarbonVPN"
 [Code]
 var
   ResumeService: Boolean;
+
+function HasWebViewRuntime: Boolean;
+var
+  Version: String;
+  Key: String;
+begin
+  Key := 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  Result := RegQueryStringValue(HKLM32, Key, 'pv', Version) and (Version <> '') and (Version <> '0.0.0.0');
+  if not Result then
+    Result := RegQueryStringValue(HKCU, Key, 'pv', Version) and (Version <> '') and (Version <> '0.0.0.0');
+end;
 
 function IsTrustedProgramFilesDir: Boolean;
 begin
@@ -127,7 +141,7 @@ var
   ExitCode: Integer;
 begin
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoLogo -NoProfile -NonInteractive -Command "$t = Get-ScheduledTask -TaskName ''CarbonVPN'' -ErrorAction SilentlyContinue; if ($t -and $t.Principal.RunLevel -ne ''Limited'') { $t.Principal.RunLevel = ''Limited''; Set-ScheduledTask -InputObject $t | Out-Null }"',
+    '-NoLogo -NoProfile -NonInteractive -Command "$t = Get-ScheduledTask -TaskName ''CarbonVPN'' -ErrorAction SilentlyContinue; if ($t -and $t.Actions.Count -eq 1 -and $t.Actions[0].Execute -ieq (Join-Path $pwd ''CarbonVPN.exe'')) { $t.Actions[0].WorkingDirectory = $pwd.Path; $t.Principal.RunLevel = ''Limited''; Set-ScheduledTask -InputObject $t | Out-Null }"',
     ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode);
 end;
 

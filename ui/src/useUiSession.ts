@@ -137,8 +137,19 @@ export function useUiSession(
   // Keep the native splash until the first painted frame uses the saved accent and restored session.
   useEffect(() => {
     if (!isNative || isInitialLoading || !presentation.ready || !sessionReady || uiReadySentRef.current) return;
-    uiReadySentRef.current = true;
-    requestAnimationFrame(() => requestAnimationFrame(() => void bridge.notifyUiReady()));
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        const view = mainRef.current;
+        if (!view?.isConnected || !view.clientWidth || !view.clientHeight ||
+          !getComputedStyle(document.body).getPropertyValue('--carbon-ui').trim()) {
+          bridge.notifyUiFailed();
+          return;
+        }
+        uiReadySentRef.current = true;
+        void bridge.notifyUiReady();
+      });
+    });
+    return () => cancelAnimationFrame(frame);
   }, [isNative, isInitialLoading, presentation.ready, sessionReady]);
 
   return {

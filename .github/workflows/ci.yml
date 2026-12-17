@@ -108,6 +108,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed to install playwright" }
           python -m playwright install chromium
           if ($LASTEXITCODE -ne 0) { throw "Failed to install Chromium for Playwright" }
+          python scripts/Test-UiStartup.py
+          if ($LASTEXITCODE) { throw "UI startup tests failed" }
           python scripts/Test-UiFeatures.py
           if ($LASTEXITCODE -ne 0) { throw "Test-UiFeatures.py failed ($LASTEXITCODE)" }
           python scripts/Capture-Readme.py --test-only
@@ -158,6 +160,7 @@ jobs:
       - name: Run updater rollback isolation test
         run: |
           .\scripts\Test-UpdateIsolation.ps1
+          .\scripts\Test-UpdatePayload.ps1
 
       - name: Run release signing and portable rollback isolation test
         run: |
@@ -175,6 +178,7 @@ jobs:
           $version = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
           $outDir = Join-Path (Get-Location).Path 'out\ci-package'
           .\scripts\Build-Installer.ps1 -Version $version -OutputDir $outDir -SkipUiBuild -ExpectedInnoSetupVersion $env:INNO_SETUP_VERSION
+          .\scripts\Test-PackageUpgrade.ps1 -ReleaseDir $outDir -TestSetup
           $manifestPath = Join-Path $outDir 'release.json'
           if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Missing generated release.json" }
           $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json

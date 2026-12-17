@@ -9,6 +9,8 @@ import { Diagnostics } from './Diagnostics';
 export interface UpdateSettingsProps {
   state: AppStateSnapshot;
   onCheckAppUpdate: () => Promise<void> | void;
+  onDownloadAppUpdate: () => void;
+  onCancelAppUpdate: () => void;
   onInstallAppUpdate: () => Promise<void> | void;
   onOpenReleasePage: (url: string) => void;
 }
@@ -20,13 +22,15 @@ interface Props extends UpdateSettingsProps {
 export function UpdateSettings({
   state,
   onCheckAppUpdate,
+  onDownloadAppUpdate,
+  onCancelAppUpdate,
   onInstallAppUpdate,
   onOpenReleasePage,
   active,
 }: Props) {
   const { t, language } = useI18n();
   const appUpdate = state.appUpdate ?? {
-    currentVersion: '2.1.1',
+    currentVersion: '2.1.2',
     latestVersion: null,
     updateAvailable: false,
     status: 'idle',
@@ -44,7 +48,10 @@ export function UpdateSettings({
     error: null,
   };
   const isCheckingUpdate = appUpdate.status === 'checking';
-  const isDownloadingUpdate = appUpdate.status === 'downloading';
+  const isDownloadingUpdate = ['downloading', 'verifying'].includes(appUpdate.status);
+  const ready = appUpdate.status === 'ready';
+  const [later, setLater] = useState(false);
+  React.useEffect(() => { setLater(false); }, [active, ready]);
   const isInstallingUpdate = appUpdate.status === 'installing';
   const isUpdateBusy = isCheckingUpdate || isDownloadingUpdate || isInstallingUpdate;
 
@@ -104,7 +111,7 @@ export function UpdateSettings({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="space-y-0.5">
                 <div className="text-xs font-bold text-zinc-100">
-                  {t('updates.availableTitle', { version: appUpdate.latestVersion ?? '' })}
+                  {ready ? t('updates.ready', { version: appUpdate.latestVersion ?? '' }) : t('updates.availableTitle', { version: appUpdate.latestVersion ?? '' })}
                 </div>
                 <div className="text-[11px] text-zinc-400">
                   {appUpdate.assetName || t('updates.defaultAssetName')}
@@ -112,7 +119,7 @@ export function UpdateSettings({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-3">
                 {appUpdate.releaseUrl && (
                   <button
                     type="button"
@@ -123,20 +130,29 @@ export function UpdateSettings({
                     <ExternalLink className="w-3 h-3" />
                   </button>
                 )}
+                {ready && !later && <button data-testid="later-update" type="button" className="text-xs text-zinc-300" onClick={() => setLater(true)}>
+                  {t('updates.later')}
+                </button>}
                 <button
                   type="button"
-                  onClick={() => void onInstallAppUpdate()}
+                  data-testid={!ready ? 'download-update' : later ? 'show-update' : 'restart-update'}
+                  onClick={() => {
+                    if (!ready) onDownloadAppUpdate();
+                    else if (later) setLater(false);
+                    else void onInstallAppUpdate();
+                  }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-zinc-100 hover:bg-white text-zinc-950 transition-colors cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>
-                    {appUpdate.error ? t('updates.retryDownload') : t('updates.updateNow')}
+                    {ready ? (later ? t('updates.show') : t('updates.restart')) : appUpdate.error ? t('updates.retryDownload') : t('updates.updateNow')}
                   </span>
                 </button>
               </div>
             </div>
 
-            {appUpdate.releaseNotes && (
+            {ready && !later && state.coreRunning && <p className="text-xs text-zinc-300">{t('updates.interruption')}</p>}
+            {!later && appUpdate.releaseNotes && (
               <div className="p-2.5 rounded-lg bg-[#0d0d11] border border-zinc-800/80 text-[11px] text-zinc-300 whitespace-pre-line max-h-32 overflow-y-auto leading-relaxed">
                 {appUpdate.releaseNotes}
               </div>
@@ -160,6 +176,7 @@ export function UpdateSettings({
                   : formatBytes(appUpdate.downloadedBytes, language)}
               </span>
             </div>
+            <button type="button" className="text-xs underline" onClick={onCancelAppUpdate}>{t('updates.cancel')}</button>
             <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
               <div
                 className="h-full bg-zinc-100 transition-all duration-150"

@@ -220,6 +220,7 @@ export interface SubscriptionView {
   intervalHours: number;
   isLocal: boolean;
   needsSource: boolean;
+  storageStatus?: string | null;
   hwidMode?: 'private' | 'pseudonym' | 'denied' | 'legacy' | string;
   hwidOrigin?: string | null;
   allowPartialNodes?: boolean;
@@ -401,6 +402,8 @@ type AppUpdateStatus =
   | 'up_to_date'
   | 'available'
   | 'downloading'
+  | 'ready'
+  | 'verifying'
   | 'installing'
   | 'error';
 
@@ -442,6 +445,7 @@ interface GeminiCalibrationStatus {
 }
 
 export interface AppStateSnapshot {
+  sequence?: number;
   firstRun?: boolean;
   language?: string;
   coreRunning: boolean;

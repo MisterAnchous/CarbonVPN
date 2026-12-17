@@ -76,7 +76,7 @@
 | 版本 | 适用场景 | 使用条件 |
 | :--- | :--- | :--- |
 | **安装版（Setup）** | 系统 VPN（TUN） | 授权安装到默认的 Program Files 目录。安装包自带 .NET 并配置后台服务，界面以普通用户身份运行。 |
-| **便携版 ZIP** | 没有管理员权限的电脑 | 解压后运行 `CarbonVPN.exe`，在「设置 → 常规」中选择「系统代理」。需要 [.NET 10 桌面运行时 x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)。便携版使用 TUN 仍需管理员权限。 |
+| **便携版 ZIP** | 没有管理员权限的电脑 | 解压后运行 `CarbonVPN.exe`，在「设置 → 常规」中选择「系统代理」。两个版本均已内置 .NET 10 桌面运行时。便携版使用 TUN 仍需管理员权限。 |
 
 ![常规设置中的连接模式、增强 VPN 防泄漏保护和备份与恢复](docs/screenshots/zh-CN/settings.png)
 

@@ -115,7 +115,7 @@ internal sealed class GuardMaintenance(IGuardMaintenanceOps ops)
 
         // Prevent SCM crash-recovery restart while the installer replaces binaries.
         ops.DisableFailureRecovery();
-        ops.StopServiceAndVerifyExited();
+        RunWithRecoveryDisabled(ops.StopServiceAndVerifyExited);
     }
 
     internal void ResumeService()
@@ -149,17 +149,41 @@ internal sealed class GuardMaintenance(IGuardMaintenanceOps ops)
         {
             // Never swallow stop failures: removing WFP objects or deleting the service while the
             // Session 0 host is still alive risks FWP_E_IN_USE, locked files, or DELETE_PENDING.
-            ops.StopServiceAndVerifyExited();
+            RunWithRecoveryDisabled(() =>
+            {
+                ops.StopServiceAndVerifyExited();
+                RemoveBaseline(registered: true);
+                ops.DeleteServiceIfPresent();
+            });
         }
-
-        RemoveBaseline(exists);
-
-        if (exists)
+        else
         {
-            ops.DeleteServiceIfPresent();
+            RemoveBaseline(registered: false);
         }
 
         ops.TryCleanupWorkDir(removeWorkRoot);
+    }
+
+    private void RunWithRecoveryDisabled(Action operation)
+    {
+        try
+        {
+            operation();
+        }
+        catch (Exception failure)
+        {
+            // The updater won't resume a failed preparation. Do not leave a surviving
+            // trusted service without SCM recovery, or start it while its state is unknown.
+            try
+            {
+                if (ops.IsRegisteredWithTrustedImage()) ops.RestoreFailureRecovery();
+            }
+            catch (Exception recoveryFailure)
+            {
+                throw new AggregateException(failure, recoveryFailure);
+            }
+            throw;
+        }
     }
 
     private bool EnsureServiceRegistered()

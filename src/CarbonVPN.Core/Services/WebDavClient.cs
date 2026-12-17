@@ -395,16 +395,22 @@ internal sealed class WebDavClient
         int?[] proxyAttempts = canUseProxyFallback ? [null, localProxyPort] : [null];
         Exception? lastTransportError = null;
 
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(_timeout);
         foreach (int? proxyPort in proxyAttempts)
         {
             using HttpClient client = CreateHttpClient(proxyPort, endpoint.BaseCollectionUri.IsLoopback);
             try
             {
-                return await action(client, ct).ConfigureAwait(false);
+                return await action(client, budget.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
+            }
+            catch (OperationCanceledException) when (budget.IsCancellationRequested)
+            {
+                throw new InvalidOperationException(AppLocalization.T("webdav.timeout"));
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
             {
@@ -457,7 +463,7 @@ internal sealed class WebDavClient
             using HttpRequestMessage request = requestFactory(currentUri);
             request.Headers.ExpectContinue = false;
             request.Headers.UserAgent.Clear();
-            request.Headers.UserAgent.ParseAdd("CarbonVPN-WebDAV/2.1.1");
+            request.Headers.UserAgent.ParseAdd("CarbonVPN-WebDAV/2.1.2");
             request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicToken);
 
             HttpResponseMessage response = await client

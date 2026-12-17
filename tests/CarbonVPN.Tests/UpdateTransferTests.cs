@@ -90,6 +90,199 @@ public sealed class UpdateTransferTests
             _ => throw new Exception($"Unexpected URL: {req.RequestUri!.AbsoluteUri}")
         };
 
+    private const string AssetApi = "https://api.github.com/repos/MisterAnchous/CarbonVPN/releases/assets/";
+
+    private static string ReleaseWithAssetIds() => JsonSerializer.Serialize(new
+    {
+        tag_name = "v1.1.1",
+        assets = new[] { Zip, "release.json", "release.json.sig" }.Select((name, index) => new
+        {
+            name, id = index + 1,
+            browser_download_url = $"{Releases}/download/v1.1.1/{name}"
+        })
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Check_ReusesSessionAndFallsBackOnlyForAssetRequests(bool quotaExhausted)
+    {
+        var (store, manifest, signature) = CreateSignedV111Fixture('a', 'b');
+        int connections = 0, lookups = 0, assetCalls = 0;
+        using var service = new AppUpdateService(_ =>
+        {
+            connections++;
+            return new Stub(req =>
+            {
+                string url = req.RequestUri!.AbsoluteUri;
+                if (url == AppUpdateService.LatestReleaseApiUrl)
+                {
+                    lookups++;
+                    return new(HttpStatusCode.OK) { Content = new StringContent(ReleaseWithAssetIds()) };
+                }
+                if (url.StartsWith(AssetApi, StringComparison.Ordinal))
+                {
+                    assetCalls++;
+                    Assert.Equal("application/octet-stream", req.Headers.Accept.Single().MediaType);
+                    if (quotaExhausted) return new(HttpStatusCode.TooManyRequests);
+                    Assert.True(url == AssetApi + "2" || url == AssetApi + "3");
+                    return new(HttpStatusCode.OK) { Content = new ByteArrayContent(url.EndsWith('2') ? manifest : signature) };
+                }
+                if (quotaExhausted) return Page(req, "", manifest, signature);
+                throw new HttpRequestException("github.com unavailable");
+            });
+        }, store, () => DateTimeOffset.Parse("2026-12-14T12:00:00Z"));
+
+        var info = await service.CheckForUpdatesAsync("1.1.0", "", null);
+        Assert.Equal("test-primary-2026", info.VerifiedKeyId);
+        Assert.Equal(1, lookups);
+        Assert.Equal(1, connections);
+        Assert.Equal(quotaExhausted ? 1 : 2, assetCalls);
+    }
+
+    private sealed class HangingHandler : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException();
+        }
+    }
+
+    [Fact]
+    public async Task CancelDuringDownload_StopsWithoutFallback()
+    {
+        var handler = new HangingHandler();
+        using var service = new AppUpdateService(_ => handler);
+        using var cancel = new CancellationTokenSource();
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var pending = service.DownloadFileWithFallbackAsync($"{Releases}/download/v1.1.1/{Zip}",
+                Path.Combine(dir.FullName, Zip), "1.1.0", 10, null, null, cancel.Token);
+            cancel.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.Equal(1, handler.Calls);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task Check_StopsAtSharedDeadlineAndPreservesCallerCancellation()
+    {
+        var handler = new HangingHandler();
+        using var service = new AppUpdateService(_ => handler) { CheckTimeout = TimeSpan.FromMilliseconds(200) };
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.CheckForUpdatesAsync("1.1.0", "", null).WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Equal(1, handler.Calls);
+
+        using var cancel = new CancellationTokenSource();
+        using var second = new AppUpdateService(_ => new HangingHandler());
+        var pending = second.CheckForUpdatesAsync("1.1.0", "", null, cancel.Token);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(12345)]
+    public async Task Package_UsesVerifiedSessionOnlyWhilePortIsUnchanged(int? newPort)
+    {
+        var (store, manifest, signature) = CreateSignedV111Fixture('a', 'b');
+        int opened = 0;
+        using var service = new AppUpdateService(proxy =>
+        {
+            opened++;
+            return new Stub(req =>
+            {
+                if (req.RequestUri!.AbsoluteUri == AssetApi + "1")
+                {
+                    Assert.Equal(newPort.HasValue, proxy is not null);
+                    return new(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3]) };
+                }
+                return req.RequestUri.AbsoluteUri switch
+                {
+                    AppUpdateService.LatestReleaseApiUrl => new(HttpStatusCode.OK) { Content = new StringContent(ReleaseWithAssetIds()) },
+                    AssetApi + "2" => new(HttpStatusCode.OK) { Content = new ByteArrayContent(manifest) },
+                    AssetApi + "3" => new(HttpStatusCode.OK) { Content = new ByteArrayContent(signature) },
+                    _ => throw new InvalidOperationException()
+                };
+            });
+        }, store, () => DateTimeOffset.Parse("2026-12-14T12:00:00Z"));
+
+        var info = (await service.CheckForUpdatesAsync("1.1.0", "", null)).Clone();
+        string path = Path.GetTempFileName();
+        try
+        {
+            await service.DownloadFileWithFallbackAsync(info.DownloadUrl!, path, "1.1.0", 3, newPort, null, default, info.PackageAssetId);
+            Assert.Equal(newPort.HasValue ? 3 : 1, opened);
+            Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    private sealed class SlowStart(byte[] data) : MemoryStream(data)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (Position == 0) await Task.Delay(1550, ct);
+            return await base.ReadAsync(buffer, ct);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SlowTransfer_SplitsExactRangesAndResumesOnlyContiguousBytes(bool invalidRange)
+    {
+        byte[] payload = new byte[9 * 1024 * 1024 + 17];
+        new Random(123).NextBytes(payload);
+        int parts = 0, resumes = 0;
+        long prefix = -1;
+        using var service = new AppUpdateService(_ => new Stub(req =>
+        {
+            var range = req.Headers.Range?.Ranges.Single();
+            if (range == null)
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new SlowStart(payload)) };
+                response.Headers.AcceptRanges.Add("bytes");
+                return response;
+            }
+
+            long start = range.From!.Value;
+            long last = range.To ?? payload.Length - 1;
+            if (range.To.HasValue)
+            {
+                Interlocked.Increment(ref parts);
+                if (start < payload.Length / 4) prefix = start;
+            }
+            else
+            {
+                resumes++;
+                Assert.Equal(prefix, start);
+            }
+
+            var body = new ByteArrayContent(payload, (int)start, (int)(last - start + 1));
+            bool corruptLast = invalidRange && range.To == payload.Length - 1;
+            body.Headers.ContentRange = new ContentRangeHeaderValue(corruptLast ? start - 1 : start, last, payload.Length);
+            return new(HttpStatusCode.PartialContent) { Content = body };
+        }));
+
+        string path = Path.GetTempFileName();
+        try
+        {
+            await service.DownloadFileWithFallbackAsync($"{Releases}/download/v1.1.1/{Zip}", path,
+                "1.1.0", payload.Length, null, null, default);
+            Assert.Equal(4, parts);
+            Assert.Equal(invalidRange ? 1 : 0, resumes);
+            Assert.True(payload.AsSpan().SequenceEqual(File.ReadAllBytes(path)));
+        }
+        finally { File.Delete(path); }
+    }
+
     [Theory]
     [InlineData(403, true)]
     [InlineData(429, false)]

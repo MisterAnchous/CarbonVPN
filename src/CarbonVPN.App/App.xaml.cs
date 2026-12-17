@@ -47,6 +47,7 @@ public partial class App : System.Windows.Application
     private bool _ownsMutex;
     private EventWaitHandle? _showWindowEvent;
     private EventWaitHandle? _startupFailure;
+    private EventWaitHandle? _updateReady;
     private VpnController? _controller;
     private WindowLifecycleManager? _windowLifecycle;
     private TrayController? _trayController;
@@ -68,7 +69,7 @@ public partial class App : System.Windows.Application
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(11));
-                var updater = new AppUpdateService();
+                using var updater = new AppUpdateService();
                 code = await updater.RunElevatedUpdateStagerAsync(
                     options.ParentPid,
                     options.StagedUpdateFile,
@@ -99,9 +100,9 @@ public partial class App : System.Windows.Application
             return;
         }
 
-        if (options.SelfTest && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CARBONVPN_DATA_DIR")))
+        if (options.Preview || (options.SelfTest && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CARBONVPN_DATA_DIR"))))
         {
-            // CLI self-tests must never migrate or refresh the real profile.
+            // An independent preview must never share storage or the browser profile with the running client.
             Environment.SetEnvironmentVariable("CARBONVPN_DATA_DIR", Directory.CreateTempSubdirectory("CarbonVPN-UI-").FullName);
         }
 
@@ -145,6 +146,10 @@ public partial class App : System.Windows.Application
                 return;
             }
 
+            bool afterUpdate = !options.Preview && e.Args.Contains("--after-update", StringComparer.OrdinalIgnoreCase);
+            if (afterUpdate)
+                await VerifyPackageAsync();
+
             bool showImmediately = ShouldShowMainWindowImmediately(options);
 
             _controller = new VpnController
@@ -187,6 +192,15 @@ public partial class App : System.Windows.Application
                 }
             }
 
+            if (afterUpdate)
+            {
+                var window = _windowLifecycle.ShowWindow() ?? throw new InvalidOperationException();
+                try { await window.WaitForUiReadyAsync(TimeSpan.FromSeconds(30), _shutdownCts.Token); }
+                catch { SignalStartupFailure("Ui"); throw; }
+                if (_controller.GetSnapshot().Subscriptions.Any(p => p.StorageStatus is not (null or "recovered")))
+                    throw new InvalidDataException(AppLocalization.T("sub.storage.invalid"));
+            }
+
             if (options.CheckUpdates && !options.Preview && !options.StartOnLaunch)
             {
                 // Recheck the public release in the elevated process. Never accept a file or URL via CLI.
@@ -209,14 +223,32 @@ public partial class App : System.Windows.Application
                 }
                 catch (Exception ex)
                 {
+                    if (afterUpdate) throw;
+                    if (!_shutdownCts.IsCancellationRequested && ex is not (UnauthorizedAccessException or OperationCanceledException) &&
+                        !System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable() &&
+                        _controller.GetSnapshot().Subscriptions.Any(s => s.Enabled && !s.NeedsSource && s.StorageStatus is null or "recovered"))
+                        ObserveFaultedTask(_controller.RetryOfflineStartupAsync(_shutdownCts.Token));
                     SignalStartupFailure(ex is UnauthorizedAccessException ? "Access" : "Core");
                     _trayController?.ShowBalloon("CarbonVPN", ex.Message, Forms.ToolTipIcon.Warning);
                 }
+            }
+
+            if (afterUpdate)
+            {
+                if (options.StartOnLaunch && !_controller.GetSnapshot().CoreRunning)
+                    throw new InvalidOperationException("Startup failed after update.");
+                _updateReady = new EventWaitHandle(true, EventResetMode.ManualReset,
+                    $@"Local\CarbonVPN.Ready.{Environment.ProcessId}");
             }
         }
         catch (Exception ex)
         {
             if (options.StartOnLaunch && !options.Preview && !options.SelfTest) SignalStartupFailure("App");
+            if (e.Args.Contains("--after-update", StringComparer.OrdinalIgnoreCase))
+            {
+                await ExitApplicationAsync(stopCore: false, exitCode: 1);
+                return;
+            }
             System.Windows.MessageBox.Show(
                 AppLocalization.F("app.startup.error", ex.Message),
                 "CarbonVPN",
@@ -231,6 +263,9 @@ public partial class App : System.Windows.Application
         CleanupResources();
         base.OnExit(e);
     }
+
+    private Task VerifyPackageAsync() =>
+        Task.Run(() => PackageIntegrity.Verify(AppContext.BaseDirectory, _shutdownCts.Token), _shutdownCts.Token);
 
     private async Task RunSelfTestAsync(CliOptions options)
     {
@@ -254,6 +289,7 @@ public partial class App : System.Windows.Application
 
         try
         {
+            await VerifyPackageAsync();
             prewarmedEnvTask = PrewarmWebViewEnvironmentAsync(isPreviewOrSelfTest: true);
             _controller = new VpnController
             {
@@ -288,7 +324,7 @@ public partial class App : System.Windows.Application
             {
                 throw new InvalidOperationException("SelfTestMode must never start live mihomo/TUN core.");
             }
-            if (!ipcGetStateVerified)
+            if (!ipcGetStateVerified || !uiReadyReceived)
             {
                 throw new InvalidOperationException(
                     $"Self-test IPC verification failed (verified={ipcGetStateVerified}, servers={serverCount}, tunnels={tunnelCount}).");
@@ -679,6 +715,8 @@ public partial class App : System.Windows.Application
             throw new InvalidOperationException("Controller is not initialized.");
         }
 
+        if (_controller.GetSnapshot().Subscriptions.Any(p => p.StorageStatus is not (null or "recovered")))
+            return _controller.RetryAppInstall(AppLocalization.T("sub.storage.invalid"));
         PreparedAppUpdate? prepared = await _controller.PrepareAppUpdateAsync(_shutdownCts.Token);
         if (prepared is null)
         {
@@ -690,7 +728,7 @@ public partial class App : System.Windows.Application
             using Process updaterProc = AppUpdateService.StartPreparedUpdate(prepared);
             if (prepared.RequiresElevation)
             {
-                // Keep VPN/TUN alive while the elevated trusted stager re-verifies GitHub metadata
+                // Keep VPN/TUN alive while the elevated trusted stager re-verifies the selected signed release
                 // and copies the verified asset into an Admins/SYSTEM-only staging directory.
                 await updaterProc.WaitForExitAsync(_shutdownCts.Token);
                 try
@@ -707,7 +745,7 @@ public partial class App : System.Windows.Application
 
                 if (updaterProc.ExitCode != 0)
                 {
-                    return _controller.MarkUpdateFailed(
+                    return _controller.RetryAppInstall(
                         AppLocalization.F("update.elevatedStageFailed", updaterProc.ExitCode));
                 }
             }
@@ -725,11 +763,11 @@ public partial class App : System.Windows.Application
             {
                 // Best-effort cleanup on UAC cancel.
             }
-            return _controller.MarkUpdateFailed(AppLocalization.T("app.update.uacCancelled"));
+            return _controller.RetryAppInstall(AppLocalization.T("app.update.uacCancelled"));
         }
         catch (Exception ex)
         {
-            return _controller.MarkUpdateFailed(AppLocalization.F("app.update.launchFailed", ex.Message));
+            return _controller.RetryAppInstall(AppLocalization.F("app.update.launchFailed", ex.Message));
         }
 
         var snapshot = _controller.GetSnapshot();
@@ -974,6 +1012,7 @@ public partial class App : System.Windows.Application
 
         _showWindowEvent?.Dispose();
         _showWindowEvent = null;
+        _updateReady?.Dispose();
         _startupFailure?.Dispose();
         _startupFailure = null;
 

@@ -7,7 +7,7 @@ Use these templates to prepare manifests for a tagged release. The generated man
 | Channel | Template | Payload | Installation |
 | --- | --- | --- | --- |
 | WinGet | [Version](winget/MisterAnchous.CarbonVPN.yaml.in) · [Installer](winget/MisterAnchous.CarbonVPN.installer.yaml.in) · [English metadata](winget/MisterAnchous.CarbonVPN.locale.en-US.yaml.in) | `CarbonVPN-Setup-X.Y.Z-win-x64.exe` | Machine-wide Inno Setup. Installs the TUN service in the default Program Files location. Leaves the optional Clash association unchecked. |
-| Scoop | [carbonvpn.json](scoop/carbonvpn.json.in) | `CarbonVPN-vX.Y.Z-win-x64.zip` | Portable x64, Start menu shortcut to the root executable. Requires .NET 10 Desktop Runtime x64. System Proxy works without elevation. |
+| Scoop | [carbonvpn.json](scoop/carbonvpn.json.in) | `CarbonVPN-vX.Y.Z-win-x64.zip` | Portable x64, Start menu shortcut to the root executable. Includes the .NET 10 Desktop Runtime x64. System Proxy works without elevation. |
 
 Both need the Microsoft Edge WebView2 Runtime. Scoop users should update this copy through Scoop. The Windows client is [MIT](../LICENSE). The separate [modified mihomo core](../core/BUILD.md) is GPLv3.
 

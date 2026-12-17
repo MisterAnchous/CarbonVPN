@@ -193,7 +193,7 @@
                            HorizontalAlignment="Center"
                            Margin="0,6,0,0" />
 
-                <Border Width="168"
+                <Border x:Name="SplashProgress" Width="168"
                         Height="3"
                         Margin="0,20,0,0"
                         CornerRadius="1.5"
@@ -219,6 +219,21 @@
                         </Border>
                     </Canvas>
                 </Border>
+                <StackPanel x:Name="RecoveryPanel" Visibility="Collapsed" MaxWidth="420">
+                    <TextBlock x:Name="RecoveryText" Foreground="#CAD1DA" FontSize="14" TextWrapping="Wrap"
+                               TextAlignment="Center" LineHeight="21" Margin="12,10,12,22" />
+                    <Button x:Name="RetryUiButton" HorizontalAlignment="Center" Cursor="Hand"
+                            Background="{DynamicResource BrandBrush}" Foreground="#0B0D10"
+                            Padding="20,10" FontWeight="SemiBold" Click="RetryUiButton_Click">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border Background="{TemplateBinding Background}" CornerRadius="9" Padding="{TemplateBinding Padding}">
+                                    <ContentPresenter />
+                                </Border>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                </StackPanel>
             </StackPanel>
         </Grid>
     </Grid>

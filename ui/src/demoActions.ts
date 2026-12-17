@@ -93,7 +93,7 @@ export async function checkDemoUpdate(setState: SetSnapshot) {
     ...prev,
     appUpdate: {
       ...(prev.appUpdate ?? {
-        currentVersion: '2.1.1',
+        currentVersion: '2.1.2',
         updateAvailable: false,
         downloadedBytes: 0,
         totalBytes: 0,
@@ -107,8 +107,8 @@ export async function checkDemoUpdate(setState: SetSnapshot) {
   setState((prev) => ({
     ...prev,
     appUpdate: {
-      currentVersion: prev.appUpdate?.currentVersion ?? '2.1.1',
-      latestVersion: '2.1.1',
+      currentVersion: prev.appUpdate?.currentVersion ?? '2.1.2',
+      latestVersion: '2.1.2',
       updateAvailable: false,
       status: 'idle',
       downloadProgress: null,

@@ -1,6 +1,6 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
-    [string]$Version = "2.1.1",
+    [string]$Version = "2.1.3",
     [string]$OutputDir = "",
     [switch]$SkipUiBuild,
     [switch]$FrameworkDependent,
@@ -119,14 +119,16 @@ function Assert-PublishLayout([string]$publishDir, [bool]$expectSelfContained) {
     }
     $proc = [System.Diagnostics.Process]::Start($psi)
     if ($null -eq $proc) { throw "Failed to launch Guard apphost verification process." }
-    $stderr = $proc.StandardError.ReadToEnd()
-    if (-not $proc.WaitForExit(15000)) {
-        try { $proc.Kill() } catch {}
-        throw "Guard apphost verification timed out."
-    }
-    if ($proc.ExitCode -ne 87) {
-        throw "Guard apphost verification failed (expected exit code 87 for 0 args, got $($proc.ExitCode)): $stderr"
-    }
+    try {
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(15000)) {
+            try { $proc.Kill() } catch {}
+            throw "Guard apphost verification timed out."
+        }
+        if ($proc.ExitCode -ne 87) {
+            throw "Guard apphost verification failed (expected exit code 87 for 0 args, got $($proc.ExitCode)): $($stderr.GetAwaiter().GetResult())"
+        }
+    } finally { $proc.Dispose() }
 }
 
 . "$PSScriptRoot/New-DeterministicZip.ps1"
@@ -182,6 +184,8 @@ try {
     Remove-NonRuntimeFiles $installerPublishDir
     Assert-PublishLayout $installerPublishDir ($installerSelfContained -eq "true")
 
+    & "$PSScriptRoot/Write-UpdateInventory.ps1" -Root $installerPublishDir
+
     # Pin payload timestamps in the disposable staging tree only.
     $stamp = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
     Get-ChildItem -LiteralPath $installerPublishDir -Recurse -File | ForEach-Object {
@@ -202,15 +206,15 @@ try {
     $releaseAssets = [System.Collections.Generic.List[string]]::new()
     $releaseAssets.Add($expectedExe)
 
-    # 5. Build clean framework-dependent portable ZIP
+    # 5. Build self-contained portable ZIP
     if (-not $SkipPortableZip) {
         New-Item -ItemType Directory -Path $portablePublishDir -Force | Out-Null
-        Write-Host "Publishing CarbonVPN portable payload ($Version, win-x64, self-contained=false)..."
+        Write-Host "Publishing CarbonVPN portable payload ($Version, win-x64, self-contained=true)..."
         dotnet publish $csproj `
             --artifacts-path (Join-Path $stageRoot "artifacts-portable") `
             -c Release `
             -r win-x64 `
-            --self-contained false `
+            --self-contained true `
             -p:Platform=x64 `
             -p:Version=$Version `
             "-p:PathMap=$stageRoot=/_build" `
@@ -220,11 +224,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "dotnet publish (portable) failed with exit code $LASTEXITCODE" }
 
         Remove-NonRuntimeFiles $portablePublishDir
-        Assert-PublishLayout $portablePublishDir $false
+        Assert-PublishLayout $portablePublishDir $true
+        & "$PSScriptRoot/Write-UpdateInventory.ps1" -Root $portablePublishDir
 
         $portableZip = Join-Path $OutputDir "CarbonVPN-v$Version-win-x64.zip"
         Write-Host "Packing portable archive: $portableZip"
-        New-DeterministicZip $portablePublishDir $portableZip
+        New-DeterministicZip $portablePublishDir $portableZip -ReleaseVersion $Version
         $releaseAssets.Add($portableZip)
     }
 

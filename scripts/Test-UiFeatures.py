@@ -148,6 +148,13 @@ mock = r"""
           handle({data:{type:'event',event:'presentation',data:{...prefs}}});
           return send(s);
         case 'getPingRunStatus': return send(null);
+        case 'checkAppUpdate':
+          s.appUpdate={currentVersion:'2.1.1',latestVersion:'2.1.2',updateAvailable:true,
+            status:'available',totalBytes:82000000,downloadedBytes:0};return send(s);
+        case 'downloadAppUpdate':
+          s.appUpdate.status='ready';return send(s);
+        case 'installAppUpdate':
+          s.appUpdate.status='installing';return send(s);
         case 'getState':return send(s);
         case 'previewPriority':return send(payload.ids.map((id,i)=>({id,first:i+5,count:1,target:'DIRECT',dns:'direct'})));
         case 'createChain': {
@@ -1060,6 +1067,19 @@ def run(pw):
             assert_no_cyrillic(f'{lang_code}-settings-routes')
 
             loc('[data-settings-cat="4"]').click()
+            page.set_viewport_size({'width': 800, 'height': 600})
+            card = loc('[data-testid="app-update-card"]')
+            card.locator('button').first.click()
+            card.locator('[data-testid="download-update"]').click()
+            card.locator('[data-testid="restart-update"]').wait_for()
+            assert not calls('installAppUpdate')
+            shots = repo / 'artifacts' / 'update-ui'
+            shots.mkdir(parents=True, exist_ok=True)
+            card.scroll_into_view_if_needed()
+            page.screenshot(path=str(shots / f'{lang_code}.png'))
+            card.locator('[data-testid="later-update"]').click()
+            card.locator('[data-testid="show-update"]').click()
+            card.locator('[data-testid="restart-update"]').wait_for()
             layout(f'{lang_code}-settings-updates')
             assert_no_cyrillic(f'{lang_code}-settings-updates')
 
@@ -1144,6 +1164,12 @@ def run(pw):
         loc('[data-testid="language-option-ru"]').click()
         page.wait_for_function("() => document.documentElement.lang === 'ru'")
         assert 'Настройки' in loc('h1').first.inner_text()
+        loc('[data-settings-cat="4"]').click()
+        page.set_viewport_size({'width': 800, 'height': 600})
+        card.locator('[data-testid="restart-update"]').wait_for()
+        card.scroll_into_view_if_needed()
+        page.screenshot(path=str(shots / 'ru.png'))
+        loc('[data-settings-cat="0"]').click()
         assert len(calls('stopCore')) == stop_before and len(calls('startCore')) == start_before
 
         # Verify strict CSP meta tag and non-error toast rendering (success/info/warning)

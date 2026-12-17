@@ -101,17 +101,18 @@ internal sealed class SettingsBackupCoordinator
                 var oldTunnels = currentConfig.Tunnels.Select(t => t.Clone()).ToList();
                 var oldStatuses = _host.CloneRawTunnelStatuses();
                 var previous = SettingsBackup.Capture(currentConfig, oldPrefs.Accent);
-                previous.Write(UndoPath);
-                store.Save(new(backup.Accent));
+                using var undo = new PendingFile(UndoPath, previous.SerializeToUtf8Bytes());
+                store.Update(prefs => prefs with { Accent = backup.Accent });
                 try
                 {
                     await _subscriptions.CommitCatalogAsync(entries, true, ct, proposed).ConfigureAwait(false);
                 }
                 catch
                 {
-                    store.Save(oldPrefs);
+                    store.Update(prefs => prefs with { Accent = oldPrefs.Accent });
                     throw;
                 }
+                undo.Commit();
 
                 AppConfig updatedConfig = _host.GetConfig();
                 if (AppLanguages.TryNormalize(updatedConfig.Language, out string restoredLang))

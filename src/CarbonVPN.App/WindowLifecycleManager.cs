@@ -132,7 +132,8 @@ internal sealed class WindowLifecycleManager : IDisposable
                 OnPlacementChanged: CaptureAndPersistPlacement,
                 OnNativeModalChanged: NotifyNativeModalChanged,
                 OnSessionStateSynced: NotifySessionStateSynced,
-                OnClosed: NotifyWindowClosed))
+                OnClosed: NotifyWindowClosed,
+                OnRetry: ReopenInterface))
         {
             AllowClose = _allowCloseExitsWindow,
             SkipWebViewInitForTests = SkipWebViewInitForTests
@@ -304,6 +305,13 @@ internal sealed class WindowLifecycleManager : IDisposable
         }
 
         return TryEnterDeepSleep();
+    }
+
+    private void ReopenInterface(MainWindow window)
+    {
+        if (_disposed || !ReferenceEquals(_currentWindow, window)) return;
+        ShutdownWindow();
+        ShowWindow();
     }
 
     internal void ShutdownWindow()
@@ -647,4 +655,5 @@ internal sealed record MainWindowLifecycleCallbacks(
     Action<MainWindow> OnPlacementChanged,
     Action<MainWindow, int> OnNativeModalChanged,
     Action<MainWindow> OnSessionStateSynced,
-    Action<MainWindow> OnClosed);
+    Action<MainWindow> OnClosed,
+    Action<MainWindow> OnRetry);

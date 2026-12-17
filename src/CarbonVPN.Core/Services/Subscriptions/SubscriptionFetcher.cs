@@ -102,6 +102,9 @@ internal sealed class SubscriptionFetcher
         bool includePartial,
         CancellationToken ct)
     {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(_requestTimeout);
+        ct = budget.Token;
         if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? initialUri) ||
             initialUri.Scheme is not ("http" or "https") ||
             string.IsNullOrWhiteSpace(initialUri.Host) ||
@@ -494,6 +497,7 @@ internal sealed class SubscriptionFetcher
             string text = Encoding.UTF8.GetString(buffer, 0, totalRead);
             return text.Length > 512 ? text[..512] : text;
         }
+        catch (OperationCanceledException) { throw; }
         catch
         {
             return null;
@@ -668,7 +672,7 @@ internal sealed class SubscriptionFetcher
         Version? ver = typeof(SubscriptionFetcher).Assembly.GetName().Version;
         if (ver is null || ver.Major <= 0)
         {
-            return "2.1.1";
+            return "2.1.2";
         }
 
         return $"{ver.Major}.{Math.Max(0, ver.Minor)}.{Math.Max(0, ver.Build)}";

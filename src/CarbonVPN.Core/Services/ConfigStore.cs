@@ -18,6 +18,7 @@ public sealed class ConfigStore
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        AllowDuplicateProperties = false,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
@@ -60,6 +61,16 @@ public sealed class ConfigStore
     public string BaseDataDir => _dataDir;
     public string ConfigPath => _configPath;
     public string SubscriptionDataPath => _subscriptionDataPath;
+    private string BackupPath => _configPath + ".bak";
+    private string DigestPath => _configPath + ".sha256";
+
+    private bool HasProfileFiles()
+    {
+        string directory = Path.Combine(_dataDir, "profiles");
+        return Directory.Exists(directory) && Directory.EnumerateFiles(directory, "*.dat*").Any();
+    }
+
+    private static string Digest(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     public AppConfig Load()
     {
@@ -68,46 +79,82 @@ public sealed class ConfigStore
             Directory.CreateDirectory(_dataDir);
 
             AppConfig config;
-            bool existed = File.Exists(_configPath);
+            bool existed = File.Exists(_configPath) || File.Exists(BackupPath) || File.Exists(DigestPath);
+            bool repair = false;
             bool hasLegacySubscriptionField = false;
             bool hasLegacyApiSecretField = false;
             bool hasRegionalDnsPresetField = false;
+
+            AppConfig ReadConfig(bool backup)
+            {
+                string json = File.ReadAllText(backup ? BackupPath : _configPath, Encoding.UTF8);
+                bool matches = File.Exists(DigestPath) && File.ReadAllText(DigestPath) == Digest(Encoding.UTF8.GetBytes(json));
+                // Older clients have no digest. A newer backup must match the committed generation,
+                // even if the old payload files could not be retired after a profile was removed.
+                if (backup && File.Exists(DigestPath) && !matches) throw new JsonException();
+
+                using var document = JsonDocument.Parse(json, new JsonDocumentOptions { AllowDuplicateProperties = false });
+                var root = document.RootElement;
+                var parsed = root.Deserialize<AppConfig>(JsonOptions) ?? throw new JsonException();
+                if (!JsonOptions.GetTypeInfo(typeof(AppConfig)).Properties.Any(p => root.TryGetProperty(p.Name, out _)))
+                    throw new JsonException();
+
+                if (parsed.Profiles is null)
+                {
+                    // Null lists occurred in the single-source format. Do not mistake a truncated
+                    // multi-profile manifest for that format and overwrite the only usable index.
+                    if (!matches && HasProfileFiles() && string.IsNullOrWhiteSpace(parsed.SubscriptionUrl) &&
+                        !File.Exists(_subscriptionDataPath) && !File.Exists(Path.Combine(_dataDir, "subscription_cache.yaml")))
+                        throw new JsonException();
+                    parsed.Tunnels ??= [];
+                    parsed.FavoriteServers ??= [];
+                }
+                else if (root.GetProperty("profiles").EnumerateArray().Any(p =>
+                    p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("id", out _)))
+                {
+                    // SubscriptionProfile generates an ID for new profiles. Existing ones must supply it.
+                    throw new JsonException();
+                }
+                Validate(parsed);
+                hasLegacySubscriptionField = root.TryGetProperty("subscriptionUrl", out _);
+                hasLegacyApiSecretField = root.TryGetProperty("apiSecret", out _);
+                hasRegionalDnsPresetField = root.TryGetProperty("regionalDnsPreset", out _);
+                repair = backup || !matches || !File.Exists(BackupPath);
+                return parsed;
+            }
 
             if (existed)
             {
                 try
                 {
-                    string json = File.ReadAllText(_configPath, Encoding.UTF8);
-                    config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? throw new JsonException();
-                    hasLegacySubscriptionField = ContainsTopLevelProperty(json, "subscriptionUrl");
-                    hasLegacyApiSecretField = ContainsTopLevelProperty(json, "apiSecret");
-                    hasRegionalDnsPresetField = ContainsTopLevelProperty(json, "regionalDnsPreset");
+                    config = ReadConfig(backup: false);
                 }
-                catch (JsonException)
+                catch (Exception ex) when (ex is JsonException or FileNotFoundException or InvalidDataException)
                 {
-                    throw new InvalidDataException(AppLocalization.T("config.readFailed"));
+                    try
+                    {
+                        config = ReadConfig(backup: true);
+                    }
+                    catch (Exception backupError) when (backupError is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+                    {
+                        throw new InvalidDataException(AppLocalization.T("config.readFailed"));
+                    }
                 }
             }
             else
             {
+                if (HasProfileFiles())
+                    throw new InvalidDataException(AppLocalization.T("config.readFailed"));
                 config = new AppConfig();
             }
 
-            if (config.Profiles is { } profiles &&
-                (profiles.Any(p => p == null || p.Meta == null || !Guid.TryParseExact(p.Id, "N", out _) ||
-                   p.Revision != null && !Guid.TryParseExact(p.Revision, "N", out _)) ||
-                 profiles.Select(p => p.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != profiles.Count))
-                throw new InvalidDataException(AppLocalization.T("config.profilesCorrupted"));
             string legacyPlaintextUrl = config.Profiles == null ? config.SubscriptionUrl?.Trim() ?? "" : "";
-            bool migratedLegacyUrl = false;
 
             if (!string.IsNullOrEmpty(legacyPlaintextUrl))
             {
                 // One-time seamless migration: move plaintext subscriptionUrl from legacy config.json
                 // into DPAPI-encrypted subscription.dat before stripping it from config.json.
-                SaveEncryptedSubscriptionUrl(legacyPlaintextUrl);
                 config.SubscriptionUrl = legacyPlaintextUrl;
-                migratedLegacyUrl = true;
             }
             else if (config.Profiles is null)
             {
@@ -148,9 +195,9 @@ public sealed class ConfigStore
             }
 
             bool changed = Normalize(config, existed, _detectSystemLanguage);
-            if (!existed || changed || migratedLegacyUrl || hasLegacySubscriptionField || hasLegacyApiSecretField || migratedRegionalPreset || migratedHwidModes)
+            if (repair || !existed || changed || hasLegacySubscriptionField || hasLegacyApiSecretField || migratedRegionalPreset || migratedHwidModes)
             {
-                SaveConfigJsonInternal(config);
+                SaveConfigJsonInternal(config, persistSubscription: legacyPlaintextUrl.Length > 0);
             }
 
             return config;
@@ -162,9 +209,9 @@ public sealed class ConfigStore
         ArgumentNullException.ThrowIfNull(config);
         lock (_gate)
         {
+            Validate(config);
             Normalize(config, fileExisted: true, _detectSystemLanguage);
-            if (config.Profiles is null) PersistSubscriptionUrl(config.SubscriptionUrl);
-            SaveConfigJsonInternal(config);
+            SaveConfigJsonInternal(config, persistSubscription: config.Profiles is null);
         }
     }
 
@@ -215,32 +262,6 @@ public sealed class ConfigStore
         config.FavoriteServers.Count > 0 ||
         config.FaceitMoscowWhitelistEnabled ||
         config.CachedMeta is not null;
-
-    private static bool ContainsTopLevelProperty(string json, string propertyName)
-    {
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return false;
-            }
-
-            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
-            {
-                if (string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
-        catch
-        {
-            // Ignore malformed JSON; caller handles fallback.
-        }
-
-        return false;
-    }
 
     private static bool Normalize(AppConfig config, bool fileExisted, Func<string> detectSystemLanguage)
     {
@@ -297,11 +318,6 @@ public sealed class ConfigStore
             config.Language = normalizedLanguage;
             changed = true;
         }
-
-        if (config.SpeedLimits is not { Length: <= AppSpeedLimit.MaxRules } limits ||
-            limits.Any(l => l is null || !l.IsValid || (l.Download == 0 && l.Upload == 0)) ||
-            limits.DistinctBy(l => l.Process, StringComparer.OrdinalIgnoreCase).Count() != limits.Length)
-            throw new InvalidDataException(AppLocalization.T("limits.invalid"));
 
         config.UserChains ??= [];
         if (config.UserChains.RemoveAll(c => c == null || !UserChains.ValidReferences(c)) > 0) changed = true;
@@ -565,32 +581,12 @@ public sealed class ConfigStore
         return changed;
     }
 
-    private void PersistSubscriptionUrl(string? subscriptionUrl)
+    private static byte[]? ProtectLink(string? url)
     {
-        string trimmed = subscriptionUrl?.Trim() ?? string.Empty;
-        if (string.IsNullOrEmpty(trimmed))
-        {
-            if (File.Exists(_subscriptionDataPath))
-            {
-                File.Delete(_subscriptionDataPath);
-            }
-
-            return;
-        }
-
-        SaveEncryptedSubscriptionUrl(trimmed);
-    }
-
-    private void SaveEncryptedSubscriptionUrl(string plainUrl)
-    {
-        Directory.CreateDirectory(_dataDir);
-        byte[] plainBytes = Encoding.UTF8.GetBytes(plainUrl);
-        byte[] protectedBytes;
-        try { protectedBytes = ProtectedData.Protect(plainBytes, optionalEntropy: null, DataProtectionScope.CurrentUser); }
-        finally { CryptographicOperations.ZeroMemory(plainBytes); }
-        string tempPath = Path.Combine(_dataDir, $"subscription.dat.tmp.{Guid.NewGuid():N}");
-        File.WriteAllBytes(tempPath, protectedBytes);
-        File.Move(tempPath, _subscriptionDataPath, overwrite: true);
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        var bytes = Encoding.UTF8.GetBytes(url.Trim());
+        try { return ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser); }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
     private string TryLoadEncryptedSubscriptionUrl()
@@ -625,25 +621,39 @@ public sealed class ConfigStore
         lock (_gate) SaveConfigJsonInternal(config);
     }
 
-    private void SaveConfigJsonInternal(AppConfig config)
+    private static void Validate(AppConfig config)
     {
-        Directory.CreateDirectory(_dataDir);
-        JsonObject jsonObject = JsonSerializer.SerializeToNode(config, JsonOptions)?.AsObject()
-            ?? new JsonObject();
-        jsonObject.Remove("subscriptionUrl");
-        jsonObject.Remove("apiSecret");
+        if (config.Profiles is { } profiles &&
+            (profiles.Any(p => p == null || p.Meta == null || !Guid.TryParseExact(p.Id, "N", out _) ||
+                p.Revision != null && !Guid.TryParseExact(p.Revision, "N", out _)) ||
+             profiles.Select(p => p.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != profiles.Count))
+            throw new InvalidDataException(AppLocalization.T("config.profilesCorrupted"));
+        static bool Invalid(List<string>? items) => items == null || items.Contains(null!);
+        if (Invalid(config.FavoriteServers) || config.Tunnels == null ||
+            config.Tunnels.Any(t => t == null || string.IsNullOrWhiteSpace(t.Id) || t.TargetKey == null ||
+                Invalid(t.Processes) || Invalid(t.ProcessPaths) || Invalid(t.Domains) || Invalid(t.IpCidrs)) ||
+            config.Tunnels.DistinctBy(t => t.Id, StringComparer.OrdinalIgnoreCase).Count() != config.Tunnels.Count)
+            throw new InvalidDataException(AppLocalization.T("config.readFailed"));
+        if (!AppSpeedLimit.ValidRules(config.SpeedLimits))
+            throw new InvalidDataException(AppLocalization.T("limits.invalid"));
+    }
 
-        string json = JsonSerializer.Serialize(jsonObject, JsonOptions);
-        string tempPath = Path.Combine(_dataDir, $"config.json.tmp.{Guid.NewGuid():N}");
-        try
-        {
-            File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            File.Move(tempPath, _configPath, overwrite: true);
-        }
-        catch
-        {
-            try { File.Delete(tempPath); } catch (IOException) { }
-            throw;
-        }
+    private void SaveConfigJsonInternal(AppConfig config, bool persistSubscription = false)
+    {
+        Validate(config);
+        Directory.CreateDirectory(_dataDir);
+        var document = JsonSerializer.SerializeToNode(config, JsonOptions)!.AsObject();
+        document.Remove("subscriptionUrl");
+        document.Remove("apiSecret");
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions);
+
+        // Publish the primary last. A failed replacement rolls back the other files in reverse order.
+        using var link = persistSubscription ? new PendingFile(_subscriptionDataPath, ProtectLink(config.SubscriptionUrl)) : null;
+        using var backup = new PendingFile(BackupPath, bytes);
+        using var digest = new PendingFile(DigestPath, Encoding.ASCII.GetBytes(Digest(bytes)));
+        PendingFile.Write(_configPath, bytes);
+        digest.Commit();
+        backup.Commit();
+        link?.Commit();
     }
 }

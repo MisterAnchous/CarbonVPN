@@ -74,8 +74,9 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
 
     public void NotifySettingsChanged()
     {
-        _ = InternetSetOption(IntPtr.Zero, InternetOptionSettingsChanged, IntPtr.Zero, 0);
-        _ = InternetSetOption(IntPtr.Zero, InternetOptionRefresh, IntPtr.Zero, 0);
+        if (!InternetSetOption(IntPtr.Zero, InternetOptionSettingsChanged, IntPtr.Zero, 0) ||
+            !InternetSetOption(IntPtr.Zero, InternetOptionRefresh, IntPtr.Zero, 0))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 
     private static void WriteOrDeleteString(RegistryKey key, string valueName, string? value)
@@ -205,30 +206,30 @@ public sealed class SystemProxyManager
             {
                 // Clear AutoConfigURL while active so PAC scripts don't override CarbonVPN's manual proxy;
                 // the original AutoConfigURL is preserved in PreviousState and restored on disable.
-                _backend.Write(new SystemProxyState(
+                WriteAndVerifyLocked(new SystemProxyState(
                     ProxyEnable: true,
                     ProxyServer: proxyServer,
                     ProxyOverride: DefaultBypassList,
-                    AutoConfigUrl: null));
-                _backend.NotifySettingsChanged();
+                    AutoConfigUrl: null), AppLocalization.T("proxy.applyFailed"));
 
                 _activeBackup = record;
                 _appliedPort = mixedPort;
             }
-            catch
+            catch (Exception failure)
             {
-                // Best-effort rollback if writing or notifying failed partway through.
                 try
                 {
-                    _backend.Write(previousState);
-                    _backend.NotifySettingsChanged();
+                    WriteAndVerifyLocked(previousState, AppLocalization.T("proxy.restoreFailed"));
                     DeleteBackupFileLocked();
                     _activeBackup = null;
                     _appliedPort = null;
                 }
-                catch
+                catch (Exception rollbackFailure)
                 {
-                    // Keep backup file on disk so next startup can still recover.
+                    _activeBackup = record;
+                    _appliedPort = mixedPort;
+                    throw new InvalidOperationException(AppLocalization.T("proxy.restoreFailed"),
+                        new AggregateException(failure, rollbackFailure));
                 }
 
                 throw;
@@ -319,7 +320,12 @@ public sealed class SystemProxyManager
             SystemProxyState stateToRestore = current.ProxyEnable
                 ? backup.PreviousState
                 : backup.PreviousState with { ProxyEnable = false };
-            _backend.Write(stateToRestore);
+            WriteAndVerifyLocked(stateToRestore, AppLocalization.T("proxy.restoreFailed"));
+            restored = true;
+        }
+        else if (current == backup.PreviousState || current == (backup.PreviousState with { ProxyEnable = false }))
+        {
+            // A previous attempt may have restored the registry but failed to notify WinINet.
             _backend.NotifySettingsChanged();
             restored = true;
         }
@@ -328,6 +334,13 @@ public sealed class SystemProxyManager
         _activeBackup = null;
         _appliedPort = null;
         return restored;
+    }
+
+    private void WriteAndVerifyLocked(SystemProxyState state, string error)
+    {
+        _backend.Write(state);
+        if (_backend.ReadCurrent() != state) throw new InvalidOperationException(error);
+        _backend.NotifySettingsChanged();
     }
 
     private void WriteBackupAtomicLocked(SystemProxyBackupRecord record)

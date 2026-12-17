@@ -65,11 +65,12 @@ internal sealed class SourcePayload : IEquatable<SourcePayload>
 
 internal sealed record PersistedSourcePayload(string Url, string Body, string? RoutingHeader = null);
 
-internal sealed record CatalogEntry(SubscriptionProfile Profile, SourcePayload? Source, List<ServerNode> Nodes)
+internal sealed record CatalogEntry(SubscriptionProfile Profile, SourcePayload? Source, List<ServerNode> Nodes, string? StorageStatus = null)
 {
     internal SubscriptionView View => new(Profile.Id, Profile.Title, Profile.Enabled, Profile.AutoUpdate,
-        Profile.IntervalHours, Source == null, Source?.Url == "", Profile.Meta,
-        SubscriptionHwidModes.Normalize(Profile.HwidMode), Profile.HwidOrigin, Profile.AllowPartialNodes);
+        Profile.IntervalHours, Source == null && Profile.Revision == null, Source?.Url == "", Profile.Meta,
+        SubscriptionHwidModes.Normalize(Profile.HwidMode), Profile.HwidOrigin, Profile.AllowPartialNodes,
+        StorageStatus);
     internal bool Scheduled => Profile is { Enabled: true, AutoUpdate: true } && Source?.Url.Length > 0;
     internal bool IsDue(DateTimeOffset now) => Scheduled && (Profile.Meta.UpdatedAt is null ||
         now - Profile.Meta.UpdatedAt >= TimeSpan.FromHours(Profile.IntervalHours));
@@ -275,9 +276,32 @@ internal sealed class SubscriptionCatalog(string dataDir)
     public CatalogEntry Load(SubscriptionProfile profile)
     {
         if (profile.Revision == null) return new(profile, null, []);
+        var primary = LoadFile(profile, PayloadPath(profile.Revision));
+        if (primary.Source is not null)
+        {
+            // Legacy revisions gain a backup only after the primary has been parsed successfully.
+            string backupPath = PayloadPath(profile.Revision) + ".bak";
+            if (!File.Exists(backupPath))
+            {
+                try
+                {
+                    File.Copy(PayloadPath(profile.Revision), backupPath, overwrite: false);
+                    if (LoadFile(profile, backupPath).Source != primary.Source)
+                        File.Delete(backupPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+            return primary;
+        }
+        var backup = LoadFile(profile, PayloadPath(profile.Revision) + ".bak");
+        return backup.Source is not null ? backup with { StorageStatus = "recovered" } : primary;
+    }
+
+    private CatalogEntry LoadFile(SubscriptionProfile profile, string path)
+    {
         try
         {
-            byte[] data = File.ReadAllBytes(PayloadPath(profile.Revision));
+            byte[] data = ReadWithRetry(path);
             byte[] json = ProtectedData.Unprotect(data, null, DataProtectionScope.CurrentUser);
             PersistedSourcePayload persisted;
             try { persisted = JsonSerializer.Deserialize<PersistedSourcePayload>(json) ?? throw new InvalidDataException(); }
@@ -300,8 +324,27 @@ internal sealed class SubscriptionCatalog(string dataDir)
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            string status = ex switch
+            {
+                FileNotFoundException or DirectoryNotFoundException => "missing",
+                UnauthorizedAccessException or IOException => "locked",
+                CryptographicException => "decryptionFailed",
+                _ => "invalid"
+            };
             return new(profile with { Meta = profile.Meta with
-                { LastError = AppLocalization.T("sub.openSavedFailed"), NodeCount = 0, HasSourceUrl = false } }, null, []);
+                { LastError = AppLocalization.T("sub.storage." + status), NodeCount = 0 } }, null, [], status);
+        }
+    }
+
+    private static byte[] ReadWithRetry(string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return File.ReadAllBytes(path); }
+            catch (IOException ex) when (ex is not FileNotFoundException and not DirectoryNotFoundException && attempt < 2)
+            {
+                Thread.Sleep(40 * (attempt + 1));
+            }
         }
     }
 
@@ -322,9 +365,29 @@ internal sealed class SubscriptionCatalog(string dataDir)
             file.Flush(true);
         }
         finally { CryptographicOperations.ZeroMemory(json); }
+        var verified = LoadFile(entry.Profile with { Revision = revision }, PayloadPath(revision));
+        if (verified.Source != entry.Source)
+        {
+            File.Delete(PayloadPath(revision));
+            throw new InvalidDataException(AppLocalization.T("sub.openSavedFailed"));
+        }
+        string backupPath = PayloadPath(revision) + ".bak";
+        try
+        {
+            File.Copy(PayloadPath(revision), backupPath);
+            if (LoadFile(entry.Profile with { Revision = revision }, backupPath).Source != entry.Source)
+                throw new InvalidDataException(AppLocalization.T("sub.openSavedFailed"));
+        }
+        catch
+        {
+            File.Delete(backupPath);
+            File.Delete(PayloadPath(revision));
+            throw;
+        }
         return entry with
         {
             Profile = entry.Profile with { Revision = revision },
+            StorageStatus = null,
             Source = entry.Source.WithoutPendingBody()
         };
     }
@@ -335,7 +398,7 @@ internal sealed class SubscriptionCatalog(string dataDir)
         foreach (var entry in old)
         {
             if (entry.Profile.Revision is not { } id || retained.Contains(id)) continue;
-            try { File.Delete(PayloadPath(id)); }
+            try { File.Delete(PayloadPath(id)); File.Delete(PayloadPath(id) + ".bak"); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }

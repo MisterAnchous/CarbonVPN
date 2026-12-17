@@ -9,7 +9,17 @@ public static class SafeDiagnostics
 {
     public static string Render(AppStateSnapshot state) => JsonSerializer.Serialize(new
     {
-        schema = 1,
+        schema = 2,
+        installation = AppUpdateService.DetectInstallMode(AppContext.BaseDirectory),
+        bundledRuntime = File.Exists(Path.Combine(AppContext.BaseDirectory, "coreclr.dll")),
+        updateStage = state.AppUpdate?.Status switch
+        {
+            "idle" or "checking" or "available" or "up_to_date" or "downloading" or "verifying"
+                or "ready" or "installing" or "error" => state.AppUpdate.Status,
+            _ => "unknown"
+        },
+        recoveredProfiles = state.Subscriptions.Count(p => p.StorageStatus == "recovered"),
+        unreadableProfiles = state.Subscriptions.Count(p => p.StorageStatus is "missing" or "locked" or "invalid" or "decryptionFailed"),
         version = typeof(SafeDiagnostics).Assembly.GetName().Version?.ToString(),
         windowsBuild = Environment.OSVersion.Version.Build,
         mode = state.ConnectionMode switch { "Tun" => "tun", "SystemProxy" => "proxy", _ => "unknown" },

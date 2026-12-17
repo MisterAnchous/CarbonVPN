@@ -37,6 +37,7 @@ public sealed partial class VpnController : IDisposable
     private string? _lastError;
     private string? _lastToast;
     private long _snapshotBuildCount;
+    private long _snapshotSequence;
     private volatile bool _disposed;
 
     public event Action<object>? TelemetryUpdated;
@@ -316,7 +317,8 @@ public sealed partial class VpnController : IDisposable
             isSelfTestMode: () => IsSelfTestMode,
             isCoreRunning: () => _core.IsRunning,
             getRunningMixedPort: GetRunningMixedPortOrNull,
-            emitState: EmitState);
+            emitState: EmitState,
+            dataDirectory: _baseDataDir);
 
         _ping.PingUpdated += progress => PingUpdated?.Invoke(progress);
         _radar.RadarUpdated += items => RadarUpdated?.Invoke(items);
@@ -334,12 +336,13 @@ public sealed partial class VpnController : IDisposable
         {
             _core.ConfigureStartupBackends();
 
-            _firstRun = !File.Exists(_configStore.ConfigPath);
+            _firstRun = !File.Exists(_configStore.ConfigPath) && !File.Exists(_configStore.ConfigPath + ".bak");
             _config = _configStore.Load();
             if (AppLanguages.IsSupported(_config.Language))
             {
                 AppLocalization.SetDefaultLanguage(_config.Language);
             }
+            await _updates.RestoreAsync(ct).ConfigureAwait(false);
             _cloudBackup.LoadStatus();
             RunInStateLock(() =>
             {
@@ -536,6 +539,7 @@ public sealed partial class VpnController : IDisposable
             var titles = _subscriptions.ProviderTitles();
             return new AppStateSnapshot
             {
+                Sequence = ++_snapshotSequence,
                 FirstRun = _firstRun && !IsSelfTestMode && !IsPreviewMode && !coreRunning &&
                     !_config.GuardEnabled && _subscriptions.Profiles.Length == 0 && _subscriptions.Nodes.Count == 0,
                 CoreRunning = coreRunning,
@@ -544,10 +548,8 @@ public sealed partial class VpnController : IDisposable
                 ActiveConnectionMode = coreRunning
                     ? (_core.ActiveConnectionMode ?? ConnectionModes.Normalize(_config.ConnectionMode))
                     : null,
-                SystemProxyActive = coreRunning && (IsPreviewMode ? IsSystemProxyMode : _core.IsSystemProxyApplied),
-                SystemProxyPort = coreRunning && IsSystemProxyMode
-                    ? (IsPreviewMode ? _config.MixedPort : _core.AppliedSystemProxyPort)
-                    : null,
+                SystemProxyActive = IsPreviewMode ? coreRunning && IsSystemProxyMode : _core.IsSystemProxyApplied,
+                SystemProxyPort = IsPreviewMode ? (coreRunning && IsSystemProxyMode ? _config.MixedPort : null) : _core.AppliedSystemProxyPort,
                 SuggestSystemProxyFallback = !coreRunning && !IsSystemProxyMode && !_config.GuardEnabled && _core.SuggestSystemProxyFallback,
                 IsElevated = isElevated,
                 ServiceModeAvailable = serviceModeAvailable,
@@ -700,6 +702,10 @@ public sealed partial class VpnController : IDisposable
 
     public Task<AppStateSnapshot> CheckForUpdatesAsync(CancellationToken ct = default) =>
         _updates.CheckForUpdatesAsync(ct);
+    public Task<AppStateSnapshot> DownloadAppUpdateAsync(CancellationToken ct = default) => _updates.DownloadAsync(ct);
+    public AppStateSnapshot CancelAppUpdate() => _updates.CancelDownload();
+    public AppStateSnapshot RetryAppInstall(string error) => _updates.RetryInstall(error);
+
     public Task<PreparedAppUpdate?> PrepareAppUpdateAsync(CancellationToken ct = default) =>
         _updates.PrepareAppUpdateAsync(ct);
     public AppStateSnapshot MarkUpdateFailed(string errorMessage) => _updates.MarkUpdateFailed(errorMessage);
@@ -779,12 +785,12 @@ public sealed partial class VpnController : IDisposable
         return generated;
     }
 
-    private GeneratedMihomoConfig GenerateConfigForCurrentRuntime(AppConfig? config = null) =>
+    private GeneratedMihomoConfig GenerateConfigForCurrentRuntime(AppConfig? config = null, bool? interfaceUp = null) =>
         MihomoConfigGenerator.Generate(
             config ?? _config,
             _subscriptions.Nodes,
             enableTun: EffectiveEnableTun,
-            preferredInterfaceIsUp: GetEffectivePreferredHotspotInterfaceIsUp(reprobeTunInterface: false),
+            preferredInterfaceIsUp: interfaceUp ?? GetEffectivePreferredHotspotInterfaceIsUp(reprobeTunInterface: false),
             overrideMixedPort: _core.ActiveMixedPortOverride,
             overrideApiPort: _core.ActiveApiPortOverride,
             overrideProbePorts: _core.ActiveProbePorts.Count > 0 ? _core.ActiveProbePorts : null,
@@ -830,6 +836,11 @@ public sealed partial class VpnController : IDisposable
         IReadOnlyList<ServerNode> nodes,
         CancellationToken ct)
     {
+        if (_core.IsRunning && !oldConfig.SpeedLimits.SequenceEqual(proposed.SpeedLimits))
+        {
+            var api = _core.ApiClient ?? throw new InvalidOperationException(AppLocalization.T("limits.failed"));
+            await api.SetSpeedLimitsAsync(proposed.SpeedLimits, ct).ConfigureAwait(false);
+        }
         bool forceReload = oldConfig.AllowLanEnabled != proposed.AllowLanEnabled;
         GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct, force: forceReload)
             .ConfigureAwait(false);
@@ -844,8 +855,13 @@ public sealed partial class VpnController : IDisposable
 
     private async Task OnCatalogRollbackReloadAsync()
     {
-        try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false); }
-        catch { _lastError = AppLocalization.T("controller.rollbackRoutesFailed"); }
+        try
+        {
+            await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false);
+            if (_core.ApiClient is { } api)
+                await api.SetSpeedLimitsAsync(_config.SpeedLimits, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch { await FailClosedAsync().ConfigureAwait(false); }
     }
 
     private void OnPostBackupRestoreSync()
@@ -912,10 +928,8 @@ public sealed partial class VpnController : IDisposable
 
         long exitedGeneration = _core.SessionGeneration;
 
-        // Perform immediate, non-blocking safety teardown off _opLock so we never block the Process.Exited thread
-        // or leave Windows System Proxy pointing at a dead loopback port, then serialize full controller state
-        // transition and event publication through _opLock.
-        _core.RestoreSystemProxyBestEffort();
+        // Ignore an exit delivered after another session started.
+        if (_core.IsRunning) return;
         _ping.CancelActiveRunNonBlocking(AppLocalization.T("ping.reason.coreStopped"));
 
         Task handler = HandleUnexpectedExitSerializedAsync(exitCode, exitedGeneration);
@@ -975,7 +989,7 @@ public sealed partial class VpnController : IDisposable
             _radar.ResetSpeeds();
 
             // The core log may contain hosts or a proxy URI. Keep it out of IPC.
-            string msg = AppLocalization.F("controller.coreUnexpectedExit", exitCode);
+            string msg = _core.IsSystemProxyApplied ? AppLocalization.T("proxy.restoreFailed") : AppLocalization.F("controller.coreUnexpectedExit", exitCode);
 
             RunInStateLock(() => _lastError = msg);
             EmitToast("error", msg);

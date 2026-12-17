@@ -357,10 +357,16 @@ class HostBridge {
     this.invoke<AppStateSnapshot>('setGeminiCalibrationSettings', { enabled });
   runGeminiCalibration = () => this.invoke<AppStateSnapshot>('runGeminiCalibration', {}, 120000);
   checkAppUpdate = () => this.invoke<AppStateSnapshot>('checkAppUpdate', {}, 45000);
+  downloadAppUpdate = () => this.invoke<AppStateSnapshot>('downloadAppUpdate', {}, 660000);
+  cancelAppUpdate = () => this.invoke<AppStateSnapshot>('cancelAppUpdate');
   installAppUpdate = () => this.invoke<AppStateSnapshot>('installAppUpdate', {}, 660000);
   openReleasePage = (url: string) => this.invoke<{ ok: boolean }>('openReleasePage', { url }, 5000);
   windowAction = (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') =>
     this.invoke<{ ok: boolean }>('windowAction', { action });
+  notifyUiFailed = () => {
+    if (this.isNativeHost) void this.invoke('uiFailed', {}, 5000).catch(() => {});
+  };
+
   notifyUiReady = async (): Promise<void> => {
     if (!this.isNativeHost) return;
     try {
