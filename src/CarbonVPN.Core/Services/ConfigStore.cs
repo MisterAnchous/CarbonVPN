@@ -120,7 +120,8 @@ public sealed class ConfigStore
                 hasLegacySubscriptionField = root.TryGetProperty("subscriptionUrl", out _);
                 hasLegacyApiSecretField = root.TryGetProperty("apiSecret", out _);
                 hasRegionalDnsPresetField = root.TryGetProperty("regionalDnsPreset", out _);
-                repair = backup || !matches || !File.Exists(BackupPath);
+                repair = backup || !matches;
+                if (!repair) RepairIndexBackup(Encoding.UTF8.GetBytes(json));
                 return parsed;
             }
 
@@ -203,6 +204,21 @@ public sealed class ConfigStore
 
             config.Generation = new ConfigGeneration(Digest(File.ReadAllBytes(_configPath)));
             return config;
+        }
+    }
+
+    private void RepairIndexBackup(byte[] verified)
+    {
+        try
+        {
+            if (File.Exists(BackupPath) && File.ReadAllBytes(BackupPath).AsSpan().SequenceEqual(verified)) return;
+            // Another writer may be an older build without the cross-process lock.
+            if (File.ReadAllBytes(_configPath).AsSpan().SequenceEqual(verified))
+                PendingFile.Write(BackupPath, verified);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A busy backup must not make a verified primary unavailable.
         }
     }
 

@@ -10,7 +10,7 @@ function Get-CarbonHash([string]$Path) {
 
 function Resolve-CarbonFile([string]$Root, [string]$Name) {
     if ($Name -notmatch '^[a-zA-Z0-9._ -]+(\\[a-zA-Z0-9._ -]+)*$' -or
-        $Name -match '(^|\\)(profiles|_work|probe_work|WebView2(-Preview)?|config\.json.*|subscription[._].*|hwid_seed\.dat.*|webdav\.dat.*|ui-preferences\.json.*|update-profiles\.check.*)(\\|$)') {
+        $Name -match '(^|\\)(profiles|updates|_work|probe_work|WebView2(-Preview)?|config\.json.*|subscription[._].*|hwid_seed\.dat.*|webdav\.dat.*|ui-preferences\.json.*|update-profiles\.check.*)(\\|$)') {
         throw 'Invalid package entry.'
     }
     $path = $Root

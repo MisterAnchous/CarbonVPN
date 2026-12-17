@@ -511,7 +511,9 @@ internal sealed class SubscriptionCoordinator : IDisposable
                     var restored = change.Action == "recoverLocal"
                         ? await Task.Run(() => RestoreDisabled(current, hints, ct), ct).ConfigureAwait(false)
                         : current;
-                    draft.RecoveryCandidates = null;
+                    // Committing recovered slots removes just their hints. A busy
+                    // or damaged file can be retried without losing the other slots.
+                    if (change.Action == "dismissRecovery") draft.RecoveryCandidates = null;
                     await CommitCatalogAsync(restored, false, ct, draft).ConfigureAwait(false);
                     return true;
                 }
@@ -849,10 +851,17 @@ internal sealed class SubscriptionCoordinator : IDisposable
             throw;
         }
         catch (SubscriptionPartialConfirmRequiredException) { result = SubscriptionCheckResult.Review; throw; }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            result = ct.IsCancellationRequested ? SubscriptionCheckResult.Cancelled : SubscriptionCheckResult.Timeout;
+            result = SubscriptionCheckResult.Cancelled;
             throw;
+        }
+        catch (Exception ex) when (SubscriptionAccess.FinalFailure(
+            ex is InvalidOperationException ? ex.InnerException : ex) is { } failure)
+        {
+            issue = failure;
+            if (failure == SubscriptionIssue.SUBSCRIPTION_TIMEOUT) result = SubscriptionCheckResult.Timeout;
+            throw new SubscriptionAccessException(failure);
         }
         finally
         {
@@ -1009,6 +1018,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
     private CatalogEntry[] RestoreDisabled(CatalogEntry[] current, List<RecoveryCandidate> hints, CancellationToken ct)
     {
         var result = current.ToList();
+        string? failure = null;
+        bool anyRestored = false;
         foreach (var hint in hints)
         {
             ct.ThrowIfCancellationRequested();
@@ -1021,13 +1032,22 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 HwidMode = SubscriptionHwidModes.Private,
                 Alias = slot >= 0 ? result[slot].Profile.Alias : ""
             });
-            if (recovered.Source == null) throw new InvalidDataException(recovered.Profile.Meta.LastError);
+            if (recovered.Source == null)
+            {
+                failure ??= recovered.Profile.Meta.LastError ?? AppLocalization.T("sub.storage.invalid");
+                continue;
+            }
             if (result.Any(e => e.Source != null && (recovered.Source.Url.Length == 0
                 ? e.Source == recovered.Source : e.Source.Url == recovered.Source.Url)))
-                throw new InvalidOperationException(AppLocalization.T("sub.duplicateUrl"));
+            {
+                failure ??= AppLocalization.T("sub.duplicateUrl");
+                continue;
+            }
             if (slot >= 0) result[slot] = recovered;
             else result.Add(recovered);
+            anyRestored = true;
         }
+        if (!anyRestored && failure != null) throw new InvalidDataException(failure);
         return [.. result];
     }
 

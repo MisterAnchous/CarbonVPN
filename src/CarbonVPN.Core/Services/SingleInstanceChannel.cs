@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO.Pipes;
+using CarbonVPN.Protection;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -8,6 +10,8 @@ using System.Text;
 using System.Text.Json;
 
 namespace CarbonVPN.Core.Services;
+
+public sealed record RunningCopy(string Path, string Version);
 
 public sealed record SingleInstanceMessage(string Action, string? Uri = null);
 
@@ -95,6 +99,42 @@ public static class SingleInstanceChannel
                 }
             }
         }, ct);
+    }
+
+    // A normal second launch can activate a different portable copy. Identify
+    // the receiving process on the same user-verified pipe, without sending
+    // the launcher's path or changing the existing IPC contract.
+    public static bool TryActivate(out RunningCopy? other, string? pipeNameOverride = null)
+    {
+        other = null;
+        uint pid = 0;
+        bool sent = TrySend(new SingleInstanceMessage("activate"), null, pipeNameOverride, pipe =>
+        {
+            if (!OperatingSystem.IsWindows() || !VerifyCurrentUserPipeOwner(pipe)) return false;
+            CoreServiceClient.TryGetPipeServerPid(pipe, out pid);
+            return true;
+        });
+        if (!sent || pid == 0) return sent;
+        try
+        {
+            using var running = Process.GetProcessById(checked((int)pid));
+            other = DescribeRunningCopy(Environment.ProcessPath, running.MainModule?.FileName, AutostartService.OtherVersion);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Access to an elevated process can be restricted. Activation already succeeded.
+        }
+        return true;
+    }
+
+    internal static RunningCopy? DescribeRunningCopy(string? current, string? running, Func<string, string?> versionOf)
+    {
+        if (string.IsNullOrEmpty(current) || string.IsNullOrEmpty(running) ||
+            !Path.IsPathFullyQualified(running) || running.StartsWith(@"\\", StringComparison.Ordinal) ||
+            !Path.GetFileName(running).Equals("CarbonVPN.exe", StringComparison.OrdinalIgnoreCase) ||
+            current.Equals(running, StringComparison.OrdinalIgnoreCase) || versionOf(running) is not { } version)
+            return null;
+        return new(running, version);
     }
 
     public static bool TrySend(

@@ -59,7 +59,7 @@ try {
     'Reproducible timestamps and both legacy copy modes passed.'
 
     . "$PSScriptRoot/Update-Payload.ps1"
-    foreach ($rel in 'config.json.bak', 'profiles\test.dat', 'hwid_seed.dat', 'hwid_seed.dat.bak',
+    foreach ($rel in 'config.json.bak', 'profiles\test.dat', 'updates\prior\cached.zip', 'hwid_seed.dat', 'hwid_seed.dat.bak',
         'hwid_seed.dat.renewed', 'webdav.dat', 'ui-preferences.json', 'update-profiles.check') {
         $rejected = $false
         try { [void](Resolve-CarbonFile $source $rel) } catch { $rejected = $true }

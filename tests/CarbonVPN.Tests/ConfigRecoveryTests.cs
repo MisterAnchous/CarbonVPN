@@ -203,6 +203,85 @@ public sealed class ConfigRecoveryTests : IDisposable
     }
 
     [Fact]
+    public async Task VerifiedPrimaryHealsCorruptBackupsBeforeAnotherLaunchLosesTheOriginals()
+    {
+        using (var app = Controller())
+        {
+            await app.InitializeAsync();
+            await app.ManageSubscriptionAsync(new("add", Source: SyntheticNode));
+        }
+        var original = Assert.Single(Store.Load().Profiles!);
+        string file = Path.Combine(_root.FullName, "profiles", original.Revision + ".dat");
+        File.WriteAllText(BackupPath, "{");
+        File.WriteAllBytes(file + ".bak", [0, 1, 2]);
+        using (var healthy = Controller())
+        {
+            await healthy.InitializeAsync();
+            Assert.Single(healthy.GetSnapshot().Servers);
+        }
+        Assert.Equal(File.ReadAllBytes(Store.ConfigPath), File.ReadAllBytes(BackupPath));
+        Assert.Equal(File.ReadAllBytes(file), File.ReadAllBytes(file + ".bak"));
+        File.Delete(Store.ConfigPath);
+        File.Delete(file);
+        using var repaired = Controller();
+        await repaired.InitializeAsync();
+        Assert.Single(repaired.GetSnapshot().Servers);
+        Assert.Equal(original.Id, Assert.Single(repaired.GetSnapshot().Subscriptions).Id);
+    }
+
+    [Fact]
+    public async Task ReadablePrimaryRemainsUsableWhenBackupsAreLocked()
+    {
+        using (var app = Controller())
+        {
+            await app.InitializeAsync();
+            await app.ManageSubscriptionAsync(new("add", Source: SyntheticNode));
+        }
+        var original = Assert.Single(Store.Load().Profiles!);
+        string file = Path.Combine(_root.FullName, "profiles", original.Revision + ".dat.bak");
+        using var configLock = File.Open(BackupPath, FileMode.Open, FileAccess.Read, FileShare.None);
+        using var profileLock = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None);
+        using var reopened = Controller();
+        await reopened.InitializeAsync();
+        Assert.Single(reopened.GetSnapshot().Servers);
+        Assert.Null(Assert.Single(reopened.GetSnapshot().Subscriptions).StorageStatus);
+    }
+
+    [Fact]
+    public async Task RecoveryRestoresReadableEntriesAndKeepsTheRestPending()
+    {
+        using (var app = Controller())
+        {
+            await app.InitializeAsync();
+            await app.ManageSubscriptionAsync(new("add", Source: SyntheticNode));
+            await app.ManageSubscriptionAsync(new("add", Source: SyntheticNode.Replace(".11:", ".12:")));
+        }
+        var original = Store.Load().Profiles!;
+        Assert.Equal(2, original.Count);
+        File.WriteAllText(Store.ConfigPath, """{"profiles":[],"language":"ru"}""");
+        string file = Path.Combine(_root.FullName, "profiles", original[0].Revision + ".dat");
+        using var reopened = Controller();
+        await reopened.InitializeAsync();
+        Assert.Equal(2, reopened.GetSnapshot().RecoverableProfiles);
+        using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        using (File.Open(file + ".bak", FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var partial = await reopened.ManageSubscriptionAsync(new("recoverLocal"));
+            Assert.Equal(1, partial.RecoverableProfiles);
+            Assert.Equal(original[1].Id, Assert.Single(partial.Subscriptions).Id);
+            Assert.Empty(partial.Servers);
+            Assert.False(Assert.Single(partial.Subscriptions).Enabled);
+            await Assert.ThrowsAsync<InvalidDataException>(() => reopened.ManageSubscriptionAsync(new("recoverLocal")));
+            Assert.Single(Store.Load().RecoveryCandidates!);
+        }
+        var complete = await reopened.ManageSubscriptionAsync(new("recoverLocal"));
+        Assert.Equal(2, complete.Subscriptions.Count);
+        Assert.Equal(0, complete.RecoverableProfiles);
+        Assert.All(complete.Subscriptions, p => Assert.False(p.Enabled));
+        Assert.Empty(complete.Servers);
+    }
+
+    [Fact]
     public void FailedLegacySaveKeepsTheEncryptedLink()
     {
         const string url = "https://example.invalid/synthetic";

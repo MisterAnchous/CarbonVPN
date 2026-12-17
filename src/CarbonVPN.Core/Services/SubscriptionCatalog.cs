@@ -277,11 +277,10 @@ internal sealed class SubscriptionCatalog(string dataDir)
     {
         if (profile.Revision == null) return new(profile, null, []);
         string path = PayloadPath(profile.Revision);
-        var primary = LoadFile(profile, path);
+        var primary = LoadFile(profile, path, out var verified);
         if (primary.Source != null)
         {
-            // A legacy revision may not have a second copy yet.
-            if (!File.Exists(path + ".bak")) RepairCopy(profile, primary.Source, path, path + ".bak");
+            VerifyBackup(profile, path + ".bak", verified!);
             return primary;
         }
         var backup = LoadFile(profile, path + ".bak");
@@ -289,6 +288,26 @@ internal sealed class SubscriptionCatalog(string dataDir)
             return backup.StorageStatus == "locked" ? backup : primary;
         if (primary.StorageStatus != "locked") RepairCopy(profile, backup.Source, path + ".bak", path);
         return backup with { StorageStatus = "recovered" };
+    }
+
+    private void VerifyBackup(SubscriptionProfile profile, string path, byte[] verified)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                if (File.ReadAllBytes(path).AsSpan().SequenceEqual(verified)) return;
+                // Older revisions may have independently encrypted copies.
+                // Keep any readable backup even if the ciphertext differs.
+                var backup = LoadFile(profile, path);
+                if (backup.Source != null || backup.StorageStatus == "locked") return;
+            }
+            PendingFile.Write(path, verified);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Retry on a subsequent load, without blocking a healthy profile.
+        }
     }
 
     private void RepairCopy(SubscriptionProfile profile, SourcePayload expected, string from, string to)
@@ -302,8 +321,12 @@ internal sealed class SubscriptionCatalog(string dataDir)
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    private CatalogEntry LoadFile(SubscriptionProfile profile, string path)
+    private CatalogEntry LoadFile(SubscriptionProfile profile, string path) =>
+        LoadFile(profile, path, out _);
+
+    private CatalogEntry LoadFile(SubscriptionProfile profile, string path, out byte[]? verified)
     {
+        verified = null;
         try
         {
             byte[] data = ReadWithRetry(path);
@@ -332,6 +355,7 @@ internal sealed class SubscriptionCatalog(string dataDir)
             if (Enum.TryParse<SubscriptionIssue>(meta.AccessIssue, out var issue) &&
                 Enum.IsDefined(issue) && issue.ToString() == meta.AccessIssue)
                 meta.LastError = SubscriptionAccessException.Describe(issue);
+            verified = data;
             return entry;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)

@@ -110,7 +110,17 @@ public partial class App : System.Windows.Application
         {
             if (!TryAcquireSingleInstance(waitForElevationHandoff: options.StartOnLaunch || options.CheckUpdates))
             {
-                bool forwarded = SingleInstanceChannel.TrySend(CreateSecondaryLaunchMessage(options));
+                bool ordinaryLaunch = e.Args.Length == 0;
+                RunningCopy? other = null;
+                bool forwarded = ordinaryLaunch
+                    ? SingleInstanceChannel.TryActivate(out other)
+                    : SingleInstanceChannel.TrySend(CreateSecondaryLaunchMessage(options));
+                if (other != null)
+                {
+                    System.Windows.MessageBox.Show(
+                        AppLocalization.F("app.startup.otherCopy", other.Version, other.Path, AppUpdateService.GetCurrentVersion()),
+                        "CarbonVPN", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
                 if (!forwarded)
                 {
                     SignalExistingInstance();

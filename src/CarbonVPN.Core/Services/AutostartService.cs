@@ -161,7 +161,7 @@ public static class AutostartService
         return new(taskXml == null ? "otherRun" : "otherTask", minimized, path, version);
     }
 
-    private static string? OtherVersion(string path)
+    internal static string? OtherVersion(string path)
     {
         // Inspect only version resources in a local installation. Never execute
         // another copy or load assemblies from it to decide ownership.
@@ -722,8 +722,9 @@ public static class AutostartService
     private static void EnsureEntriesOwned(string exe)
     {
         using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-        object? value = key?.GetValue(ValueName);
-        if (value is not null && !RunEntryMatchesExecutable(value as string, exe, out _))
+        object? value = key?.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        if (value is not null && (key!.GetValueKind(ValueName) != RegistryValueKind.String ||
+            !RunEntryMatchesExecutable(value as string, exe, out _)))
             throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
         if (TaskExists())
         {
@@ -745,37 +746,16 @@ public static class AutostartService
         key?.DeleteValue(ValueName, throwOnMissingValue: false);
     }
 
-    private static bool TaskExists()
-    {
-        try
-        {
-            using Process proc = new()
-            {
-                StartInfo = new ProcessStartInfo(SchtasksPath, $"/Query /TN \"{TaskName}\"")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WorkingDirectory = Environment.SystemDirectory,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                }
-            };
-            proc.Start();
-            proc.WaitForExit(5000);
-            return proc.ExitCode == 0;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    private static bool TaskExists() => QueryTask(xml: false, out _);
 
-    private static bool TryQueryTaskXml(out string xml)
+    private static bool TryQueryTaskXml(out string xml) => QueryTask(xml: true, out xml);
+
+    private static bool QueryTask(bool xml, out string output)
     {
-        xml = string.Empty;
+        string arguments = $"/Query /TN \"{TaskName}\"" + (xml ? " /XML" : "");
         using Process proc = new()
         {
-            StartInfo = new ProcessStartInfo(SchtasksPath, $"/Query /TN \"{TaskName}\" /XML")
+            StartInfo = new ProcessStartInfo(SchtasksPath, arguments)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -788,15 +768,12 @@ public static class AutostartService
         var stdout = proc.StandardOutput.ReadToEndAsync();
         var stderr = proc.StandardError.ReadToEndAsync();
         if (!proc.WaitForExit(5000) || !Task.WaitAll([stdout, stderr], 1000))
-            throw new TimeoutException(AppLocalization.T("autostart.schedulerLaunchFailed"));
-        string output = stdout.GetAwaiter().GetResult();
-        if (proc.ExitCode == 0 && output.Contains("<Task", StringComparison.OrdinalIgnoreCase))
         {
-            xml = output;
-            return true;
+            if (!proc.HasExited) proc.Kill();
+            throw new TimeoutException(AppLocalization.T("autostart.schedulerLaunchFailed"));
         }
-
-        return false;
+        output = stdout.GetAwaiter().GetResult();
+        return proc.ExitCode == 0 && (!xml || output.Contains("<Task", StringComparison.OrdinalIgnoreCase));
     }
 
     private static void RunSchtasks(string arguments)

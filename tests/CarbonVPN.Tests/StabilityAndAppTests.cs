@@ -456,6 +456,44 @@ public sealed class StabilityAndAppTests
         Assert.Null(invalidBounds.ProxyPort);
     }
 
+    [Theory]
+    [InlineData(@"C:\Apps\CarbonVPN.exe", @"C:\APPS\CarbonVPN.exe", false)]
+    [InlineData(@"C:\Apps\CarbonVPN.exe", @"D:\Portable\CarbonVPN.exe", true)]
+    [InlineData(@"C:\Apps\CarbonVPN.exe", @"D:\Portable\other.exe", false)]
+    [InlineData(@"C:\Apps\CarbonVPN.exe", null, false)]
+    [InlineData(@"C:\Apps\CarbonVPN.exe", @"\\host\share\CarbonVPN.exe", false)]
+    public void SecondaryLaunchExplainsOnlyVerifiedDifferentLocalCopies(string current, string? running, bool expected)
+    {
+        var copy = SingleInstanceChannel.DescribeRunningCopy(current, running, _ => "2.1.3");
+        Assert.Equal(expected, copy != null);
+        if (expected)
+        {
+            Assert.Equal("2.1.3", copy!.Version);
+            Assert.Equal(running, copy.Path);
+        }
+        Assert.Null(SingleInstanceChannel.DescribeRunningCopy(current, running, _ => null));
+    }
+
+    [Fact]
+    public async Task ActivationUsesTheExistingPipeWithoutForwardingTheLauncherPath()
+    {
+        string pipe = "CarbonVPN.Test.Activation." + Guid.NewGuid().ToString("N");
+        TaskCompletionSource<SingleInstanceMessage> received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource();
+        var server = SingleInstanceChannel.StartServerAsync(msg => received.TrySetResult(msg), cts.Token, pipe);
+        try
+        {
+            Assert.True(SingleInstanceChannel.TryActivate(out var copy, pipe));
+            Assert.Null(copy);
+            Assert.Equal(new SingleInstanceMessage("activate"), await received.Task.WaitAsync(TimeSpan.FromSeconds(4)));
+        }
+        finally
+        {
+            cts.Cancel();
+            await server.WaitAsync(TimeSpan.FromSeconds(4));
+        }
+    }
+
     [Fact]
     public async Task SingleInstanceChannel_RoundTripsActivateAndDeepLink_AndRejectsUntrustedOrOversizedMessages()
     {

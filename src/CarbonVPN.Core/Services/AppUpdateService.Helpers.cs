@@ -384,7 +384,7 @@ public sealed partial class AppUpdateService
             }
 
             function Copy-CarbonTree([string]$from, [string]$to) {
-                & "$env:SystemRoot\System32\robocopy.exe" $from $to /E /IS /IT /IM /XJ /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview profiles /XF config.json* subscription.* subscription_* hwid_seed.dat* webdav.dat* ui-preferences.json* update-profiles.check* | Out-Null
+                & "$env:SystemRoot\System32\robocopy.exe" $from $to /E /IS /IT /IM /XJ /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview profiles updates /XF config.json* subscription.dat* subscription.txt* subscription_* hwid_seed.dat* webdav.dat* ui-preferences.json* update-profiles.check* | Out-Null
                 if ($LASTEXITCODE -ge 8) { throw "Copy failed ($LASTEXITCODE)." }
             }
 
@@ -431,7 +431,7 @@ public sealed partial class AppUpdateService
                 }
                 foreach ($name in $names) {
                     if ($name -notmatch '^[a-zA-Z0-9._ -]+(\\[a-zA-Z0-9._ -]+)*$' -or
-                        $name -match '(^|\\)(\.{1,2}|profiles|_work|probe_work|WebView2(-Preview)?)(\\|$)' -or
+                        $name -match '(^|\\)(\.{1,2}|profiles|updates|_work|probe_work|WebView2(-Preview)?)(\\|$)' -or
                         $name -match '(^|\\)(config\.json.*|subscription[._].*|hwid_seed\.dat.*|webdav\.dat.*|ui-preferences\.json.*|update-profiles\.check.*)$') { continue }
                     $file = Join-Path $installDir $name
                     if ([IO.File]::Exists((Join-Path $backupDir $name)) -or -not [IO.File]::Exists($file)) { continue }

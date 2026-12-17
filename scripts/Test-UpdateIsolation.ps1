@@ -4,7 +4,7 @@ $source = Join-Path $PSScriptRoot 'Install-ProgramFiles.template.ps1'
 $tokens = $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($source), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-$allowed = @('Test-ProfileFiles', 'Save-ProfileForRollback', 'Restore-PreviousProfile', 'Get-StartupFailure', 'Wait-CarbonStartup')
+$allowed = @('Get-DeviceProof', 'Test-ProfileFiles', 'Save-ProfileForRollback', 'Restore-PreviousProfile', 'Get-StartupFailure', 'Wait-CarbonStartup')
 foreach ($requiredHelper in @('Invoke-ServiceMaintenance', 'Start-CarbonClientDeElevated')) {
     $helperDef = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $requiredHelper }, $true)
     if (-not $helperDef) { throw "Missing $requiredHelper" }
@@ -47,7 +47,7 @@ $ready = [Threading.EventWaitHandle]::new($true, 'ManualReset', "Local\CarbonVPN
 try { Wait-CarbonStartup } finally { $ready.Dispose() }
 if ($script:poll -ne 9) { throw 'Accepted an unrelated or unstable core.' }
 if (Get-StartupFailure $PID) { throw 'Unexpected startup failure without a signal.' }
-foreach ($category in 'Access', 'Core', 'Blocked', 'App', 'Ui') {
+foreach ($category in 'Access', 'Core', 'Blocked', 'App', 'Ui', 'Profiles') {
     $signal = [Threading.EventWaitHandle]::new($true, 'ManualReset', "Local\CarbonVPN.StartFailed.$PID.$category")
     try {
         if (-not (Get-StartupFailure $PID)) { throw "Missed startup failure: $category" }
@@ -107,14 +107,33 @@ try {
     [IO.File]::WriteAllText($config, $current)
     [IO.File]::WriteAllText("$config.bak", $current)
     [IO.File]::WriteAllText("$config.sha256", ('a' * 64))
+    $device = Join-Path $dataDir 'hwid_seed.dat'
+    $encryptedDevice = [Security.Cryptography.ProtectedData]::Protect([byte[]]::new(32), $null, 'CurrentUser')
+    [IO.File]::WriteAllBytes($device, $encryptedDevice)
+    [IO.File]::WriteAllBytes("$device.bak", $encryptedDevice)
     Save-ProfileForRollback
+    Test-ProfileFiles -Compare
+    [IO.File]::Delete($device)
+    Test-ProfileFiles -Compare
+    [IO.File]::Delete("$device.bak")
+    $blocked = $false
+    try { Test-ProfileFiles -Compare } catch { $blocked = $true }
+    if (!$blocked) { throw 'Device seed loss was not detected.' }
+    [IO.File]::WriteAllBytes($device, $encryptedDevice)
+    [IO.File]::WriteAllText($config, $current.Replace('"id":"1234', '"id":"ffff'))
+    $blocked = $false
+    try { Test-ProfileFiles -Compare } catch { $blocked = $true }
+    if (!$blocked) { throw 'A replacement profile was not detected.' }
     [IO.File]::Delete($payload)
     [IO.File]::Delete("$payload.bak")
     [IO.File]::WriteAllText("$config.bak", '{}')
     [IO.File]::WriteAllText("$config.sha256", ('b' * 64))
     [IO.File]::WriteAllText($config, '{}')
     Restore-PreviousProfile
-    Test-ProfileFiles
+    Test-ProfileFiles -Compare
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes("$device.bak")) -ne [Convert]::ToBase64String($encryptedDevice)) {
+        throw 'Rollback did not restore the encrypted device seed backup.'
+    }
     if ([IO.File]::ReadAllText($config) -ne $current -or [IO.File]::ReadAllText("$config.bak") -ne $current -or
         [IO.File]::ReadAllText("$config.sha256") -ne ('a' * 64) -or
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($payload)) -ne [Convert]::ToBase64String($sealed) -or

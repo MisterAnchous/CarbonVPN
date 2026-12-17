@@ -19,7 +19,8 @@ public sealed class UpdatePayloadTests : IDisposable
 
     private static readonly string[] PersonalFiles = ["config.json", "config.json.bak", "config.json.sha256",
         "hwid_seed.dat", "hwid_seed.dat.bak", "hwid_seed.dat.renewed", "hwid_seed.dat.unreadable.abc",
-        "ui-preferences.json", "webdav.dat", "update-profiles.check", @"profiles\mine.dat.bak"];
+        "ui-preferences.json", "webdav.dat", "update-profiles.check", @"profiles\mine.dat.bak",
+        @"updates\prior\cached.zip"];
 
     public UpdatePayloadTests()
     {
@@ -92,6 +93,17 @@ public sealed class UpdatePayloadTests : IDisposable
         AssertSnapshot(expected);
     }
 
+    [Fact]
+    public async Task InterruptedCopyRestoresAllFilesAndLeavesLocalDataAlone()
+    {
+        var expected = Snapshot(_install);
+        var result = await RunAsync(interruptCopy: true);
+        Assert.True(result.ExitCode != 0, result.Log);
+        Assert.Contains("Interrupted payload copy", result.Log);
+        Assert.Contains("Previous files restored.", result.Log);
+        AssertSnapshot(expected);
+    }
+
     [Theory]
     [InlineData("Ui")]
     [InlineData("Profiles")]
@@ -151,13 +163,21 @@ public sealed class UpdatePayloadTests : IDisposable
         foreach (var (rel, bytes) in expected) Assert.Equal(bytes, actual[rel]);
     }
 
-    private async Task<(int ExitCode, string Log)> RunAsync(bool failStartup = false, string category = "Ui")
+    private async Task<(int ExitCode, string Log)> RunAsync(bool failStartup = false, string category = "Ui",
+        bool interruptCopy = false)
     {
         // Isolate the shell, service and client. Exercise the real on-disk transaction
         // and real named readiness/failure signals in a private helper process.
         string script = AppUpdateService.BuildPortableHelperScript(_source, _install, 0, false, _work)
             .Replace("function Start-CarbonDeElevated(", "function DisabledLaunch(", StringComparison.Ordinal);
+        if (interruptCopy)
+        {
+            const string copy = "[IO.File]::Copy((Join-Path $sourceDir $rel), $destination, $true)";
+            script = script.Replace(copy, copy + "\nif ((++$script:copies) -eq 3) { throw 'Interrupted payload copy' }",
+                StringComparison.Ordinal);
+        }
         string startup = $$"""
+            $script:copies = 0
             $script:started = $false
             $script:polls = 0
             function Get-Service { throw 'Unexpected SCM access.' }

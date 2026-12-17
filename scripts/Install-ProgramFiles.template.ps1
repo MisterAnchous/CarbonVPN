@@ -97,16 +97,42 @@ function Get-DataAclViolations {
     return $bad
 }
 
-function Test-ProfileFiles {
+# Keep only the slot IDs, link availability and a digest of a readable
+# existing seed in memory. A successful scheduled refresh can change a revision.
+function Get-DeviceProof {
+    foreach ($rel in 'hwid_seed.dat', 'hwid_seed.dat.bak') {
+        $path = Join-Path $dataDir $rel
+        if (![IO.File]::Exists($path)) { continue }
+        $seed = $null
+        try {
+            $file = Get-Item -LiteralPath $path -Force
+            if ($file.Length -gt 16384 -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $seed = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($path), $null, 'CurrentUser')
+            if ($seed.Length -eq 32) {
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { return [Convert]::ToBase64String($sha.ComputeHash($seed)) } finally { $sha.Dispose() }
+            }
+        } catch [Security.Cryptography.CryptographicException] { continue }
+        finally { if ($null -ne $seed) { [Array]::Clear($seed, 0, $seed.Length) } }
+    }
+}
+
+function Test-ProfileFiles([switch]$Capture, [switch]$Compare) {
     try {
         $settings = [IO.File]::ReadAllText((Join-Path $dataDir 'config.json')) | ConvertFrom-Json -ErrorAction Stop
     } catch { throw 'Не удалось прочитать настройки CarbonVPN. Восстановите их перед обновлением.' }
-    if ($null -eq $settings.profiles -and (Test-Path -LiteralPath (Join-Path $dataDir 'subscription.dat') -PathType Leaf)) { return }
+    if ($settings.recoveryCandidates) { throw 'Сначала проверьте восстановление подписок в клиенте CarbonVPN.' }
+    if ($null -eq $settings.profiles -and (Test-Path -LiteralPath (Join-Path $dataDir 'subscription.dat') -PathType Leaf)) {
+        if ($Compare -and $script:expectedSlots) { throw 'После обновления исчез список профилей.' }
+        return
+    }
     Add-Type -AssemblyName System.Security
     $profiles = Join-Path $dataDir 'profiles'
     $linked = 0
+    $slots = @()
     foreach ($profile in $settings.profiles) {
         if ($profile.id -notmatch '^[0-9a-f]{32}$') { throw 'Неверная запись профиля CarbonVPN.' }
+        $slots += "$($profile.id)/$($null -ne $profile.revision)/$($profile.enabled -ne $false)"
         if ($null -eq $profile.revision) { continue }
         if ($profile.revision -notmatch '^[0-9a-f]{32}$') { throw 'Неверная версия профиля CarbonVPN.' }
         $path = Join-Path $profiles ($profile.revision + '.dat')
@@ -126,15 +152,26 @@ function Test-ProfileFiles {
         $linked++
     }
     if (-not $linked) { throw 'Не найдены сохранённые подписки. Обновление остановлено до замены файлов.' }
+    if ($Capture) {
+        $script:expectedSlots = ($slots | Sort-Object) -join ','
+        $script:expectedDevice = Get-DeviceProof
+    } elseif ($Compare -and $script:expectedSlots) {
+        if ($script:expectedSlots -cne (($slots | Sort-Object) -join ',') -or
+            ($script:expectedDevice -and $script:expectedDevice -cne (Get-DeviceProof))) {
+            throw 'После обновления изменились профили или локальный идентификатор устройства.'
+        }
+    }
 }
 
 # Keep a rollback copy only in this process, never in the installation,
 # temporary folder or log. A successful migration removes the two old files.
 function Save-ProfileForRollback {
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
+    Test-ProfileFiles -Capture
     $snapshot = [ordered]@{}
     $profiles = Join-Path $dataDir 'profiles'
-    $files = @('subscription.dat', 'subscription_cache.yaml', 'config.json.bak', 'config.json.sha256')
+    $files = @('subscription.dat', 'subscription_cache.yaml', 'config.json.bak', 'config.json.sha256',
+        'hwid_seed.dat', 'hwid_seed.dat.bak', 'hwid_seed.dat.renewed')
     if (Test-Path -LiteralPath $profiles -PathType Container) {
         $files += @(Get-ChildItem -LiteralPath $profiles -File -Filter '*.dat*' |
             Where-Object { $_.Name -match '^[0-9a-f]{32}\.dat(\.bak)?$' } | ForEach-Object { 'profiles\' + $_.Name })
@@ -151,7 +188,7 @@ function Restore-PreviousProfile {
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
     if (-not $script:previousProfile) { return }
     foreach ($rel in $script:previousProfile.Keys) {
-        if ($rel -notmatch '^(config\.json(\.bak|\.sha256)?|subscription\.dat|subscription_cache\.yaml|profiles\\[0-9a-f]{32}\.dat(\.bak)?)$') {
+        if ($rel -notmatch '^(config\.json(\.bak|\.sha256)?|subscription\.dat|subscription_cache\.yaml|hwid_seed\.dat(\.bak|\.renewed)?|profiles\\[0-9a-f]{32}\.dat(\.bak)?)$') {
             throw 'Недопустимое имя файла при восстановлении.'
         }
         $path = Join-Path $dataDir $rel
@@ -185,10 +222,10 @@ function Start-CarbonClientDeElevated([string]$exe, [string]$workDir, [string[]]
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
     $argString = if ($argList -and $argList.Count -gt 0) { $argList -join ' ' } else { '' }
     try {
-        $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        $t = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
         if ($t -and $t.State -ne 'Disabled' -and $t.Principal.RunLevel -eq 'Limited' -and
-            $t.Actions.Count -gt 0 -and $t.Actions[0].Execute -ieq $exe -and $t.Actions[0].Arguments -eq $argString) {
-            Start-ScheduledTask -TaskName $taskName
+            $t.Actions.Count -eq 1 -and $t.Actions[0].Execute -ieq $exe -and $t.Actions[0].Arguments -eq $argString) {
+            Start-ScheduledTask -TaskPath '\' -TaskName $taskName
             Log 'Запуск CarbonVPN выполнен без прав администратора через задачу планировщика.'
             return
         }
@@ -218,6 +255,7 @@ function Get-StartupFailure([int]$clientId) {
         Blocked = 'Запуск ядра заблокирован. Проверьте, нет ли другого активного VPN.'
         App = 'Ошибка инициализации клиента CarbonVPN.'
         Ui = 'Интерфейс CarbonVPN не загрузился.'
+        Profiles = 'Не удалось подтвердить сохранность подписок CarbonVPN.'
     }
     foreach ($key in $reasons.Keys) {
         $signal = $null
@@ -350,7 +388,7 @@ function Register-ProtocolHandlers([string]$exe) {
 
 function Restore-Switch {
     if ($script:taskBackupXml) {
-        try { Register-ScheduledTask -TaskName $taskName -Xml $script:taskBackupXml -Force | Out-Null; Log 'Откат: задача CarbonVPN возвращена к прежнему виду.' }
+        try { Register-ScheduledTask -TaskPath '\' -TaskName $taskName -Xml $script:taskBackupXml -Force | Out-Null; Log 'Откат: задача CarbonVPN возвращена к прежнему виду.' }
         catch { Log "Откат задачи не удался: $($_.Exception.Message)" }
     }
     $shell = New-Object -ComObject WScript.Shell
@@ -385,10 +423,18 @@ try {
     if ($repo -eq $sourceDir) { throw 'Неизвестный каталог сборки.' }
     $distExe = Join-Path $repo 'dist\CarbonVPN.exe'
 
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
     $runRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $runValue = (Get-ItemProperty -Path $runRegPath -Name 'CarbonVPN' -ErrorAction SilentlyContinue).CarbonVPN
+    if ($task -and $runValue) { throw 'Есть две записи автозапуска CarbonVPN. Проверьте их перед обновлением.' }
     if ($task) {
+        if ($task.Actions.Count -ne 1 -or $task.Triggers.Count -ne 1 -or
+            $task.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger') { throw 'Неожиданная задача автозапуска.' }
+        foreach ($u in $task.Principal.UserId,$task.Triggers[0].UserId) {
+            if (!$u -or ($u -ne $userSid.Value -and [Security.Principal.NTAccount]::new($u).Translate([Security.Principal.SecurityIdentifier]).Value -ne $userSid.Value)) {
+                throw 'Задача автозапуска принадлежит другому пользователю.'
+            }
+        }
         $action = $task.Actions[0]
         Log "Задача сейчас: $($action.Execute) $($action.Arguments) (RunLevel=$($task.Principal.RunLevel))"
         if ($action.Arguments -ne '--start-on-launch --minimized') { throw "Неожиданные аргументы задачи: '$($action.Arguments)'" }
@@ -396,8 +442,11 @@ try {
         if ($previousExe -ine $newExe -and $previousExe -ine $distExe) { throw 'Неизвестный путь задачи CarbonVPN.' }
         if ($task.State -eq 'Disabled') { throw 'Задача CarbonVPN отключена.' }
     } elseif ($runValue) {
-        Log "Автозапуск сейчас (HKCU Run): $runValue"
-        $previousExe = if ($runValue -match '^"([^"]+)"') { $Matches[1] } else { $newExe }
+        if ($runValue -notin @( ('"' + $newExe + '" --start-on-launch'), ('"' + $newExe + '" --start-on-launch --minimized') )) {
+            throw 'Обнаружена другая запись автозапуска CarbonVPN. Проверьте её в настройках.'
+        }
+        $previousExe = $newExe
+        Log 'Автозапуск настроен для установленной копии CarbonVPN.'
     } elseif (Test-Path -LiteralPath $newExe -PathType Leaf) {
         Log 'Задача планировщика не используется; найдена существующая установка в Program Files.'
         $previousExe = $newExe
@@ -405,7 +454,7 @@ try {
         throw 'Не найдена задача планировщика или существующая установка CarbonVPN.'
     }
 
-    $shortcuts = @(Find-Shortcuts)
+    $shortcuts = @(Find-Shortcuts | Where-Object { $_.Target -ieq $previousExe })
     foreach ($s in $shortcuts) { Log "Ярлык: $($s.Path) -> $($s.Target)" }
     foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='CarbonVPN.exe' or Name='mihomo.exe'")) {
         Log "Процесс: PID $($p.ProcessId) $($p.ExecutablePath)"
@@ -462,14 +511,14 @@ try {
 
     Step '6. Проверка автозапуска и ярлыков'
     if ($task -and ($previousExe -ine $newExe -or $task.Principal.RunLevel -ne 'Limited')) {
-        $script:taskBackupXml = Export-ScheduledTask -TaskName $taskName
+        $script:taskBackupXml = Export-ScheduledTask -TaskPath '\' -TaskName $taskName
         Set-Content -LiteralPath (Join-Path $env:TEMP 'CarbonVPN-Task-backup.xml') -Value $script:taskBackupXml -Encoding Unicode
-        $task = Get-ScheduledTask -TaskName $taskName
+        $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName
         $task.Actions[0].Execute = $newExe
         $task.Actions[0].WorkingDirectory = $installDir
         $task.Principal.RunLevel = 'Limited'
         Set-ScheduledTask -InputObject $task | Out-Null
-        $check = Get-ScheduledTask -TaskName $taskName
+        $check = Get-ScheduledTask -TaskPath '\' -TaskName $taskName
         if ($check.Actions[0].Execute -ne $newExe -or $check.Actions[0].Arguments -ne '--start-on-launch --minimized' -or $check.Actions[0].WorkingDirectory -ne $installDir) {
             throw 'Задача после изменения не совпадает с ожидаемой.'
         }
@@ -496,7 +545,7 @@ try {
     Log "CarbonVPN и служба CarbonVPNGuard работают из $installDir, CarbonVPN-TUN Up."
 
     Step '8. Повторная проверка прав на данные'
-    Test-ProfileFiles
+    Test-ProfileFiles -Compare
     $bad = @(Get-DataAclViolations)
     if ($bad.Count) { throw "Посторонний доступ к данным: $($bad -join '; ')" }
     $ok = $true
@@ -524,8 +573,8 @@ catch {
             if ($installedNew) { Restore-PreviousProfile }
             if ($script:serviceWasInstalled) { Invoke-ServiceMaintenance '--resume' }
             if ($script:taskBackupXml -or $script:shortcutBackups.Count) { Restore-Switch }
-            if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
-                Start-ScheduledTask -TaskName $taskName
+            if (Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue) {
+                Start-ScheduledTask -TaskPath '\' -TaskName $taskName
             } elseif (Test-Path -LiteralPath $previousExe -PathType Leaf) {
                 Start-CarbonClientDeElevated $previousExe (Split-Path -Parent $previousExe) @('--start-on-launch', '--minimized')
             }

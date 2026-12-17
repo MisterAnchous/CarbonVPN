@@ -227,6 +227,10 @@ export const App: React.FC = () => {
         ? await bridge.manageSubscription(change)
         : editDemoProfile(stateRef.current, change);
       setState(result);
+      if (change.action === 'retryLocal' && result.subscriptions?.some(p =>
+        (!change.id || p.id === change.id) && p.storageStatus && p.storageStatus !== 'recovered')) {
+        throw new Error(translate('profiles.retryStillUnavailable'));
+      }
       if (change.action === 'refresh' && change.hwidConsent !== false) {
         const failed = result.subscriptions?.filter(p =>
           (change.id ? p.id === change.id : p.enabled) && p.meta.lastError);

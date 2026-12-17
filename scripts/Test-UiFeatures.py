@@ -498,6 +498,38 @@ def run(pw):
     def calls(name):
         return ev("action=>window.calls.filter(x=>x.action===action).map(x=>x.payload)",name)
 
+    def startup_registration(lang):
+        before=len(calls('setAutostart'))
+        previous=ev("()=>({autostartEnabled:s.autostartEnabled,startMinimizedToTray:s.startMinimizedToTray,appUpdate:s.appUpdate})")
+        page.set_viewport_size({'width':800,'height':600})
+        ev(r"""()=>emitState({autostartStatus:'otherRun',autostartEnabled:false,startMinimizedToTray:true,
+            canMoveAutostart:true,autostartPreviousVersion:'2.1.3',appUpdate:{...s.appUpdate,currentVersion:'2.1.4'},
+            autostartPreviousPath:'C:\\Downloads\\Portable copy\\'+'Folder'.repeat(14)+'\\CarbonVPN.exe',
+            autostartCurrentPath:'C:\\Program Files\\CarbonVPN\\CarbonVPN.exe'})""")
+        warning=loc('[data-testid="autostart-conflict"]')
+        warning.wait_for()
+        assert '2.1.3' in warning.inner_text() and 'Portable copy' in warning.inner_text()
+        warning.locator('button').scroll_into_view_if_needed()
+        layout(f'{lang}-startup-registration')
+        page.screenshot(path=repo/'artifacts'/f'autostart-other-{lang}.png')
+        warning.locator('button').click()
+        dialog=loc('[data-testid="autostart-move"]')
+        dialog.wait_for()
+        assert '2.1.4' in dialog.inner_text() and 'Program Files' in dialog.inner_text()
+        layout(f'{lang}-move-startup')
+        page.screenshot(path=repo/'artifacts'/f'autostart-confirm-{lang}.png')
+        dialog.locator('.soft').click()
+        assert len(calls('setAutostart'))==before
+        warning.locator('button').click()
+        dialog.locator('.primary').click()
+        assert calls('setAutostart')[-1]=={'enabled':True,'startMinimized':True,'moveExisting':True}
+        ev("()=>emitState({autostartStatus:'conflict',canMoveAutostart:false})")
+        warning.locator('button').wait_for(state='detached')
+        assert warning.is_visible() and 'Portable copy' not in warning.inner_text()
+        ev("previous=>emitState({...previous,autostartStatus:'off',autostartPreviousVersion:null,autostartPreviousPath:null,autostartCurrentPath:null})",previous)
+        warning.wait_for(state='detached')
+        page.set_viewport_size({'width':980,'height':640})
+
     try:
         layout('dashboard')
         check_favorite_writes(page)
@@ -722,6 +754,7 @@ def run(pw):
             toggle.click()
             assert toggle.get_attribute('aria-checked') == before
         assert len(calls('setAutostart'))==4
+        startup_registration('ru')
         click('Маршруты')
         limits = loc('[data-testid="speed-limits"]')
         limits.get_by_text('Добавить', exact=True).click()
@@ -1012,6 +1045,7 @@ def run(pw):
             assert len(calls('stopCore')) == stop_before and len(calls('startCore')) == start_before
 
             # Check General + Advanced + Cloud Backup form + Backup preview dialog
+            startup_registration(lang_code)
             assert checks['settings_h1'] in loc('h1').first.inner_text()
             assert checks['lang_title'] in loc('[data-testid="language-card"]').inner_text()
             assert loc('[data-nav="dashboard"]').inner_text().strip() == checks['dashboard_nav']

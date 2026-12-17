@@ -18,7 +18,13 @@ public enum SubscriptionIssue
     HWID_RENEW_REQUIRED,
     HWID_UNAVAILABLE,
     SUBSCRIPTION_INACTIVE,
-    SUBSCRIPTION_RATE_LIMIT
+    SUBSCRIPTION_RATE_LIMIT,
+    SUBSCRIPTION_UNAUTHORIZED,
+    SUBSCRIPTION_FORBIDDEN,
+    SUBSCRIPTION_NOT_FOUND,
+    SUBSCRIPTION_PROVIDER_ERROR,
+    SUBSCRIPTION_NETWORK,
+    SUBSCRIPTION_TIMEOUT
 }
 
 public class SubscriptionAccessException : InvalidOperationException
@@ -41,6 +47,12 @@ public class SubscriptionAccessException : InvalidOperationException
         SubscriptionIssue.HWID_UNAVAILABLE => "sub.hwidUnavailable",
         SubscriptionIssue.SUBSCRIPTION_INACTIVE => "sub.inactive",
         SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT => "sub.rateLimited",
+        SubscriptionIssue.SUBSCRIPTION_UNAUTHORIZED => "sub.unauthorized",
+        SubscriptionIssue.SUBSCRIPTION_FORBIDDEN => "sub.forbidden",
+        SubscriptionIssue.SUBSCRIPTION_NOT_FOUND => "sub.notFound",
+        SubscriptionIssue.SUBSCRIPTION_PROVIDER_ERROR => "sub.providerError",
+        SubscriptionIssue.SUBSCRIPTION_NETWORK => "sub.network",
+        SubscriptionIssue.SUBSCRIPTION_TIMEOUT => "sub.timeout",
         _ => "sub.fetchOrVerifyFailed"
     });
 }
@@ -58,6 +70,19 @@ internal static partial class SubscriptionAccess
         "flclashx-hwid-limit-reached", "flclashx-device-limit-exceeded",
         "x-hwid-limit-reached", "x-device-limit-exceeded", "x-hwid-max-devices-reached"
     ];
+
+    // A plain 403 may still be resolved by a supported client format.
+    // Map the final transport outcome only after those attempts are exhausted.
+    internal static SubscriptionIssue? FinalFailure(Exception? failure) => failure switch
+    {
+        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized } => SubscriptionIssue.SUBSCRIPTION_UNAUTHORIZED,
+        HttpRequestException { StatusCode: HttpStatusCode.Forbidden } => SubscriptionIssue.SUBSCRIPTION_FORBIDDEN,
+        HttpRequestException { StatusCode: HttpStatusCode.NotFound } => SubscriptionIssue.SUBSCRIPTION_NOT_FOUND,
+        HttpRequestException { StatusCode: >= HttpStatusCode.InternalServerError } => SubscriptionIssue.SUBSCRIPTION_PROVIDER_ERROR,
+        HttpRequestException { StatusCode: null } => SubscriptionIssue.SUBSCRIPTION_NETWORK,
+        TimeoutException or OperationCanceledException => SubscriptionIssue.SUBSCRIPTION_TIMEOUT,
+        _ => null
+    };
 
     // x-hwid-limit:true is also sent by some panels for clients that omitted the ID.
     // A numeric quota (even 1) and x-hwid-active alone are informational.
@@ -88,7 +113,7 @@ internal static partial class SubscriptionAccess
         // A blocked request cannot be fixed by giving the server another device.
         if (status == HttpStatusCode.TooManyRequests) return SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT;
         if ((int)status >= 500) return null;
-        if (!missing && !string.IsNullOrEmpty(errorText))
+        if (!string.IsNullOrEmpty(errorText))
         {
             string text = errorText[..Math.Min(errorText.Length, 512)].ToLowerInvariant();
             if (text.Contains("rate limit") || text.Contains("too many requests") ||
@@ -96,8 +121,9 @@ internal static partial class SubscriptionAccess
             if (text.Contains("subscription expired") || text.Contains("subscription has expired") ||
                 text.Contains("subscription disabled") || text.Contains("подписка истекла") ||
                 text.Contains("подписка отключена")) return SubscriptionIssue.SUBSCRIPTION_INACTIVE;
-            if (LimitMessage().IsMatch(text)) return SubscriptionIssue.DEVICE_LIMIT;
-            missing = text.Contains("hwid") &&
+            if (LimitMessage().IsMatch(text))
+                return missing ? SubscriptionIssue.HWID_CONFLICT : SubscriptionIssue.DEVICE_LIMIT;
+            missing |= text.Contains("hwid") &&
                 (text.Contains("required") || text.Contains("missing") || text.Contains("not supported") ||
                  text.Contains("not provided") || text.Contains("обязател") || text.Contains("требует"));
         }

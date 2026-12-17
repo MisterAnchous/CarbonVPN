@@ -1,3 +1,4 @@
+using System.Text;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Xunit;
@@ -41,6 +42,48 @@ public sealed class UpdateProfileTests : IDisposable
         Assert.Single(after.GetSnapshot().Servers);
         Assert.True(File.Exists(file));
         Assert.False(File.Exists(Marker));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UpdateChecksExistingProviderIdentityOfflineBeforeAnyRefresh(bool loseBothCopies)
+    {
+        List<string?> requests = [];
+        using LocalHttpServer panel = new((_, headers) =>
+        {
+            requests.Add(headers.GetValueOrDefault("x-hwid"));
+            return (200, "OK", [], Encoding.UTF8.GetBytes(Node));
+        });
+        string id;
+        using (var before = Create())
+        {
+            await before.InitializeAsync();
+            var state = await before.ManageSubscriptionAsync(new("add", Source: panel.Origin, HwidConsent: true));
+            id = Assert.Single(state.Subscriptions).Id;
+            await before.CaptureUpdateProfilesAsync(Update);
+        }
+        Assert.NotNull(Assert.Single(requests));
+        string path = Path.Combine(_root.FullName, "hwid_seed.dat");
+        File.Delete(path);
+        if (loseBothCopies) File.Delete(path + ".bak");
+        using var after = Create();
+        if (loseBothCopies)
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(() => after.InitializeAfterUpdateAsync(Update.ParentPid));
+            Assert.False(File.Exists(path));
+            Assert.True(File.Exists(Marker));
+            Assert.Single(requests);
+            return;
+        }
+        await after.InitializeAfterUpdateAsync(Update.ParentPid);
+        Assert.Single(requests);
+        Assert.Equal(id, Assert.Single(after.GetSnapshot().Subscriptions).Id);
+        Assert.Single(after.GetSnapshot().Servers);
+        Assert.True(File.Exists(path));
+        await after.ManageSubscriptionAsync(new("refresh", Id: id));
+        Assert.Equal(2, requests.Count);
+        Assert.True(requests[0] == requests[1]);
     }
 
     [Theory]

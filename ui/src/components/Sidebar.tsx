@@ -29,6 +29,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const countRef = useValueFlash(activeRadarCount);
   const alwaysOnCount = state.tunnels.filter((t) => !t.isHidden && t.enabled && t.alwaysOn).length;
 
+  const disabled = !!state.subscriptions?.length && state.subscriptions.every(p => !p.enabled);
+  const recovery = (state.recoverableProfiles ?? 0) > 0;
+  const status = recovery ? t('sidebar.subStatusRecover')
+    : disabled ? t('sidebar.subStatusDisabled')
+    : state.subscription.lastError ? t('sidebar.subStatusError')
+    : state.subscription.hasSourceUrl ? t('sidebar.subStatusReady')
+    : state.subscription.nodeCount > 0 ? t('sidebar.subStatusLocal')
+    : t('sidebar.subStatusNoLink');
   const usedBytes = (state.subscription.uploadBytes || 0) + (state.subscription.downloadBytes || 0);
   const totalBytes = state.subscription.totalBytes || 0;
   const usagePct = totalBytes > 0 ? Math.min(100, Math.max(0, (usedBytes / totalBytes) * 100)) : 0;
@@ -128,18 +136,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         <button className="subscription-card" onClick={openSubscription} title={t('sidebar.manageSubscriptions')}>
           <strong>
             <KeyRound size={15} />
-            <span className="truncate">{state.subscription.title || t('sidebar.defaultSubTitle')}</span>
+            <span className="truncate">{disabled || recovery ? t('dashboard.subscriptionsBtn') : state.subscription.title || t('sidebar.defaultSubTitle')}</span>
             {(state.subscriptions?.length ?? 0) > 1 && <small className="profile-count">+{state.subscriptions!.length - 1}</small>}
           </strong>
           <span>
-            {formatNodeCount(state.subscription.nodeCount)} ·{' '}
-            {state.subscription.lastError
-              ? t('sidebar.subStatusError')
-              : state.subscription.hasSourceUrl
-                ? t('sidebar.subStatusReady')
-                : state.subscription.nodeCount > 0
-                  ? t('sidebar.subStatusLocal')
-                  : t('sidebar.subStatusNoLink')}
+            {!disabled && !recovery && <>{formatNodeCount(state.subscription.nodeCount)} · </>}{status}
           </span>
           {totalBytes > 0 && (
             <>

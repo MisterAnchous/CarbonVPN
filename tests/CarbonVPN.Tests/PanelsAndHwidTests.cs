@@ -624,6 +624,70 @@ public sealed class PanelsAndHwidTests
     }
 
     [Theory]
+    [InlineData("Rate limit exceeded - HWID required", SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT)]
+    [InlineData("Your subscription expired", SubscriptionIssue.SUBSCRIPTION_INACTIVE)]
+    [InlineData("Device limit exceeded", SubscriptionIssue.HWID_CONFLICT)]
+    [InlineData("X-HWID required for device limit verification", SubscriptionIssue.HWID_CONSENT_REQUIRED)]
+    [InlineData("HWID missing, device limit not reached", SubscriptionIssue.HWID_CONSENT_REQUIRED)]
+    public async Task DenialWithMissingHeaderDoesNotInviteUnnecessaryDeviceDisclosure(string message, SubscriptionIssue expected)
+    {
+        int hits = 0;
+        using LocalHttpServer server = new((_, _) =>
+        {
+            Interlocked.Increment(ref hits);
+            return (403, "Forbidden", new() { ["x-hwid-not-supported"] = "true", ["x-hwid-limit"] = "true" },
+                Encoding.UTF8.GetBytes(message));
+        });
+        var error = await Assert.ThrowsAnyAsync<SubscriptionAccessException>(() =>
+            SubscriptionService.DownloadDetailedAsync(server.Origin, null, null, null, null, null, CancellationToken.None));
+        Assert.Equal(expected, error.Issue);
+        Assert.Equal(1, hits);
+    }
+
+    [Theory]
+    [InlineData(401, SubscriptionIssue.SUBSCRIPTION_UNAUTHORIZED)]
+    [InlineData(403, SubscriptionIssue.SUBSCRIPTION_FORBIDDEN)]
+    [InlineData(404, SubscriptionIssue.SUBSCRIPTION_NOT_FOUND)]
+    [InlineData(500, SubscriptionIssue.SUBSCRIPTION_PROVIDER_ERROR)]
+    [InlineData(503, SubscriptionIssue.SUBSCRIPTION_PROVIDER_ERROR)]
+    public async Task HttpFailurePersistsOnlyItsKnownCodeAndClearsAfterSuccessfulRefresh(int status, SubscriptionIssue expected)
+    {
+        bool fail = true;
+        using LocalHttpServer panel = new((_, _) => fail
+            ? (status, "PrivateReason", [], Encoding.UTF8.GetBytes("private message"))
+            : (200, "OK", [], Encoding.UTF8.GetBytes(SyntheticYaml)));
+        string dir = CreateTempDir("panel-status");
+        try
+        {
+            using (var app = new VpnController(dir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true })
+            {
+                await app.InitializeAsync();
+                var error = await Assert.ThrowsAsync<SubscriptionAccessException>(() =>
+                    app.ManageSubscriptionAsync(new("add", Source: panel.Origin)));
+                Assert.Equal(expected, error.Issue);
+                Assert.DoesNotContain("PrivateReason", error.Message);
+                Assert.DoesNotContain("private message", error.Message);
+                fail = false;
+                await app.ManageSubscriptionAsync(new("add", Source: panel.Origin));
+                fail = true;
+                var state = await app.ManageSubscriptionAsync(new("refresh"));
+                Assert.Single(state.Servers);
+                Assert.Equal(expected.ToString(), Assert.Single(state.Subscriptions).Meta.AccessIssue);
+            }
+            using var next = new VpnController(dir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
+            await next.InitializeAsync();
+            var meta = Assert.Single(next.GetSnapshot().Subscriptions).Meta;
+            Assert.Equal(expected.ToString(), meta.AccessIssue);
+            Assert.Equal(SubscriptionAccessException.Describe(expected), meta.LastError);
+            fail = false;
+            var recovered = await next.ManageSubscriptionAsync(new("refresh"));
+            Assert.Null(Assert.Single(recovered.Subscriptions).Meta.AccessIssue);
+            Assert.Null(Assert.Single(recovered.Subscriptions).Meta.LastError);
+        }
+        finally { CleanupDir(dir); }
+    }
+
+    [Theory]
     [InlineData(true, false, 200, SubscriptionIssue.HWID_REJECTED)]
     [InlineData(true, true, 200, SubscriptionIssue.HWID_CONFLICT)]
     [InlineData(false, true, 200, SubscriptionIssue.DEVICE_LIMIT)]
