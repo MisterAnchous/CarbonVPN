@@ -337,7 +337,7 @@ public sealed partial class VpnController : IDisposable
             _core.ConfigureStartupBackends();
 
             _firstRun = !File.Exists(_configStore.ConfigPath) && !File.Exists(_configStore.ConfigPath + ".bak");
-            _config = _configStore.Load();
+            _config = await Task.Run(_configStore.Load, ct).ConfigureAwait(false);
             if (AppLanguages.IsSupported(_config.Language))
             {
                 AppLocalization.SetDefaultLanguage(_config.Language);
@@ -540,6 +540,7 @@ public sealed partial class VpnController : IDisposable
             return new AppStateSnapshot
             {
                 Sequence = ++_snapshotSequence,
+                RecoverableProfiles = _config.RecoveryCandidates?.Count ?? 0,
                 FirstRun = _firstRun && !IsSelfTestMode && !IsPreviewMode && !coreRunning &&
                     !_config.GuardEnabled && _subscriptions.Profiles.Length == 0 && _subscriptions.Nodes.Count == 0,
                 CoreRunning = coreRunning,

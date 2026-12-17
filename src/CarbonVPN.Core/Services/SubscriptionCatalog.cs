@@ -276,25 +276,30 @@ internal sealed class SubscriptionCatalog(string dataDir)
     public CatalogEntry Load(SubscriptionProfile profile)
     {
         if (profile.Revision == null) return new(profile, null, []);
-        var primary = LoadFile(profile, PayloadPath(profile.Revision));
-        if (primary.Source is not null)
+        string path = PayloadPath(profile.Revision);
+        var primary = LoadFile(profile, path);
+        if (primary.Source != null)
         {
-            // Legacy revisions gain a backup only after the primary has been parsed successfully.
-            string backupPath = PayloadPath(profile.Revision) + ".bak";
-            if (!File.Exists(backupPath))
-            {
-                try
-                {
-                    File.Copy(PayloadPath(profile.Revision), backupPath, overwrite: false);
-                    if (LoadFile(profile, backupPath).Source != primary.Source)
-                        File.Delete(backupPath);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            }
+            // A legacy revision may not have a second copy yet.
+            if (!File.Exists(path + ".bak")) RepairCopy(profile, primary.Source, path, path + ".bak");
             return primary;
         }
-        var backup = LoadFile(profile, PayloadPath(profile.Revision) + ".bak");
-        return backup.Source is not null ? backup with { StorageStatus = "recovered" } : primary;
+        var backup = LoadFile(profile, path + ".bak");
+        if (backup.Source == null)
+            return backup.StorageStatus == "locked" ? backup : primary;
+        if (primary.StorageStatus != "locked") RepairCopy(profile, backup.Source, path + ".bak", path);
+        return backup with { StorageStatus = "recovered" };
+    }
+
+    private void RepairCopy(SubscriptionProfile profile, SourcePayload expected, string from, string to)
+    {
+        try
+        {
+            // Revisions are immutable. Never replace a file while it is in use.
+            using var repair = new PendingFile(to, File.ReadAllBytes(from));
+            if (LoadFile(profile, to).Source == expected) repair.Commit();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     private CatalogEntry LoadFile(SubscriptionProfile profile, string path)

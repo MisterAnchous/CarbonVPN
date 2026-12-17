@@ -264,6 +264,7 @@ public static partial class AppLocalization
         ["config.busy"] = "另一个 CarbonVPN 实例正在保存更改。请重试。",
         ["sub.hwidUnavailable"] = "无法读取已保存的设备标识符。请检查 Windows 账户并稍后重试。",
         ["sub.hwidRenew"] = "原设备标识符不可用。请检查 Windows 账户或在订阅中确认新标识符。",
+        ["config.changedElsewhere"] = "另一个 CarbonVPN 实例已更改设置。请重新打开应用以加载最新数据。",
         ["sub.fetchOrVerifyFailed"] = "无法获取或校验节点。请检查链接与网络连接。",
         ["sub.noneToRefresh"] = "没有可刷新的订阅。",
         ["sub.notFound"] = "未找到该订阅。",
@@ -393,7 +394,7 @@ public static partial class AppLocalization
         // Updates
         ["update.disabledInPreview"] = "预览和自检模式下已禁用更新安装。",
         ["sub.storage.missing"] = "找不到订阅文件。请检查备份。",
-        ["sub.storage.locked"] = "无法访问订阅文件。请关闭占用该文件的程序并重新启动 CarbonVPN。",
+        ["sub.storage.locked"] = "订阅文件暂时被占用。请在文件可用后重试。",
         ["sub.storage.decryptionFailed"] = "无法解密订阅。请使用原来的 Windows 账户登录。",
         ["sub.storage.invalid"] = "无法读取订阅。已保留原始数据。",
         ["autostart.conflict"] = "启动项不可用或属于其他安装。",

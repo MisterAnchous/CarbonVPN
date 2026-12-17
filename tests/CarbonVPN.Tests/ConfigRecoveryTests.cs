@@ -66,6 +66,142 @@ public sealed class ConfigRecoveryTests : IDisposable
         Assert.Empty(Store.Load().Profiles!);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StaleCatalogCannotOverwriteAnAdditionOrResurrectARemoval(bool deleting)
+    {
+        var store = Store;
+        if (deleting) SaveProfile();
+        var stale = store.Load();
+        var other = Store.Load();
+        other.Profiles = deleting ? [] : [new SubscriptionProfile()];
+        Store.Save(other);
+        var before = File.ReadAllBytes(Store.ConfigPath);
+        stale.Profiles = deleting ? [new SubscriptionProfile()] : [];
+        Assert.Throws<ConfigConflictException>(() => store.Save(stale));
+        Assert.Equal(before, File.ReadAllBytes(Store.ConfigPath));
+        Assert.Equal(before, File.ReadAllBytes(BackupPath));
+        Assert.Equal(deleting ? 0 : 1, Store.Load().Profiles!.Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LanguageEditReplaysAgainstTheLatestListWithoutLosingAProfile(bool emptyList)
+    {
+        if (emptyList) Store.Save(new AppConfig { Profiles = [], Language = "en" });
+        using var first = Controller();
+        using var second = Controller();
+        await first.InitializeAsync();
+        await second.InitializeAsync();
+        var lang = second.GetSnapshot().Language == "en" ? "ru" : "en";
+        var profile = Assert.Single((await first.ManageSubscriptionAsync(new("add", Source: SyntheticNode))).Subscriptions);
+        var updated = await second.SetLanguageAsync(lang);
+        Assert.Equal(profile.Id, Assert.Single(updated.Subscriptions).Id);
+        Assert.Single(updated.Servers);
+        var persisted = Store.Load();
+        Assert.Equal(lang, persisted.Language);
+        Assert.Equal(profile.Id, Assert.Single(persisted.Profiles!).Id);
+        Assert.Equal(File.ReadAllBytes(Store.ConfigPath), File.ReadAllBytes(BackupPath));
+    }
+
+    private const string SyntheticNode = "vless://11111111-2222-4333-8444-555555555555@198.51.100.11:443?security=tls&type=tcp#demo";
+    private VpnController Controller() => new(_root.FullName, TestPaths.ResolveRuntimeDir())
+    {
+        IsSelfTestMode = true,
+        ProbeAdaptersAsync = (_, _) => Task.FromResult(new List<AdapterCandidate>())
+    };
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task OlderClientClearNeedsExplicitRecoveryAndDoesNotReenableProvider(bool missingRevision, bool dismiss)
+    {
+        string id;
+        using (var app = Controller())
+        {
+            await app.InitializeAsync();
+            var state = await app.ManageSubscriptionAsync(new("add", Source: SyntheticNode));
+            id = Assert.Single(state.Subscriptions).Id;
+        }
+        var original = Assert.Single(Store.Load().Profiles!);
+        File.WriteAllText(Store.ConfigPath, missingRevision
+            ? $$"""{"profiles":[{"id":"{{id}}"}],"language":"ru"}"""
+            : """{"profiles":[],"language":"ru"}""");
+        Assert.Single(Store.Load().RecoveryCandidates!);
+        using var reopened = Controller();
+        await reopened.InitializeAsync();
+        var before = reopened.GetSnapshot();
+        Assert.Empty(before.Servers);
+        Assert.Equal(1, before.RecoverableProfiles);
+        if (!missingRevision) Assert.Empty(before.Subscriptions);
+        var after = await reopened.ManageSubscriptionAsync(new(dismiss ? "dismissRecovery" : "recoverLocal"));
+        Assert.Equal(0, after.RecoverableProfiles);
+        Assert.Empty(after.Servers);
+        Assert.Null(Store.Load().RecoveryCandidates);
+        if (dismiss)
+        {
+            Assert.Empty(after.Subscriptions);
+            return;
+        }
+        var recovered = Assert.Single(after.Subscriptions);
+        Assert.Equal(id, recovered.Id);
+        Assert.False(recovered.Enabled);
+        Assert.False(recovered.AutoUpdate);
+        Assert.Equal("private", recovered.HwidMode);
+        Assert.Equal(original.Revision, Assert.Single(Store.Load().Profiles!).Revision);
+        var enabled = await reopened.ManageSubscriptionAsync(new("edit", Id: id, Enabled: true));
+        Assert.Single(enabled.Servers);
+    }
+
+    [Fact]
+    public async Task ExplicitCurrentDeletionHasNoRecoveryOffer()
+    {
+        using var app = Controller();
+        await app.InitializeAsync();
+        var id = Assert.Single((await app.ManageSubscriptionAsync(new("add", Source: SyntheticNode))).Subscriptions).Id;
+        var deleted = await app.ManageSubscriptionAsync(new("remove", Id: id));
+        Assert.Empty(deleted.Subscriptions);
+        Assert.Null(Store.Load().RecoveryCandidates);
+        Assert.Equal(0, deleted.RecoverableProfiles);
+    }
+
+    [Theory]
+    [InlineData("retryLocal")]
+    [InlineData("refresh")]
+    public async Task LockedPayloadReopensOfflineInTheSameProcessWithoutRewritingTheRevision(string action)
+    {
+        using (var app = Controller())
+        {
+            await app.InitializeAsync();
+            await app.ManageSubscriptionAsync(new("add", Source: SyntheticNode));
+        }
+        var original = Assert.Single(Store.Load().Profiles!);
+        string path = Path.Combine(_root.FullName, "profiles", original.Revision + ".dat");
+        byte[] bytes = File.ReadAllBytes(path);
+        using var reopened = Controller();
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        using (File.Open(path + ".bak", FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            await reopened.InitializeAsync();
+            var blocked = reopened.GetSnapshot();
+            Assert.Equal("locked", Assert.Single(blocked.Subscriptions).StorageStatus);
+            Assert.Empty(blocked.Servers);
+            var retry = await reopened.ManageSubscriptionAsync(new(action, Id: original.Id));
+            Assert.Equal("locked", Assert.Single(retry.Subscriptions).StorageStatus);
+        }
+        var after = await reopened.ManageSubscriptionAsync(new(action, Id: original.Id));
+        var profile = Assert.Single(after.Subscriptions);
+        Assert.Null(profile.StorageStatus);
+        Assert.Null(profile.Meta.LastError);
+        Assert.Single(after.Servers);
+        Assert.Equal(original.Revision, Assert.Single(Store.Load().Profiles!).Revision);
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+        Assert.Equal(bytes, File.ReadAllBytes(path + ".bak"));
+    }
+
     [Fact]
     public void FailedLegacySaveKeepsTheEncryptedLink()
     {

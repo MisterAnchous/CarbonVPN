@@ -44,8 +44,19 @@ public sealed record SubscriptionMeta
     public ProviderRoutingOffer? RoutingOffer { get; set; }
 }
 
+internal sealed class ConfigGeneration(string digest)
+{
+    internal string Digest { get; set; } = digest;
+}
+
+public sealed record RecoveryCandidate(string Id, string Revision);
+
 public sealed class AppConfig
 {
+    // Shared only by in-process drafts of the same loaded settings.
+    internal ConfigGeneration? Generation { get; set; }
+    public List<RecoveryCandidate>? RecoveryCandidates { get; set; }
+
     // Null identifies the single-source format. An empty list means the user
     // removed every profile, so an old cache must never be imported again.
     public List<SubscriptionProfile>? Profiles { get; set; }

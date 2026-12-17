@@ -31,7 +31,27 @@ public sealed partial class VpnController
     {
         var draft = _config.CopyForSettings();
         assign(draft);
-        _configStore.SaveProfileJson(draft);
+        try { _configStore.SaveProfileJson(draft); }
+        catch (ConfigConflictException) when (!IsCoreEffectivelyRunning)
+        {
+            // Only replay the requested scalar setting. Never rebase a stale
+            // profile deletion, route edit or running core on an external save.
+            var latest = _configStore.Load();
+            if (latest.Profiles == null || _config.GuardEnabled && ConnectionModes.IsSystemProxy(latest.ConnectionMode))
+                throw;
+            assign(latest);
+            _configStore.SaveProfileJson(latest);
+            latest.GuardEnabled = _config.GuardEnabled;
+            latest.SmartLists = _config.SmartLists;
+            latest.ApiSecret = _config.ApiSecret;
+            RunInStateLock(() =>
+            {
+                _config = latest;
+                _subscriptions.LoadCatalog(_configStore);
+            });
+            RescheduleBackgroundMaintenance();
+            return;
+        }
         RunInStateLock(() => assign(_config));
     }
 

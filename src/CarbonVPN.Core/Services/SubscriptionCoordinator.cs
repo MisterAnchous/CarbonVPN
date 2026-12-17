@@ -271,6 +271,16 @@ internal sealed class SubscriptionCoordinator : IDisposable
             return;
         }
 
+        if (_profiles.Any(e => e.Profile.Enabled && e.StorageStatus == "locked"))
+        {
+            var reopened = await ReopenLocalAsync(_profiles, null, ct).ConfigureAwait(false);
+            if (reopened.Any(e => e.Profile.Enabled && e.Nodes.Count > 0))
+            {
+                await CommitCatalogAsync(reopened, true, ct).ConfigureAwait(false);
+                return;
+            }
+        }
+
         if (HasEnabledProfilesWithUrl)
         {
             var (fresh, reload) = await RefreshEntriesAsync(_profiles, null, false, hwidConsent: null, ct).ConfigureAwait(false);
@@ -314,14 +324,24 @@ internal sealed class SubscriptionCoordinator : IDisposable
         if (_host.IsCoreRunning() && nodes.Count == 0)
             throw new InvalidOperationException(AppLocalization.T("sub.cannotDisableLastRunning"));
         bool applied = false;
+        List<CatalogEntry> staged = [];
         try
         {
             for (int i = 0; i < next.Length; i++)
             {
                 var candidate = next[i];
-                if (candidate.Source != null && !before.Any(old => old.Profile.Id == candidate.Profile.Id && old.Source == candidate.Source))
+                if (candidate.Source?.PendingBody != null &&
+                    !before.Any(old => old.Profile.Id == candidate.Profile.Id && old.Source == candidate.Source))
+                {
                     next[i] = _catalog.Stage(candidate);
+                    staged.Add(next[i]);
+                }
             }
+            // An explicit replacement or removal supersedes any offer for that slot.
+            proposed.RecoveryCandidates?.RemoveAll(p => next.Any(e =>
+                e.Profile.Revision == p.Revision || e.Profile.Id == p.Id && e.Profile.Revision != null) ||
+                before.Any(e => e.Profile.Id == p.Id) && next.All(e => e.Profile.Id != p.Id));
+            if (proposed.RecoveryCandidates is { Count: 0 }) proposed.RecoveryCandidates = null;
             BindCatalog(proposed, next);
             if (before.Length == 0 && oldNodes.Count == 0 && nodes.Count > 0 && restored is null &&
                 string.Equals(proposed.MainSelectionMode, "CountryAuto", StringComparison.OrdinalIgnoreCase) &&
@@ -370,7 +390,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             _host.SaveConfig(proposed);
             _host.SetLastError(null);
         }
-        catch
+        catch (Exception failure)
         {
             Action rollbackState = () =>
             {
@@ -387,12 +407,13 @@ internal sealed class SubscriptionCoordinator : IDisposable
             {
                 rollbackState();
             }
-            _catalog.Retire(next, before);
+            _catalog.Retire(staged, before);
             if (applied)
             {
                 await _host.OnRollbackReloadAsync().ConfigureAwait(false);
             }
-            throw new InvalidOperationException(_host.GetLastError() ?? AppLocalization.T("sub.applyFailedKeptPrevious"));
+            if (failure is ConfigConflictException or SettingsRollbackException or OperationCanceledException) throw;
+            throw new InvalidOperationException(_host.GetLastError() ?? AppLocalization.T("sub.applyFailedKeptPrevious"), failure);
         }
         _catalog.Retire(before, next);
     }
@@ -475,6 +496,25 @@ internal sealed class SubscriptionCoordinator : IDisposable
         try
         {
             var current = _profiles;
+            if (change.Action is "recoverLocal" or "dismissRecovery")
+            {
+                await _host.AcquireOpLockAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (!ReferenceEquals(current, _profiles))
+                        throw new InvalidOperationException(AppLocalization.T("sub.listChangedRetry"));
+                    var draft = CopyConfig(_host.GetConfig());
+                    if (draft.RecoveryCandidates is not { Count: > 0 } hints)
+                        throw new InvalidOperationException(AppLocalization.T("sub.listChangedRetry"));
+                    var restored = change.Action == "recoverLocal"
+                        ? await Task.Run(() => RestoreDisabled(current, hints, ct), ct).ConfigureAwait(false)
+                        : current;
+                    draft.RecoveryCandidates = null;
+                    await CommitCatalogAsync(restored, false, ct, draft).ConfigureAwait(false);
+                    return true;
+                }
+                finally { _host.ReleaseOpLock(); }
+            }
             if (change.Action == "link")
             {
                 var slot = current.SingleOrDefault(e => e.Profile.Id == change.Id && e.Source == null && e.Profile.Revision == null);
@@ -498,7 +538,12 @@ internal sealed class SubscriptionCoordinator : IDisposable
             }
             CatalogEntry[] candidates;
             bool reload;
-            if (change.Action is "refresh" or "scheduled")
+            if (change.Action == "retryLocal")
+            {
+                candidates = await ReopenLocalAsync(current, change.Id, ct).ConfigureAwait(false);
+                reload = candidates.Where((p, i) => p.Profile.Enabled && p.Source != current[i].Source).Any();
+            }
+            else if (change.Action is "refresh" or "scheduled")
             {
                 (candidates, reload) = await RefreshEntriesAsync(current, change.Id, automatic, change.HwidConsent, ct, change.RenewHwid).ConfigureAwait(false);
                 if (ReferenceEquals(candidates, current)) return false;
@@ -653,9 +698,13 @@ internal sealed class SubscriptionCoordinator : IDisposable
         return Math.Min(hours, MaxAutoUpdateIntervalHours);
     }
 
-    public static AppConfig CopyConfig(AppConfig original) =>
-        JsonSerializer.Deserialize<AppConfig>(JsonSerializer.SerializeToUtf8Bytes(original))
+    public static AppConfig CopyConfig(AppConfig original)
+    {
+        var copy = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.SerializeToUtf8Bytes(original))
             ?? throw new InvalidDataException(AppLocalization.T("sub.readParamsFailed"));
+        copy.Generation = original.Generation;
+        return copy;
+    }
 
     public static string CleanAlias(string name)
     {
@@ -914,6 +963,49 @@ internal sealed class SubscriptionCoordinator : IDisposable
             .ConfigureAwait(false);
     }
 
+    private CatalogEntry[] RestoreDisabled(CatalogEntry[] current, List<RecoveryCandidate> hints, CancellationToken ct)
+    {
+        var result = current.ToList();
+        foreach (var hint in hints)
+        {
+            ct.ThrowIfCancellationRequested();
+            int slot = result.FindIndex(p => p.Profile.Id == hint.Id);
+            if (slot >= 0 && result[slot].Profile.Revision != null ||
+                result.Any(p => p.Profile.Revision == hint.Revision)) continue;
+            var recovered = _catalog.Load(new SubscriptionProfile
+            {
+                Id = hint.Id, Revision = hint.Revision, Enabled = false,
+                HwidMode = SubscriptionHwidModes.Private,
+                Alias = slot >= 0 ? result[slot].Profile.Alias : ""
+            });
+            if (recovered.Source == null) throw new InvalidDataException(recovered.Profile.Meta.LastError);
+            if (result.Any(e => e.Source != null && (recovered.Source.Url.Length == 0
+                ? e.Source == recovered.Source : e.Source.Url == recovered.Source.Url)))
+                throw new InvalidOperationException(AppLocalization.T("sub.duplicateUrl"));
+            if (slot >= 0) result[slot] = recovered;
+            else result.Add(recovered);
+        }
+        return [.. result];
+    }
+
+    private Task<CatalogEntry[]> ReopenLocalAsync(CatalogEntry[] current, string? id, CancellationToken ct) =>
+        Task.Run(() =>
+        {
+            var result = current.ToArray();
+            bool found = false;
+            for (int i = 0; i < current.Length; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var entry = current[i];
+                if (entry.Profile.Revision == null || entry.Source != null ||
+                    (id == null ? !entry.Profile.Enabled : entry.Profile.Id != id)) continue;
+                found = true;
+                result[i] = _catalog.Load(entry.Profile);
+            }
+            if (!found) throw new InvalidOperationException(AppLocalization.T("sub.noneToRefresh"));
+            return result;
+        }, ct);
+
     private async Task<(CatalogEntry[] Entries, bool Reload)> RefreshEntriesAsync(
         CatalogEntry[] original, string? id, bool dueOnly, bool? hwidConsent, CancellationToken ct,
         bool renewHwid = false)
@@ -923,7 +1015,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
         var selected = Enumerable.Range(0, original.Length).Where(i =>
         {
             var entry = original[i];
-            return entry.Source?.Url.Length > 0 && (id == null ? entry.Profile.Enabled : entry.Profile.Id == id)
+            bool retryLocal = !dueOnly && entry.Source == null && entry.Profile.Revision != null;
+            return (retryLocal || entry.Source?.Url.Length > 0) && (id == null ? entry.Profile.Enabled : entry.Profile.Id == id)
                 && (!dueOnly || entry.IsDue(now));
         }).ToArray();
         if (selected.Length == 0)
@@ -961,6 +1054,13 @@ internal sealed class SubscriptionCoordinator : IDisposable
             async (index, token) =>
             {
                 var old = original[index];
+                // An unavailable payload has no URL to fetch. A refresh first
+                // reopens that exact local revision and never contacts a panel.
+                if (old.Source == null)
+                {
+                    result[index] = _catalog.Load(old.Profile);
+                    return;
+                }
                 try
                 {
                     var updated = await FetchProfileAsync(

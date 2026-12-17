@@ -106,6 +106,8 @@ public class ProfileStorageSafetyTests
             var loaded = catalog.Load(staged.Profile);
             Assert.Equal("recovered", loaded.StorageStatus);
             Assert.Equal(staged.Source, loaded.Source);
+            Assert.Equal(File.ReadAllBytes(path + ".bak"), File.ReadAllBytes(path));
+            Assert.Null(catalog.Load(staged.Profile).StorageStatus);
             catalog.Retire([staged], []);
             Assert.False(File.Exists(path + ".bak"));
         }

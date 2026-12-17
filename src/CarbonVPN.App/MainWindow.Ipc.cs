@@ -520,7 +520,7 @@ public partial class MainWindow
         if (payload.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException(AppLocalization.T("app.invalidSubscriptionPayload"));
         var change = payload.Deserialize<SubscriptionChange>(JsonOptions);
-        if (change == null || change.Action is not ("add" or "replace" or "remove" or "edit" or "link" or "refresh") ||
+        if (change == null || change.Action is not ("add" or "replace" or "remove" or "edit" or "link" or "refresh" or "retryLocal" or "recoverLocal" or "dismissRecovery") ||
             change.RenewHwid && change.HwidConsent != true ||
             change.HwidConsent.HasValue && !(change.Action is "add" or "replace" ||
                 change.Action == "refresh" && !string.IsNullOrEmpty(change.Id)))

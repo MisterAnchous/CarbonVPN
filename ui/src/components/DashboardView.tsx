@@ -216,7 +216,10 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
 }) => {
   const { t, language, getCountryName } = useI18n();
   const [importing, setImporting] = useState(false);
-  const providers = profilesOf(state).filter(p => p.enabled && !p.needsSource);
+  const allProfiles = profilesOf(state);
+  const unreadable = allProfiles.find(p => p.storageStatus && p.storageStatus !== 'recovered');
+  const recovery = (state.recoverableProfiles ?? 0) > 0;
+  const providers = allProfiles.filter(p => p.enabled && !p.needsSource);
   const [provider, setProvider] = useState(view.provider ?? '');
   const selectedProvider = providers.some(p => p.id === provider) ? provider : '';
   const [isRecheckingEnv, setIsRecheckingEnv] = useState(false);
@@ -600,7 +603,27 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
         </div>
       )}
 
-      {intro ? (
+      {intro && (recovery || unreadable || (allProfiles.length > 0 && !providers.length)) ? (
+        <div className="intro" data-testid="saved-subscription">
+          <section className="material carbon-surface" data-light>
+            <Shield className="mx-auto" size={46} strokeWidth={1.4} />
+            <h1>{t(recovery ? 'profiles.recoveryTitle' : unreadable ? 'profiles.localMissing' : 'profiles.localHeading')}</h1>
+            <p>{recovery ? t('profiles.recoveryHint') : unreadable?.meta.lastError || t('profiles.localDisabled')}</p>
+            {subError && <p role="alert">{subError}</p>}
+            <div className="intro-methods">
+              {unreadable && !recovery && (
+                <button className="primary" data-testid="retry-local" disabled={isSavingSub}
+                  onClick={() => void saveSubscription({ action: 'retryLocal', id: unreadable.id })}>
+                  <SaveLabel busy={isSavingSub}>{t('profiles.localRetry')}</SaveLabel>
+                </button>
+              )}
+              <button className={unreadable && !recovery ? 'soft' : 'primary'} onClick={openProfiles}>
+                {t('dashboard.subscriptionsBtn')}
+              </button>
+            </div>
+          </section>
+        </div>
+      ) : intro ? (
         <div className="intro">
           <section className="material carbon-surface" data-light>
             <Shield className="mx-auto" size={46} strokeWidth={1.4} />

@@ -264,6 +264,7 @@ public static partial class AppLocalization
         ["config.busy"] = "Another copy of CarbonVPN is saving changes. Try again.",
         ["sub.hwidUnavailable"] = "Could not open the saved device ID. Check your Windows account and try again later.",
         ["sub.hwidRenew"] = "The previous device ID is unavailable. Check your Windows account or approve a new ID in Subscriptions.",
+        ["config.changedElsewhere"] = "Another copy of CarbonVPN changed the settings. Reopen the app to load the latest data.",
         ["sub.fetchOrVerifyFailed"] = "Couldn't fetch or verify servers. Check the link and your connection.",
         ["sub.noneToRefresh"] = "No subscriptions available to refresh.",
         ["sub.notFound"] = "Subscription not found.",
@@ -393,7 +394,7 @@ public static partial class AppLocalization
         // Updates
         ["update.disabledInPreview"] = "Update installation is disabled in preview and self-test modes.",
         ["sub.storage.missing"] = "Subscription file missing. Check your backup.",
-        ["sub.storage.locked"] = "Subscription file unavailable. Close apps using it and restart CarbonVPN.",
+        ["sub.storage.locked"] = "The saved subscription is busy. Try opening it again when the file is available.",
         ["sub.storage.decryptionFailed"] = "Cannot decrypt subscription. Sign in with the original Windows account.",
         ["sub.storage.invalid"] = "Cannot read the subscription. Saved data was left intact.",
         ["autostart.conflict"] = "Startup entry unavailable or owned by a different installation.",

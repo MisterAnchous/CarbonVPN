@@ -167,6 +167,7 @@ public sealed class AppStateSnapshot
 {
     public long Sequence { get; init; }
     public bool FirstRun { get; set; }
+    public int RecoverableProfiles { get; set; }
     public bool CoreRunning { get; set; }
     public string Language { get; set; } = AppLanguages.Ru;
     public DateTimeOffset? ConnectedSinceUtc { get; set; }

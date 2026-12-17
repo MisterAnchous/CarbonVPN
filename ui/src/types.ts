@@ -228,7 +228,7 @@ export interface SubscriptionView {
 }
 
 export interface SubscriptionChange {
-  action: 'add' | 'replace' | 'edit' | 'remove' | 'refresh' | 'link';
+  action: 'add' | 'replace' | 'edit' | 'remove' | 'refresh' | 'link' | 'retryLocal' | 'recoverLocal' | 'dismissRecovery';
   id?: string;
   source?: string;
   title?: string;
@@ -449,6 +449,7 @@ interface GeminiCalibrationStatus {
 export interface AppStateSnapshot {
   sequence?: number;
   firstRun?: boolean;
+  recoverableProfiles?: number;
   language?: string;
   coreRunning: boolean;
   connectedSinceUtc?: string | null;

@@ -76,8 +76,7 @@ public sealed class ConfigStore
     {
         lock (_gate)
         {
-            Directory.CreateDirectory(_dataDir);
-
+            using var lease = DataFileLock.Acquire(_configPath);
             AppConfig config;
             bool existed = File.Exists(_configPath) || File.Exists(BackupPath) || File.Exists(DigestPath);
             bool repair = false;
@@ -87,7 +86,7 @@ public sealed class ConfigStore
 
             AppConfig ReadConfig(bool backup)
             {
-                string json = File.ReadAllText(backup ? BackupPath : _configPath, Encoding.UTF8);
+                string json = ReadIndex(backup ? BackupPath : _configPath);
                 bool matches = File.Exists(DigestPath) && File.ReadAllText(DigestPath) == Digest(Encoding.UTF8.GetBytes(json));
                 // Older clients have no digest. A newer backup must match the committed generation,
                 // even if the old payload files could not be retired after a profile was removed.
@@ -116,6 +115,8 @@ public sealed class ConfigStore
                     throw new JsonException();
                 }
                 Validate(parsed);
+                if (!backup && !matches && parsed.Profiles != null)
+                    PreserveRecoveryCandidates(parsed);
                 hasLegacySubscriptionField = root.TryGetProperty("subscriptionUrl", out _);
                 hasLegacyApiSecretField = root.TryGetProperty("apiSecret", out _);
                 hasRegionalDnsPresetField = root.TryGetProperty("regionalDnsPreset", out _);
@@ -200,8 +201,55 @@ public sealed class ConfigStore
                 SaveConfigJsonInternal(config, persistSubscription: legacyPlaintextUrl.Length > 0);
             }
 
+            config.Generation = new ConfigGeneration(Digest(File.ReadAllBytes(_configPath)));
             return config;
         }
+    }
+
+    private static string ReadIndex(string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return File.ReadAllText(path, Encoding.UTF8); }
+            catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 && attempt < 4)
+            {
+                Thread.Sleep(20 << attempt);
+            }
+        }
+    }
+
+    // A valid older client may have intentionally cleared its list. Preserve
+    // references from a verified previous index, never reactivate them on load.
+    private void PreserveRecoveryCandidates(AppConfig primary)
+    {
+        if (!File.Exists(BackupPath) || !File.Exists(DigestPath)) return;
+        byte[] bytes = File.ReadAllBytes(BackupPath);
+        if (Digest(bytes) != File.ReadAllText(DigestPath)) return;
+        AppConfig? previous;
+        try
+        {
+            previous = JsonSerializer.Deserialize<AppConfig>(bytes, JsonOptions);
+            if (previous?.Profiles == null) return;
+            Validate(previous);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return; }
+
+        foreach (var profile in previous.Profiles)
+        {
+            if (profile.Revision is not { } revision ||
+                primary.Profiles!.Any(p => p.Revision == revision || p.Id == profile.Id && p.Revision != null) ||
+                primary.RecoveryCandidates?.Any(p => p.Id == profile.Id || p.Revision == revision) == true) continue;
+            string path = Path.Combine(_dataDir, "profiles", revision + ".dat");
+            if (File.Exists(path) || File.Exists(path + ".bak"))
+                (primary.RecoveryCandidates ??= []).Add(new(profile.Id, revision));
+        }
+    }
+
+    private void EnsureCurrent(AppConfig config)
+    {
+        if (config.Generation is { } generation &&
+            (!File.Exists(_configPath) || Digest(File.ReadAllBytes(_configPath)) != generation.Digest))
+            throw new ConfigConflictException();
     }
 
     public void Save(AppConfig config)
@@ -209,6 +257,8 @@ public sealed class ConfigStore
         ArgumentNullException.ThrowIfNull(config);
         lock (_gate)
         {
+            using var lease = DataFileLock.Acquire(_configPath);
+            EnsureCurrent(config);
             Validate(config);
             Normalize(config, fileExisted: true, _detectSystemLanguage);
             SaveConfigJsonInternal(config, persistSubscription: config.Profiles is null);
@@ -618,11 +668,22 @@ public sealed class ConfigStore
     // Route and settings edits leave the separately encrypted subscription untouched.
     internal void SaveProfileJson(AppConfig config)
     {
-        lock (_gate) SaveConfigJsonInternal(config);
+        lock (_gate)
+        {
+            using var lease = DataFileLock.Acquire(_configPath);
+            EnsureCurrent(config);
+            SaveConfigJsonInternal(config);
+        }
     }
 
     private static void Validate(AppConfig config)
     {
+        if (config.RecoveryCandidates is { } candidates &&
+            (candidates.Any(p => p == null || !Guid.TryParseExact(p.Id, "N", out _) ||
+                !Guid.TryParseExact(p.Revision, "N", out _)) ||
+             candidates.DistinctBy(p => p.Id, StringComparer.OrdinalIgnoreCase).Count() != candidates.Count ||
+             candidates.DistinctBy(p => p.Revision, StringComparer.OrdinalIgnoreCase).Count() != candidates.Count))
+            throw new InvalidDataException(AppLocalization.T("config.profilesCorrupted"));
         if (config.Profiles is { } profiles &&
             (profiles.Any(p => p == null || p.Meta == null || !Guid.TryParseExact(p.Id, "N", out _) ||
                 p.Revision != null && !Guid.TryParseExact(p.Revision, "N", out _)) ||
@@ -650,10 +711,15 @@ public sealed class ConfigStore
         // Publish the primary last. A failed replacement rolls back the other files in reverse order.
         using var link = persistSubscription ? new PendingFile(_subscriptionDataPath, ProtectLink(config.SubscriptionUrl)) : null;
         using var backup = new PendingFile(BackupPath, bytes);
-        using var digest = new PendingFile(DigestPath, Encoding.ASCII.GetBytes(Digest(bytes)));
+        string hash = Digest(bytes);
+        using var digest = new PendingFile(DigestPath, Encoding.ASCII.GetBytes(hash));
         PendingFile.Write(_configPath, bytes);
         digest.Commit();
         backup.Commit();
         link?.Commit();
+        if (config.Generation == null) config.Generation = new ConfigGeneration(hash);
+        else config.Generation.Digest = hash;
     }
 }
+
+internal sealed class ConfigConflictException() : IOException(AppLocalization.T("config.changedElsewhere"));

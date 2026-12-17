@@ -16,7 +16,7 @@ import type {
   SubscriptionView,
 } from '../types';
 import { formatBytes, formatExpireDate, formatUpdatedTime } from '../utils/formatters';
-import { Dialog } from './Controls';
+import { Confirm, Dialog } from './Controls';
 import { ImportConfirmation } from './ImportConfirmation';
 import { SourceDialog } from './SourceDialog';
 
@@ -128,6 +128,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
   const { t, language, formatNodeCount } = useI18n();
   const profiles = profilesOf(state);
   const [dialog, setDialog] = useState<Action>();
+  const [dismissRecovery, setDismissRecovery] = useState(false);
   useDeepSleepBlocker(Boolean(dialog));
   const [menu, setMenu] = useState('');
   const [title, setTitle] = useState('');
@@ -193,6 +194,21 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
         <Plus size={17} />{t('dashboard.addSubscription')}</button>
     </div>
     {!dialog && error && <p role="alert" className="error-box">{error}</p>}
+    {(state.recoverableProfiles ?? 0) > 0 && (
+      <div className="material profile-card" data-testid="recovery-offer">
+        <h2>{t('profiles.recoveryTitle')}</h2>
+        <p className="muted mt-2">{t('profiles.recoveryHint')}</p>
+        <div className="backup-actions">
+          <button className="primary" disabled={!!busy} data-testid="recover-local"
+            onClick={() => void submit({ action: 'recoverLocal' })}>{t('profiles.restoreDisabled')}</button>
+          <button className="soft" disabled={!!busy}
+            onClick={() => setDismissRecovery(true)}>{t('profiles.ignoreRecovery')}</button>
+        </div>
+        {dismissRecovery && <Confirm title={t('profiles.ignoreRecovery')} body={t('profiles.ignoreRecoveryBody')}
+          action={t('profiles.ignoreRecovery')} close={() => setDismissRecovery(false)}
+          accept={() => void submit({ action: 'dismissRecovery' })} />}
+      </div>
+    )}
     {profiles.map(p => {
       const { meta, id } = p;
       const used = meta.uploadBytes + meta.downloadBytes;
@@ -237,13 +253,15 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
           </div>
           {p.needsSource ?
             <button className="soft" disabled={!!busy} onClick={() => open('source')}>{t('profiles.connectBtn')}</button> : <>
+              {unreadable && <button className="soft" disabled={!!busy} data-testid="retry-local"
+                onClick={() => void submit({ action: 'retryLocal', id })}>{t('profiles.localRetry')}</button>}
               {!unreadable && !p.isLocal && <button className="icon-btn" disabled={!!busy}
                 aria-label={t('profiles.refreshAria', { title: p.title })} title={t('profiles.refreshTitle')}
                 onClick={() => void submit({ action: 'refresh', id }, p)}>
                 <ActionIcon busy={busy === id || (busy === '*' && active)}
                   done={lastRefresh === id || (lastRefresh === '*' && active) ? done : 0} />
               </button>}
-              <Toggle label={t('profiles.useAria', { title: p.title })} checked={active} disabled={!!busy}
+              <Toggle label={t('profiles.useAria', { title: p.title })} checked={active} disabled={!!busy || unreadable}
                 onChange={() => active && (impacts(id).length > 0 || current === id)
                   ? open('disable') : void submit({ action: 'edit', id, enabled: !active })} />
             </>}
