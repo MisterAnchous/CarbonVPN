@@ -335,7 +335,12 @@ public sealed partial class VpnController : IDisposable
     internal Func<string?, CancellationToken, Task<List<AdapterCandidate>>> ProbeAdaptersAsync { get; init; }
         = HotspotNetworkAdvisor.ProbeAdaptersAsync;
 
-    public async Task InitializeAsync(CancellationToken ct = default)
+    public Task InitializeAsync(CancellationToken ct = default) => InitializeAsync(ct, null);
+
+    public Task InitializeAfterUpdateAsync(int parentPid, CancellationToken ct = default) =>
+        InitializeAsync(ct, parentPid);
+
+    private async Task InitializeAsync(CancellationToken ct, int? updateParent)
     {
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -343,6 +348,7 @@ public sealed partial class VpnController : IDisposable
             _core.ConfigureStartupBackends();
 
             _firstRun = !File.Exists(_configStore.ConfigPath) && !File.Exists(_configStore.ConfigPath + ".bak");
+            if (updateParent.HasValue && _firstRun) throw UpdateProfileCheckpoint.Mismatch();
             _config = await Task.Run(_configStore.Load, ct).ConfigureAwait(false);
             if (AppLanguages.IsSupported(_config.Language))
             {
@@ -370,6 +376,11 @@ public sealed partial class VpnController : IDisposable
                 _subscriptions.LoadCatalog(_configStore);
                 _gemini.RestorePersistedActiveNodeOnStartup(_config, _subscriptions.Nodes, _configStore);
             });
+
+            if (updateParent is int pid)
+                _configStore.WithCurrentIndex(_config, () =>
+                    new UpdateProfileCheckpoint(_baseDataDir).Verify(pid, AppUpdateService.GetCurrentVersion(),
+                        _config, _subscriptions.Profiles));
 
             List<AdapterCandidate> probedAdapters = await ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
             ForeignVpnWarning detectedForeign = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
@@ -718,6 +729,21 @@ public sealed partial class VpnController : IDisposable
     public Task<AppStateSnapshot> DownloadAppUpdateAsync(CancellationToken ct = default) => _updates.DownloadAsync(ct);
     public AppStateSnapshot CancelAppUpdate() => _updates.CancelDownload();
     public AppStateSnapshot RetryAppInstall(string error) => _updates.RetryInstall(error);
+
+    public async Task CaptureUpdateProfilesAsync(PreparedAppUpdate prepared, CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() => _configStore.WithCurrentIndex(_config, () =>
+                new UpdateProfileCheckpoint(_baseDataDir).Capture(prepared.ParentPid, prepared.Version,
+                    _config, _subscriptions.Profiles)), ct).ConfigureAwait(false);
+        }
+        finally { _opLock.Release(); }
+    }
+
+    public void DiscardUpdateProfiles(PreparedAppUpdate prepared) =>
+        new UpdateProfileCheckpoint(_baseDataDir).Discard(prepared.ParentPid);
 
     public Task<PreparedAppUpdate?> PrepareAppUpdateAsync(CancellationToken ct = default) =>
         _updates.PrepareAppUpdateAsync(ct);

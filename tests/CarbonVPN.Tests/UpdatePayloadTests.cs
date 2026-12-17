@@ -17,6 +17,10 @@ public sealed class UpdatePayloadTests : IDisposable
     private const string LegacyList = "CarbonVPN.files";
     private const string Inventory = "CarbonVPN.sha256";
 
+    private static readonly string[] PersonalFiles = ["config.json", "config.json.bak", "config.json.sha256",
+        "hwid_seed.dat", "hwid_seed.dat.bak", "hwid_seed.dat.renewed", "hwid_seed.dat.unreadable.abc",
+        "ui-preferences.json", "webdav.dat", "update-profiles.check", @"profiles\mine.dat.bak"];
+
     public UpdatePayloadTests()
     {
         _install = _root.CreateSubdirectory("install").FullName;
@@ -26,7 +30,7 @@ public sealed class UpdatePayloadTests : IDisposable
         Seed(_source, "new", NewAsset);
         Write(_install, "notes.txt", "keep");
         Write(_install, @"profiles\mine.dat", "keep");
-        Write(_install, "config.json", "keep");
+        foreach (string file in PersonalFiles) Write(_install, file, "keep");
         Write(_install, @"wwwroot\assets\personal.js", "keep");
     }
 
@@ -48,7 +52,7 @@ public sealed class UpdatePayloadTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_install, OldAsset)));
         foreach (var (rel, bytes) in payload)
             Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(_install, rel)));
-        foreach (var name in new[] { "notes.txt", @"profiles\mine.dat", "config.json", @"wwwroot\assets\personal.js" })
+        foreach (var name in new[] { "notes.txt", @"profiles\mine.dat", "config.json", @"wwwroot\assets\personal.js" }.Concat(PersonalFiles))
             Assert.Equal("keep", File.ReadAllText(Path.Combine(_install, name)));
     }
 
@@ -88,11 +92,13 @@ public sealed class UpdatePayloadTests : IDisposable
         AssertSnapshot(expected);
     }
 
-    [Fact]
-    public async Task ReportedStartupFailureOverridesReadyAndRestoresRetiredFiles()
+    [Theory]
+    [InlineData("Ui")]
+    [InlineData("Profiles")]
+    public async Task ReportedStartupFailureOverridesReadyAndRestoresRetiredFiles(string category)
     {
         var expected = Snapshot(_install);
-        var result = await RunAsync(failStartup: true);
+        var result = await RunAsync(failStartup: true, category);
         Assert.True(result.ExitCode != 0, result.Log);
         Assert.Contains("Previous files restored.", result.Log);
         AssertSnapshot(expected);
@@ -145,7 +151,7 @@ public sealed class UpdatePayloadTests : IDisposable
         foreach (var (rel, bytes) in expected) Assert.Equal(bytes, actual[rel]);
     }
 
-    private async Task<(int ExitCode, string Log)> RunAsync(bool failStartup = false)
+    private async Task<(int ExitCode, string Log)> RunAsync(bool failStartup = false, string category = "Ui")
     {
         // Isolate the shell, service and client. Exercise the real on-disk transaction
         // and real named readiness/failure signals in a private helper process.
@@ -166,7 +172,7 @@ public sealed class UpdatePayloadTests : IDisposable
                 $script:started = $true
                 $script:ready = [Threading.EventWaitHandle]::new($true, 'ManualReset', "Local\CarbonVPN.Ready.$PID")
                 if ({{(failStartup ? "$true" : "$false")}}) {
-                    $script:failed = [Threading.EventWaitHandle]::new($true, 'ManualReset', "Local\CarbonVPN.StartFailed.$PID.Ui")
+                    $script:failed = [Threading.EventWaitHandle]::new($true, 'ManualReset', "Local\CarbonVPN.StartFailed.$PID.{{category}}")
                 }
             }
             """ + "\n";

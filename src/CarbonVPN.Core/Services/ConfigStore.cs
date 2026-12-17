@@ -245,6 +245,17 @@ public sealed class ConfigStore
         }
     }
 
+    internal void WithCurrentIndex(AppConfig config, Action action)
+    {
+        lock (_gate)
+        {
+            using var lease = DataFileLock.Acquire(_configPath);
+            if (config.Generation == null) throw new ConfigConflictException();
+            EnsureCurrent(config);
+            action();
+        }
+    }
+
     private void EnsureCurrent(AppConfig config)
     {
         if (config.Generation is { } generation &&

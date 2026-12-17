@@ -266,6 +266,7 @@ public static partial class AppLocalization
         ["sub.hwidRenew"] = "The previous device ID is unavailable. Check your Windows account or approve a new ID in Subscriptions.",
         ["config.changedElsewhere"] = "Another copy of CarbonVPN changed the settings. Reopen the app to load the latest data.",
         ["autostart.rollbackFailed"] = "Could not verify the autostart rollback. Check startup settings in Windows.",
+        ["update.profilesChanged"] = "Could not verify the saved subscriptions. Check local data access in My tunnels and retry the update.",
         ["sub.fetchOrVerifyFailed"] = "Couldn't fetch or verify servers. Check the link and your connection.",
         ["sub.noneToRefresh"] = "No subscriptions available to refresh.",
         ["sub.notFound"] = "Subscription not found.",

@@ -128,6 +128,16 @@ internal sealed class HwidPrivacyStore
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { }
     }
 
+    // Local update verification must never generate a new identity.
+    internal string? GetUpdateProof()
+    {
+        using var guard = DataFileLock.Acquire(_seedPath);
+        byte[]? seed = ReadSeedPair();
+        if (seed == null) return null;
+        try { return Convert.ToHexStringLower(HMACSHA256.HashData(seed, "carbonvpn-update-v1"u8)); }
+        finally { CryptographicOperations.ZeroMemory(seed); }
+    }
+
     private byte[] ReadOrCreateSeed(bool hasPreviousApproval, bool renew, string origin, string id)
     {
         string backupPath = _seedPath + ".bak";

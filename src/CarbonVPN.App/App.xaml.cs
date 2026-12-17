@@ -156,7 +156,14 @@ public partial class App : System.Windows.Application
             {
                 IsPreviewMode = options.Preview
             };
-            await _controller.InitializeAsync(_shutdownCts.Token);
+            if (afterUpdate)
+            {
+                if (options.ParentPid == 0 && e.Args.Contains("--parent-pid", StringComparer.OrdinalIgnoreCase))
+                    throw new InvalidDataException(AppLocalization.T("update.profilesChanged"));
+                try { await _controller.InitializeAfterUpdateAsync(options.ParentPid, _shutdownCts.Token); }
+                catch (InvalidDataException) { SignalStartupFailure("Profiles"); throw; }
+            }
+            else await _controller.InitializeAsync(_shutdownCts.Token);
 
             _windowLifecycle = new WindowLifecycleManager(
                 _controller,
@@ -246,6 +253,7 @@ public partial class App : System.Windows.Application
             if (options.StartOnLaunch && !options.Preview && !options.SelfTest) SignalStartupFailure("App");
             if (e.Args.Contains("--after-update", StringComparer.OrdinalIgnoreCase))
             {
+                SignalStartupFailure("App");
                 await ExitApplicationAsync(stopCore: false, exitCode: 1);
                 return;
             }
@@ -723,8 +731,10 @@ public partial class App : System.Windows.Application
             return _controller.GetSnapshot();
         }
 
+        bool handedOff = false;
         try
         {
+            await _controller.CaptureUpdateProfilesAsync(prepared, _shutdownCts.Token);
             using Process updaterProc = AppUpdateService.StartPreparedUpdate(prepared);
             if (prepared.RequiresElevation)
             {
@@ -749,6 +759,7 @@ public partial class App : System.Windows.Application
                         AppLocalization.F("update.elevatedStageFailed", updaterProc.ExitCode));
                 }
             }
+            handedOff = true;
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
@@ -768,6 +779,10 @@ public partial class App : System.Windows.Application
         catch (Exception ex)
         {
             return _controller.RetryAppInstall(AppLocalization.F("app.update.launchFailed", ex.Message));
+        }
+        finally
+        {
+            if (!handedOff) _controller.DiscardUpdateProfiles(prepared);
         }
 
         var snapshot = _controller.GetSnapshot();

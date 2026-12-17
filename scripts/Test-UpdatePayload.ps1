@@ -59,6 +59,12 @@ try {
     'Reproducible timestamps and both legacy copy modes passed.'
 
     . "$PSScriptRoot/Update-Payload.ps1"
+    foreach ($rel in 'config.json.bak', 'profiles\test.dat', 'hwid_seed.dat', 'hwid_seed.dat.bak',
+        'hwid_seed.dat.renewed', 'webdav.dat', 'ui-preferences.json', 'update-profiles.check') {
+        $rejected = $false
+        try { [void](Resolve-CarbonFile $source $rel) } catch { $rejected = $true }
+        if (!$rejected) { throw "Payload allowed user data ($rel)." }
+    }
     foreach ($name in 'CarbonVPN.dll','CarbonVPN.Core.dll','CarbonVPN.Guard.dll','guard\CarbonVPN.Guard.exe',
         'CarbonVPN.runtimeconfig.json','CarbonVPN.Guard.runtimeconfig.json','runtime\mihomo.exe',
         'runtime\mihomo-LICENSE.txt','Unlock-CarbonVPN.bat','wwwroot\assets\index-A.js','wwwroot\assets\index-B.css',

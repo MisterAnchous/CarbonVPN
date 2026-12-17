@@ -96,7 +96,7 @@ public sealed partial class AppUpdateService
                     if (!$payload.ContainsKey($rel)) { [IO.File]::Delete((Resolve-CarbonFile $installDir $rel)) }
                 }
                 Write-Log "Relaunching $exePath"
-                Start-CarbonDeElevated $exePath (@($originalArgs) + '--after-update') $installDir
+                Start-CarbonDeElevated $exePath (@($originalArgs) + '--after-update' + '--parent-pid' + '{{parentPid}}') $installDir
                 Wait-CarbonReady
                 $completed = $true
                 Write-Log 'Self-update completed.'
@@ -277,7 +277,7 @@ public sealed partial class AppUpdateService
                     }
                 }
                 Write-Log "Relaunching $exePath"
-                Start-CarbonDeElevated $exePath (@($originalArgs) + '--after-update') $installDir
+                Start-CarbonDeElevated $exePath (@($originalArgs) + '--after-update' + '--parent-pid' + '{{parentPid}}') $installDir
                 Wait-CarbonReady
                 $completed = $true
                 Write-Log 'Self-update completed.'
@@ -384,7 +384,7 @@ public sealed partial class AppUpdateService
             }
 
             function Copy-CarbonTree([string]$from, [string]$to) {
-                & "$env:SystemRoot\System32\robocopy.exe" $from $to /E /IS /IT /IM /XJ /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview profiles /XF config.json config.json.bak config.json.sha256 subscription.dat subscription.txt subscription_cache.yaml | Out-Null
+                & "$env:SystemRoot\System32\robocopy.exe" $from $to /E /IS /IT /IM /XJ /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview profiles /XF config.json* subscription.* subscription_* hwid_seed.dat* webdav.dat* ui-preferences.json* update-profiles.check* | Out-Null
                 if ($LASTEXITCODE -ge 8) { throw "Copy failed ($LASTEXITCODE)." }
             }
 
@@ -398,7 +398,7 @@ public sealed partial class AppUpdateService
                 do {
                     foreach ($client in @(Get-Process -Name CarbonVPN -ErrorAction SilentlyContinue)) {
                         if ($client.Path -ine $exePath -or $client.SessionId -ne (Get-Process -Id $PID).SessionId) { continue }
-                        foreach ($kind in 'App','Ui','Blocked','Access','Core') {
+                        foreach ($kind in 'App','Ui','Profiles','Blocked','Access','Core') {
                             $failedEvent = $null
                             if ([Threading.EventWaitHandle]::TryOpenExisting("Local\CarbonVPN.StartFailed.$($client.Id).$kind", [ref]$failedEvent)) {
                                 try { if ($failedEvent.WaitOne(0)) { throw "Updated client failed: $kind" } }
@@ -432,7 +432,7 @@ public sealed partial class AppUpdateService
                 foreach ($name in $names) {
                     if ($name -notmatch '^[a-zA-Z0-9._ -]+(\\[a-zA-Z0-9._ -]+)*$' -or
                         $name -match '(^|\\)(\.{1,2}|profiles|_work|probe_work|WebView2(-Preview)?)(\\|$)' -or
-                        $name -match '(^|\\)(config\.json.*|subscription[._].*)$') { continue }
+                        $name -match '(^|\\)(config\.json.*|subscription[._].*|hwid_seed\.dat.*|webdav\.dat.*|ui-preferences\.json.*|update-profiles\.check.*)$') { continue }
                     $file = Join-Path $installDir $name
                     if ([IO.File]::Exists((Join-Path $backupDir $name)) -or -not [IO.File]::Exists($file)) { continue }
                     $parent = [IO.FileInfo]::new($file).Directory
