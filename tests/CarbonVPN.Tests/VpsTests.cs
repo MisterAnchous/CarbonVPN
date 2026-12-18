@@ -201,9 +201,14 @@ public sealed class VpsTests : IDisposable
         Assert.Empty(again.GetSnapshot().Servers);
     }
 
-    [Fact]
-    public async Task StaleReviewAndWriteConflictLeaveTheEarlierCatalogIntact()
+    [Theory]
+    [InlineData("en", "ru")]
+    [InlineData("ru", "en")]
+    [InlineData("zh-CN", "en")]
+    public async Task StaleReviewAndWriteConflictLeaveTheEarlierCatalogIntact(string initialLanguage, string changedLanguage)
     {
+        var store = new ConfigStore(_root.FullName, () => initialLanguage);
+        Assert.Equal(initialLanguage, store.Load().Language);
         var host = new FakeHost();
         using var app = Create(host);
         await app.InitializeAsync();
@@ -212,16 +217,18 @@ public sealed class VpsTests : IDisposable
         var ready = await Inspect(app);
         var value = await app.VpsAsync(Next("install", ready.Token));
         Assert.Equal("preview", value.State);
-        var store = new ConfigStore(_root.FullName);
         var edited = store.Load();
-        edited.Language = "en";
+        Assert.Equal(initialLanguage, edited.Language);
+        Assert.NotEqual(edited.Language, changedLanguage);
+        edited.Language = changedLanguage;
         store.Save(edited);
+        Assert.Equal(changedLanguage, store.Load().Language);
         var result = await app.VpsAsync(Next("save", value.Token));
         Assert.Equal("write", result.State);
         Assert.True(result.ClientRestored);
         Assert.True(result.ServerRestored);
         Assert.Single(app.GetSnapshot().Servers);
-        Assert.Equal("en", store.Load().Language);
+        Assert.Equal(changedLanguage, store.Load().Language);
     }
 
     [Fact]

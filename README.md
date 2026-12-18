@@ -39,7 +39,7 @@
 
 [Threat model and recovery](SECURITY.md) · [Data and network requests](PRIVACY.md)
 
-**New in 2.1.5.** The app adds opt-in failover for the main route and individual tunnels, reactive Gemini checks, a simpler home screen, on-demand zapret integration in the installed app, a Debian 12 VPS wizard and pre-match CS2 route comparisons. See the [walkthrough and test limits (Russian)](docs/roadmap-214.md) before trying them. [Diagnostic reports](PRIVACY.md#diagnostics) are optional and off until you agree.
+**New in 2.1.6.** The app adds opt-in failover for the main route and individual tunnels, reactive Gemini checks, a simpler home screen, on-demand zapret integration in the installed app, a Debian 12 VPS wizard and pre-match CS2 route comparisons. See the [walkthrough and test limits (Russian)](docs/roadmap-214.md) before trying them. [Diagnostic reports](PRIVACY.md#diagnostics) are optional and off until you agree.
 
 ## First connection
 
