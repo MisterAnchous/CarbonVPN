@@ -707,6 +707,10 @@ internal sealed class SubscriptionCoordinator : IDisposable
         var copy = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.SerializeToUtf8Bytes(original))
             ?? throw new InvalidDataException(AppLocalization.T("sub.readParamsFailed"));
         copy.Generation = original.Generation;
+        copy.MainRecovery = original.MainRecovery.Copy();
+        copy.RunningZapret = original.RunningZapret;
+        for (int i = 0; i < copy.Tunnels.Count; ++i)
+            copy.Tunnels[i].Recovery = original.Tunnels[i].Recovery.Copy();
         return copy;
     }
 

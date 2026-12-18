@@ -6,6 +6,7 @@ import { RefreshGlyph, useDeepSleepBlocker } from '../motion';
 import type { AppStateSnapshot, ConnectionMode } from '../types';
 import { serverId } from '../utils/servers';
 import { Dialog } from './Controls';
+import { SimpleSetup } from './SimpleMode';
 
 export function FirstConnection({ state, update, close }: {
   state: AppStateSnapshot;
@@ -27,6 +28,7 @@ export function FirstConnection({ state, update, close }: {
   const [mode, setMode] = useState<ConnectionMode>(preferred);
   const [busy, setBusy] = useState(false);
   const [verified, setVerified] = useState(false);
+  const [simple, setSimple] = useState(false);
   const [error, setError] = useState('');
   const success = verified && state.coreRunning && state.mainVpnEnabled && !state.mainDirect &&
     !state.mainBlocked && state.mainPinnedServer === selected && state.activeConnectionMode === mode &&
@@ -56,11 +58,13 @@ export function FirstConnection({ state, update, close }: {
     } finally { setBusy(false); }
   }
 
+  if (simple) return <SimpleSetup state={state} update={update} close={close} />;
   return <Dialog title={t(success ? 'start.success' : error ? 'start.retry' : 'start.title')} close={() => { if (!busy) close(); }}>
     <div className="source-form" data-testid="first-connection">
       {success ? <>
         <CheckCircle2 size={32} color="var(--accent)" />
         <p role="status">{t('start.verified', { name: node?.name ?? '' })}</p>
+        <button className="soft" onClick={() => setSimple(true)}>{t('simple.title')}</button>
       </> : <>
         <label>{t('start.server')}
           <select value={selected} disabled={busy} onChange={e => { select(e.target.value); setError(''); }}>

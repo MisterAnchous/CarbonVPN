@@ -72,6 +72,15 @@ public sealed class AppConfig
     public string MainSelectionMode { get; set; } = "CountryAuto"; // "CountryAuto" | "PinnedServer"
     public string MainCountryCode { get; set; } = "DE";
     public string? MainPinnedServer { get; set; }
+    public RecoveryPolicy MainRecovery { get; set; } = new();
+    public bool SimpleMode { get; set; }
+    public string? GameServer { get; set; }
+    public AppSpeedLimit? GamePriority { get; set; }
+    // User consent is local to this machine. Never import direct access from
+    // backups. Running mode requires confirmation from the installed service.
+    public int ZapretPreference { get; set; }
+    public Services.ZapretCatalog? ZapretCatalog { get; set; }
+    internal int RunningZapret { get; set; }
     public bool HotspotLteMode { get; set; }
     public string? PreferredHotspotInterface { get; set; }
     public bool AutostartEnabled { get; set; }

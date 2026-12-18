@@ -450,7 +450,7 @@ public sealed class BackgroundPerfTests
                 string path = ctx.Request.Url?.AbsolutePath ?? string.Empty;
                 if (path == "/version")
                 {
-                    byte[] body = Encoding.UTF8.GetBytes("""{"version":"v1.19-carbon.test"}""");
+                    byte[] body = JsonSerializer.SerializeToUtf8Bytes(new { version = MihomoProcessSupervisor.RequiredVersion });
                     ctx.Response.ContentType = "application/json";
                     ctx.Response.ContentLength64 = body.Length;
                     await ctx.Response.OutputStream.WriteAsync(body);
@@ -589,7 +589,7 @@ public sealed class BackgroundPerfTests
                 string path = ctx.Request.Url?.AbsolutePath ?? string.Empty;
                 if (path == "/version")
                 {
-                    byte[] body = Encoding.UTF8.GetBytes("""{"version":"v1.19-carbon.test"}""");
+                    byte[] body = JsonSerializer.SerializeToUtf8Bytes(new { version = MihomoProcessSupervisor.RequiredVersion });
                     ctx.Response.ContentType = "application/json";
                     ctx.Response.ContentLength64 = body.Length;
                     await ctx.Response.OutputStream.WriteAsync(body);

@@ -21,6 +21,12 @@ The service and its installed TUN child run as [LocalSystem](https://learn.micro
 
 The [service](src/CarbonVPN.Guard/) checks trusted paths, peer identity and [configuration constraints](src/CarbonVPN.Core/Protection/CoreProtocol.cs) before accepting a core session via local named pipes. A job object ties child lifetime to its host. These controls limit exposure but cannot protect against a hostile administrator or a vulnerability in privileged code. Keep the client, guard and core together in the protected installation tree.
 
+### Optional components in the development branch
+
+* Keep the client, the service and the core from one build. The new health and game endpoints require the local controller secret. Recovery checks the effective route and the exit again after selection. A short probe cannot prove that a live call or match will survive a change. Check the countries allowed for each route.
+* The installed service can run the optional [zapret 2 component](src/CarbonVPN.Core/Protection/ZapretBundle.cs) with elevated privileges. It accepts a fixed list of files with pinned hashes, fixed presets and explicit start, stop and removal commands. The client cannot supply an executable path or an arbitrary script. WinDivert runs in the kernel. A hash verifies the expected bytes and does not guarantee their safety. Keep Windows security protections enabled. If a security product blocks the component, leave it off. Guard prevents activating it. Exempted destinations can see the regular IP address.
+* Only use the [server wizard](src/CarbonVPN.Core/Services/Vps/) with a dedicated VPS you administer. Verify the SHA-256 SSH host key through an independent channel such as your hosting control panel **before** entering the root password. The wizard needs administrative access to the remote host. Review the proposed changes, ports and service. Keep a working management console and backup. A dropped connection during confirmation can leave the outcome unknown. Check the host before retrying. Keep the local ownership receipt to manage the installation. Protect profile data and the server configuration like passwords.
+
 ## Guard and restoring access
 
 **Read this before enabling Guard in Settings → General.** It is an optional, machine-wide block for installed TUN. It can interrupt other users, LAN access, calls, remote administration and downloads. Keep local administrator access and the recovery instructions available offline.

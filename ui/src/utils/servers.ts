@@ -2,6 +2,9 @@ import { translate } from '../i18n';
 import type { ServerNodeDto } from '../types';
 
 export const serverId = (node: ServerNodeDto) => node.id || node.name;
+export const requiresHop = (nodes: ServerNodeDto[], key?: string | null) =>
+  !!key && (/^cvpn-[a-f0-9]{32}-chain-[a-f0-9]{32}$/.test(key) ||
+    nodes.some(n => serverId(n) === key && n.requiresHop));
 export const serverLabel = (node: ServerNodeDto) =>
   node.providerTitle ? node.name + ' · ' + node.providerTitle : node.name;
 

@@ -22,6 +22,32 @@ public static class HotspotNetworkAdvisor
         "Pseudo-Interface"
     ];
 
+    // An active TUN can keep GetIsNetworkAvailable() true with Wi-Fi off.
+    // Only consult Windows here. Testing Internet access would itself send
+    // direct traffic and would fail when Guard is enforcing the selected exit.
+    internal static bool IsUplink(NetworkInterfaceType type, string name, string description, bool up,
+        IEnumerable<IPAddress> gateways) =>
+        up && type is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) &&
+        !ExcludedMarkers.Any(m => name.Contains(m, StringComparison.OrdinalIgnoreCase) ||
+                                  description.Contains(m, StringComparison.OrdinalIgnoreCase)) &&
+        (type is NetworkInterfaceType.Ppp or NetworkInterfaceType.Wwanpp or NetworkInterfaceType.Wwanpp2 ||
+         gateways.Any(ip => !IPAddress.IsLoopback(ip) && !ip.Equals(IPAddress.Any) && !ip.Equals(IPAddress.IPv6Any)));
+
+    internal static bool HasActiveUplink()
+    {
+        try
+        {
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up) continue;
+                var gateways = adapter.GetIPProperties().GatewayAddresses.Select(g => g.Address);
+                if (IsUplink(adapter.NetworkInterfaceType, adapter.Name, adapter.Description, true, gateways)) return true;
+            }
+            return false;
+        }
+        catch (NetworkInformationException) { return NetworkInterface.GetIsNetworkAvailable(); }
+    }
+
     public static List<AdapterCandidate> GetAdapters()
     {
         List<AdapterCandidate> result = [];

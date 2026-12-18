@@ -1,5 +1,6 @@
 import { ROUTE_MODES, TunnelServerList } from './TunnelServerList';
-import { serverId, targetLabel } from '../utils/servers';
+import { disabledRecovery, excludedTarget, missingCountries, noRecovery, RecoveryEdit } from './RouteRecovery';
+import { requiresHop, serverId, targetLabel } from '../utils/servers';
 import type { TunnelDraftState } from '../bridge';
 import { RefreshGlyph } from '../motion';
 import { Dialog, useBackdropClick } from './Controls';
@@ -65,6 +66,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   const [enabled, setEnabled] = useState(initialDraft?.enabled ?? initialRule?.enabled ?? true);
   const [alwaysOn, setAlwaysOn] = useState(initialDraft?.alwaysOn ?? initialRule?.alwaysOn ?? true);
   const [killSwitch, setKillSwitch] = useState(initialDraft?.killSwitch ?? initialRule?.killSwitch ?? false);
+  const [recovery, setRecovery] = useState(initialDraft?.recovery ?? initialRule?.recovery ?? noRecovery);
   const [routeMode, setRouteMode] = useState<TunnelRouteMode>(initialDraft?.routeMode ?? defaultRouteMode);
   const [targetKey, setTargetKey] = useState(initialDraft?.targetKey ?? initialRule?.targetKey ?? '');
   const originalApps = [...(initialRule?.processes ?? []), ...(initialRule?.processPaths ?? [])];
@@ -111,6 +113,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
     enabled,
     alwaysOn,
     killSwitch,
+    recovery,
     processes,
     domains,
     domainInput,
@@ -125,6 +128,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
       enabled: initialRule?.enabled ?? true,
       alwaysOn: initialRule?.alwaysOn ?? true,
       killSwitch: initialRule?.killSwitch ?? false,
+      recovery: initialRule?.recovery ?? noRecovery,
       processes: originalApps,
       domains: initialRule?.domains ?? [],
       domainInput: '',
@@ -142,6 +146,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
       enabled,
       alwaysOn,
       killSwitch,
+      recovery,
       routeMode,
       targetKey,
       processes,
@@ -162,6 +167,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
     enabled,
     alwaysOn,
     killSwitch,
+    recovery,
     routeMode,
     targetKey,
     processes,
@@ -195,7 +201,13 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
       : routeMode === 'PinnedServer'
         ? stripFlagEmojis(targetLabel(servers, targetKey))
         : t('tunnelModal.moscowAutoShort');
-  const mandatoryChain = routeMode === 'PinnedServer' && targetKey.includes('-chain-');
+  const mandatoryChain = routeMode === 'PinnedServer' && requiresHop(servers, targetKey);
+  const separate = !mandatoryChain && ['PinnedServer', 'CountryAuto', 'MoscowAuto'].includes(routeMode);
+  const preserveCountries = mandatoryChain && recovery.enabled && recovery.restricted;
+  const invalidRecovery = (separate || preserveCountries) && recovery.enabled && missingCountries(recovery);
+  const country = routeMode === 'CountryAuto' ? targetKey : routeMode === 'MoscowAuto' ? 'RU' :
+    routeMode === 'PinnedServer' ? servers.find(s => serverId(s) === targetKey)?.countryCode : undefined;
+  const warning = enabled && excludedTarget(recovery, country, mandatoryChain || routeMode === 'MoscowAuto');
   const description = !enabled
     ? t('tunnelModal.descDisabled')
     : routeMode === 'MainVpn'
@@ -294,6 +306,8 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
     const apps = include(processes, exe);
     return {
       id, name: name.trim(), icon, enabled, alwaysOn: mandatoryChain || alwaysOn, killSwitch: mandatoryChain || killSwitch, routeMode,
+      recovery: (separate && recovery.enabled) || preserveCountries ? recovery :
+        disabledRecovery(recovery, initialRule?.recovery),
       targetKey: routeMode === 'PinnedServer' || routeMode === 'CountryAuto' ? targetKey : '',
       processes: apps.filter(a => !isPath(a)),
       processPaths: apps.filter(isPath),
@@ -309,7 +323,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   const hasGoogleAiOverlap = diagnostics?.conflicts.some(c => c.loser === id && c.source === 'Gemini');
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || badPath) return;
+    if (!name.trim() || badPath || invalidRecovery) return;
     const site = cleanDomainInput(domainInput);
     if (domainInput.trim() && !site.includes('.')) {
       setTargetTab('domains');
@@ -508,6 +522,11 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                 </div>
               )}
 
+              {separate && <RecoveryEdit value={recovery} countries={countries} change={setRecovery} />}
+              {routeMode === 'MoscowAuto' && recovery.enabled && <p className="muted">{t('recovery.moscow')}</p>}
+              {mandatoryChain && <p className="muted">{t('recovery.chain')}</p>}
+              {preserveCountries && <RecoveryEdit hideCheck value={recovery} countries={countries} change={setRecovery} />}
+              {routeMode === 'MainVpn' && <p className="muted">{t('recovery.inherits')}</p>}
               <details>
                 <summary>{t('tunnelModal.extraParams')}</summary>
                 <div className="flex flex-wrap gap-2 pt-1">
@@ -782,8 +801,8 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
             {preview && <RoutePreview state={state} request={{ tunnel: rule }} />}
           </form>
           <footer>
-            <p className="muted" aria-live="polite">
-              {description}
+            <p className={warning ? 'text-amber-300' : 'muted'} aria-live="polite">
+              {warning ? t(warning) : description}
             </p>
             <div className="flex items-center justify-end gap-3 mt-4">
               <button type="button" className="soft" onClick={requestClose}>
@@ -793,7 +812,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                 className="primary"
                 type="submit"
                 form="tunnel-edit"
-                disabled={isSaving || badPath || !name.trim()}
+                disabled={isSaving || badPath || invalidRecovery || !name.trim()}
               >
                 <SaveLabel busy={isSaving}>
                   {isSaving

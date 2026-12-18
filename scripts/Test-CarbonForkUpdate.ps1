@@ -55,6 +55,10 @@ if (-not $SkipBlackBoxTest) {
     if ($LASTEXITCODE -ne 0) {
         throw "Test-CarbonCore.py failed ($LASTEXITCODE)."
     }
+    python (Join-Path $PSScriptRoot 'Test-RouteRecovery.py')
+    if ($LASTEXITCODE -ne 0) { throw "Test-RouteRecovery.py failed ($LASTEXITCODE)." }
+    python (Join-Path $PSScriptRoot 'Test-GameRegion.py')
+    if ($LASTEXITCODE -ne 0) { throw "Test-GameRegion.py failed ($LASTEXITCODE)." }
 }
 
 Write-Host "CarbonVPN fork update gate PASSED."

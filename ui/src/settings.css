@@ -122,3 +122,14 @@ label.preference-line, .rule-line { cursor: pointer; }
   [data-settings-page="0"] .fold-heading { padding-block: 14px; }
   [data-settings-page="0"] .fold-title { display: flex; flex-wrap: wrap; column-gap: 12px; }
 }
+@media (max-height: 625px) {
+  [data-settings-page="0"] > :not(:last-child),
+  [data-settings-page="0"] .settings-group > section:not(:last-child) { margin-bottom: 8px; }
+  [data-settings-page="0"] > .categories button { min-height: 34px; }
+  .preference-line { min-height: 38px; }
+  .preference-line:first-child { min-height: 41px; }
+  .general-connection { padding: 9px 14px; gap: 7px; }
+  .connection-option { padding: 8px 11px; }
+  .guard-card { padding-top: 7px; }
+  [data-settings-page="0"] .fold-heading { padding-block: 10px; }
+}

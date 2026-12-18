@@ -738,7 +738,7 @@ def run(pw):
         print('Provider-specific selection, favorites, QR sources, camera shutdown, rename, delete, refresh OK')
 
         click('Общие')
-        assert loc('.categories button').evaluate_all("bs=>bs.map(b=>b.dataset.settingsCat)")==list('012354')
+        assert loc('.categories button').evaluate_all("bs=>bs.map(b=>b.dataset.settingsCat)")==list('0123654')
         assert not loc('[data-testid="smart-rules"]').count()
         assert not loc('.backup-actions').is_visible()
         for w,h in [(980,640),(1220,780)]:

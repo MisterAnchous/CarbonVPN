@@ -49,6 +49,7 @@ public partial class App : System.Windows.Application
     private EventWaitHandle? _startupFailure;
     private EventWaitHandle? _updateReady;
     private VpnController? _controller;
+    internal DiagnosticReports? Reports { get; private set; }
     private WindowLifecycleManager? _windowLifecycle;
     private TrayController? _trayController;
     private bool _isExiting;
@@ -175,6 +176,8 @@ public partial class App : System.Windows.Application
             }
             else await _controller.InitializeAsync(_shutdownCts.Token);
 
+            Reports = new DiagnosticReports(_controller, ConfigStore.ResolveDefaultDataDirectory(), options.Preview);
+            await Task.Run(Reports.Initialize);
             _windowLifecycle = new WindowLifecycleManager(
                 _controller,
                 Dispatcher,
@@ -242,7 +245,6 @@ public partial class App : System.Windows.Application
                 {
                     if (afterUpdate) throw;
                     if (!_shutdownCts.IsCancellationRequested && ex is not (UnauthorizedAccessException or OperationCanceledException) &&
-                        !System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable() &&
                         _controller.GetSnapshot().Subscriptions.Any(s => s.Enabled && !s.NeedsSource && s.StorageStatus is null or "recovered"))
                         ObserveFaultedTask(_controller.RetryOfflineStartupAsync(_shutdownCts.Token));
                     SignalStartupFailure(ex is UnauthorizedAccessException ? "Access" : "Core");
@@ -317,9 +319,9 @@ public partial class App : System.Windows.Application
 
             selfTestWindow = new MainWindow(_controller, RequestStartCoreAsync, RequestInstallAppUpdateAsync, prewarmedEnvTask)
             {
-                AllowClose = true,
-                ShowActivated = false
+                AllowClose = true
             };
+            selfTestWindow.PrepareForBackgroundTest();
             selfTestWindow.Show();
 
             await selfTestWindow.WaitForSelfTestReadyAsync(TimeSpan.FromSeconds(30));
@@ -831,6 +833,12 @@ public partial class App : System.Windows.Application
         finally
         {
             _windowLifecycle?.ShutdownWindow();
+            if (Reports is { } reports)
+            {
+                try { await reports.CloseAsync().WaitAsync(TimeSpan.FromSeconds(3)); }
+                catch (Exception) { /* Shutdown must complete even on a failed disk. */ }
+                Reports = null;
+            }
             CleanupResources();
             Shutdown(exitCode);
         }
@@ -1058,6 +1066,7 @@ public partial class App : System.Windows.Application
 
     private void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
     {
+        Reports?.Record(ReportKind.Crash, error: e.ExceptionObject as Exception);
         _controller?.RestoreSystemProxySyncBestEffort();
     }
 
@@ -1070,6 +1079,7 @@ public partial class App : System.Windows.Application
         }
 
         e.Handled = true;
+        Reports?.Record(ReportKind.DispatcherFault, ReportArea.Window, e.Exception);
         _trayController?.ShowBalloon("CarbonVPN", e.Exception.Message, Forms.ToolTipIcon.Error);
     }
 

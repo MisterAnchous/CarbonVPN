@@ -1,4 +1,4 @@
-# CarbonVPN core · v1.19.34-carbon.7
+# CarbonVPN core · v1.19.34-carbon.8
 
 The Windows client talks to a separate mihomo process over an authenticated local HTTP API. The core is based on [MetaCubeX/mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8), revision `0455d0d28c4526937380505153e65a843d8612e8` (pinned in `core/upstream.json`). The core and CarbonVPN modifications are distributed under [GNU GPL v3](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE). The CarbonVPN overlay files carry `GPL-3.0-only` headers. The Windows client's MIT license is separate.
 
@@ -12,6 +12,8 @@ The Windows client talks to a separate mihomo process over an authenticated loca
 - In `carbon.6`, `tlsFragmentConn` serializes `SetDeadline`/`SetWriteDeadline` via `deadlineMu` to prevent socket vs internal deadline inversion, returns accurate written byte counts and keeps `WriterReplaceable()` false after partial ClientHello write errors (while allowing clean retry when zero bytes were transmitted), retries `TCP_NODELAY` right after the first fragment for lazy TCP Fast Open (`tfo: true`) sockets, wraps DNS `trace.End` in `defer` inside `dns/service.go`, and rejects portless loopback `Host` headers when the controller listens on a non-80 port.
 
 - In `carbon.7`, authenticated `PUT /carbon/limits` replaces local per-executable speed limits. TCP and UDP share one clock per direction across all tracked routes, including DIRECT. Limits apply to payload bytes and can be changed on open connections.
+- In `carbon.8`, authenticated `GET /carbon/health` consumes short-lived group hints and samples existing flow counters. Authenticated `POST /carbon/game` checks selected UDP proxies against fixed regional STUN targets. Managed UDP routes reject unsupported transports. The TUN and SOCKS UDP NAT key includes the destination to keep separate rules on one source socket independent.
+- Exit checks with an explicit expected status fail on a different HTTP response. Upstream recorded this difference in the URL-specific health history but returned a positive delay to the caller.
 
 ## Managed upstream update workflow
 
@@ -43,5 +45,5 @@ $env:GOOS='windows'
 $env:GOARCH='amd64'
 $env:GOAMD64='v1'
 go test -mod=vendor -tags with_gvisor ./component/carbon ./hub/route
-go build -mod=vendor -buildvcs=false -tags with_gvisor -trimpath -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.34-carbon.7 -w -s -buildid=' -o mihomo.exe .
+go build -mod=vendor -buildvcs=false -tags with_gvisor -trimpath -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.34-carbon.8 -w -s -buildid=' -o mihomo.exe .
 ```

@@ -852,6 +852,7 @@ public sealed class ControllerDecompositionTests
                 UpdatePreviewStatus = () => { },
                 RegenerateAndHotReloadAsync = (_, _) => throw new NotSupportedException(),
                 SwitchSmartGoogleAiSelectorAsync = (_, _) => Task.CompletedTask,
+                FailClosedAsync = () => throw new InvalidOperationException("Unexpected rollback failure"),
                 UpdateGeneratedAndRefreshActiveAsync = (_, _) => Task.CompletedTask,
                 CloseSmartGoogleAiConnectionsAsync = (_, _) => Task.CompletedTask,
                 EmitState = () => new AppStateSnapshot(),

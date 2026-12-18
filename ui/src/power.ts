@@ -3,6 +3,12 @@ import { translate } from './i18n';
 import type { AppStateSnapshot } from './types';
 
 export function connection(state: AppStateSnapshot) {
+  if (state.waitingForNetwork && !state.coreRunning)
+    return {
+      mode: 'pending',
+      label: translate('recovery.offline'),
+      action: translate('recovery.cancelStart'),
+    };
   if (state.guardEnabled && state.guardState !== 'connected') {
     if (state.guardState === 'checking' && state.coreRunning)
       return {
@@ -47,6 +53,12 @@ export function connection(state: AppStateSnapshot) {
       mode: 'tunnelsOnly',
       label: translate('power.tunnelsOnly'),
       action: translate('power.enableMainVpn'),
+    };
+  const health = state.routeHealth?.find(h => h.group === 'MAIN-VPN');
+  if (health && health.state !== 'verified')
+    return {
+      mode: 'pending', label: translate(health.state === 'empty' ? 'recovery.blocked' : `recovery.${health.state}`),
+      action: translate('simple.stop'),
     };
   if (state.mainConfirmed === false)
     return {

@@ -144,6 +144,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
 
       {/* Right: Refresh Subscription + Window Controls */}
       <div className="app-no-drag flex items-center gap-2">
+        {!state.simpleMode && <>
         <button
           type="button"
           onClick={onRefreshSubscription}
@@ -158,6 +159,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
         </button>
 
         <div className="h-4 w-px bg-[#24242a] mx-1" />
+        </>}
 
         <div className="flex items-center gap-1">
           <button

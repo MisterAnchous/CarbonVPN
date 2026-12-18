@@ -11,6 +11,7 @@ $releaseDir = Join-Path $repoRoot "src\CarbonVPN.App\bin\x64\Release\$ReleaseFol
 $template = Join-Path $PSScriptRoot 'Install-ProgramFiles.template.ps1'
 
 foreach ($f in 'CarbonVPN.exe', 'CarbonVPN.dll', 'CarbonVPN.Core.dll', 'wwwroot\index.html', 'runtime\mihomo.exe',
+    'Renci.SshNet.dll', 'BouncyCastle.Cryptography.dll', 'licenses\VPS-dependencies.txt',
     'runtime\mihomo-LICENSE.txt', 'guard\CarbonVPN.Guard.exe',
     'CarbonVPN.Guard.dll', 'CarbonVPN.Guard.deps.json', 'CarbonVPN.Guard.runtimeconfig.json', 'Unlock-CarbonVPN.bat') {
     if (-not (Test-Path -LiteralPath (Join-Path $releaseDir $f))) { throw "В сборке нет $f" }

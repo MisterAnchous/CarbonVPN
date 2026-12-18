@@ -4,6 +4,8 @@ import { LANGUAGE_META, SUPPORTED_LANGUAGES, useI18n } from '../i18n';
 import { SwitchThumb } from '../motion';
 import type { ConnectionMode, EditSubscription } from '../types';
 import { BackupCard } from './BackupCard';
+import { SimpleSetup } from './SimpleMode';
+import { ZapretPanel } from './ZapretPanel';
 import { Appearance, Dialog } from './Controls';
 import { GuardCard } from './GuardCard';
 import { Profiles } from './Profiles';
@@ -58,6 +60,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
 }) => {
   const { t, language, setLanguage, savingLanguage } = useI18n();
   const [confirmMove, setConfirmMove] = React.useState(false);
+  const [simple, setSimple] = React.useState(false);
   const otherCopy = state.autostartStatus === 'otherRun' || state.autostartStatus === 'otherTask';
   const autostartConflict = otherCopy || state.autostartStatus === 'unavailable' || state.autostartStatus === 'conflict';
   const dns = useDnsSettings(state, onSetDnsSettings);
@@ -69,14 +72,19 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
     { id: 1, label: t('settings.catAppearance') },
     { id: 2, label: t('settings.catSubscriptions') },
     { id: 3, label: t('settings.catRoutes') },
+    { id: 6, label: 'zapret' },
     { id: 5, label: t('advanced.title') },
     { id: 4, label: t('settings.catUpdates') },
   ];
 
   return (
     <div className="space-y-5 pb-8" data-settings-page={category}>
-      <div>
+      <div className="flex items-center justify-between gap-2">
         <h1 className="text-lg font-bold text-zinc-100">{t('settings.title')}</h1>
+        {category === 0 && !!state.servers.length &&
+          <button type="button" className="soft simple-open" onClick={() => setSimple(true)}>
+            <Power size={15} aria-hidden />{t('simple.title')}
+          </button>}
       </div>
       <nav className="categories">
         {categories.map(({ id, label }) => (
@@ -89,9 +97,11 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
       </nav>
       <div className="settings-group space-y-4" key={category}>
         {category === 1 && <Appearance />}
+        {category === 6 && <ZapretPanel state={state} update={onSnapshot} />}
         {category === 0 && (
           <>
             <section className="general-app material" aria-label={t('settings.app')}>
+              {simple && <SimpleSetup state={state} update={onSnapshot} close={() => setSimple(false)} />}
               <div data-testid="language-card" className="preference-line" title={t('settings.languageSubtitle')}>
                 <Languages size={17} aria-hidden />
                 <h2>{t('settings.languageTitle')}</h2>

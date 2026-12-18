@@ -48,13 +48,13 @@ export function useConnection(
     await runExclusive(async () => {
       if (isNative) {
         const current = stateRef.current;
-        if (current.guardEnabled && !current.mainVpnEnabled && !(await runPower(() => bridge.toggleMainVpn(true)))) return;
+        if ((current.guardEnabled || current.simpleMode) && !current.mainVpnEnabled && !(await runPower(() => bridge.toggleMainVpn(true)))) return;
         await runPower(() => bridge.startCore(bypassForeignCheck));
       } else {
         setState((prev) => ({
           ...prev,
           coreRunning: true,
-          mainVpnEnabled: prev.guardEnabled || prev.mainVpnEnabled,
+          mainVpnEnabled: prev.guardEnabled || !!prev.simpleMode || prev.mainVpnEnabled,
           guardState: prev.guardEnabled ? 'connected' : 'off',
           connectedSinceUtc: prev.mainVpnEnabled
             ? (prev.connectedSinceUtc ?? new Date().toISOString())
@@ -74,6 +74,7 @@ export function useConnection(
         setState((prev) => ({
           ...prev,
           coreRunning: false,
+          waitingForNetwork: false,
           guardState: prev.guardEnabled ? 'locked' : 'off',
           connectedSinceUtc: null,
         }));

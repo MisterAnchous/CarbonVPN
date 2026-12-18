@@ -20,7 +20,9 @@ public sealed record TrayState(
     string? ActiveMainNode,
     string ActiveCountryCode,
     string ActiveCountryNameRu,
-    string? LastError);
+    string? LastError,
+    bool SimpleMode = false,
+    bool WaitingForNetwork = false);
 
 public sealed record TrayFavoriteServerItem(
     string ServerKey,

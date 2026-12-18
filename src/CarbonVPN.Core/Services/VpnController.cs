@@ -45,6 +45,18 @@ public sealed partial class VpnController : IDisposable
     public event Action<object>? TelemetryUpdated;
     public event Action<AppStateSnapshot>? StateChanged;
     public event Action<TrayState>? TrayStateChanged;
+    public event Action<ConnectionStage, int, Exception?>? ConnectionProgress;
+
+    public int? GetReportProxyPort()
+    {
+        lock (_snapshotLock)
+        {
+            if (IsPreviewMode || IsSelfTestMode || _disposed || !_config.MainVpnEnabled ||
+                !_routing.MainConfirmed || _routing.MainBlocked || _routing.MainDirect ||
+                (_config.GuardEnabled && _guard.State != "connected")) return null;
+            return GetRunningMixedPortOrNull();
+        }
+    }
     public event Action<List<RadarItem>>? RadarUpdated;
     public event Action<string, string>? ToastEmitted;
     public event Action<PingProgress>? PingUpdated;
@@ -309,10 +321,12 @@ public sealed partial class VpnController : IDisposable
             RegenerateAndHotReloadAsync = (ct, generated) => RegenerateAndHotReloadIfRunningAsync(ct, generated),
             SwitchSmartGoogleAiSelectorAsync = (node, ct) =>
                 _core.SwitchSelectorAsync(MihomoConfigGenerator.SmartGoogleAiGroupName, node, ct),
+            FailClosedAsync = FailClosedAsync,
             UpdateGeneratedAndRefreshActiveAsync = UpdateGeneratedAndRefreshActiveAsync,
             CloseSmartGoogleAiConnectionsAsync = (includeMatchingSelectors, ct) =>
                 _routing.CloseSmartGoogleAiConnectionsBestEffortAsync(
-                    _core.ApiClient, _core.IsRunning, includeMatchingSelectors, ct),
+                    _core.ApiClient, _core.IsRunning, includeMatchingSelectors, ct,
+                    includeMatchingSelectors ? null : _config.GeminiCalibrationActiveNode),
             EmitState = EmitState,
             NotifyStateChanged = NotifyStateChanged,
             EmitToast = EmitToast
@@ -392,12 +406,16 @@ public sealed partial class VpnController : IDisposable
 
             UpdatePreviewGeneratedStatus();
             RescheduleBackgroundMaintenance();
+            if (!IsPreviewMode && !IsSelfTestMode && _config.ZapretPreference != 0)
+                _zapretRestore = Task.Run(() => RunZapretAsync(new("resume"), _lifecycleCts.Token));
         }
         finally
         {
             _opLock.Release();
         }
 
+        if (IsSelfTestMode && TestZapret != null && _config.ZapretPreference != 0)
+            await RunZapretAsync(new("resume"), ct).ConfigureAwait(false);
         NotifyStateChanged();
     }
 
@@ -449,7 +467,7 @@ public sealed partial class VpnController : IDisposable
                 CoreRunning: coreRunning,
                 MainVpnEnabled: _config.MainVpnEnabled,
                 MainBlocked: _routing.MainBlocked,
-                MainConfirmed: IsPreviewMode || _routing.MainConfirmed,
+                MainConfirmed: MainConfirmedForDisplay,
                 MainDirect: _routing.MainDirect,
                 GuardEnabled: _config.GuardEnabled,
                 GuardState: _guard.State,
@@ -461,7 +479,9 @@ public sealed partial class VpnController : IDisposable
                 ActiveMainNode: activeMainNode,
                 ActiveCountryCode: countryCode,
                 ActiveCountryNameRu: countryNameRu,
-                LastError: _lastError);
+                LastError: _lastError,
+                SimpleMode: _config.SimpleMode,
+                WaitingForNetwork: !coreRunning && Volatile.Read(ref _startupWake) != null);
         }
     }
 
@@ -561,6 +581,7 @@ public sealed partial class VpnController : IDisposable
                 FirstRun = _firstRun && !IsSelfTestMode && !IsPreviewMode && !coreRunning &&
                     !_config.GuardEnabled && _subscriptions.Profiles.Length == 0 && _subscriptions.Nodes.Count == 0,
                 CoreRunning = coreRunning,
+                WaitingForNetwork = !coreRunning && Volatile.Read(ref _startupWake) != null,
                 ConnectedSinceUtc = coreRunning && _config.MainVpnEnabled ? _core.ConnectedSinceUtc : null,
                 ConnectionMode = ConnectionModes.Normalize(_config.ConnectionMode),
                 ActiveConnectionMode = coreRunning
@@ -578,9 +599,16 @@ public sealed partial class VpnController : IDisposable
                 MainSelectionMode = _config.MainSelectionMode,
                 MainCountryCode = _config.MainCountryCode,
                 MainPinnedServer = _config.MainPinnedServer,
+                MainRecovery = _config.MainRecovery.Copy(),
+                SimpleMode = _config.SimpleMode,
+                Zapret = GetZapretStatus(serviceModeAvailable),
+                GameServer = _config.GameServer,
+                GamePriority = _config.GamePriority,
+                GamePriorityActive = _gamePriorityActive,
+                RouteHealth = ReferenceEquals(_publishedRecovery, _routing.RecoveryRoutes) ? _routeHealth : [],
                 ActiveMainNode = _routing.ActiveMainNode,
                 MainBlocked = _routing.MainBlocked,
-                MainConfirmed = IsPreviewMode || _routing.MainConfirmed,
+                MainConfirmed = MainConfirmedForDisplay,
                 MainDirect = _routing.MainDirect,
                 SpecialRoutes = _routing.BuildSpecialRoutes(_config, _subscriptions.Countries),
                 HotspotLteMode = _config.HotspotLteMode,
@@ -762,6 +790,12 @@ public sealed partial class VpnController : IDisposable
         _disposed = true;
         _core.UnexpectedExit -= OnSupervisorUnexpectedExit;
         BackgroundChecks.Cancel(_lifecycleCts);
+        BackgroundChecks.WaitForStop(_priorityLoop, TimeSpan.FromSeconds(1));
+        BackgroundChecks.WaitForStop(ShutdownVpsAsync(), TimeSpan.FromSeconds(2));
+        BackgroundChecks.WaitForStop(_zapretRestore, TimeSpan.FromSeconds(1));
+        BackgroundChecks.WaitForStop(_zapretWatch, TimeSpan.FromSeconds(1));
+        StopRecovery();
+        BackgroundChecks.WaitForStop(_recoveryTask, TimeSpan.FromSeconds(2));
         DisposeSmartRules();
 
         Task? pendingExit;
@@ -878,7 +912,7 @@ public sealed partial class VpnController : IDisposable
         if (_core.IsRunning && !oldConfig.SpeedLimits.SequenceEqual(proposed.SpeedLimits))
         {
             var api = _core.ApiClient ?? throw new InvalidOperationException(AppLocalization.T("limits.failed"));
-            await api.SetSpeedLimitsAsync(proposed.SpeedLimits, ct).ConfigureAwait(false);
+            await api.SetSpeedLimitsAsync(ActiveSpeedLimits(proposed.SpeedLimits), ct).ConfigureAwait(false);
         }
         bool forceReload = oldConfig.AllowLanEnabled != proposed.AllowLanEnabled;
         GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct, force: forceReload)
@@ -898,7 +932,7 @@ public sealed partial class VpnController : IDisposable
         {
             await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false);
             if (_core.ApiClient is { } api)
-                await api.SetSpeedLimitsAsync(_config.SpeedLimits, CancellationToken.None).ConfigureAwait(false);
+                await api.SetSpeedLimitsAsync(ActiveSpeedLimits(_config.SpeedLimits), CancellationToken.None).ConfigureAwait(false);
         }
         catch { await FailClosedAsync().ConfigureAwait(false); }
     }
@@ -941,7 +975,7 @@ public sealed partial class VpnController : IDisposable
             totalDownloadBytes,
             activeMainNode = _routing.ActiveMainNode,
             mainBlocked = _routing.MainBlocked,
-            mainConfirmed = _routing.MainConfirmed,
+            mainConfirmed = MainConfirmedForDisplay,
             mainDirect = _routing.MainDirect,
             specialRoutes = _routing.BuildSpecialRoutes(_config, _subscriptions.Countries),
             tunnelStatuses = _routing.CloneTunnelStatuses()
@@ -1020,7 +1054,9 @@ public sealed partial class VpnController : IDisposable
                 return;
             }
 
+            ConnectionProgress?.Invoke(ConnectionStage.CoreExit, exitCode, null);
             _core.ResetAfterUnexpectedExit();
+            StopRecovery();
             await _guard.HandleUnexpectedCoreExitAsync().ConfigureAwait(false);
             _gemini.OnCoreStoppedOrCrashed();
             _ping.StopAutoPingLoop();

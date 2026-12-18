@@ -1,4 +1,5 @@
 import { Dialog } from './components/Controls';
+import { Reports } from './components/Reports';
 import { checkDemoUpdate, installDemoUpdate, runDemoGeminiCalibration } from './demoActions';
 import { editDemoProfile } from './subscriptions';
 import { serverId } from './utils/servers';
@@ -18,11 +19,13 @@ import { RadarView } from './components/RadarView';
 import { Statistics } from './components/Statistics';
 import { DnsView } from './components/DnsView';
 import { ServersSettingsView } from './components/ServersSettingsView';
+import { GameView } from './components/GameView';
 import { Sidebar } from './components/Sidebar';
 import { ToastStack } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
 import { GuardNotice } from './components/GuardCard';
 import { FirstConnection } from './components/FirstConnection';
+import { SimpleHome } from './components/SimpleMode';
 import { ImportConfirmation, importPrompt, type ImportPrompt } from './components/ImportConfirmation';
 import { SourceDialog } from './components/SourceDialog';
 import { TunnelsView } from './components/TunnelsView';
@@ -824,7 +827,7 @@ export const App: React.FC = () => {
       <div className="h-screen w-screen flex flex-col shell text-zinc-100 overflow-hidden">
         <TopBar
           state={state}
-          showMode={activeTab !== 'dashboard'}
+          showMode={!state.simpleMode && activeTab !== 'dashboard'}
           isNativeHost={isNative}
           refreshDone={refreshDone}
           isRefreshingSub={profileBusy === "*"}
@@ -833,7 +836,11 @@ export const App: React.FC = () => {
           onWindowAction={handleWindowAction}
         />
 
-        <div className="flex-1 flex min-h-0">
+        {state.simpleMode ?
+          <SimpleHome state={state} update={setState} openProfiles={handleOpenProfiles}
+            start={() => state.coreRunning ? void handleToggleMainVpn(true) : void handleStartCore()}
+            stop={() => void handleStopCore()} busy={isBusyCore} error={powerMessage} />
+          : <div className="flex-1 flex min-h-0">
           <Sidebar
             activeTab={activeTab}
             onSelectTab={navigate}
@@ -859,6 +866,12 @@ export const App: React.FC = () => {
                     {state.lastError}
                   </p>
                 )}
+              {activeTab === 'dashboard' && (
+                (!state.servers.length || !!state.zapret?.preference) &&
+                <button className="soft" onClick={() => { setCategory(6); navigate('settings'); }}>
+                  {state.zapret?.running ? t('zap.active') : t('zap.entry')}
+                </button>
+              )}
               {activeTab === 'dashboard' && (
                 <DashboardView
                   state={pendingFavorites ? { ...state, favoriteServers: pendingFavorites } : state}
@@ -938,6 +951,7 @@ export const App: React.FC = () => {
                 </div>
               )}
 
+              {activeTab === 'game' && <GameView state={state} openProfiles={handleOpenProfiles} />}
               {activeTab === 'settings' && (
                 <ServersSettingsView
                   category={category}
@@ -974,10 +988,11 @@ export const App: React.FC = () => {
               )}
             </div>
           </main>
-        </div>
+        </div>}
 
         {welcome === 'source' ? (
           <SourceDialog initialPreview={pendingDeepLink} customDataFolder={state.customDataFolder && !state.isPreviewMode}
+            withoutSubscription={() => { setCategory(6); navigate('settings'); }}
             edit={editSubscription}
             welcome={async token => {
               setState(await bridge.acceptImport(token));
@@ -999,6 +1014,7 @@ export const App: React.FC = () => {
           />
         )}
 
+        {loaded && !isInitialLoading && !welcome && !pendingDeepLink && <Reports prompt />}
         {refreshPrompt && (
           <Dialog title={t('profiles.title')} close={() => { if (!profileBusy) setRefreshPrompt(null); }}>
             <ImportConfirmation prompt={refreshPrompt} busy={!!profileBusy} submit={refreshProfiles}

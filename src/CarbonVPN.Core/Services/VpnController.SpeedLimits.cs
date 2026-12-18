@@ -30,7 +30,7 @@ public sealed partial class VpnController
             var api = _core.IsRunning ? _core.ApiClient : null;
             try
             {
-                if (api != null) await api.SetSpeedLimitsAsync(updated, ct).ConfigureAwait(false);
+                if (api != null) await api.SetSpeedLimitsAsync(ActiveSpeedLimits(updated), ct).ConfigureAwait(false);
                 RunInStateLock(() => _config.SpeedLimits = updated);
                 _configStore.Save(_config);
             }
@@ -40,7 +40,7 @@ public sealed partial class VpnController
                 // The controller may have accepted the PUT even if its response was lost.
                 if (api != null)
                 {
-                    try { await api.SetSpeedLimitsAsync(previous, CancellationToken.None).ConfigureAwait(false); }
+                    try { await api.SetSpeedLimitsAsync(ActiveSpeedLimits(previous), CancellationToken.None).ConfigureAwait(false); }
                     catch { throw new InvalidOperationException(AppLocalization.T("limits.unsynced")); }
                 }
                 throw new InvalidOperationException(AppLocalization.T("limits.failed"));

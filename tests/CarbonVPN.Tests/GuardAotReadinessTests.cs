@@ -40,7 +40,7 @@ public sealed class GuardAotReadinessTests
         int reqLen = BinaryPrimitives.ReadInt32LittleEndian(framedReq.AsSpan(0, 4));
         string reqJson = Encoding.UTF8.GetString(framedReq, 4, reqLen);
 
-        Assert.Contains("\"version\":1", reqJson, StringComparison.Ordinal);
+        Assert.Contains("\"version\":2", reqJson, StringComparison.Ordinal);
         Assert.Contains("\"command\":2", reqJson, StringComparison.Ordinal);
         Assert.Contains("\"yaml\":\"mode: rule\\n\"", reqJson, StringComparison.Ordinal);
         Assert.Contains("\"apiPort\":28756", reqJson, StringComparison.Ordinal);
@@ -77,7 +77,7 @@ public sealed class GuardAotReadinessTests
         string respJson = Encoding.UTF8.GetString(framedResp, 4, respLen);
 
         Assert.Contains("\"ok\":true", respJson, StringComparison.Ordinal);
-        Assert.Contains("\"protocolVersion\":1", respJson, StringComparison.Ordinal);
+        Assert.Contains("\"protocolVersion\":2", respJson, StringComparison.Ordinal);
         Assert.Contains("\"coreRunning\":true", respJson, StringComparison.Ordinal);
         Assert.Contains("\"corePid\":4242", respJson, StringComparison.Ordinal);
         Assert.Contains("\"ownedByCaller\":true", respJson, StringComparison.Ordinal);

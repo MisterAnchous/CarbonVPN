@@ -150,7 +150,7 @@ jobs:
 
       - name: Run isolated Go core loopback tests
         run: |
-          python scripts/Test-CarbonCore.py
+          .\scripts\Test-CarbonForkUpdate.ps1
 
       - name: Build React UI
         run: |
@@ -175,6 +175,8 @@ jobs:
           if ($LASTEXITCODE) { throw "UI startup tests failed" }
           python scripts/Test-UiFeatures.py
           if ($LASTEXITCODE -ne 0) { throw "Test-UiFeatures.py failed ($LASTEXITCODE)" }
+          python scripts/Test-RoadmapUi.py
+          if ($LASTEXITCODE -ne 0) { throw "Test-RoadmapUi.py failed ($LASTEXITCODE)" }
           python scripts/Test-UiMotion.py
           if ($LASTEXITCODE -ne 0) { throw "Test-UiMotion.py failed ($LASTEXITCODE)" }
 
@@ -183,6 +185,7 @@ jobs:
           $version = '${{ steps.meta.outputs.version }}'
           dotnet build CarbonVPN.sln -c Release -p:Platform=x64 -p:Version=$version -warnaserror
           if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+          $env:CARBONVPN_TEST_SING_BOX = .\scripts\Get-LoopbackServer.ps1
           $env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path 'src\CarbonVPN.App\bin\x64\Release\net10.0-windows\runtime').Path
           dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated" --results-directory artifacts/test-results --logger "trx;LogFileName=isolated-tests.trx"
           if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }

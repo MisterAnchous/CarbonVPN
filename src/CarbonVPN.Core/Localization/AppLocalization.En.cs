@@ -5,6 +5,12 @@ public static partial class AppLocalization
     private static readonly IReadOnlyDictionary<string, string> EnStrings = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         // WPF / App / Tray / Dialogs
+        ["core.versionMismatch"] = "The app, service or core versions do not match. Install all CarbonVPN components from one package.",
+        ["recovery.invalid"] = "Choose at least one valid country for failover.",
+        ["recovery.none"] = "No available servers in the selected countries",
+        ["recovery.failed"] = "Could not verify the new server. Checking the connection.",
+        ["recovery.unavailable"] = "No eligible replacement servers",
+        ["recovery.restore"] = "Could not restore the previous route. Check the connection.",
         ["app.splash.loading"] = "Loading…",
         ["app.splash.minimize"] = "Minimize",
         ["app.splash.minimizeToTray"] = "Minimize to tray",
@@ -52,6 +58,8 @@ public static partial class AppLocalization
         ["app.tray.openWindow"] = "Open CarbonVPN",
         ["app.tray.connectVpn"] = "Connect VPN",
         ["app.tray.disconnectVpn"] = "Disconnect VPN",
+        ["app.tray.cancelStart"] = "Cancel connection",
+        ["app.tray.status.offline"] = "CarbonVPN: Waiting for network",
         ["app.tray.autoMode"] = "Auto · {0}",
         ["app.tray.autoModeNoCountry"] = "Auto mode",
         ["app.tray.favoritesMenu"] = "Favorite servers",

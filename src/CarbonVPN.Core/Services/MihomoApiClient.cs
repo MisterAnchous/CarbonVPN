@@ -138,6 +138,70 @@ public sealed class MihomoApiClient : IDisposable
         await _http.GetFromJsonAsync<MainRoute>(resolve ? "/carbon/main?resolve=1" : "/carbon/main", ct).ConfigureAwait(false)
         ?? throw new InvalidDataException();
 
+    internal async Task<int[][]> GameSamplesAsync(string region, string[] servers, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(13));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/carbon/game")
+            { Content = JsonContent.Create(new { region, servers }) };
+        using var response = await _streamHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, limit.Token)
+            .ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        await response.Content.LoadIntoBufferAsync(4096, limit.Token).ConfigureAwait(false);
+        var rows = await response.Content.ReadFromJsonAsync<int[][]>(limit.Token).ConfigureAwait(false);
+        if (rows == null || rows.Length != servers.Length ||
+            rows.Any(row => row is not { Length: 8 } || row.Any(v => v is < 0 or > 15000)))
+            throw new InvalidDataException();
+        return rows;
+    }
+
+    internal async Task<string[]> ReadHealthAsync(CancellationToken ct)
+    {
+        using var limit = ResponseDeadline(ct);
+        using var response = await _http.GetAsync("/carbon/health", HttpCompletionOption.ResponseHeadersRead,
+            limit.Token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        await response.Content.LoadIntoBufferAsync(256 * 1024, limit.Token).ConfigureAwait(false);
+        var hints = await response.Content.ReadFromJsonAsync<string[]>(limit.Token).ConfigureAwait(false);
+        if (hints is not { Length: <= 256 } || hints.Any(s => s is not
+            ("MAIN-VPN" or MihomoConfigGenerator.SmartGoogleAiGroupName or MihomoConfigGenerator.ChromeUdpGroup) &&
+            (s == null || !s.StartsWith("TUNNEL_", StringComparison.Ordinal) || !Protection.CoreConfigSchema.IsValidTunnelId(s[7..]))))
+            throw new InvalidDataException();
+        return hints;
+    }
+
+    internal async Task<string> SelectorAsync(string group, CancellationToken ct)
+    {
+        using var limit = ResponseDeadline(ct);
+        using var response = await _http.GetAsync("/proxies/" + Uri.EscapeDataString(group),
+            HttpCompletionOption.ResponseHeadersRead, limit.Token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        await response.Content.LoadIntoBufferAsync(8 * 1024 * 1024, limit.Token).ConfigureAwait(false);
+        using var data = await response.Content.ReadFromJsonAsync<JsonDocument>(limit.Token).ConfigureAwait(false);
+        if (data == null || !data.RootElement.TryGetProperty("now", out var value) ||
+            value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: > 0 and <= 512 } name)
+            throw new InvalidDataException();
+        return name;
+    }
+
+    private static readonly string[] ExitChecks =
+        ["https://cp.cloudflare.com/generate_204", "https://www.gstatic.com/generate_204"];
+
+    internal Task<bool> CheckRouteAsync(string name, CancellationToken ct) => CheckRouteAsync(name, ExitChecks, ct);
+
+    internal async Task<bool> CheckRouteAsync(string name, IReadOnlyList<string> urls, CancellationToken ct)
+    {
+        if (urls.Count is < 1 or > 2) throw new ArgumentOutOfRangeException(nameof(urls));
+        foreach (var url in urls)
+        {
+            var result = await MeasureDelayDetailedAsync(name, url, 1400, "204", ct).ConfigureAwait(false);
+            if (result.DelayMs > 0) return true;
+            // A controller failure is not evidence that a proxy failed.
+            if (result.HttpStatusCode is not (503 or 504)) throw new InvalidDataException();
+        }
+        return false;
+    }
+
     internal async Task<CoreTraffic> ReadTrafficAsync(CancellationToken ct, string? session = null, long cursor = 0) =>
         await _http.GetFromJsonAsync<CoreTraffic>($"/carbon/traffic?session={session}&after={cursor}", ct).ConfigureAwait(false)
         ?? throw new InvalidDataException(AppLocalization.T("insights.noTrafficData"));

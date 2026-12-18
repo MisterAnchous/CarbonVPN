@@ -1,6 +1,7 @@
 import { serverId, serverLabel, targetLabel } from '../utils/servers';
 import { ImportConfirmation, importPrompt, type ImportPrompt } from './ImportConfirmation';
 import { SourceDialog } from './SourceDialog';
+import { MainRecovery } from './RouteRecovery';
 import { CompatibilityDialog } from './CompatibilityDialog';
 import { profilesOf } from '../subscriptions';
 import { RefreshGlyph } from '../motion';
@@ -336,6 +337,10 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
 
   const handlePowerClick = () => {
     if (isBusyCore) return;
+    if (state.waitingForNetwork && !state.coreRunning) {
+      onStopCore();
+      return;
+    }
     if (state.coreRunning && state.guardEnabled && state.mainVpnEnabled && mode === 'mainOn') {
       setModal('lock');
       return;
@@ -895,6 +900,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
               </button>
             </Dialog>
           )}
+          <div className="dashboard-options">
           <div
             className={`lte-strip rounded-xl border transition-colors ${
               state.hotspotLteMode ? 'lte-active' : 'bg-[#0d0d10] border-[#24242a]'
@@ -979,6 +985,8 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
             )}
           </div>
 
+          <MainRecovery state={state} sync={onSyncState} />
+          </div>
           <section className="server-list">
             <div className="server-tools">
               {compact && <div className="mini-state">{mode === 'mainOn' ? exit : label}</div>}

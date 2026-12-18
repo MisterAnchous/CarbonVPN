@@ -569,3 +569,55 @@ diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
  		if uploadTotal > 0 {
  			manager.PushUploaded(uploadTotal)
  		}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -15,6 +15,7 @@
+ 	"github.com/metacubex/mihomo/common/atomic"
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/carbon"
+ 	"github.com/metacubex/mihomo/component/loopback"
+ 	"github.com/metacubex/mihomo/component/nat"
+ 	"github.com/metacubex/mihomo/component/process"
+@@ -625,6 +626,7 @@
+ }
+ 
+ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {
++	carbon.DialFailed(proxy.Name())
+ 	if rule == nil {
+ 		log.Warnln("[%s] dial %s %s --> %s error: %s", strings.ToUpper(metadata.NetWork.String()), proxy.Name(), metadata.SourceDetail(), metadata.RemoteAddress(), err.Error())
+ 	} else {
+@@ -683,5 +685,10 @@
+ 
+ 				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
+ 					log.Debugln("%s UDP is not supported", adapter.Name())
++					// An explicit VPN route must not fall through to a later
++					// DIRECT rule or the implicit direct default.
++					if carbon.HealthGroup(ada) || carbon.IsServer(ada) {
++						return proxies["REJECT"], rule, nil
++					}
+ 					continue
+ 				}
+diff --git a/constant/adapters.go b/constant/adapters.go
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -308,6 +308,6 @@
+ 	return &packetAdapter{
+ 		packet,
+ 		metadata,
+-		packet.LocalAddr().String(),
++		carbonPacketKey(packet, metadata),
+ 	}
+ }
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -276,3 +276,7 @@
+ 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
++	// The controller returns this result, not the per-URL health cache.
++	if !satisfied {
++		return 0, fmt.Errorf("unexpected HTTP status during exit check")
++	}
+ 	t = uint16(time.Since(start) / time.Millisecond)
+ 	if t == 0 {

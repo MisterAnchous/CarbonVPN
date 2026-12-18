@@ -146,6 +146,8 @@ internal sealed class RoutingEngine
     public bool RuDirectApplied { get; private set; }
     public bool MainDirect => _mainDirect;
     public bool MainConfirmed => _mainConfirmed;
+    internal RecoveryRoute[] RecoveryRoutes { get; private set; } = [];
+    internal string? MainSelector => _rawActiveMainNode;
     public bool HasMoscowServers => _hasMoscowServers;
     public bool FaceitWebBlocked => _faceitWebBlocked;
     public IReadOnlyList<string> ConfigWarnings => _configWarnings;
@@ -158,6 +160,7 @@ internal sealed class RoutingEngine
         IReadOnlyList<CountrySummary> countries)
     {
         GeminiConflicts = new RouteAnalyzer(generated.Plan).GeminiConflicts();
+        RecoveryRoutes = generated.RecoveryRoutes;
         _configWarnings = generated.Warnings;
         AdBlockApplied = generated.AdBlockApplied;
         RuDirectApplied = generated.RuDirectApplied;
@@ -563,6 +566,7 @@ internal sealed class RoutingEngine
         Func<string?, string?> resolveServerKey)
     {
         if (!Enum.IsDefined(rule.RouteMode)) throw new ArgumentException(AppLocalization.T("routing.invalidTunnelId"));
+        if (!RecoveryPolicy.Valid(rule.Recovery)) throw new ArgumentException(AppLocalization.T("recovery.invalid"));
         TunnelRule copy = rule.Clone();
         if (copy.RouteMode == TunnelRouteMode.PinnedServer)
         {
@@ -600,6 +604,9 @@ internal sealed class RoutingEngine
 
         int idx = config.Tunnels.FindIndex(t => string.Equals(t.Id, copy.Id, StringComparison.OrdinalIgnoreCase));
         TunnelRule? previousRule = idx >= 0 ? config.Tunnels[idx].Clone() : null;
+        if (previousRule != null && copy.RouteMode == previousRule.RouteMode && copy.TargetKey == previousRule.TargetKey &&
+            copy.Recovery.SameRules(previousRule.Recovery))
+            copy.Recovery = previousRule.Recovery.Copy();
         TunnelRuntimeStatus? previousStatus = CloneRawTunnelStatus(copy.Id);
 
         if (idx >= 0)
@@ -1230,6 +1237,7 @@ internal sealed class RoutingEngine
         previous.Enabled == updated.Enabled &&
         previous.AlwaysOn == updated.AlwaysOn &&
         previous.KillSwitch == updated.KillSwitch &&
+        previous.Recovery.SameRules(updated.Recovery) &&
         previous.RouteMode == updated.RouteMode &&
         string.Equals(previous.TargetKey, updated.TargetKey, StringComparison.Ordinal) &&
         previous.IsBuiltInPreset == updated.IsBuiltInPreset &&
@@ -1411,7 +1419,8 @@ internal sealed class RoutingEngine
         MihomoApiClient? api,
         bool isRunning,
         bool includeMatchingSelectors,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? keepNode = null)
     {
         if (api is null || !isRunning)
         {
@@ -1431,6 +1440,8 @@ internal sealed class RoutingEngine
                 bool belongsToSmartGroup = conn.Chains.Contains(
                     MihomoConfigGenerator.SmartGoogleAiGroupName,
                     StringComparer.Ordinal);
+                if (belongsToSmartGroup && keepNode != null && conn.Chains.Contains(keepNode, StringComparer.Ordinal))
+                    return false;
                 bool matchesGoogleAiSelectors = includeMatchingSelectors &&
                     ConnectionMatchesSelectors(
                         conn,

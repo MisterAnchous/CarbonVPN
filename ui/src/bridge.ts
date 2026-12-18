@@ -1,6 +1,9 @@
 import { translate, type Language } from './i18n';
+import type { GameRequest, GameResult } from './game';
 import type {
   AntiDpiSettingsPayload,
+  VpsResult,
+  RecoveryPolicy,
   BridgeError,
   SmartRuleKey,
   AppSpeedLimit,
@@ -39,6 +42,7 @@ export interface TunnelDraftState {
   enabled: boolean;
   alwaysOn: boolean;
   killSwitch: boolean;
+  recovery?: RecoveryPolicy;
   routeMode: TunnelRouteMode;
   targetKey: string;
   processes: string[];
@@ -287,6 +291,17 @@ class HostBridge {
   createChain = (firstId: string, exitId: string) => this.invoke<AppStateSnapshot>('createChain', { firstId, exitId });
   deleteChain = (id: string) => this.invoke<AppStateSnapshot>('deleteChain', { id });
   saveTunnel = (tunnel: TunnelRule) => this.invoke<AppStateSnapshot>('saveTunnel', tunnel);
+  setMainRecovery = (policy: RecoveryPolicy) => this.invoke<AppStateSnapshot>('setMainRecovery', policy);
+  retryRoutes = () => this.invoke<AppStateSnapshot>('retryRoutes');
+  game = (action: string, options: GameRequest = {}) => this.invoke<GameResult>('game', { action, ...options });
+  personalServer = (action: string, token?: string, details?: {
+    address?: string; country?: string; port?: number; password?: string; fingerprint?: string;
+  }) => this.invoke<VpsResult>('personalServer', { action, token, confirm: action !== 'cancel', ...details }, 210000);
+  zapret = (action: string, mode = 0, catalog?: string) =>
+    this.invoke<AppStateSnapshot>('zapret', { action, mode, confirmDirect: mode !== 0, catalog }, 80000);
+  setSimpleMode = (settings: { enabled: boolean; express?: boolean; recovery?: RecoveryPolicy;
+    autostart?: boolean; autoUpdate?: boolean; ruDirect?: boolean }) =>
+    this.invoke<AppStateSnapshot>('setSimpleMode', settings);
   setTunnelFavorite = (id: string, isFavorite: boolean) =>
     this.invoke<AppStateSnapshot>('setTunnelFavorite', { id, isFavorite });
   setFavoriteServers = (serverNames: string[]) =>

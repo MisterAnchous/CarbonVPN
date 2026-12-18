@@ -21,7 +21,12 @@ internal enum CoreCommand
     Status = 1,
     StartCore = 2,
     WriteConfig = 3,
-    StopCore = 4
+    StopCore = 4,
+    ZapretStatus = 5,
+    ZapretFile = 6,
+    ZapretStart = 7,
+    ZapretStop = 8,
+    ZapretRemove = 9
 }
 
 internal sealed record CoreIpcRequest(
@@ -30,20 +35,25 @@ internal sealed record CoreIpcRequest(
     string? Yaml = null,
     int ApiPort = 0,
     string? ApiSecret = null,
-    string? Language = null);
+    string? Language = null,
+    int Component = 0,
+    byte[]? FileBytes = null,
+    int ZapretMode = 0);
 
 internal sealed record CoreIpcResponse(
     bool Ok,
     string? ErrorCode = null,
     string? ErrorMessage = null,
-    int ProtocolVersion = CoreProtocol.Version,
+    [property: JsonRequired] int ProtocolVersion = CoreProtocol.Version,
     bool CoreRunning = false,
     int CorePid = 0,
     string? ConfigPath = null,
     bool OwnedByCaller = false,
     bool WfpGuardEnabled = false,
     int? LastExitCode = null,
-    string? RecentLogs = null);
+    string? RecentLogs = null,
+    bool ZapretInstalled = false,
+    int ZapretMode = 0);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -54,7 +64,9 @@ internal sealed partial class CoreIpcJsonContext : JsonSerializerContext;
 
 internal static class CoreProtocol
 {
-    internal const int Version = 1;
+    // Version 2 adds component lifecycle messages and requires both peers
+    // to agree on the service contract before accepting a session.
+    internal const int Version = 2;
     internal const int MaxRequestBytes = 8 * 1024 * 1024;
     internal const int MaxResponseBytes = 256 * 1024;
     internal const int MinApiPort = 1024;
@@ -87,8 +99,14 @@ internal static class CoreProtocol
     internal static Task<CoreIpcRequest> ReadRequestAsync(Stream stream, int maxBytes, CancellationToken ct) =>
         ReadMessageAsync(stream, CoreIpcJsonContext.Default.CoreIpcRequest, maxBytes, ct);
 
-    internal static Task<CoreIpcResponse> ReadResponseAsync(Stream stream, int maxBytes, CancellationToken ct) =>
-        ReadMessageAsync(stream, CoreIpcJsonContext.Default.CoreIpcResponse, maxBytes, ct);
+    internal static async Task<CoreIpcResponse> ReadResponseAsync(Stream stream, int maxBytes, CancellationToken ct)
+    {
+        var response = await ReadMessageAsync(stream, CoreIpcJsonContext.Default.CoreIpcResponse, maxBytes, ct)
+            .ConfigureAwait(false);
+        if (response.ProtocolVersion != Version)
+            throw new InvalidDataException(AppLocalization.T("core.versionMismatch"));
+        return response;
+    }
 
     internal static Task<T> ReadMessageAsync<T>(Stream stream, int maxBytes, CancellationToken ct) =>
         ReadMessageAsync(stream, ResolveTypeInfo<T>(), maxBytes, ct);

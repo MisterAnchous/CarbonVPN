@@ -7,7 +7,8 @@ import { RefreshGlyph, useDeepSleepBlocker, usePresentationState } from '../moti
 import type { EditSubscription, ImportPreview, SubscriptionChange, SubscriptionView } from '../types';
 import { Dialog } from './Controls';
 
-export function SourceDialog({ welcome, customDataFolder, edit, profile, close, available = [], initialPreview = null }: {
+export function SourceDialog({ welcome, withoutSubscription, customDataFolder, edit, profile, close, available = [], initialPreview = null }: {
+  withoutSubscription?: () => void;
   welcome?: (token: string) => Promise<void>;
   customDataFolder?: boolean;
   edit: EditSubscription;
@@ -330,6 +331,9 @@ export function SourceDialog({ welcome, customDataFolder, edit, profile, close, 
         <p className="privacy-note"><LockKeyhole size={14} />{t('sourceDialog.privacyNote')}</p>
       </>}
       {link && <p className="muted">{t('sourceDialog.matchNote')}</p>}
+      {welcome && !preview && !camera && withoutSubscription &&
+        <button type="button" className="soft w-full" disabled={busy}
+          onClick={() => { close(); withoutSubscription(); }}>{t('zap.skip')}</button>}
       {error && <p role="alert" className="error-box">{error}</p>}
       <div className="dialog-actions">
         <button type="button" className="soft" disabled={busy} onClick={close}>{t('common.cancel')}</button>

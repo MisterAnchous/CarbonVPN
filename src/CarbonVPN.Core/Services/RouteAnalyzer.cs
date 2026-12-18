@@ -112,7 +112,7 @@ internal sealed class RouteAnalyzer(RoutePlan plan)
             foreach (var other in competing)
                 if (!conflicts.Any(c => c.Earlier == rule.Priority && c.Later == other.Priority))
                     conflicts.Add(new(rule.Priority, other.Priority, "competing", other.Value,
-                        rule.Source.ToString(), rule.TunnelId, other.TunnelId));
+                        rule.SourceName, rule.TunnelId, other.TunnelId));
         }
         string dns = "default";
         if (host != "")
@@ -127,7 +127,7 @@ internal sealed class RouteAnalyzer(RoutePlan plan)
             }
             if (resolvers is List<string> list) dns = (rule with { Dns = list }).DnsMode;
         }
-        return new(rule.Priority, rule.Source.ToString(), rule.Kind, rule.Value, rule.TunnelId,
+        return new(rule.Priority, rule.SourceName, rule.Kind, rule.Value, rule.TunnelId,
             rule.Target, rule.Fallback, dns, missing, rule.Reason);
     }
 
@@ -142,7 +142,7 @@ internal sealed class RouteAnalyzer(RoutePlan plan)
             // Stale observations, unrelated routes and moves between equivalent exits
             // cannot justify closing a socket. Only consider IDs sampled before reload.
             if (prior.Target == after.Target || !c.Chains.Contains(prior.Group) ||
-                c.Chains.Contains(after.Target) || (prior.TunnelId == null && after.TunnelId == null)) continue;
+                c.Chains.Contains(after.Target) || !prior.Editable && !after.Editable) continue;
             yield return (c.Id, new(query.ProcessName, query.Host.Length > 0 ? query.Host : query.DestinationIp,
                 prior.Target, after.Target));
         }
@@ -183,7 +183,7 @@ internal sealed class RouteAnalyzer(RoutePlan plan)
                     !shadow ? "overlap" : earlier.Kind == later.Kind && Same(earlier.Value, later.Value)
                     ? "duplicate" : "shadow";
                 result.Add(new(earlier.Priority, later.Priority, reason, later.Value,
-                    earlier.Source.ToString(), earlier.TunnelId, later.TunnelId));
+                    earlier.SourceName, earlier.TunnelId, later.TunnelId));
                 if (shadow) break;
             }
         }

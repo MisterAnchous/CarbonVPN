@@ -1008,7 +1008,8 @@ public sealed partial class GeminiCalibrationService : IDisposable
         int maxCandidates = MaxCandidatesPerRun,
         Func<string, CancellationToken, Task<int?>>? measureDelayAsync = null,
         bool fastReturnOnFirstClean = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool verifyReserve = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(nodes);
@@ -1031,9 +1032,22 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 _reserveNodes.RemoveAll(n => !availableNames.Contains(n));
             }
 
+            async Task<string?> NextReserve(string? exclude)
+            {
+                while (TryDequeueReserveNode(availableNames, exclude, out var candidate))
+                {
+                    if (!verifyReserve) return candidate;
+                    var result = await prober.ProbeApiAsync(candidate!, ct).ConfigureAwait(false);
+                    if (result.Verdict == GeminiProbeVerdict.Clean) return candidate;
+                    if (result.Verdict == GeminiProbeVerdict.GeoBlocked)
+                        RecordBlockedNode(candidate!, DateTimeOffset.UtcNow);
+                }
+                return null;
+            }
+
             if (string.IsNullOrWhiteSpace(currentActiveNode) || !availableNames.Contains(currentActiveNode))
             {
-                if (TryDequeueReserveNode(availableNames, excludeNode: null, out string? reserveCandidate))
+                if (await NextReserve(null).ConfigureAwait(false) is { } reserveCandidate)
                 {
                     await applyNodeAsync(reserveCandidate!, ct).ConfigureAwait(false);
                     DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -1098,7 +1112,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 if (probe.Verdict == GeminiProbeVerdict.NetworkError)
                 {
                     // Second consecutive NetworkError: immediate failover (short network cooldown, separate from 30-min geo-block).
-                    if (TryDequeueReserveNode(availableNames, excludeNode: currentActiveNode, out string? reserveAfterNetErr))
+                    if (await NextReserve(currentActiveNode).ConfigureAwait(false) is { } reserveAfterNetErr)
                     {
                         RecordFailedNode(currentActiveNode, checkedAt);
                         await applyNodeAsync(reserveAfterNetErr!, ct).ConfigureAwait(false);
@@ -1278,10 +1292,10 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 return GeminiWatchdogOutcome.Healthy;
             }
 
-            // GeoBlocked detected on current active node: instant failover to hot reserve without extra reserve probes.
+            // A previously clean reserve may have become blocked since calibration.
             RecordBlockedNode(currentActiveNode, checkedAt);
 
-            if (TryDequeueReserveNode(availableNames, excludeNode: currentActiveNode, out string? nextReserve))
+            if (await NextReserve(currentActiveNode).ConfigureAwait(false) is { } nextReserve)
             {
                 await applyNodeAsync(nextReserve!, ct).ConfigureAwait(false);
                 DateTimeOffset switchedAt = DateTimeOffset.UtcNow;

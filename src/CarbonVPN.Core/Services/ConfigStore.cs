@@ -732,8 +732,12 @@ public sealed class ConfigStore
                 Invalid(t.Processes) || Invalid(t.ProcessPaths) || Invalid(t.Domains) || Invalid(t.IpCidrs)) ||
             config.Tunnels.DistinctBy(t => t.Id, StringComparer.OrdinalIgnoreCase).Count() != config.Tunnels.Count)
             throw new InvalidDataException(AppLocalization.T("config.readFailed"));
-        if (!AppSpeedLimit.ValidRules(config.SpeedLimits))
+        if (!GameRoutes.ValidSettings(config) || !AppSpeedLimit.ValidRules(config.SpeedLimits))
             throw new InvalidDataException(AppLocalization.T("limits.invalid"));
+        if (!RecoveryPolicy.Valid(config.MainRecovery) || config.Tunnels.Any(t => !RecoveryPolicy.Valid(t.Recovery)))
+            throw new InvalidDataException(AppLocalization.T("recovery.invalid"));
+        if (config.ZapretPreference != 0 && !CarbonVPN.Protection.ZapretBundle.ValidChoice(config.ZapretPreference))
+            throw new InvalidDataException(AppLocalization.T("config.readFailed"));
     }
 
     private void SaveConfigJsonInternal(AppConfig config, bool persistSubscription = false)

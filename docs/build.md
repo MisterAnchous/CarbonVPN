@@ -22,7 +22,7 @@ npm --prefix ui run build
 dotnet build CarbonVPN.sln -c Release -p:Platform=x64
 ```
 
-The desktop output is in `src/CarbonVPN.App/bin/x64/Release/net10.0-windows/`. The core script checks the upstream revision, applies the patch and overlay, verifies Go modules and vendors dependencies. No geo databases are required. The development fallback at `runtime/mihomo.exe` lacks the CarbonVPN extensions. Use the patched core for tests and packaging.
+The desktop output is in `src/CarbonVPN.App/bin/x64/Release/net10.0-windows/`. The core script checks the upstream revision, applies the patch and overlay, verifies Go modules and vendors dependencies. No geo databases are required. The client checks the version reported by the running core against the embedded [build manifest](../core/upstream.json). Build the patched core first. The unmodified development fallback at `runtime/mihomo.exe` cannot start a supported session. Keep the service and client from the same build.
 
 ## Test without TUN
 
@@ -30,15 +30,22 @@ The core test needs Python 3. The UI tests also need Python Playwright and its C
 
 ```powershell
 $env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path .\src\CarbonVPN.App\bin\x64\Release\net10.0-windows\runtime).Path
+$env:CARBONVPN_TEST_SING_BOX = .\scripts\Get-LoopbackServer.ps1
 dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated"
-python scripts/Test-CarbonCore.py
+.\scripts\Test-CarbonForkUpdate.ps1
 .\scripts\Test-UpdateIsolation.ps1
+.\scripts\Test-UpdatePayload.ps1
 .\scripts\Test-ReleaseSigningIsolation.ps1
 python -m pip install playwright
 python -m playwright install chromium
+python scripts/Test-UiStartup.py
 python scripts/Test-UiFeatures.py
+python scripts/Test-RoadmapUi.py
+python scripts/Capture-Readme.py --test-only
 python scripts/Test-UiMotion.py
 ```
+
+[Get-LoopbackServer.ps1](../scripts/Get-LoopbackServer.ps1) downloads a separate test-only sing-box release into `artifacts` if missing and checks the archive and extracted Windows binary. The tests use generated credentials and loopback addresses. The optional [Debian SSH lifecycle test](../tests/VpsLoopbackLab/README.md) runs separately.
 
 Run `CarbonVPN.exe --preview` for the desktop preview or `--self-test` for the WebView2 bridge check. Neither starts TUN. Normal startup and `--start-on-launch` can affect networking. `--minimized` starts in the tray. Reserve [system-level Guard testing](guard-validation.md) for a disposable Windows VM.
 

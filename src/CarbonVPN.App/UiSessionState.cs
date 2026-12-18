@@ -17,7 +17,7 @@ internal sealed class UiSessionState
 
     private static readonly HashSet<string> AllowedTabs = new(StringComparer.Ordinal)
     {
-        "dashboard", "tunnels", "radar", "settings"
+        "dashboard", "tunnels", "radar", "game", "settings"
     };
 
     private static readonly HashSet<string> AllowedMonitorTabs = new(StringComparer.Ordinal)
@@ -37,6 +37,8 @@ internal sealed class UiSessionState
     private JsonElement? _tunnelDraft;
     private bool _hasActiveModalBlocker;
     private WindowPlacementPreferences? _windowPlacement;
+
+    internal string ActiveTab { get { lock (_gate) return _activeTab; } }
 
     internal bool HasActiveModalBlocker
     {
@@ -86,7 +88,7 @@ internal sealed class UiSessionState
                 catProp.ValueKind == JsonValueKind.Number &&
                 catProp.TryGetInt32(out int category))
             {
-                _settingsCategory = Math.Clamp(category, 0, 5);
+                _settingsCategory = Math.Clamp(category, 0, 6);
             }
 
             if (payload.TryGetProperty("dashboardSearch", out JsonElement searchProp) &&

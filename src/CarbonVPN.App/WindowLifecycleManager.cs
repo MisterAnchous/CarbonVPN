@@ -141,10 +141,7 @@ internal sealed class WindowLifecycleManager : IDisposable
 
         if (OffscreenForTests)
         {
-            window.ShowActivated = false;
-            window.WindowStartupLocation = WindowStartupLocation.Manual;
-            window.Left = -10000;
-            window.Top = -10000;
+            window.PrepareForBackgroundTest();
         }
         else
         {

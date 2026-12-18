@@ -23,6 +23,7 @@ public partial class MainWindow : Window
 {
     private (string SourceToken, ReviewedImport Review)? _review;
     private string? _diagnostics;
+    private DiagnosticReports? Reports => (System.Windows.Application.Current as App)?.Reports;
     private const string VirtualHostName = "app.carbonvpn.local";
     private const string EntryUrl = "https://app.carbonvpn.local/index.html";
     private const int WmNcLButtonDown = 0x00A1;
@@ -278,6 +279,7 @@ public partial class MainWindow : Window
 
     private async Task InitializeWebViewCoreAsync()
     {
+        Reports?.Record(ReportKind.UiOpen);
         ArmSplashFallbackTimer(TimeSpan.FromSeconds(12));
 
         CoreWebView2Environment? env = null;
@@ -322,6 +324,8 @@ public partial class MainWindow : Window
         WebView.DefaultBackgroundColor = Drawing.Color.FromArgb(255, 11, 13, 16);
 
         var core = WebView.CoreWebView2;
+        if (Reports is { } reports && ushort.TryParse(env.BrowserVersionString.Split('.')[0], out var major))
+            reports.WebView = major;
         try
         {
             int browserPid = checked((int)core.BrowserProcessId);
@@ -376,6 +380,24 @@ public partial class MainWindow : Window
         args.Handled = true;
     }
 
+    private bool _backgroundTest;
+
+    internal void PrepareForBackgroundTest()
+    {
+        // Keep a real WPF/WebView2 render target. Hide it in the compositor before the
+        // first Show, including the native splash frame, rather than hiding it afterwards.
+        if (IsVisible)
+            throw new InvalidOperationException("Test window was already shown.");
+
+        ShowActivated = false;
+        ShowInTaskbar = false;
+        var hwnd = new WindowInteropHelper(this).EnsureHandle();
+        const int dwmwaCloak = 13;
+        int enabled = 1;
+        Marshal.ThrowExceptionForHR(DwmSetWindowAttribute(hwnd, dwmwaCloak, ref enabled, sizeof(int)));
+        _backgroundTest = true;
+    }
+
     public void ShowAndActivate()
     {
         if (_closingDisposed)
@@ -394,6 +416,9 @@ public partial class MainWindow : Window
         }
 
         HandleWindowActivityChanged();
+
+        if (_backgroundTest)
+            return;
 
         Activate();
         Topmost = true;
@@ -558,6 +583,7 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        Reports?.Record(ReportKind.UiClose);
         IsVisibleChanged -= OnWindowIsVisibleChanged;
         SourceInitialized -= OnWindowSourceInitialized;
         StateChanged -= OnWindowStateChanged;
@@ -665,13 +691,22 @@ public partial class MainWindow : Window
         if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited
             or CoreWebView2ProcessFailedKind.RenderProcessExited
             or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+        {
+            Reports?.Record(e.ProcessFailedKind switch
+            {
+                CoreWebView2ProcessFailedKind.BrowserProcessExited => ReportKind.BrowserExit,
+                CoreWebView2ProcessFailedKind.RenderProcessExited => ReportKind.RenderExit,
+                _ => ReportKind.RenderHang
+            }, ReportArea.Window);
             ShowUiFailure();
+        }
     }
 
     private object ShowUiFailure()
     {
         if (!_closingDisposed && !_uiFailed)
         {
+            Reports?.Record(ReportKind.UiFailed, ReportArea.Window);
             _uiFailed = true;
             _uiRevealed = false;
             UiReadyReceived = false;

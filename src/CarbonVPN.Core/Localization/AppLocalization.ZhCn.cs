@@ -5,6 +5,12 @@ public static partial class AppLocalization
     private static readonly IReadOnlyDictionary<string, string> ZhCnStrings = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         // WPF / App / Tray / Dialogs
+        ["core.versionMismatch"] = "应用、服务或核心版本不匹配。请使用同一安装包安装全部 CarbonVPN 组件。",
+        ["recovery.invalid"] = "请至少选择一个有效的故障切换国家或地区。",
+        ["recovery.none"] = "所选国家或地区没有可用服务器",
+        ["recovery.failed"] = "无法确认新服务器。正在检查连接。",
+        ["recovery.unavailable"] = "没有合适的备用服务器",
+        ["recovery.restore"] = "无法恢复之前的路由。请检查连接。",
         ["app.splash.loading"] = "正在加载…",
         ["app.splash.minimize"] = "最小化",
         ["app.splash.minimizeToTray"] = "最小化到托盘",
@@ -52,6 +58,8 @@ public static partial class AppLocalization
         ["app.tray.openWindow"] = "打开 CarbonVPN",
         ["app.tray.connectVpn"] = "开启 VPN",
         ["app.tray.disconnectVpn"] = "关闭 VPN",
+        ["app.tray.cancelStart"] = "取消连接",
+        ["app.tray.status.offline"] = "CarbonVPN：等待网络",
         ["app.tray.autoMode"] = "自动模式 · {0}",
         ["app.tray.autoModeNoCountry"] = "自动模式",
         ["app.tray.favoritesMenu"] = "收藏服务器",

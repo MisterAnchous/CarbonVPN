@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Version>2.1.4</Version>
+    <Version>2.1.5</Version>
     <TargetFramework>net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -20,6 +20,8 @@
 
   <ItemGroup>
     <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <PackageReference Include="SSH.NET" Version="2026.0.1" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.16" />
     <PackageReference Include="SQLitePCLRaw.provider.winsqlite3" Version="3.0.5" />
@@ -30,5 +32,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="../../scripts/Update-Payload.ps1" LogicalName="Update-Payload.ps1" />
+    <EmbeddedResource Include="Services/Vps/DeployServer.sh" LogicalName="DeployServer.sh" />
+    <EmbeddedResource Include="../../core/upstream.json" LogicalName="CarbonCore.upstream.json" />
   </ItemGroup>
 </Project>

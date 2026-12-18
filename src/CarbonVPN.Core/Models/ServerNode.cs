@@ -44,6 +44,7 @@ public sealed class ServerNode
     // Shared by one parsed response. Never stored in config.json or sent to the UI.
     internal UserChain? Chain { get; init; }
     internal Services.ClashRouting? Routing { get; set; }
+    internal bool IsPersonalServer { get; set; }
 }
 
 public sealed class ServerNodeDto
@@ -70,6 +71,8 @@ public sealed class ServerNodeDto
     public int? PingMs { get; set; }
 
     public bool CanChain { get; set; }
+    public bool RequiresHop { get; set; }
+    public bool IsPersonalServer { get; set; }
     public bool CarriesUdp { get; set; }
     public bool RequiresUdp { get; set; }
     public string? Transport { get; set; }
@@ -95,6 +98,8 @@ public sealed class ServerNodeDto
             CountryNameRu = node.CountryNameRu,
             Protocol = node.Protocol,
             CanChain = Services.UserChains.Eligible(node),
+            RequiresHop = Services.UserChains.RequiresHop(node),
+            IsPersonalServer = node.IsPersonalServer,
             CarriesUdp = Services.UserChains.CarriesUdp(node, caps),
             RequiresUdp = Services.UserChains.RequiresUdp(node),
             Transport = caps.Transport,

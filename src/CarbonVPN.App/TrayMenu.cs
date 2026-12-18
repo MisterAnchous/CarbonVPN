@@ -12,7 +12,9 @@ internal readonly record struct TrayMenuState(
     bool CoreRunning,
     bool MainVpnEnabled,
     bool Busy = false,
-    TrayQuickSelectData? QuickSelect = null);
+    TrayQuickSelectData? QuickSelect = null,
+    bool SimpleMode = false,
+    bool WaitingForNetwork = false);
 
 internal readonly record struct TrayMenuEntry(
     uint Command,
@@ -65,7 +67,11 @@ internal static class TrayMenu
             new(0, null)
         ];
 
-        if (!state.CoreRunning)
+        if (state.WaitingForNetwork)
+        {
+            entries.Add(new(DisconnectVpn, AppLocalization.T("app.tray.cancelStart"), Disabled: state.Busy));
+        }
+        else if (!state.CoreRunning)
         {
             entries.Add(new(ConnectVpn, AppLocalization.T("app.tray.connectVpn"), Disabled: state.Busy));
         }
@@ -79,7 +85,7 @@ internal static class TrayMenu
             entries.Add(new(DisconnectVpn, AppLocalization.T("app.tray.disconnectVpn"), Disabled: state.Busy));
         }
 
-        if (state.QuickSelect is { } quick)
+        if (!state.SimpleMode && state.QuickSelect is { } quick)
         {
             entries.Add(new(0, null));
 
@@ -155,8 +161,11 @@ internal static class TrayMenu
                 SubMenu: countryChildren));
         }
 
-        entries.Add(new(0, null));
-        entries.Add(new(RefreshSubscription, AppLocalization.T("app.tray.refreshSubscriptions"), Disabled: state.Busy));
+        if (!state.SimpleMode)
+        {
+            entries.Add(new(0, null));
+            entries.Add(new(RefreshSubscription, AppLocalization.T("app.tray.refreshSubscriptions"), Disabled: state.Busy));
+        }
         entries.Add(new(0, null));
         entries.Add(new(Exit, AppLocalization.T("app.tray.exit")));
         return entries;

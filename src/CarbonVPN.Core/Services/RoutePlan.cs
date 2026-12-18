@@ -2,10 +2,15 @@ namespace CarbonVPN.Core.Services;
 
 internal enum RouteSource { System, Faceit, Gemini, Tunnel, Local, Smart, Subscription, Default }
 
+internal enum RouteChange { Tunnels, Zapret, Game }
+
 internal sealed record PlannedRoute(
     int Priority, RouteSource Source, string Kind, string Value, string Group,
     string Target, string Fallback, string Expression, string? Reason, IReadOnlyList<string>? Dns = null)
 {
+    internal RouteChange? Feature { get; init; }
+    internal bool Editable => Source == RouteSource.Tunnel || Feature != null;
+    internal string SourceName => Feature?.ToString() ?? Source.ToString();
     public bool Blocked => Target == "REJECT";
     public string? TunnelId => Source == RouteSource.Tunnel ? Group["TUNNEL_".Length..] : null;
     public string DnsMode => Dns is null ? "default" :
@@ -22,6 +27,7 @@ internal sealed class RoutePlan
     private readonly Dictionary<string, List<string>> _tunnelDns = [];
     public Dictionary<string, string[]> SmartDomains { get; } = new();
     public IReadOnlyList<PlannedRoute> Rules => _rules;
+    internal string? GameTarget => _rules.FindLast(rule => rule.Feature == RouteChange.Game)?.Target;
     public Dictionary<string, object?> DnsPolicy { get; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> DirectDomains { get; } = [];
     public int Count => _rules.Count;
@@ -31,7 +37,7 @@ internal sealed class RoutePlan
     public void PresetDns(RouteSource source, string domain, List<string> servers) => _presetDns[(source, domain)] = servers;
     public void TunnelDns(string group, List<string> servers) => _tunnelDns[group] = servers;
 
-    public void Add(string expression)
+    public void Add(string expression, RouteChange? feature = null)
     {
         // Only schema-approved expressions reach serialization. AND has nested commas.
         string body = expression.EndsWith(",no-resolve", StringComparison.Ordinal) ? expression[..^11] : expression;
@@ -42,7 +48,7 @@ internal sealed class RoutePlan
         if (target == "REJECT") reason ??= Source is RouteSource.Faceit or RouteSource.Gemini or RouteSource.Default
             ? "reasonUnavailable" : "reasonBlock";
         _rules.Add(new(Count + 1, Source, body[..first], first == last ? "" : body[(first + 1)..last],
-            group, target, fallback, expression, reason));
+            group, target, fallback, expression, reason) { Feature = feature });
     }
 
     public void Truncate(int count) => _rules.RemoveRange(count, Count - count);

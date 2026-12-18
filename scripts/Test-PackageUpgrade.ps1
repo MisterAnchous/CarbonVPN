@@ -17,6 +17,7 @@ $baselineHashes = [ordered]@{
     '2.1.1' = 'dff366ac4dbb5435945382ac4a2a985ecb2efe47fac169132f48e1aaccb755bf'
     '2.1.2' = 'd0ed3a25484dfb49ddbf921097850ce9e3d099d296109292bde206bf701a3be8'
     '2.1.3' = '27c3f6a28b695dbb7ea79220d59a29250943a8ce499015f399a71919e52a91a4'
+    '2.1.4' = '108a0605f5a8ecce84cec19747e07eb8db665c81ec159e97d8efdfa37218f0bf'
 }
 
 function Test-Window([string]$Directory, [string]$Case, [switch]$ExpectFailure) {
@@ -77,6 +78,12 @@ function Test-SetupUpgrade {
         throw 'Unexpected 2.1.3 installer.'
     }
     Install-CarbonTestPackage $previousSetup '2.1.3'
+    $previousSetup = Join-Path $scratch.FullName 'CarbonVPN-Setup-2.1.4-win-x64.exe'
+    Invoke-WebRequest 'https://github.com/MisterAnchous/CarbonVPN/releases/download/v2.1.4/CarbonVPN-Setup-2.1.4-win-x64.exe' -OutFile $previousSetup -MaximumRetryCount 3
+    if ((Get-CarbonHash $previousSetup) -ne '25c87b4910380b8a1cf689af7913b7b72faa635fb1498231f49b0dfe8c52f5e7') {
+        throw 'Unexpected 2.1.4 installer.'
+    }
+    Install-CarbonTestPackage $previousSetup '2.1.4'
     $candidate = (Resolve-Path (Join-Path $ReleaseDir "CarbonVPN-Setup-$version-win-x64.exe")).Path
     Install-CarbonTestPackage $candidate $version -ReusePath
     if ([IO.File]::ReadAllText((Join-Path $dir 'CarbonVPN.mode')) -cne 'installer') { throw 'Incorrect Setup mode.' }
@@ -129,7 +136,7 @@ try {
             } finally { $old.Dispose() }
         }
         if (!$target.StartsWith($scratch.FullName + '\') -or !$target.EndsWith("upgrade-$case")) { throw 'Unexpected target.' }
-        if ($v -eq '2.1.3') {
+        if ([version]$v -ge [version]'2.1.3') {
             # Mirror the 2.1.3 updater's per-file transaction with user data alongside the client.
             $prior = Read-CarbonPayload $target -Exact
             $personal = @('profiles\local.dat','profiles\local.dat.bak','config.json','config.json.bak',

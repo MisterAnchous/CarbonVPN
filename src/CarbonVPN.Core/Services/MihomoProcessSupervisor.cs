@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using CarbonVPN.Core.Localization;
 using CarbonVPN.Protection;
 
@@ -518,6 +519,28 @@ public sealed class MihomoProcessSupervisor : IDisposable
         await api.PutConfigsAsync(configPath, force: force, ct).ConfigureAwait(false);
     }
 
+    internal static string RequiredVersion { get; } = ReadBuildVersion();
+
+    private static string ReadBuildVersion()
+    {
+        using var stream = typeof(MihomoProcessSupervisor).Assembly.GetManifestResourceStream("CarbonCore.upstream.json")
+            ?? throw new InvalidDataException();
+        using var doc = JsonDocument.Parse(stream);
+        return doc.RootElement.GetProperty("version").GetString() ?? throw new InvalidDataException();
+    }
+
+    internal static async Task<bool> IsApiReadyAsync(MihomoApiClient api, CancellationToken ct)
+    {
+        string? version;
+        try { version = await api.GetVersionAsync(ct).ConfigureAwait(false); }
+        catch (Exception ex) when (!ct.IsCancellationRequested &&
+            ex is HttpRequestException or OperationCanceledException or IOException) { return false; }
+        if (string.IsNullOrWhiteSpace(version)) return false;
+        if (version != RequiredVersion)
+            throw new InvalidDataException(AppLocalization.T("core.versionMismatch"));
+        return true;
+    }
+
     private async Task WaitForApiReadyAsync(Process proc, MihomoApiClient api, CancellationToken ct)
     {
         Stopwatch sw = Stopwatch.StartNew();
@@ -535,22 +558,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
                     : $"Mihomo exited prematurely with code {proc.ExitCode}. Output: {log}");
             }
 
-            try
-            {
-                string? version = await api.GetVersionAsync(ct).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(version))
-                {
-                    return;
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                // API not ready yet; retry briefly.
-            }
+            if (await IsApiReadyAsync(api, ct).ConfigureAwait(false)) return;
 
             await Task.Delay(150, ct).ConfigureAwait(false);
         }
@@ -575,22 +583,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
         {
             ct.ThrowIfCancellationRequested();
 
-            try
-            {
-                string? version = await api.GetVersionAsync(ct).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(version))
-                {
-                    return;
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                // API not ready yet; check if core exited in service every 3 iterations.
-            }
+            if (await IsApiReadyAsync(api, ct).ConfigureAwait(false)) return;
 
             if (++iteration % 3 == 0)
             {

@@ -5,6 +5,12 @@ public static partial class AppLocalization
     private static readonly IReadOnlyDictionary<string, string> RuStrings = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         // WPF / App / Tray / Dialogs
+        ["core.versionMismatch"] = "Версии приложения, службы или ядра не совпадают. Установите CarbonVPN из одного комплекта.",
+        ["recovery.invalid"] = "Для автопереключения выберите хотя бы одну допустимую страну.",
+        ["recovery.none"] = "Нет доступных серверов в выбранных странах",
+        ["recovery.failed"] = "Не удалось подтвердить смену сервера. Проверяем подключение.",
+        ["recovery.unavailable"] = "Нет подходящих серверов для замены",
+        ["recovery.restore"] = "Не удалось вернуть предыдущий маршрут. Проверьте подключение.",
         ["app.splash.loading"] = "Загрузка…",
         ["app.splash.minimize"] = "Свернуть",
         ["app.splash.minimizeToTray"] = "Свернуть в трей",
@@ -52,6 +58,8 @@ public static partial class AppLocalization
         ["app.tray.openWindow"] = "Открыть CarbonVPN",
         ["app.tray.connectVpn"] = "Включить VPN",
         ["app.tray.disconnectVpn"] = "Выключить VPN",
+        ["app.tray.cancelStart"] = "Отменить подключение",
+        ["app.tray.status.offline"] = "CarbonVPN: Ждём сеть",
         ["app.tray.autoMode"] = "Авторежим · {0}",
         ["app.tray.autoModeNoCountry"] = "Авторежим",
         ["app.tray.favoritesMenu"] = "Избранные серверы",

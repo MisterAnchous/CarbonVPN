@@ -42,6 +42,7 @@ public sealed partial class VpnController
             assign(latest);
             _configStore.SaveProfileJson(latest);
             latest.GuardEnabled = _config.GuardEnabled;
+            latest.RunningZapret = _config.RunningZapret;
             latest.SmartLists = _config.SmartLists;
             latest.ApiSecret = _config.ApiSecret;
             RunInStateLock(() =>

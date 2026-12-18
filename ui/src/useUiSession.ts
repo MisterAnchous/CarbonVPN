@@ -30,7 +30,7 @@ export function useUiSession(
     const current = activeTabRef.current;
     if (tab === current) return;
     if (current === 'dashboard') scroll.current = mainRef.current?.scrollTop ?? 0;
-    const order = ['dashboard', 'tunnels', 'radar', 'settings'];
+    const order = ['dashboard', 'tunnels', 'radar', 'game', 'settings'];
     setDirection(order.indexOf(tab) > order.indexOf(current) ? 1 : -1);
     setActiveTab(tab);
   }, []);
@@ -47,7 +47,7 @@ export function useUiSession(
       if (saved.activeTab) setActiveTab(saved.activeTab);
       if (saved.monitorTab) setMonitor(saved.monitorTab);
       if (typeof saved.settingsCategory === 'number') {
-        setCategory(Math.max(0, Math.min(5, saved.settingsCategory)));
+        setCategory(Math.max(0, Math.min(6, saved.settingsCategory)));
       }
       dashboardView.current = {
         search: saved.dashboardSearch ?? '',

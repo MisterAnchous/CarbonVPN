@@ -39,6 +39,8 @@
 
 [Threat model and recovery](SECURITY.md) · [Data and network requests](PRIVACY.md)
 
+**New in 2.1.5.** The app adds opt-in failover for the main route and individual tunnels, reactive Gemini checks, a simpler home screen, on-demand zapret integration in the installed app, a Debian 12 VPS wizard and pre-match CS2 route comparisons. See the [walkthrough and test limits (Russian)](docs/roadmap-214.md) before trying them. [Diagnostic reports](PRIVACY.md#diagnostics) are optional and off until you agree.
+
 ## First connection
 
 1. **Install.** Choose Setup on Windows 10 or 11 x64. Keep TUN for system-wide routing. Without admin access, extract the portable ZIP and choose System Proxy. Only apps that follow the Windows proxy use it.
@@ -95,6 +97,8 @@ For an installed copy, run Setup in the existing folder. You can delete the down
 Use the same Windows account. If an older copy opens at sign-in, check startup in **Settings → General**. If servers disappear, [check the saved files](docs/guide.md#subscription-recovery) before adding your link again.
 
 ## Build and verify
+
+The VPS wizard uses [SSH.NET and Bouncy Castle](licenses/VPS-dependencies.txt). The Windows packages exclude sing-box, zapret and WinDivert. The [isolated test suite](docs/roadmap-214.md#проверки) uses a separate, hash-checked sing-box executable.
 
 v2.0.0 has checksums only. For signed builds, [verify the detached signature](SECURITY.md#verify-a-download-before-opening-it) before running Setup. From v2.1.0, the client verifies updates with embedded public keys. See [build instructions](docs/build.md) and [release signing](docs/release-signing.md).
 

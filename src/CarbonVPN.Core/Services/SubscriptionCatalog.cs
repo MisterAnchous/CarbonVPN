@@ -235,6 +235,7 @@ internal sealed class SubscriptionCatalog(string dataDir)
         {
             node.OriginalName = node.Name;
             node.ProviderId = profile.Id;
+            node.IsPersonalServer = source.Url.Length == 0 && profile.VerifiedVpsDigest == source.BodyHash;
             node.Name = keys[node.Name];
             node.RawProxy["name"] = node.Name;
         }

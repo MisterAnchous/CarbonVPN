@@ -222,7 +222,7 @@ internal static partial class CoreErrorSanitizer
 /// <summary>
 /// Shared fail-closed schemas for Mihomo proxy protocols, proxy-groups, and routing rules.
 /// Compiled into both CarbonVPN.Core (pre-YAML validation) and CarbonVPN.Guard (IPC AST gate).
-/// Derived directly from the pinned mihomo v1.19.34-carbon.7 outbound and outboundgroup sources.
+/// Derived directly from the pinned mihomo v1.19.34-carbon.8 outbound and outboundgroup sources.
 /// </summary>
 internal static class CoreConfigSchema
 {

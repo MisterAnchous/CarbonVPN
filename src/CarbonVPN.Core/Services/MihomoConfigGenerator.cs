@@ -26,6 +26,7 @@ public sealed record GeneratedMihomoConfig(
     bool RuDirectApplied = false)
 {
     internal RoutePlan Plan { get; init; } = new();
+    internal RecoveryRoute[] RecoveryRoutes { get; init; } = [];
 
     private string? ResolveRawTunnelTarget(string tunnelId)
     {
@@ -85,6 +86,7 @@ public sealed record GeneratedMihomoConfig(
 public static partial class MihomoConfigGenerator
 {
     internal const string ChromeUdpGroup = "CHROME-UDP-443";
+    internal const int SelectionToleranceMs = 40;
     internal static string ChromeTarget(bool vpnEnabled, bool compatibility) =>
         vpnEnabled && compatibility ? "REJECT" : "MAIN-VPN";
 
@@ -703,7 +705,7 @@ public static partial class MihomoConfigGenerator
             ["type"] = "url-test",
             ["url"] = "https://www.gstatic.com/generate_204",
             ["interval"] = 120,
-            ["tolerance"] = 40,
+            ["tolerance"] = SelectionToleranceMs,
             ["timeout"] = 3000,
             ["lazy"] = true,
             ["proxies"] = proxies

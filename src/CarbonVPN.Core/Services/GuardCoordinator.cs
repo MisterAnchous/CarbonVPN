@@ -82,6 +82,7 @@ internal sealed class GuardCoordinator
         if (_host.IsPreviewMode() || _host.IsSelfTestMode()) return;
         AppConfig config = _host.GetConfig();
         config.GuardEnabled = _backend.Installed();
+        if (config.GuardEnabled) config.RunningZapret = 0;
         _guardState = config.GuardEnabled ? "locked" : "off";
     }
 
@@ -99,7 +100,7 @@ internal sealed class GuardCoordinator
             if (enabled && !_host.HasAvailableNodes())
                 throw new InvalidOperationException(AppLocalization.T("guard.addSubscriptionFirst"));
             if (enabled && _host.GetLiveApiClient() is { } api &&
-                !(await api.GetVersionAsync(ct).ConfigureAwait(false) ?? "").Contains("-carbon.", StringComparison.Ordinal))
+                await api.GetVersionAsync(ct).ConfigureAwait(false) != MihomoProcessSupervisor.RequiredVersion)
                 throw new InvalidOperationException(AppLocalization.T("guard.updateCoreRequired"));
 
             bool restartServiceManagedCore = _host.IsCoreRunning() && _host.IsCoreServiceManaged();
@@ -123,6 +124,7 @@ internal sealed class GuardCoordinator
 
             await StopAsync(revoke: false).ConfigureAwait(false);
             config.GuardEnabled = enabled;
+            if (enabled) config.RunningZapret = 0;
             _guardState = enabled ? "locked" : "off";
 
             try
@@ -150,6 +152,17 @@ internal sealed class GuardCoordinator
         finally { _host.ReleaseOpLock(); }
     }
 
+    // Called with the controller lock held, after the old Guard lease has
+    // been revoked. A different first hop requires a fresh bootstrap.
+    internal async Task<bool> VerifyReplacementAsync(CancellationToken ct)
+    {
+        if (IsMonitoring || !_host.GetConfig().GuardEnabled || _host.GetCoreProcessId() is not int pid ||
+            _host.GetLiveApiClient() is not { } api) return false;
+        var monitor = CreateMonitor(pid, api, _host.GetConfig());
+        try { return await monitor.CheckAsync(ct).ConfigureAwait(false); }
+        finally { await monitor.LockAsync().ConfigureAwait(false); }
+    }
+
     public void Start()
     {
         AppConfig config = _host.GetConfig();
@@ -158,7 +171,15 @@ internal sealed class GuardCoordinator
             _host.GetCoreProcessId() is not int pid || _host.GetLiveApiClient() is not { } api)
             return;
 
-        var monitor = new GuardMonitor(
+        var monitor = CreateMonitor(pid, api, config);
+        _guardCts = new();
+        var token = _guardCts.Token;
+        _guardState = "checking";
+        _guardTask = Task.Run(() => MonitorAsync(pid, monitor, token));
+    }
+
+    private GuardMonitor CreateMonitor(int pid, MihomoApiClient api, AppConfig config) =>
+        new GuardMonitor(
             pid,
             _host.GetNodes().ToDictionary(n => n.Name, StringComparer.Ordinal),
             api.ReadMainAsync,
@@ -168,36 +189,33 @@ internal sealed class GuardCoordinator
             _backend.SendAsync,
             string.Equals(config.MainSelectionMode, "PinnedServer", StringComparison.OrdinalIgnoreCase) && UserChains.IsChain(config.MainPinnedServer)
                 ? config.MainPinnedServer : null);
-        _guardCts = new();
-        var token = _guardCts.Token;
-        _guardState = "checking";
-        _guardTask = Task.Run(async () =>
+
+    private async Task MonitorAsync(int pid, GuardMonitor monitor, CancellationToken token)
+    {
+        try
         {
-            try
+            while (!token.IsCancellationRequested && _host.GetCoreProcessId() == pid)
             {
-                while (!token.IsCancellationRequested && _host.GetCoreProcessId() == pid)
+                string state;
+                try { state = await monitor.CheckAsync(token).ConfigureAwait(false) ? "connected" : "locked"; }
+                catch when (!token.IsCancellationRequested) { state = "error"; }
+                if (state != _guardState)
                 {
-                    string state;
-                    try { state = await monitor.CheckAsync(token).ConfigureAwait(false) ? "connected" : "locked"; }
-                    catch when (!token.IsCancellationRequested) { state = "error"; }
-                    if (state != _guardState)
+                    await _host.AcquireOpLockAsync(token).ConfigureAwait(false);
+                    try
                     {
-                        await _host.AcquireOpLockAsync(token).ConfigureAwait(false);
-                        try
+                        if (!token.IsCancellationRequested)
                         {
-                            if (!token.IsCancellationRequested)
-                            {
-                                _guardState = state;
-                                NotifyState();
-                            }
+                            _guardState = state;
+                            NotifyState();
                         }
-                        finally { _host.ReleaseOpLock(); }
                     }
-                    await Task.Delay(2000, token).ConfigureAwait(false);
+                    finally { _host.ReleaseOpLock(); }
                 }
+                await Task.Delay(2000, token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     public async Task StopAsync(bool revoke = true, bool required = false)

@@ -1,0 +1,16 @@
+{
+  "name": "carbonvpn-reports",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "carbonvpn-reports", "database_id": "REPLACE_WITH_DATABASE_ID" }
+  ],
+  "ratelimits": [
+    { "name": "GLOBAL", "namespace_id": "672101", "simple": { "limit": 300, "period": 60 } },
+    { "name": "CLIENT", "namespace_id": "672102", "simple": { "limit": 20, "period": 60 } }
+  ],
+  "triggers": { "crons": ["17 * * * *"] }
+}

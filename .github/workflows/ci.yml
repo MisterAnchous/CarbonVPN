@@ -110,8 +110,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed to install Chromium for Playwright" }
           python scripts/Test-UiStartup.py
           if ($LASTEXITCODE) { throw "UI startup tests failed" }
+          python scripts/Test-UiReports.py
+          if ($LASTEXITCODE) { throw "Report consent tests failed" }
           python scripts/Test-UiFeatures.py
           if ($LASTEXITCODE -ne 0) { throw "Test-UiFeatures.py failed ($LASTEXITCODE)" }
+          python scripts/Test-RoadmapUi.py
+          if ($LASTEXITCODE -ne 0) { throw "Test-RoadmapUi.py failed ($LASTEXITCODE)" }
           python scripts/Capture-Readme.py --test-only
           if ($LASTEXITCODE -ne 0) { throw "First-run and distribution UI tests failed ($LASTEXITCODE)" }
           python scripts/Test-UiMotion.py
@@ -128,6 +132,7 @@ jobs:
           foreach ($required in @(
             'CarbonVPN.exe', 'CarbonVPN.Guard.dll', 'CarbonVPN.Guard.runtimeconfig.json',
             'guard\CarbonVPN.Guard.exe', 'runtime\mihomo.exe', 'runtime\mihomo-LICENSE.txt',
+            'Renci.SshNet.dll', 'BouncyCastle.Cryptography.dll', 'licenses\VPS-dependencies.txt',
             'wwwroot\index.html', 'Unlock-CarbonVPN.bat'
           )) {
             if (-not (Test-Path -LiteralPath (Join-Path $outDir $required) -PathType Leaf)) {
@@ -135,6 +140,7 @@ jobs:
             }
           }
           foreach ($forbidden in @(
+            'sing-box.exe', 'winws2.exe', 'WinDivert64.sys', 'runtime\sing-box.exe', 'runtime\winws2.exe',
             'runtime\geoip.dat', 'runtime\geosite.dat', 'runtime\Country.mmdb', 'runtime\ASN.mmdb',
             'runtime\mihomo-carbon-source.zip', 'guard\CarbonVPN.Guard.dll', 'guard\coreclr.dll'
           )) {
@@ -153,9 +159,15 @@ jobs:
 
       - name: Run isolated .NET tests (Core, Guard, App, IPC, 3 languages)
         run: |
+          $env:CARBONVPN_TEST_SING_BOX = .\scripts\Get-LoopbackServer.ps1
+          $env:CARBONVPN_REPORT_CONTRACT_OUTPUT = Join-Path $PWD 'artifacts/client-synthetic.json'
           $env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path 'src\CarbonVPN.App\bin\x64\Release\net10.0-windows\runtime').Path
           dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated" --results-directory artifacts/test-results --logger "trx;LogFileName=isolated-tests.trx"
           if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
+          node telemetry/contract-check.mjs artifacts/client-synthetic.json
+          if ($LASTEXITCODE) { throw "Report contract mismatch" }
+          node --test telemetry/worker.test.mjs
+          if ($LASTEXITCODE) { throw "Report receiver tests failed" }
 
       - name: Run updater rollback isolation test
         run: |

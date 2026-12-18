@@ -86,8 +86,9 @@ ev("""window.settingsAnimations=[];
 document.addEventListener('animationstart', e=>{
     if(e.target.matches('.settings-group'))settingsAnimations.push(e.animationName)
 })""")
-assert loc(".categories button").count() == 6
-for i in [1, 2, 3, 4, 5, 0]:
+assert loc(".categories button").count() == 7
+assert loc('[data-settings-cat="6"]').inner_text() == "zapret"
+for i in [1, 2, 3, 4, 5, 6, 0]:
     ev("settingsAnimations.length=0")
     loc(".categories button").nth(i).click()
     wait(430)
@@ -98,7 +99,7 @@ for i in [1, 2, 3, 4, 5, 0]:
     nav("settings")
     wait(440)
     assert ev("settingsAnimations") == ["settings-in"], (i, ev("settingsAnimations"))
-print("All six categories enter exactly once")
+print("All seven categories enter exactly once")
 loc('[data-settings-cat="5"]').click()
 loc('[data-testid="network-toggle"]').click()
 chrome = page.get_by_role("switch", name="Совместимость с Chrome")
@@ -356,9 +357,9 @@ wait(760)
 ev("refreshState()")
 wait(70)
 assert not ev("document.getAnimations().some(a=>a.id==='power')")
-loc("main input").first.fill("Test server 422")
+loc(".server-tools input").fill("Test server 422")
 assert loc("[data-slot]").count() == 1
-loc("main input").first.fill("")
+loc(".server-tools input").fill("")
 page.get_by_text("Пинг всех",exact=False).click()
 assert ev("run.names.length")==663
 assert not loc(".ping-badge").count()

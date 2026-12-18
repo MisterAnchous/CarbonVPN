@@ -20,6 +20,8 @@ public sealed record SubscriptionProfile
     public string? ApprovedRoutingFingerprint { get; init; }
     // User explicitly confirmed importing partially compatible nodes (e.g. from Xray/sing-box JSON).
     public bool AllowPartialNodes { get; init; }
+    // Local confirmation only. Never inferred from a subscription title, URL or provider rules.
+    public string? VerifiedVpsDigest { get; init; }
     public SubscriptionMeta Meta { get; init; } = new();
     public string Title => string.IsNullOrWhiteSpace(Alias) ? Meta.Title : Alias;
 }

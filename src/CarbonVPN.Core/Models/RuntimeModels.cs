@@ -171,6 +171,7 @@ public sealed class AppStateSnapshot
     internal Services.SubscriptionCheck? LastSubscriptionCheck { get; set; }
     public bool CustomDataFolder { get; set; }
     public bool CoreRunning { get; set; }
+    public bool WaitingForNetwork { get; set; }
     public string Language { get; set; } = AppLanguages.Ru;
     public DateTimeOffset? ConnectedSinceUtc { get; set; }
     public string ConnectionMode { get; set; } = ConnectionModes.Tun;
@@ -186,6 +187,13 @@ public sealed class AppStateSnapshot
     public string MainSelectionMode { get; set; } = "CountryAuto";
     public string MainCountryCode { get; set; } = "DE";
     public string? MainPinnedServer { get; set; }
+    public RecoveryPolicy MainRecovery { get; set; } = new();
+    public bool SimpleMode { get; set; }
+    public string? GameServer { get; set; }
+    public AppSpeedLimit? GamePriority { get; set; }
+    public bool GamePriorityActive { get; set; }
+    public Services.ZapretStatus? Zapret { get; set; }
+    public RouteHealth[] RouteHealth { get; set; } = [];
     public bool MainDirect { get; set; }
     public bool MainBlocked { get; set; }
     public bool MainConfirmed { get; set; }

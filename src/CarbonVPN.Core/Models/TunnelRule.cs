@@ -21,6 +21,7 @@ public sealed class TunnelRule
     public bool Enabled { get; set; } = true;
     public bool AlwaysOn { get; set; } = true;
     public bool KillSwitch { get; set; }
+    public RecoveryPolicy Recovery { get; set; } = new();
     public TunnelRouteMode RouteMode { get; set; } = TunnelRouteMode.MainVpn;
     public string TargetKey { get; set; } = string.Empty;
     public List<string> Processes { get; set; } = [];
@@ -39,6 +40,7 @@ public sealed class TunnelRule
         Enabled = Enabled,
         AlwaysOn = AlwaysOn,
         KillSwitch = KillSwitch,
+        Recovery = Recovery.Copy(),
         RouteMode = RouteMode,
         TargetKey = TargetKey,
         Processes = [.. Processes],

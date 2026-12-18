@@ -188,7 +188,8 @@ public sealed partial class VpnController
         finally { _opLock.Release(); }
     }
 
-    private async Task CommitRoutesAsync(AppConfig draft, bool undo, CancellationToken ct)
+    private async Task CommitRoutesAsync(AppConfig draft, bool undo, CancellationToken ct,
+        RouteChange kind = RouteChange.Tunnels)
     {
         var next = GenerateConfigForCurrentRuntime(draft);
         bool running = _core.IsRunning;
@@ -203,6 +204,8 @@ public sealed partial class VpnController
                 await ReloadRoutesAsync(draft, next, async () =>
                 {
                     var sockets = await _core.ApiClient!.GetConnectionsAsync(ct).ConfigureAwait(false);
+                    if (kind == RouteChange.Game && sockets.Connections.Any(IsGameFlow))
+                        throw new InvalidOperationException();
                     var old = new RouteAnalyzer(previous!.Plan);
                     affected = [.. old.Changes(new(next.Plan), sockets.Connections).Select(x => x.Id).Distinct()];
                     if (_guard.IsMonitoring) await _guard.StopAsync(required: true).ConfigureAwait(false);
@@ -215,7 +218,7 @@ public sealed partial class VpnController
                     .ConfigureAwait(false);
             }
             ct.ThrowIfCancellationRequested();
-            _configStore.SaveProfileJson(draft);
+            if (kind != RouteChange.Zapret) _configStore.SaveProfileJson(draft);
         }
         catch (Exception error)
         {
@@ -238,9 +241,14 @@ public sealed partial class VpnController
 
         RunInStateLock(() =>
         {
-            _undoProfile = _config;
-            _undoRules = undo ? null : oldRules;
-            _config.Tunnels = draft.Tunnels;
+            if (kind == RouteChange.Zapret) _config.RunningZapret = draft.RunningZapret;
+            else if (kind == RouteChange.Game) _config.GameServer = draft.GameServer;
+            else
+            {
+                _undoProfile = _config;
+                _undoRules = undo ? null : oldRules;
+                _config.Tunnels = draft.Tunnels;
+            }
             _routing.UpdateGeneratedStatus(next, _config, _subscriptions.Nodes, _subscriptions.Countries);
         });
         if (!running) return;
@@ -248,12 +256,25 @@ public sealed partial class VpnController
         await _routing.RefreshActiveNodeFromApiAsync(_core, _config, _subscriptions.Nodes, _subscriptions.Countries,
             CancellationToken.None).ConfigureAwait(false);
         _radar.NotifyRouteChanged();
+        await CloseAffectedRoutesAsync(affected).ConfigureAwait(false);
+    }
+
+    private async Task CloseAffectedRoutesAsync(string[] affected)
+    {
+        if (affected.Length == 0) return;
         if (_core.ApiClient is not { } api) return;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        bool failed = false;
         foreach (var id in affected)
         {
-            try { await api.CloseConnectionAsync(id, CancellationToken.None).ConfigureAwait(false); }
-            catch { EmitToast("warning", AppLocalization.T("controller.routeCloseFailed")); break; }
+            try { await api.CloseConnectionAsync(id, limit.Token).ConfigureAwait(false); }
+            catch
+            {
+                failed = true;
+                if (limit.IsCancellationRequested) break;
+            }
         }
+        if (failed) EmitToast("warning", AppLocalization.T("controller.routeCloseFailed"));
     }
 
     private async Task ReloadRoutesAsync(AppConfig config, GeneratedMihomoConfig generated, Func<Task>? before,
@@ -267,7 +288,7 @@ public sealed partial class VpnController
         for (int i = 0; i < actual.Count; i++)
         {
             var rule = planned[i];
-            if (actual[i].Proxy != rule.Group || rule.Source == RouteSource.Tunnel &&
+            if (actual[i].Proxy != rule.Group || rule.Editable &&
                 !string.Equals(actual[i].Payload, rule.Value, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException();
         }
@@ -287,7 +308,10 @@ public sealed partial class VpnController
 
     private async Task FailClosedAsync()
     {
-        // Guard is already locked. Never resume its monitor on an unconfirmed config.
+        StopRecovery();
+        // Rollback can also fail on an independent selector (including
+        // Gemini). Revoke its lease before stopping an unconfirmed core.
+        await _guard.StopAsync().ConfigureAwait(false);
         _core.RestoreSystemProxyBestEffort();
         _radar.StopPolling();
         _ping.StopAutoPingLoop();

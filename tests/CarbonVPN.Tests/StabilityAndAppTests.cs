@@ -366,6 +366,7 @@ public sealed class StabilityAndAppTests
             UpdatePreviewStatus = () => { },
             RegenerateAndHotReloadAsync = (_, _) => throw new NotImplementedException(),
             SwitchSmartGoogleAiSelectorAsync = (_, _) => Task.CompletedTask,
+            FailClosedAsync = () => throw new InvalidOperationException("Unexpected rollback failure"),
             UpdateGeneratedAndRefreshActiveAsync = (_, _) => Task.CompletedTask,
             CloseSmartGoogleAiConnectionsAsync = (_, _) => Task.CompletedTask,
             EmitState = () => new AppStateSnapshot(),
@@ -750,19 +751,22 @@ public sealed class StabilityAndAppTests
                     prewarmedEnvironmentTask: null,
                     preferencesDataDir: tempDir)
                 {
-                    SkipWebViewInitForTests = true,
-                    ShowActivated = false,
-                    Left = -10000,
-                    Top = -10000
+                    SkipWebViewInitForTests = true
                 };
 
                 try
                 {
                     // Before Show(), window is inactive and UI streaming is paused.
+                    window.PrepareForBackgroundTest();
+                    Assert.False(window.ShowInTaskbar);
+                    Assert.False(window.ShowActivated);
+                    Assert.False(window.IsVisible);
                     Assert.False(controller.IsUiStreamingActive);
 
                     // ShowAndActivate activates streaming and IPC.
                     window.ShowAndActivate();
+                    Assert.False(window.IsActive);
+                    Assert.Throws<InvalidOperationException>(window.PrepareForBackgroundTest);
                     var activeState = window.GetLifecycleStateForTests();
                     Assert.True(activeState.WindowActive);
                     Assert.True(activeState.IpcActive);

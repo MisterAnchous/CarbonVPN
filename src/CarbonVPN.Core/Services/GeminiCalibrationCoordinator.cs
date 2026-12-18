@@ -22,6 +22,7 @@ internal sealed class GeminiCalibrationCoordinatorHost
     public required Action UpdatePreviewStatus { get; init; }
     public required Func<CancellationToken, GeneratedMihomoConfig?, Task<GeneratedMihomoConfig>> RegenerateAndHotReloadAsync { get; init; }
     public required Func<string, CancellationToken, Task> SwitchSmartGoogleAiSelectorAsync { get; init; }
+    public required Func<Task> FailClosedAsync { get; init; }
     public required Func<GeneratedMihomoConfig, CancellationToken, Task> UpdateGeneratedAndRefreshActiveAsync { get; init; }
     public required Func<bool, CancellationToken, Task> CloseSmartGoogleAiConnectionsAsync { get; init; }
     public required Func<AppStateSnapshot> EmitState { get; init; }
@@ -44,6 +45,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
     private readonly object _reserveLock = new();
 
     private CancellationTokenSource? _watchdogCts;
+    private SemaphoreSlim? _wakeWatchdog;
     private Task? _watchdogTask;
     private CancellationTokenSource? _runCts;
     private CancellationTokenSource? _reserveCts;
@@ -437,6 +439,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                 onProgress: NotifyState,
                 measureDelayAsync: delayMeasurer,
                 fastReturnOnFirstClean: fastReturn,
+                verifyReserve: true,
                 ct: ct).ConfigureAwait(false);
 
             GeminiCalibrationStatus st = _geminiCalibration.BuildStatusSnapshot(_host.GetConfig().GeminiCalibrationEnabled);
@@ -645,39 +648,56 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             bool hadValidNode = !string.IsNullOrWhiteSpace(config.GeminiCalibrationActiveNode) &&
                 nodes.Any(n => string.Equals(n.Name, config.GeminiCalibrationActiveNode, StringComparison.Ordinal));
 
-            config.GeminiCalibrationActiveNode = cleanNodeName;
-            _host.SaveConfig();
-
-            GeneratedMihomoConfig generated = _host.GenerateConfigForCurrentRuntime();
-
-            if (!_host.IsCoreRunning())
+            if (!nodes.Any(n => n.Name == cleanNodeName && n.Chain == null))
+                throw new InvalidOperationException(AppLocalization.T("recovery.unavailable"));
+            string? before = config.GeminiCalibrationActiveNode;
+            var api = _host.GetLiveApiClient();
+            if (!_host.IsCoreRunning() || api == null) throw new OperationCanceledException(ct);
+            const string group = MihomoConfigGenerator.SmartGoogleAiGroupName;
+            bool attempted = false;
+            try
             {
-                await _host.UpdateGeneratedAndRefreshActiveAsync(generated, ct).ConfigureAwait(false);
-                NotifyState();
-                return;
-            }
-
-            bool needsReload = !hadValidNode;
-            if (!needsReload)
-            {
-                try
-                {
+                ct.ThrowIfCancellationRequested();
+                attempted = true;
+                if (hadValidNode)
                     await _host.SwitchSmartGoogleAiSelectorAsync(cleanNodeName, ct).ConfigureAwait(false);
-                }
-                catch (InvalidOperationException) when (!ct.IsCancellationRequested)
-                {
-                    // Fallback if SMART_GOOGLE_AI in running Mihomo did not yet contain cleanNodeName.
-                    needsReload = true;
-                }
-            }
-
-            if (needsReload)
-            {
-                await _host.RegenerateAndHotReloadAsync(ct, generated).ConfigureAwait(false);
-            }
-            else
-            {
+                config.GeminiCalibrationActiveNode = cleanNodeName;
+                var generated = _host.GenerateConfigForCurrentRuntime();
+                if (!hadValidNode)
+                    await _host.RegenerateAndHotReloadAsync(ct, generated).ConfigureAwait(false);
+                if (await api.SelectorAsync(group, ct).ConfigureAwait(false) != cleanNodeName ||
+                    !_host.IsSelfTestMode() && !await api.CheckRouteAsync(group, ct).ConfigureAwait(false) ||
+                    _host.GetLiveApiClient() != api || !_host.IsCoreRunning() ||
+                    await api.SelectorAsync(group, ct).ConfigureAwait(false) != cleanNodeName)
+                    throw new InvalidOperationException(AppLocalization.T("recovery.failed"));
                 await _host.UpdateGeneratedAndRefreshActiveAsync(generated, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                _host.SaveConfig();
+            }
+            catch
+            {
+                config.GeminiCalibrationActiveNode = before;
+                if (attempted)
+                {
+                    using var rollback = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                    try
+                    {
+                        var restored = _host.GenerateConfigForCurrentRuntime();
+                        if (hadValidNode)
+                            await _host.SwitchSmartGoogleAiSelectorAsync(before!, rollback.Token).ConfigureAwait(false);
+                        else
+                            await _host.RegenerateAndHotReloadAsync(rollback.Token, restored).ConfigureAwait(false);
+                        if (await api.SelectorAsync(group, rollback.Token).ConfigureAwait(false) != restored.ActiveSmartGoogleAiNode)
+                            throw new InvalidOperationException();
+                        await _host.UpdateGeneratedAndRefreshActiveAsync(restored, rollback.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await _host.FailClosedAsync().ConfigureAwait(false);
+                        throw new InvalidOperationException(AppLocalization.T("recovery.restore"));
+                    }
+                }
+                throw;
             }
 
             await _host.CloseSmartGoogleAiConnectionsAsync(!hadValidNode, ct).ConfigureAwait(false);
@@ -745,6 +765,14 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         }
     }
 
+    internal void RequestWatchdog()
+    {
+        lock (_watchdogLoopLock)
+        {
+            if (_wakeWatchdog is { CurrentCount: 0 } wake) wake.Release();
+        }
+    }
+
     private void StartWatchdogLoop()
     {
         StopWatchdogLoop();
@@ -769,13 +797,16 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             }
 
             _watchdogCts = cts;
+            var wake = _wakeWatchdog = new SemaphoreSlim(0, 1);
             _watchdogTask = Task.Run(async () =>
             {
-                using PeriodicTimer timer = new(interval);
                 try
                 {
-                    while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+                    long nextSignal = 0;
+                    while (!token.IsCancellationRequested)
                     {
+                        bool signalled = await wake.WaitAsync(interval, token).ConfigureAwait(false);
+                        if (signalled && Environment.TickCount64 < nextSignal) continue;
                         if (_disposed || _host.IsDisposed() || !_host.IsCoreRunning() || !_host.GetConfig().GeminiCalibrationEnabled)
                         {
                             break;
@@ -784,6 +815,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                         try
                         {
                             await RunWatchdogTickAsync(token).ConfigureAwait(false);
+                            nextSignal = Environment.TickCount64 + 5000;
                         }
                         catch (OperationCanceledException) when (token.IsCancellationRequested)
                         {
@@ -799,7 +831,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                 {
                     // Expected on stop or disable.
                 }
-            }, token);
+            });
         }
     }
 
@@ -812,6 +844,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             cts = _watchdogCts;
             task = _watchdogTask;
             _watchdogCts = null;
+            _wakeWatchdog = null;
             _watchdogTask = null;
         }
 

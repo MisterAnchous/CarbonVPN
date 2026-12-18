@@ -1,4 +1,4 @@
-export type NavTabId = 'dashboard' | 'tunnels' | 'radar' | 'settings';
+export type NavTabId = 'dashboard' | 'tunnels' | 'radar' | 'game' | 'settings';
 
 export type ConnectionMode = 'Tun' | 'SystemProxy';
 
@@ -10,6 +10,18 @@ export type TunnelRouteMode =
   | 'Direct'
   | 'Block';
 
+export interface RecoveryPolicy {
+  enabled: boolean;
+  restricted: boolean;
+  countries: string[];
+}
+
+export interface RouteHealth {
+  group: string;
+  state: 'checking' | 'verified' | 'retrying' | 'empty' | 'offline' | 'failed';
+  restricted: boolean;
+}
+
 export interface TunnelRule {
   id: string;
   name: string;
@@ -17,6 +29,7 @@ export interface TunnelRule {
   enabled: boolean;
   alwaysOn: boolean;
   killSwitch: boolean;
+  recovery?: RecoveryPolicy;
   routeMode: TunnelRouteMode;
   targetKey: string;
   processPaths?: string[];
@@ -89,8 +102,17 @@ interface UserChain {
   exitId: string;
 }
 
+export interface VpsResult {
+  state: string; token?: string; fingerprint?: string; existing?: boolean;
+  memoryMb?: number; freeMb?: number; serviceMb?: number; tcp?: boolean | null; tcpUdp?: boolean | null;
+  quic?: boolean | null; quicUdp?: boolean | null; count?: number;
+  serverRestored?: boolean | null; clientRestored?: boolean | null;
+}
+
 export interface ServerNodeDto {
+  isPersonalServer?: boolean;
   canChain?: boolean;
+  requiresHop?: boolean;
   carriesUdp?: boolean;
   requiresUdp?: boolean;
   id?: string;
@@ -453,6 +475,7 @@ export interface AppStateSnapshot {
   customDataFolder?: boolean;
   language?: string;
   coreRunning: boolean;
+  waitingForNetwork?: boolean;
   connectedSinceUtc?: string | null;
   connectionMode?: ConnectionMode | string;
   activeConnectionMode?: ConnectionMode | string | null;
@@ -467,6 +490,16 @@ export interface AppStateSnapshot {
   mainSelectionMode: 'CountryAuto' | 'PinnedServer' | string;
   mainCountryCode: string;
   mainPinnedServer?: string | null;
+  mainRecovery?: RecoveryPolicy;
+  routeHealth?: RouteHealth[];
+  simpleMode?: boolean;
+  gameServer?: string | null;
+  gamePriority?: AppSpeedLimit | null;
+  gamePriorityActive?: boolean;
+  zapret?: {
+    state: string; preference: number; running: number; conflicts: number; installed: boolean; available: boolean;
+    videoReachable?: boolean | null; voiceReachable?: boolean | null; revision: number; canRollback: boolean;
+  };
   mainConfirmed?: boolean;
   mainBlocked?: boolean;
   mainDirect?: boolean;

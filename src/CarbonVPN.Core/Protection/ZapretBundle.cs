@@ -1,0 +1,78 @@
+using System.Security.Cryptography;
+
+namespace CarbonVPN.Protection;
+
+// Shared by the unprivileged downloader and the installed service. The wire
+// protocol carries an index, never a path, executable name, Lua or options.
+internal static class ZapretBundle
+{
+    internal const string Version = "1.0.9";
+    internal const string Archive = "https://github.com/bol-van/zapret2/releases/download/v1.0.9/zapret2-v1.0.9.zip";
+    internal const string Digest = "E0C9BCC6044E285717BAB15A2D32F9CB2EA1C266F51BCEA03277D6509E47789F";
+    internal const int ArchiveSize = 9988318;
+    internal const int MaxFile = 6_000_000;
+    internal const int Video = 1, Voice = 2, Alternate = 4;
+    internal static bool ValidChoice(int mode) => mode is 1 or 2 or 3 or 5 or 6 or 7;
+    // Bits above the strategy are exclusions, never arbitrary host names.
+    // Keep youtube.com and discord.com for the two reachability checks.
+    internal static bool ValidMode(int mode) => ValidChoice(mode & 7) && (mode >> 3) >= 0 &&
+        (mode >> 3) < 1 << (VideoHosts.Length + VoiceHosts.Length) &&
+        ((mode >> 3) & (1 | (1 << VideoHosts.Length))) == 0;
+    internal static readonly string[] VideoHosts = ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtubei.googleapis.com", "youtube-nocookie.com"];
+    internal static readonly string[] VoiceHosts = ["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discordcdn.com"];
+    internal static readonly string[] VoiceApps = ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"];
+    internal static IEnumerable<string> Hosts(int mode) => VideoHosts.Concat(VoiceHosts)
+        .Where((_, i) => (mode & (i < VideoHosts.Length ? Video : Voice)) != 0 && (mode & (8 << i)) == 0);
+    // Binary digests from the upstream SHA-256 manifest. Script digests are for
+    // the two unmodified files in the same tag, with repository line endings.
+    internal static readonly (string Name, string Sha256)[] Files =
+    [
+        ("winws2.exe", "9F03A077DDF22CC5704176BD5C2BCBF54246F83BF3F04D001301F91E2408ED2D"),
+        ("WinDivert.dll", "16ABD6A029E65557C6A309BEA7B13BF81FFF4E193567582E1CDDBF6719F323E0"),
+        ("WinDivert64.sys", "8DA085332782708D8767BCACE5327A6EC7283C17CFB85E40B03CD2323A90DDC2"),
+        ("cygwin1.dll", "103104A52E5293CE418944725DF19E2BF81AD9269B9A120D71D39028E821499B"),
+        ("zapret-antidpi.lua", "89F7185D50F9313FD0678EE71EDFEE96B1D5A88925226067824EE0396F2D9BEE"),
+        ("zapret-lib.lua", "E5A0E83CA363F8DF8FF8E7460FA1DC5E3B4A930932BE1048593A9465FFFBD944")
+    ];
+
+    internal static bool Matches(int index, byte[]? content) =>
+        (uint)index < Files.Length && content is { Length: > 0 and <= MaxFile } &&
+        Convert.ToHexString(SHA256.HashData(content)) == Files[index].Sha256;
+
+    internal static bool ValidRequest(CoreIpcRequest request)
+    {
+        if (request.Yaml != null || request.ApiPort != 0 || request.ApiSecret != null) return false;
+        if (request.Command == CoreCommand.ZapretFile)
+            return request.ZapretMode == 0 && Matches(request.Component, request.FileBytes);
+        if (request.FileBytes != null || request.Component != 0) return false;
+        if (request.Command == CoreCommand.ZapretStart) return ValidMode(request.ZapretMode);
+        return request.ZapretMode == 0 && request.Command is CoreCommand.ZapretStatus or
+            CoreCommand.ZapretStop or CoreCommand.ZapretRemove;
+    }
+
+    internal static List<string> Arguments(int mode, int[] interfaces)
+    {
+        if (!ValidMode(mode) || interfaces.Length is 0 or > 32 || interfaces.Any(i => i <= 0))
+            throw new ArgumentOutOfRangeException();
+        bool voice = (mode & Voice) != 0;
+        var hosts = string.Join(',', Hosts(mode));
+        List<string> args =
+        [
+            "--wf-tcp-out=443", voice ? "--wf-udp-out=443,50000-65535" : "--wf-udp-out=443",
+            "--wf-raw-filter=(" + string.Join(" or ", interfaces.Select(i => $"ifIdx == {i}")) + ")",
+            "--lua-init=@zapret-lib.lua", "--lua-init=@zapret-antidpi.lua"
+        ];
+        if (voice) args.Add("--applist=voice:" + string.Join(',', VoiceApps));
+        args.AddRange([
+            "--filter-tcp=443", "--hostlist-domains=" + hosts, "--payload=tls_client_hello",
+            (mode & Alternate) == 0 ? "--lua-desync=multisplit:pos=1,midsld" : "--lua-desync=multidisorder:pos=2",
+            "--new", "--filter-udp=443", "--hostlist-domains=" + hosts, "--payload=quic_initial",
+            "--lua-desync=fake:blob=fake_default_quic:repeats=3"
+        ]);
+        if (voice)
+            args.AddRange(["--new", "--filter-udp=50000-65535", "--filter-applist=voice",
+                "--filter-l7=discord,stun", "--payload=discord_ip_discovery,stun",
+                "--lua-desync=fake:blob=fake_default_quic:repeats=2"]);
+        return args;
+    }
+}

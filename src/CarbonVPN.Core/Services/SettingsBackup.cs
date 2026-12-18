@@ -26,7 +26,8 @@ public sealed record SettingsBackup(
     bool Ech = false, string? EchQueryServerName = null, string? EchConfig = null,
     bool Smux = false, string? SmuxProtocol = null, int? SmuxMaxConnections = null,
     bool? SmuxPadding = null, bool SmuxOnlyTcp = false, bool RuDirect = false, bool AdBlock = false,
-    string? Language = null, UserChain[]? UserChains = null, AppSpeedLimit[]? SpeedLimits = null)
+    string? Language = null, UserChain[]? UserChains = null, AppSpeedLimit[]? SpeedLimits = null,
+    RecoveryPolicy? MainRecovery = null, bool SimpleMode = false)
 {
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {
@@ -67,7 +68,8 @@ public sealed record SettingsBackup(
             AntiDpiSettings.NormalizeSmuxProtocol(config.SmuxProtocol),
             AntiDpiSettings.NormalizeSmuxMaxConnections(config.SmuxMaxConnections),
             config.SmuxPadding,
-            config.SmuxOnlyTcp, config.RuDirectEnabled, config.AdBlockEnabled, language, [.. config.UserChains], [.. config.SpeedLimits]);
+            config.SmuxOnlyTcp, config.RuDirectEnabled, config.AdBlockEnabled, language, [.. config.UserChains], [.. config.SpeedLimits],
+            config.MainRecovery.Copy(), config.SimpleMode);
     }
 
     private const int SizeLimit = 8 * 1024 * 1024;
@@ -91,6 +93,7 @@ public sealed record SettingsBackup(
             Check(UserChains.Length <= 128 && UserChains.All(c => c != null && Services.UserChains.ValidReferences(c)) &&
                 UserChains.DistinctBy(c => c.Id).Count() == UserChains.Length);
         Check(Server(Pinned) && (FaceitMoscow == "DIRECT" || Server(FaceitMoscow)) && Server(FaceitFar));
+        Check(MainRecovery == null || RecoveryPolicy.Valid(MainRecovery));
         if (DnsPreset is not null) Check(DnsSettings.IsValidPresetId(DnsPreset));
         if (RegionalDnsPreset is not null) Check(PresetCatalog.Dns.TryGetRegionalPreset(RegionalDnsPreset, out _));
         if (CustomDnsServers is not null)
@@ -118,6 +121,7 @@ public sealed record SettingsBackup(
         Check(Tunnels.Length <= 4096 && Tunnels.Select(t => t.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() == Tunnels.Length);
         foreach (var t in Tunnels)
         {
+            Check(RecoveryPolicy.Valid(t.Recovery));
             Check(Text(t.Name, 160) && Text(t.Icon, 128) && Enum.IsDefined(t.RouteMode) &&
                 Regex.IsMatch(t.Id, @"^[\p{L}\d._-]{1,128}\z"));
             Check(Text(t.TargetKey, 128) && !t.TargetKey.Contains(','));
@@ -201,6 +205,8 @@ public sealed record SettingsBackup(
         cfg.MainSelectionMode = SelectionMode;
         cfg.MainCountryCode = Country;
         cfg.MainPinnedServer = Pinned;
+        cfg.MainRecovery = MainRecovery?.Copy() ?? new();
+        cfg.SimpleMode = SimpleMode;
         if (SpeedLimits is not null) cfg.SpeedLimits = [.. SpeedLimits];
         cfg.UserChains = [.. UserChains ?? []];
         cfg.FavoriteServers = [.. Favorites];

@@ -19,6 +19,7 @@ import { formatBytes, formatExpireDate, formatUpdatedTime } from '../utils/forma
 import { Confirm, Dialog } from './Controls';
 import { ImportConfirmation } from './ImportConfirmation';
 import { SourceDialog } from './SourceDialog';
+import { VpsWizard } from './VpsWizard';
 
 function Toggle({ label, checked, onChange, disabled = false }: {
   label: string; checked: boolean; onChange: () => void; disabled?: boolean;
@@ -179,6 +180,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
   const impacts = (id: string) => state.tunnels.filter(t => t.routeMode === 'PinnedServer' && t.targetKey.startsWith('cvpn-' + id + '-'));
   const selected = dialog?.profile;
   const removing = dialog?.mode === 'remove';
+  const [vps, setVps] = useState(false);
 
   return <section className="provider-list" onKeyDown={e => { if (e.key === 'Escape') setMenu(''); }}>
     <div className="provider-toolbar">
@@ -190,9 +192,14 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
             : t('profiles.emptySubtitle')}
         </p>
       </div>
+      <div className="flex flex-wrap gap-2">
+      <button className="soft" data-testid="vps-open" disabled={!!busy} onClick={() => setVps(true)}>
+        <Server size={16} />{t('vps.title')}</button>
       <button className="primary" disabled={!!busy} onClick={() => setDialog({ mode: 'add' })}>
         <Plus size={17} />{t('dashboard.addSubscription')}</button>
+      </div>
     </div>
+    {vps && <VpsWizard state={state} close={() => setVps(false)} />}
     {!dialog && error && <p role="alert" className="error-box">{error}</p>}
     {(state.recoverableProfiles ?? 0) > 0 && (
       <div className="material profile-card" data-testid="recovery-offer">

@@ -1,4 +1,5 @@
 import { ROUTE_MODES, TunnelServerList } from './TunnelServerList';
+import { RecoveryNotice } from './RouteRecovery';
 import { serverId, targetLabel } from '../utils/servers';
 import type { TunnelDraftState } from '../bridge';
 import { menuKeys, Confirm } from './Controls';
@@ -635,6 +636,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
                   </div>
 
                   {/* Smart Google Gemini conflict notice */}
+                  <RecoveryNotice health={state.routeHealth?.find(h => h.group === 'TUNNEL_' + rule.id)} />
                   {hasGoogleAiOverlap && (
                     <div
                       data-testid="tunnel-google-ai-conflict"

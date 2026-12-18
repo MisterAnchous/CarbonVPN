@@ -119,9 +119,10 @@ public sealed class TrayController : IDisposable
     internal TrayMenuState BuildMenuState()
     {
         TrayState state = _controller.GetTrayState();
-        TrayQuickSelectData quickSelect = _controller.GetTrayQuickSelectData();
+        TrayQuickSelectData? quickSelect = state.SimpleMode ? null : _controller.GetTrayQuickSelectData();
         _lastMenuQuickSelect = quickSelect;
-        return new TrayMenuState(state.CoreRunning, state.MainVpnEnabled, _vpnActionBusy, quickSelect);
+        return new TrayMenuState(state.CoreRunning, state.MainVpnEnabled, _vpnActionBusy, quickSelect,
+            state.SimpleMode, state.WaitingForNetwork);
     }
 
     internal Task DispatchMenuCommandAsync(uint command)
@@ -295,12 +296,12 @@ public sealed class TrayController : IDisposable
         }
 
         TrayState state = _controller.GetTrayState();
-        if (!state.CoreRunning)
+        if (!state.CoreRunning && !state.WaitingForNetwork)
         {
             return;
         }
 
-        if (state.GuardEnabled)
+        if (state.GuardEnabled && state.CoreRunning)
         {
             bool confirmed = await ShowNonBlockingGuardConfirmationAsync(
                 AppLocalization.T("app.tray.guardDisconnectPrompt"),
@@ -534,6 +535,7 @@ public sealed class TrayController : IDisposable
             ? state.GuardState == "error"
                 ? AppLocalization.T("app.tray.status.guardError")
                 : AppLocalization.T("app.tray.status.guardLocked")
+            : state.WaitingForNetwork ? AppLocalization.T("app.tray.status.offline")
             : !state.CoreRunning
             ? AppLocalization.T("app.tray.status.stopped")
             : state.MainBlocked ? AppLocalization.T("app.tray.status.mainBlocked")

@@ -3,7 +3,7 @@ import { NavHighlight, useValueFlash } from '../motion';
 import { useActiveRadarCount } from '../radarStore';
 import { useI18n } from '../i18n';
 import React from 'react';
-import { Activity, Home, KeyRound, Route, Settings } from 'lucide-react';
+import { Activity, Gamepad2, Home, KeyRound, Route, Settings } from 'lucide-react';
 import type { AppStateSnapshot, NavTabId } from '../types';
 import { formatBytes, formatExpireDate } from '../utils/formatters';
 
@@ -64,6 +64,12 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       label: t('nav.radar'),
       icon: <Activity className="w-4 h-4" />,
       badge: state.coreRunning && activeRadarCount > 0 ? activeRadarCount : null,
+    },
+    {
+      id: 'game',
+      label: t('game.title'),
+      icon: <Gamepad2 className="w-4 h-4" />,
+      badge: state.gameServer ? 'CS2' : null,
     },
     {
       id: 'settings',

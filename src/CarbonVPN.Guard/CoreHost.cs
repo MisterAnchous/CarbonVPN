@@ -17,7 +17,7 @@ internal sealed record CoreClientIdentity(
 /// Supervises the privileged mihomo.exe core process inside a Win32 Job Object
 /// (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) with owner-process tracking and protected config storage.
 /// </summary>
-internal sealed class CoreHost : IDisposable
+internal sealed partial class CoreHost : IDisposable
 {
     private const uint JobObjectLimitKillOnJobClose = 0x00002000;
     private const int JobObjectExtendedLimitInformationClass = 9;
@@ -104,6 +104,7 @@ internal sealed class CoreHost : IDisposable
             }
 
             detached = CheckHealthLocked();
+            CheckZapretLocked();
             if (detached is not null)
             {
                 callback = _onCoreStopped;
@@ -190,6 +191,8 @@ internal sealed class CoreHost : IDisposable
                 CoreCommand.StartCore => HandleStartCoreLocked(client, request),
                 CoreCommand.WriteConfig => HandleWriteConfigLocked(client, request),
                 CoreCommand.StopCore => HandleStopCoreLocked(client, out cmdDetached, ref stopCallback),
+                CoreCommand.ZapretStatus or CoreCommand.ZapretFile or CoreCommand.ZapretStart or
+                    CoreCommand.ZapretStop or CoreCommand.ZapretRemove => HandleZapretLocked(client, request),
                 _ => new CoreIpcResponse(
                     Ok: false,
                     ErrorCode: "INVALID_COMMAND",
@@ -704,6 +707,7 @@ internal sealed class CoreHost : IDisposable
             }
 
             _disposed = true;
+            StopZapretLocked();
             if (_process is not null)
             {
                 callback = _onCoreStopped;

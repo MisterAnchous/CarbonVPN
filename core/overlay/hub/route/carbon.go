@@ -148,12 +148,18 @@ func carbonMainRoute(proxies map[string]C.Proxy) (exit, first C.Proxy) {
 // Mounted only inside the authenticated controller group.
 func carbonRouter() http.Handler {
 	r := chi.NewRouter()
+	var health healthMonitor
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			next.ServeHTTP(w, r)
 		})
 	})
+	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+		render.JSON(w, r, health.poll())
+	})
+	var game gameCheck
+	r.Post("/game", game.measure)
 	// The guard may resolve only the active outbound. This is the same
 	// resolver and cache that the dialer uses for the server handshake.
 	r.Get("/main", func(w http.ResponseWriter, r *http.Request) {

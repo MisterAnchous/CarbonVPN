@@ -1,17 +1,68 @@
+using System.Net.NetworkInformation;
 using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Protection;
 
 namespace CarbonVPN.Core.Services;
 
+public enum ConnectionStage { Start, Blocked, Profiles, CoreStart, Route, Ready, StartFailed, Stop, CoreExit }
+
 public sealed partial class VpnController
 {
     private int _connectionRequests;
+    private SemaphoreSlim? _startupWake;
+
+    private static void WakeStartup(SemaphoreSlim? signal)
+    {
+        try { signal?.Release(); }
+        catch (Exception ex) when (ex is SemaphoreFullException or ObjectDisposedException) { }
+    }
 
     // An explicit stop or another start supersedes the pending logon retry.
     public async Task RetryOfflineStartupAsync(CancellationToken ct)
     {
         int initial = Volatile.Read(ref _connectionRequests);
+        if (_config.SimpleMode)
+        {
+            // Capture the request generation before the asynchronous adapter
+            // check, so a manual Stop during enumeration still wins.
+            if (await Task.Run(UplinkAvailable, ct).ConfigureAwait(false) ||
+                initial != Volatile.Read(ref _connectionRequests) || IsCoreEffectivelyRunning || _disposed) return;
+            using var wake = new SemaphoreSlim(0, 1);
+            if (Interlocked.CompareExchange(ref _startupWake, wake, null) != null) return;
+            void Online(object? _, EventArgs e) => WakeStartup(wake);
+            try
+            {
+                NetworkChange.NetworkAvailabilityChanged += Online;
+                NetworkChange.NetworkAddressChanged += Online;
+                NotifyStateChanged();
+                while (initial == Volatile.Read(ref _connectionRequests) && !IsCoreEffectivelyRunning && !_disposed)
+                {
+                    if (!UplinkAvailable())
+                    {
+                        await wake.WaitAsync(RouteRecovery.RetryMs, ct).ConfigureAwait(false);
+                        continue;
+                    }
+                    try { await StartCoreCoreAsync(false, ct, initial).ConfigureAwait(false); }
+                    catch (Exception ex) when (ex is not OperationCanceledException && !UplinkAvailable())
+                    {
+                        if (Volatile.Read(ref _connectionRequests) != initial + 1) return;
+                        initial++;
+                        continue;
+                    }
+                    return;
+                }
+            }
+            finally
+            {
+                NetworkChange.NetworkAddressChanged -= Online;
+                NetworkChange.NetworkAvailabilityChanged -= Online;
+                if (Interlocked.CompareExchange(ref _startupWake, null, wake) == wake && !_disposed)
+                    NotifyStateChanged();
+            }
+            return;
+        }
+        if (NetworkInterface.GetIsNetworkAvailable()) return;
         foreach (int seconds in new[] { 2, 4, 8, 16, 30 })
         {
             await Task.Delay(TimeSpan.FromSeconds(seconds), ct).ConfigureAwait(false);
@@ -53,6 +104,7 @@ public sealed partial class VpnController
         {
             if (retryFor.HasValue && retryFor != Volatile.Read(ref _connectionRequests)) return;
             Interlocked.Increment(ref _connectionRequests);
+            if (!retryFor.HasValue) WakeStartup(Interlocked.Exchange(ref _startupWake, null));
             if (IsPreviewMode)
             {
                 _core.StartPreview(_config);
@@ -68,6 +120,7 @@ public sealed partial class VpnController
                 return;
             }
 
+            ConnectionProgress?.Invoke(ConnectionStage.Start, 0, null);
             _core.EnsureSelfTestBackendIfNeeded();
             RunInStateLock(() => _lastError = null);
             _core.ClearFallbackSuggestion();
@@ -81,6 +134,7 @@ public sealed partial class VpnController
 
             if (_foreignVpn.BlocksStart(bypassForeignCheck, enableTun: EffectiveEnableTun))
             {
+                ConnectionProgress?.Invoke(ConnectionStage.Blocked, 0, null);
                 RunInStateLock(() => _lastError = _foreignVpn.Summary);
                 EmitToast("warning", _foreignVpn.Summary);
                 NotifyStateChanged();
@@ -91,8 +145,10 @@ public sealed partial class VpnController
             await _ping.StopProbeSupervisorAsync().ConfigureAwait(false);
             if (!IsSelfTestMode) _core.CleanupOrphanedOwnMihomoProcesses(_ping.ProbeProcessId);
 
+            ConnectionProgress?.Invoke(ConnectionStage.Profiles, 0, null);
             await _subscriptions.EnsureNodesLoadedForStartAsync(ct).ConfigureAwait(false);
 
+            ConnectionProgress?.Invoke(ConnectionStage.CoreStart, 0, null);
             (_, bool useSystemProxy) = await _core.StartCoreProcessAsync(
                 _config,
                 _subscriptions.Nodes,
@@ -100,6 +156,7 @@ public sealed partial class VpnController
                 generated => _routing.UpdateGeneratedStatus(generated, _config, _subscriptions.Nodes, _subscriptions.Countries),
                 ct).ConfigureAwait(false);
 
+            ConnectionProgress?.Invoke(ConnectionStage.Route, 0, null);
             await _routing.RefreshActiveNodeFromApiAsync(_core, _config, _subscriptions.Nodes, _subscriptions.Countries, ct)
                 .ConfigureAwait(false);
             _guard.Start();
@@ -110,7 +167,10 @@ public sealed partial class VpnController
             }
 
             (shouldTriggerInitialGeminiCalibration, shouldScheduleStartupReserveCheck) = _gemini.OnCoreStarted(_config);
+            StartRecovery();
+            StartGamePriority();
 
+            ConnectionProgress?.Invoke(ConnectionStage.Ready, 0, null);
             EmitToast("success", IsSelfTestMode
                 ? AppLocalization.T("controller.startedSelfTest")
                 : useSystemProxy
@@ -120,10 +180,12 @@ public sealed partial class VpnController
         }
         catch (Exception ex)
         {
+            ConnectionProgress?.Invoke(ConnectionStage.StartFailed, 0, ex);
             string safeErr = CoreErrorSanitizer.SanitizeUiError(ex.Message);
             RunInStateLock(() => _lastError = safeErr);
             _core.RecordStartFailure(_config, ex);
-            EmitToast("error", AppLocalization.F("controller.startFailed", safeErr));
+            if (!retryFor.HasValue || Volatile.Read(ref _startupWake) == null || UplinkAvailable())
+                EmitToast("error", AppLocalization.F("controller.startFailed", safeErr));
             NotifyStateChanged();
             throw;
         }
@@ -149,9 +211,18 @@ public sealed partial class VpnController
     private async Task StopCoreCoreAsync(CancellationToken ct, bool lockHeld = false)
     {
         Interlocked.Increment(ref _connectionRequests);
+        var waiting = Interlocked.Exchange(ref _startupWake, null);
+        WakeStartup(waiting);
         if (!lockHeld) await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (waiting != null && !IsCoreEffectivelyRunning)
+            {
+                // Cancelling a pending logon has no effect on Guard or the Windows proxy.
+                _lastError = null;
+                NotifyStateChanged();
+                return;
+            }
             if (IsPreviewMode)
             {
                 _core.StopPreview();
@@ -162,6 +233,7 @@ public sealed partial class VpnController
                 return;
             }
 
+            ConnectionProgress?.Invoke(ConnectionStage.Stop, 0, null);
             // Restore Windows System Proxy BEFORE stopping mihomo so apps never hit a dead loopback port.
             try { _core.RestoreSystemProxy(); }
             catch (InvalidOperationException failure)
@@ -172,6 +244,7 @@ public sealed partial class VpnController
                 throw;
             }
             await _guard.StopAsync().ConfigureAwait(false);
+            StopRecovery();
             await _ping.EndPingAsync(AppLocalization.T("ping.reason.coreStopped")).ConfigureAwait(false);
             _gemini.OnCoreStoppedOrCrashed();
             _ping.StopAutoPingLoop();
@@ -184,6 +257,7 @@ public sealed partial class VpnController
                 if (_core.IsRunning)
                 {
                     _guard.Start();
+                    StartRecovery();
                     _radar.StartPolling();
                     if (_config.AutoPingEnabled) _ping.StartAutoPingLoop();
                 }
@@ -274,6 +348,7 @@ public sealed partial class VpnController
             draft.MainCountryCode = string.IsNullOrWhiteSpace(countryCode) ? "DE" : countryCode.Trim().ToUpperInvariant();
             draft.MainSelectionMode = selection is null ? "CountryAuto" : "PinnedServer";
             draft.MainPinnedServer = selection;
+            draft.MainRecovery = draft.MainRecovery with { Current = null };
             await ApplyMainSelectionAsync(draft, ct).ConfigureAwait(false);
             _core.UpdateConnectedSince(_config);
 
@@ -417,6 +492,7 @@ public sealed partial class VpnController
         bool oldInterface = _core.RunningPreferredHotspotInterfaceIsUp;
         var previous = running ? GenerateConfigForCurrentRuntime() : null;
         bool attempted = false;
+        string[] affected = [];
         bool monitoring = _guard.IsMonitoring;
         try
         {
@@ -424,8 +500,26 @@ public sealed partial class VpnController
             {
                 if (monitoring) await _guard.StopAsync(required: true).ConfigureAwait(false);
                 attempted = true;
-                if (interfaceUp.HasValue || _routing.NeedsFullReloadForMainSelection(draft, next, _core.CoreStartedWithVpnDns))
-                    await ReloadRoutesAsync(draft, next, null, ct, interfaceUp).ConfigureAwait(false);
+                // A personal VPS pair has a narrower selector even with general
+                // failover disabled. Also rebuild a pinned game rule when the
+                // new main route requires another hop or blocks that exit.
+                bool gameChanged = draft.GameServer != null && previous!.Plan.GameTarget != next.Plan.GameTarget;
+                if (interfaceUp.HasValue || gameChanged ||
+                    previous!.RecoveryRoutes.Any(r => r.Group == "MAIN-VPN") ||
+                    next.RecoveryRoutes.Any(r => r.Group == "MAIN-VPN") ||
+                    _config.Tunnels.Any(t => t.Recovery.Enabled && !t.AlwaysOn) ||
+                    _routing.NeedsFullReloadForMainSelection(draft, next, _core.CoreStartedWithVpnDns))
+                {
+                    async Task ObserveGameAsync()
+                    {
+                        var sockets = await _core.ApiClient!.GetConnectionsAsync(ct).ConfigureAwait(false);
+                        var old = new RouteAnalyzer(previous!.Plan);
+                        affected = [.. old.Changes(new(next.Plan), sockets.Connections.Where(c =>
+                            GameRoutes.IsCs2(c.Metadata.Process))).Select(x => x.Id).Distinct()];
+                    }
+                    await ReloadRoutesAsync(draft, next, gameChanged ? ObserveGameAsync : null, ct, interfaceUp)
+                        .ConfigureAwait(false);
+                }
                 else
                 {
                     var targets = next.MainSelectorTargets(draft.Tunnels);
@@ -461,6 +555,7 @@ public sealed partial class VpnController
             _config.MainCountryCode = draft.MainCountryCode;
             _config.MainSelectionMode = draft.MainSelectionMode;
             _config.MainPinnedServer = draft.MainPinnedServer;
+            _config.MainRecovery = draft.MainRecovery;
             _config.HotspotLteMode = draft.HotspotLteMode;
             _config.PreferredHotspotInterface = draft.PreferredHotspotInterface;
             _config.ChromeCompatibilityEnabled = draft.ChromeCompatibilityEnabled;
@@ -471,6 +566,7 @@ public sealed partial class VpnController
             _guard.Start();
             await _routing.RefreshActiveNodeFromApiAsync(_core, draft, _subscriptions.Nodes, _subscriptions.Countries,
                 CancellationToken.None).ConfigureAwait(false);
+            await CloseAffectedRoutesAsync(affected).ConfigureAwait(false);
         }
         return next;
     }

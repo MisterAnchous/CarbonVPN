@@ -14,7 +14,7 @@
     <Authors>MisterAnchous</Authors>
     <Company>MisterAnchous</Company>
     <Copyright>Copyright (c) 2026 MisterAnchous</Copyright>
-    <Version>2.1.4</Version>
+    <Version>2.1.5</Version>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
@@ -36,6 +36,8 @@
 
   <ItemGroup>
     <Resource Include="Assets\CarbonVPN.ico" />
+    <Content Include="..\..\licenses\VPS-dependencies.txt" Link="licenses\VPS-dependencies.txt"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

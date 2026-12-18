@@ -16,6 +16,7 @@ public static partial class MihomoConfigGenerator
         private readonly HashSet<string> _countryGroupNames = new(StringComparer.Ordinal);
         private readonly HashSet<string> _countryLteGroupNames = new(StringComparer.Ordinal);
         private readonly RoutePlan _rules = new();
+        private readonly List<RecoveryRoute> _recoveryRoutes = [];
         private readonly List<string> _cleanMoscowNames =
             [.. NodeCatalog.GetCleanMoscowNodes(nodes, config.HotspotLteMode).Select(n => n.Name)];
         private readonly string _mainCc = string.IsNullOrWhiteSpace(config.MainCountryCode)
@@ -77,7 +78,8 @@ public static partial class MihomoConfigGenerator
                 config.FaceitMoscowWhitelistEnabled ? faceitMoscowTarget : null,
                 config.FaceitMoscowWhitelistEnabled ? faceitFarTarget : null,
                 _cleanMoscowNames.Count > 0, chromeTarget,
-                providers.ContainsKey("carbon-ads"), providers.ContainsKey("carbon-ru")) { Plan = _rules };
+                providers.ContainsKey("carbon-ads"), providers.ContainsKey("carbon-ru"))
+                { Plan = _rules, RecoveryRoutes = [.. _recoveryRoutes] };
         }
 
         private void AddCountryGroups()
@@ -203,6 +205,18 @@ public static partial class MihomoConfigGenerator
 
         private string AddMainGroup()
         {
+            if (RecoveryRoute.Create(config, nodes) is { } route)
+            {
+                _recoveryRoutes.Add(route);
+                var options = route.Options();
+                if (options[0] == "REJECT")
+                    _warnings.Add(AppLocalization.T(route.Policy.Restricted ? "recovery.none" : "recovery.unavailable"));
+                _proxyGroups.Add(new(StringComparer.Ordinal)
+                {
+                    ["name"] = route.Group, ["type"] = "select", ["proxies"] = options
+                });
+                return options[0];
+            }
             string activeMainTarget;
             if (!config.MainVpnEnabled)
             {
@@ -218,7 +232,7 @@ public static partial class MihomoConfigGenerator
                         activeMainTarget = "REJECT";
                         _warnings.Add(AppLocalization.T("mihomo.warn.gamingProtocolChanged"));
                     }
-                    else if (pinnedNode.Chain == null && config.HotspotLteMode && !pinnedNode.IsLte && _countryLteGroupNames.Contains(MainLteGroup))
+                    else if (!UserChains.RequiresHop(pinnedNode) && config.HotspotLteMode && !pinnedNode.IsLte && _countryLteGroupNames.Contains(MainLteGroup))
                     {
                         activeMainTarget = MainLteGroup;
                         _warnings.Add(AppLocalization.F("mihomo.warn.ltePinnedNotLte", pinnedNode.DisplayName, MainLteGroup));
@@ -463,7 +477,9 @@ public static partial class MihomoConfigGenerator
             }
 
             string groupName = $"TUNNEL_{tunnel.Id}";
-            bool mandatoryChain = tunnel.RouteMode == TunnelRouteMode.PinnedServer && UserChains.IsChain(tunnel.TargetKey);
+            bool mandatoryChain = tunnel.RouteMode == TunnelRouteMode.PinnedServer && !string.IsNullOrEmpty(tunnel.TargetKey) &&
+                (UserChains.IsChain(tunnel.TargetKey) || _nodesByName.TryGetValue(tunnel.TargetKey, out var pinned) &&
+                    UserChains.RequiresHop(pinned));
             var (tunnelProxies, tunnelCountryCode, isBlockedKillSwitch, tunnelWarning) =
                 ResolveTunnelTargets(tunnel, mandatoryChain);
             if (!mandatoryChain && !tunnel.AlwaysOn)
@@ -473,7 +489,7 @@ public static partial class MihomoConfigGenerator
                     tunnelProxies = ["DIRECT", .. tunnelProxies];
                     isBlockedKillSwitch = false;
                 }
-                else if (!tunnelProxies.Contains("DIRECT", StringComparer.Ordinal))
+                else if (!tunnel.Recovery.Enabled && !tunnelProxies.Contains("DIRECT", StringComparer.Ordinal))
                 {
                     tunnelProxies.Add("DIRECT");
                 }
@@ -500,7 +516,7 @@ public static partial class MihomoConfigGenerator
             string fallbackTarget = tunnel.RouteMode switch
             {
                 TunnelRouteMode.Direct => "none",
-                TunnelRouteMode.PinnedServer when !mandatoryChain && !tunnel.KillSwitch =>
+                TunnelRouteMode.PinnedServer when !mandatoryChain && !tunnel.KillSwitch && !tunnel.Recovery.Enabled =>
                     ResolveCountryGroupOrReject(config.HotspotLteMode, MainLteGroup, MainNormalGroup, _countryLteGroupNames, _countryGroupNames),
                 _ => "REJECT"
             };
@@ -538,6 +554,14 @@ public static partial class MihomoConfigGenerator
         private (List<string> Proxies, string? CountryCode, bool Blocked, string? Warning)
             ResolveTunnelTargets(TunnelRule tunnel, bool mandatoryChain)
         {
+            if (RecoveryRoute.Create(config, nodes, tunnel) is { } route)
+            {
+                if (config.MainVpnEnabled || tunnel.AlwaysOn) _recoveryRoutes.Add(route);
+                var options = route.Options();
+                bool blocked = options[0] == "REJECT";
+                return (options, route.Eligible.FirstOrDefault(n => n.Name == options[0])?.CountryCode,
+                    blocked, blocked ? AppLocalization.T(route.Policy.Restricted ? "recovery.none" : "recovery.unavailable") : null);
+            }
             List<string> tunnelProxies = [];
             bool isBlockedKillSwitch = false;
             string? tunnelWarning = null;
@@ -851,6 +875,23 @@ public static partial class MihomoConfigGenerator
                 _rules.Source = RouteSource.Subscription;
                 foreach (var expression in imported) _rules.Add(expression);
                 _rules.Source = RouteSource.Default;
+                // A fixed CS2 exit is deliberately below every explicit route.
+                // Keep it off dynamic groups for the entire match. Missing
+                // credentials, lost UDP support or a stricter policy fail closed.
+                if (config.GameServer != null)
+                {
+                    _rules.Add($"PROCESS-NAME,cs2.exe,{GameRoutes.Target(config, nodes)}", RouteChange.Game);
+                }
+                // This opt-in exception is less specific than all prior policies,
+                // including user tunnels, blocked sites and provider rules.
+                int zapret = ZapretAccess.EffectiveMode(config, config.RunningZapret);
+                if (zapret != 0)
+                {
+                    foreach (var domain in ZapretBundle.Hosts(zapret))
+                        _rules.Add($"DOMAIN-SUFFIX,{domain},DIRECT", RouteChange.Zapret);
+                    if ((zapret & ZapretBundle.Voice) != 0)
+                        foreach (var process in ZapretBundle.VoiceApps) _rules.Add($"PROCESS-NAME,{process},DIRECT", RouteChange.Zapret);
+                }
                 _rules.Add("MATCH,MAIN-VPN");
 
                 var expressions = _rules.Rules.Select(r => r.Expression).ToList();

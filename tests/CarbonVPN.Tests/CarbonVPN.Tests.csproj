@@ -35,6 +35,10 @@
     <Compile Include="..\WireGuardLoopback\WireGuardLoopbackTests.cs" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(VpsLoopbackLab)' == 'true'">
+    <Compile Include="..\VpsLoopbackLab\DebianLabTests.cs" />
+  </ItemGroup>
+
   <Target Name="BuildWireGuardPeer" AfterTargets="Build" Condition="'$(WireGuardLoopback)' == 'true'">
     <Exec WorkingDirectory="$(MSBuildProjectDirectory)\..\..\artifacts\core\upstream"
           EnvironmentVariables="GOPROXY=off"

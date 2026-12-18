@@ -20,6 +20,33 @@ namespace CarbonVPN.Tests;
 [Collection("ClashLoopback")]
 public sealed class CoreServiceTests
 {
+    [Fact]
+    public async Task EarlierServiceAndCoreCannotConfirmAnExitForThisClient()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var reply = new MemoryStream();
+        await CoreProtocol.WriteMessageAsync(reply, new CoreIpcResponse(true, ProtocolVersion: 1),
+            CoreProtocol.MaxResponseBytes, limit.Token);
+        reply.Position = 0;
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            CoreProtocol.ReadResponseAsync(reply, CoreProtocol.MaxResponseBytes, limit.Token));
+
+        int port = CoreSessionService.GetFreeLoopbackPort();
+        using var http = new HttpListener();
+        http.Prefixes.Add($"http://127.0.0.1:{port}/");
+        http.Start();
+        using var api = new MihomoApiClient(port, CoreSessionService.GenerateEphemeralApiSecret());
+        foreach (var version in new[] { "v1.19.34-carbon.7", MihomoProcessSupervisor.RequiredVersion })
+        {
+            var ready = MihomoProcessSupervisor.IsApiReadyAsync(api, limit.Token);
+            var call = await http.GetContextAsync().WaitAsync(limit.Token);
+            Assert.Equal("/version", call.Request.Url!.AbsolutePath);
+            call.Response.Close(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { version }), false);
+            if (version == MihomoProcessSupervisor.RequiredVersion) Assert.True(await ready);
+            else await Assert.ThrowsAsync<InvalidDataException>(() => ready);
+        }
+    }
+
     private const string SampleDeVlessUri =
         "vless://33333333-3333-3333-3333-333333333333@203.0.113.30:443?encryption=none&security=tls&sni=de.example.com&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20Frankfurt";
 

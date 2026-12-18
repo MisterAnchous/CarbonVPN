@@ -5,6 +5,7 @@ import { RefreshGlyph } from '../motion';
 import type { AppStateSnapshot } from '../types';
 import { formatBytes, formatUpdatedTime } from '../utils/formatters';
 import { Diagnostics } from './Diagnostics';
+import { Reports } from './Reports';
 
 export interface UpdateSettingsProps {
   state: AppStateSnapshot;
@@ -68,6 +69,7 @@ export function UpdateSettings({
   return (
     <>
       <Diagnostics />
+      <Reports />
       <div
         data-testid="app-update-card"
         className="p-5 rounded-2xl bg-[#121215] border border-zinc-800/80 space-y-4"

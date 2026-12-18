@@ -49,22 +49,26 @@ public partial class MainWindow
     internal async Task<IpcResponse> HandleIpcMessageAsync(string rawJson)
     {
         string id = string.Empty;
+        string action = string.Empty;
+        var started = Stopwatch.GetTimestamp();
         try
         {
             using var doc = JsonDocument.Parse(rawJson);
             var root = doc.RootElement;
             id = root.TryGetProperty("id", out var idProp) ? idProp.GetString() ?? string.Empty : string.Empty;
-            var action = root.TryGetProperty("action", out var actionProp) ? actionProp.GetString() ?? string.Empty : string.Empty;
+            action = root.TryGetProperty("action", out var actionProp) ? actionProp.GetString() ?? string.Empty : string.Empty;
             var payload = root.TryGetProperty("payload", out var payloadProp) ? payloadProp.Clone() : default;
             return new IpcResponse(id, true, await DispatchIpcActionAsync(action, payload));
         }
         catch (SubscriptionPartialConfirmRequiredException ex)
         {
+            Reports?.Record(ReportKind.IpcFault, ReportEvent.CommandArea(action), ex);
             return new IpcResponse(id, false, Error: MihomoConfigGenerator.SanitizeUiError(ex.Message),
                 Code: "PARTIAL_COMPATIBILITY_CONFIRM", Details: ex.Report);
         }
         catch (SubscriptionHwidConsentRequiredException ex)
         {
+            Reports?.Record(ReportKind.IpcFault, ReportEvent.CommandArea(action), ex);
             return new IpcResponse(id, false, Error: MihomoConfigGenerator.SanitizeUiError(ex.Message),
                 Code: ex.Issue.ToString(), Details: new
                 {
@@ -75,17 +79,29 @@ public partial class MainWindow
         }
         catch (SubscriptionAccessException ex)
         {
+            Reports?.Record(ReportKind.IpcFault, ReportEvent.CommandArea(action), ex);
             return new IpcResponse(id, false, Error: ex.Message, Code: ex.Issue.ToString());
         }
         catch (Exception ex)
         {
+            Reports?.Record(ReportKind.IpcFault, ReportEvent.CommandArea(action), ex);
             return new IpcResponse(id, false, Error: MihomoConfigGenerator.SanitizeUiError(ex.Message));
+        }
+        finally
+        {
+            var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if (elapsed >= 3000)
+                Reports?.Record(ReportKind.IpcSlow, ReportEvent.CommandArea(action), value: (int)Math.Min(elapsed, 600000));
         }
     }
 
     internal async Task<object?> DispatchIpcActionAsync(string action, JsonElement payload) =>
         action switch
         {
+            "getReports" => Reports?.Choice,
+            "setReports" => await (Reports ?? throw new InvalidOperationException("Reports unavailable")).SetAsync(GetRequiredBool(payload, "enabled")),
+            "reportUiFault" => ReportUiFault(payload),
+            "openFeedback" => OpenFeedback(),
             "getUiPreferences" => PresentationState(),
             "getUiSessionState" => _sessionState.ToIpcDto(),
             "syncUiSessionState" => SyncUiSessionState(payload),
@@ -100,6 +116,17 @@ public partial class MainWindow
             "recheckForeignVpn" => await _controller.RecheckEnvironmentAsync(),
             "toggleMainVpn" => await _controller.ToggleMainVpnAsync(GetRequiredBool(payload, "enabled")),
             "selectMainCountry" => await SelectMainCountryAsync(payload),
+            "setMainRecovery" => await _controller.SetMainRecoveryAsync(
+                payload.Deserialize<RecoveryPolicy>(JsonOptions) ?? throw new ArgumentException(AppLocalization.T("recovery.invalid"))),
+            "retryRoutes" => _controller.RetryRoutes(),
+            "personalServer" => await _controller.VpsAsync(
+                payload.Deserialize<VpsChange>(JsonOptions) ?? throw new ArgumentException()),
+            "game" => await _controller.GameAsync(
+                payload.Deserialize<GameChange>(JsonOptions) ?? throw new ArgumentException()),
+            "zapret" => await _controller.ChangeZapretAsync(
+                payload.Deserialize<ZapretChange>(JsonOptions) ?? throw new ArgumentException()),
+            "setSimpleMode" => await _controller.SetSimpleModeAsync(
+                payload.Deserialize<SimpleModeSettings>(JsonOptions) ?? throw new ArgumentException()),
             "toggleHotspotLte" => await ToggleHotspotLteAsync(payload),
 
             "exportBackup" => await ExportBackupAsync(),
@@ -201,9 +228,29 @@ public partial class MainWindow
             _ => throw new NotSupportedException($"Unknown IPC action: {action}")
         };
 
+    private object ReportUiFault(JsonElement payload)
+    {
+        var kind = GetRequiredString(payload, "kind") switch
+        {
+            "script" => ReportKind.WebFault,
+            "promise" => ReportKind.PromiseFault,
+            "stall" => ReportKind.UiStall,
+            _ => throw new ArgumentException("Unknown UI fault")
+        };
+        Reports?.Record(kind, ReportArea.Window);
+        return new { ok = true };
+    }
+
+    private static object OpenFeedback()
+    {
+        Process.Start(new ProcessStartInfo("https://t.me/rakbotik") { UseShellExecute = true });
+        return new { ok = true };
+    }
+
     private object SyncUiSessionState(JsonElement payload)
     {
         _sessionState.ApplySyncPayload(payload);
+        if (Reports is { } reports) reports.Screen = _sessionState.ActiveTab;
         _lifecycleCallbacks?.OnSessionStateSynced(this);
         return new { ok = true };
     }
@@ -239,6 +286,7 @@ public partial class MainWindow
         if (!_firstGetStateTcs.Task.IsCompletedSuccessfully || _uiFailed || _closingDisposed)
             throw new InvalidOperationException(AppLocalization.T("app.webview.failed"));
         UiReadyReceived = true;
+        Reports?.Record(ReportKind.UiReady, ReportArea.Window);
         if (_navigationCompletedTcs.Task.IsCompletedSuccessfully && _navigationCompletedTcs.Task.Result)
             RevealWebViewAndHideSplash();
         return new { ok = true };

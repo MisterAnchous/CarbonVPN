@@ -80,6 +80,7 @@ function Remove-NonRuntimeFiles([string]$publishDir) {
 function Assert-PublishLayout([string]$publishDir, [bool]$expectSelfContained) {
     foreach ($check in @(
         "CarbonVPN.exe", "CarbonVPN.dll", "CarbonVPN.Core.dll",
+        "Renci.SshNet.dll", "BouncyCastle.Cryptography.dll", "licenses\VPS-dependencies.txt",
         "CarbonVPN.deps.json", "CarbonVPN.runtimeconfig.json",
         "CarbonVPN.Guard.dll", "CarbonVPN.Guard.deps.json", "CarbonVPN.Guard.runtimeconfig.json",
         "guard\CarbonVPN.Guard.exe", "wwwroot\index.html",
@@ -92,6 +93,7 @@ function Assert-PublishLayout([string]$publishDir, [bool]$expectSelfContained) {
     }
 
     foreach ($unexpected in @(
+        "sing-box.exe", "winws2.exe", "WinDivert64.sys", "runtime\sing-box.exe", "runtime\winws2.exe",
         "runtime\geoip.dat", "runtime\geosite.dat", "runtime\Country.mmdb", "runtime\ASN.mmdb",
         "runtime\mihomo-carbon-source.zip",
         "guard\CarbonVPN.Guard.dll", "guard\coreclr.dll", "guard\hostfxr.dll", "guard\hostpolicy.dll"

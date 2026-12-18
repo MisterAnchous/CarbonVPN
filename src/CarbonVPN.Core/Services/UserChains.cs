@@ -13,12 +13,17 @@ internal static partial class UserChains
     private static partial Regex ChainKey();
 
     internal static bool IsChain(string? id) => id != null && ChainKey().IsMatch(id);
+    internal static bool RequiresHop(ServerNode node) => node.Chain != null || node.RawProxy.ContainsKey("dialer-proxy");
+    internal static bool MainRequiresHop(AppConfig config, IEnumerable<ServerNode> nodes) =>
+        string.Equals(config.MainSelectionMode, "PinnedServer", StringComparison.OrdinalIgnoreCase) && (IsChain(config.MainPinnedServer) ||
+        nodes.Any(n => n.Name == config.MainPinnedServer && RequiresHop(n)));
+    internal static bool IsLeaf(string? id) => id != null && LeafKey().IsMatch(id);
     internal static bool ValidReferences(UserChain chain) =>
         IsChain(chain.Id) && LeafKey().IsMatch(chain.FirstId ?? "") && LeafKey().IsMatch(chain.ExitId ?? "") &&
         chain.FirstId != chain.ExitId && chain.Id.AsSpan(0, 38).SequenceEqual(chain.ExitId.AsSpan(0, 38));
 
     internal static bool Eligible(ServerNode node) =>
-        node.Chain == null && !node.RawProxy.ContainsKey("dialer-proxy") && SingleEndpoint(node) &&
+        !RequiresHop(node) && SingleEndpoint(node) &&
         LeafKey().IsMatch(node.Name) && node.Name.StartsWith($"cvpn-{node.ProviderId}-", StringComparison.Ordinal);
 
     private static bool SingleEndpoint(ServerNode node) =>
