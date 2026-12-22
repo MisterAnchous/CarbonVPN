@@ -26,34 +26,36 @@
 | Feature | How it works |
 | :--- | :--- |
 | **Flow Monitor** | See which rule matched a connection and move the app or site to another tunnel. |
-| **Smart Rules** | Block known ad domains or route listed Russian sites directly with one click. |
+| **Smart Rules** | Block ad domains or route listed Russian sites directly. Review changes before allowing more direct access or removing blocks. |
 | **Windows service** | Approve Setup once. Connect to system-wide TUN without repeated UAC prompts. |
 | **System Proxy** | No admin rights needed for apps that follow Windows proxy settings. |
 | **Custom core** | Our mihomo build adds TLS fragmentation to help bypass DPI. |
 | **WebDAV** | Encrypt settings on your PC before uploading a backup. |
 | **Open builds** | [Reproduce the build](.github/workflows/release.yml) from source and verify downloads with SHA-256. |
 
-![Flow Monitor showing the matching rule, exit server and route menu for a live connection](docs/screenshots/en/monitor.png)
+![Flow Monitor showing apps, destinations and exits for open connections](docs/screenshots/en/monitor.png)
 
 *Screenshots use fictional data. Bring your own subscription or profile.*
 
 [Threat model and recovery](SECURITY.md) · [Data and network requests](PRIVACY.md)
 
-**New in 2.1.6.** The app adds opt-in failover for the main route and individual tunnels, reactive Gemini checks, a simpler home screen, on-demand zapret integration in the installed app, a Debian 12 VPS wizard and pre-match CS2 route comparisons. See the [walkthrough and test limits (Russian)](docs/roadmap-214.md) before trying them. [Diagnostic reports](PRIVACY.md#diagnostics) are optional and off until you agree.
-
 ## First connection
 
-1. **Install.** Choose Setup on Windows 10 or 11 x64. Keep TUN for system-wide routing. Without admin access, extract the portable ZIP and choose System Proxy. Only apps that follow the Windows proxy use it.
-2. **Check the source.** CarbonVPN starts in your Windows language when supported. Paste a link, scan a QR code or choose a file. Check the provider address, then review the number of usable and skipped servers before saving.
-3. **Connect.** Keep the suggested server or choose another. CarbonVPN checks the exit through the running client. If the check fails, retry with another server. Guard stays off until you choose it separately.
+**[CarbonVPN 2.2.0](https://github.com/MisterAnchous/CarbonVPN/releases/tag/v2.2.0)** checks the provider address with you before importing a subscription, waits for the network at sign-in and keeps automatic failover within the sources and countries you allow.
 
-![First launch with language, link, file and QR options](docs/screenshots/en/welcome.png)
+1. **Install CarbonVPN** on Windows 10 or 11 x64. Choose Setup for system-wide routing. Without admin access, extract Portable and use System Proxy. Games and calls may connect directly.
+2. **Copy the link from your provider’s bot** and click **Paste link**. Check the provider address, then choose **Check subscription**. For a QR code or file, choose **Other ways to import**. Cancel before the check to avoid contacting the provider.
+3. **Turn on VPN**. First, review the options to connect at sign-in, refresh the link and try another server. By default, if the first exit fails, CarbonVPN tries eligible servers from this subscription. Wait for the test site to reply, then try the app you need. Closing the window keeps the VPN in the tray.
 
-![Suggested server and mode](docs/screenshots/en/connect.png)
+![Paste a link or open Settings before connecting](docs/screenshots/en/welcome.png)
+
+![Subscription review and first connection options](docs/screenshots/en/connect.png)
+
+To manage servers, tunnels and Monitor, turn on **Advanced mode** in **Settings**. This changes only the view. Guard and diagnostic reports each need separate consent.
 
 ## Inspect a connection
 
-**Make an exception.** Open **Monitor → Connections** and hold <kbd>Ctrl</kbd> to freeze the list. Use the two arrows on a row to create a rule or add it to a tunnel. Matching connections may reconnect.
+**Make an exception.** Open **Monitor → Connections** and hold <kbd>Ctrl</kbd> to freeze the list. Click the two arrows on a row, choose what the rule covers and compare the old and new routes. A direct connection exposes your usual IP to the site. Matching connections may reconnect.
 
 ![Home with Amsterdam selected, live traffic graphs and latency for five servers](docs/screenshots/en/home.png)
 
@@ -65,11 +67,11 @@ In **My Tunnels → Add tunnel**, match an executable, domain, IP or CIDR range.
 
 In **Settings → Routes → App speed limits**, choose `chrome.exe` and set download to 60 Mbps. Leave upload blank for unlimited speed. All processes with that name share the cap, including ongoing downloads. Only traffic identified and handled by CarbonVPN counts, including direct routes. Leaving bandwidth available can help with latency, but cannot guarantee stable ping.
 
-In **Settings → Routes**, you can block ads. **Additional scenarios** groups direct access to listed Russian sites, regional DNS, Gemini and FACEIT. Direct connections expose your regular IP. Existing settings are preserved.
+**Settings → Routes** contains ad blocking, VPN provider rules, speed limits, Russian sites without VPN, Gemini and FACEIT. Regional DNS is under **Advanced**. Direct connections expose your regular IP.
 
 Import [Xray and sing-box JSON](docs/json-import-compatibility.md), [WireGuard or ready-made WARP profiles](docs/wireguard-and-chains.md). Link two servers in My Tunnels, reorder rules and inspect conflicts in Monitor. [Compatibility checks](docs/core-and-compatibility.md) can help explain why a server fails.
 
-![Additional scenarios](docs/screenshots/en/scenarios.png)
+![Routes](docs/screenshots/en/scenarios.png)
 
 ## Choose how Windows connects
 
@@ -86,9 +88,9 @@ Import [Xray and sing-box JSON](docs/json-import-compatibility.md), [WireGuard o
 - **Backup & Restore** encrypts WebDAV uploads on your PC with AES-256-GCM and a separate password. Subscription links and credentials stay out of the backup. Reconnect your sources after moving to another PC.
 - **Advanced** groups DNS, Fake-IP, IPv6 and Anti-DPI controls. Start with the defaults. Support for TLS fragmentation, ECH and smux depends on the protocol and server.
 
-In **Settings → Updates → Export diagnostics**, review the exact JSON before saving locally. It excludes credentials, URLs, paths, identifiers and logs.
+Select **Settings → Updates → Create file**. Explorer selects the local support report. It excludes credentials, URLs, paths, identifiers and logs.
 
-![Data and network requests](docs/screenshots/en/diagnostics.png)
+![Support report](docs/screenshots/en/diagnostics.png)
 
 ## Keep your subscriptions when updating
 

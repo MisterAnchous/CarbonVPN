@@ -60,7 +60,7 @@ $setup = (Get-Item .\CarbonVPN-Setup-*-win-x64.exe).FullName
 1. Устанавливает релизный Setup в `/VERYSILENT`, проверяет SHA-256, службу `LocalSystem`, отсутствие WFP-фильтров и то, что `HKLM\Software\Classes\clash` **не перехвачен** без явного выбора пользователя.
 2. Проверяет доступность контрольного сервера до включения защиты, затем включает Guard (`--enable`), проверяет наличие обоих наборов фильтров `Boot` + `Persistent` (In/Out × IPv4/IPv6), отказ TCP с `AccessDenied`, отказ UDP/53 (если задан `-TestDnsAddress`), работу loopback.
 3. При `-IncludeCrashRecovery` принудительно завершает процесс службы и проверяет автоматический перезапуск SCM без снятия блокировки.
-4. Проверяет `--prepare-update` / `--resume`, при передаче `-UpgradeSetupPath` и `-RollbackSetupPath` — обновление и откат под включённой защитой.
+4. Проверяет `--prepare-update` / `--resume`, при передаче `-UpgradeSetupPath` и `-RollbackSetupPath` — обновление и откат под включённой защитой. Вместе с путями передайте проверенные суммы `-ExpectedUpgradeSha256` и `-ExpectedRollbackSha256`. Файлы сверяются перед началом и повторно перед запуском.
 5. В конце выполняет двойной идемпотентный `--disable-guard`, проверяет удаление провайдера и подслоя WFP, восстановление TCP и записывает отчёт с явной отметкой всех `PASS` / `FAIL` / `SKIPPED`.
 
 Скрипт также поддерживает `-Phase Quick` напрямую в **Windows Sandbox** (`ContainerType = 4`, `WDAGUtilityAccount`); для `-Phase BeforeReboot` / `AfterReboot`, реального сна и внешней записи пакетов требуется полноценная постоянная VM.
