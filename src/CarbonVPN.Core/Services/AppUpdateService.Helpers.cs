@@ -78,7 +78,7 @@ public sealed partial class AppUpdateService
                     }
                 }
 
-                $previousAssets = @(Get-PreviousAssets)
+                $previousAssets = @(Get-PreviousAssets $installDir)
                 Copy-CarbonTree $installDir $backupDir
                 $saved = Get-TreeDigests $backupDir
                 Confirm-Tree $installDir $saved
@@ -103,13 +103,7 @@ public sealed partial class AppUpdateService
             }
             catch {
                 Write-Log "[ERROR] $($_.Exception.Message)"
-                try { Restore-Carbon } catch { Write-Log "[ROLLBACK ERROR] $($_.Exception.Message)" }
-                if ($expectedVersion) {
-                    try {
-                        $shell = New-Object -ComObject WScript.Shell
-                        [void]$shell.Popup("CarbonVPN update failed. See $logPath", 30, 'CarbonVPN', 48)
-                    } catch {}
-                }
+                Recover-CarbonAndNotify
                 exit 1
             }
             finally {
@@ -132,6 +126,9 @@ public sealed partial class AppUpdateService
         string? expectedVersion = null)
     {
         string escSource = EscapePsSingleQuoted(sourceDir);
+        string relative = Path.GetRelativePath(Path.Combine(workDir, "extracted"), sourceDir);
+        string archiveInventory = relative == "." ? "CarbonVPN.sha256" :
+            EscapePsSingleQuoted(relative.Replace('\\', '/') + "/CarbonVPN.sha256");
         string escInstallDir = EscapePsSingleQuoted(installDir);
         string escWorkDir = EscapePsSingleQuoted(workDir);
         string escArchive = EscapePsSingleQuoted(archivePath ?? string.Empty);
@@ -207,9 +204,9 @@ public sealed partial class AppUpdateService
                         Add-Type -AssemblyName System.IO.Compression.FileSystem
                         $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
                         try {
-                            $entry = $archive.GetEntry('CarbonVPN.sha256')
-                            if (!$entry) { throw 'No inventory in verified archive.' }
-                            $stream = $entry.Open()
+                            $entries = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -ieq '{{archiveInventory}}' })
+                            if ($entries.Count -ne 1) { throw 'Missing or ambiguous verified inventory.' }
+                            $stream = $entries[0].Open()
                             $alg = [Security.Cryptography.SHA256]::Create()
                             try { $trusted = [BitConverter]::ToString($alg.ComputeHash($stream)).Replace('-', '') }
                             finally { $stream.Dispose(); $alg.Dispose() }
@@ -252,7 +249,7 @@ public sealed partial class AppUpdateService
                 # A portable copy can share a directory with large unrelated applications.
                 # Back up only destinations this package is about to replace.
                 [void][IO.Directory]::CreateDirectory($backupDir)
-                $retired = @(Get-PreviousAssets | Where-Object { !$payload.ContainsKey($_) })
+                $retired = @(Get-PreviousAssets $installDir | Where-Object { !$payload.ContainsKey($_) })
                 foreach ($rel in @($payload.Keys) + $retired) {
                     $old = Resolve-CarbonFile $installDir $rel
                     if ([IO.File]::Exists($old)) {
@@ -264,13 +261,7 @@ public sealed partial class AppUpdateService
                 $saved = Get-TreeDigests $backupDir
                 Confirm-Tree $installDir $saved
                 $changed = $true
-                foreach ($rel in $payload.Keys) {
-                    $destination = Resolve-CarbonFile $installDir $rel
-                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
-                    [IO.File]::Copy((Join-Path $sourceDir $rel), $destination, $true)
-                }
-                Confirm-Tree $installDir $payload
-                foreach ($rel in $retired) { [IO.File]::Delete((Resolve-CarbonFile $installDir $rel)) }
+                Install-CarbonPayload $sourceDir $installDir $payload $retired
                 foreach ($rel in $requiredFiles) {
                     if (-not (Test-Path -LiteralPath (Join-Path $installDir $rel) -PathType Leaf)) {
                         throw "Post-update verification failed: missing $rel"
@@ -284,13 +275,7 @@ public sealed partial class AppUpdateService
             }
             catch {
                 Write-Log "[ERROR] $($_.Exception.Message)"
-                try { Restore-Carbon } catch { Write-Log "[ROLLBACK ERROR] $($_.Exception.Message)" }
-                if ($expectedVersion) {
-                    try {
-                        $shell = New-Object -ComObject WScript.Shell
-                        [void]$shell.Popup("CarbonVPN update failed. See $logPath", 30, 'CarbonVPN', 48)
-                    } catch {}
-                }
+                Recover-CarbonAndNotify
                 exit 1
             }
             finally {
@@ -306,7 +291,10 @@ public sealed partial class AppUpdateService
             using var stream = typeof(AppUpdateService).Assembly.GetManifestResourceStream("Update-Payload.ps1")
                 ?? throw new InvalidOperationException("Missing update verification script.");
             using var reader = new StreamReader(stream);
-            return reader.ReadToEnd() + SharedFunctions;
+            using var service = typeof(AppUpdateService).Assembly.GetManifestResourceStream("Update-Service.ps1")
+                ?? throw new InvalidOperationException("Missing update rollback script.");
+            using var rollback = new StreamReader(service);
+            return reader.ReadToEnd() + "\n" + rollback.ReadToEnd() + "\n" + SharedFunctions;
         }
     }
 
@@ -349,7 +337,8 @@ public sealed partial class AppUpdateService
 
             $backupDir = Join-Path $workDir 'rollback-backup'
             $exePath = Join-Path $installDir 'CarbonVPN.exe'
-            $hadService = ($installDir -ieq (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CarbonVPN')) -and
+            $managedInstall = $installDir -ieq (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CarbonVPN')
+            $hadService = $managedInstall -and
                 ($null -ne (Get-Service -Name 'CarbonVPNGuard' -ErrorAction SilentlyContinue))
             $changed = $false
             $completed = $false
@@ -361,26 +350,6 @@ public sealed partial class AppUpdateService
                     $values[$name] = Get-CarbonHash $file.FullName
                 }
                 return $values
-            }
-
-            function Confirm-Tree([string]$root, $values) {
-                foreach ($name in $values.Keys) {
-                    $file = Resolve-CarbonFile $root $name
-                    if ((Get-CarbonHash $file) -ne $values[$name]) { throw "Copy verification failed: $name" }
-                }
-            }
-
-            function Get-PreviousAssets {
-                # Never retire an unowned or locally modified file from a shared folder.
-                $inventory = Resolve-CarbonFile $installDir 'CarbonVPN.sha256'
-                if (![IO.File]::Exists($inventory)) { return }
-                foreach ($row in [IO.File]::ReadLines($inventory)) {
-                    if ($row -cnotmatch '^([0-9a-f]{64})  (wwwroot/assets/[a-zA-Z0-9._-]+-[a-zA-Z0-9_-]+\.(?:js|css))$') { continue }
-                    $digest = $Matches[1]
-                    $name = $Matches[2].Replace('/','\')
-                    $file = Resolve-CarbonFile $installDir $name
-                    if ([IO.File]::Exists($file) -and (Get-CarbonHash $file) -eq $digest) { $name }
-                }
             }
 
             function Copy-CarbonTree([string]$from, [string]$to) {
@@ -429,6 +398,7 @@ public sealed partial class AppUpdateService
                     if (-not [IO.File]::Exists($list)) { return }
                     $names = [IO.File]::ReadAllLines($list) + 'CarbonVPN.files'
                 }
+                $incomplete = $false
                 foreach ($name in $names) {
                     if ($name -notmatch '^[a-zA-Z0-9._ -]+(\\[a-zA-Z0-9._ -]+)*$' -or
                         $name -match '(^|\\)(\.{1,2}|profiles|updates|_work|probe_work|WebView2(-Preview)?)(\\|$)' -or
@@ -440,8 +410,61 @@ public sealed partial class AppUpdateService
                         if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected directory link.' }
                         $parent = $parent.Parent
                     }
-                    if ($parent) { [IO.File]::Delete($file) }
+                    if (!$parent) { throw 'Unexpected file outside installation.' }
+                    try {
+                        [IO.File]::Delete($file)
+                        if (Test-Path -LiteralPath $file) { throw 'Addition still present.' }
+                    } catch { $incomplete = $true; Write-Log "[CLEANUP ERROR] $name" }
                 }
+                if ($incomplete) { throw 'New package files remain.' }
+            }
+
+            function Recover-CarbonAndNotify {
+                $restored = $false
+                try { Restore-Carbon; $restored = $true }
+                catch { Write-Log "[ROLLBACK ERROR] $($_.Exception.Message)" }
+                if (!$expectedVersion) { return }
+                $launchFailed = $false
+                if ($restored -and !(Get-Process -Name CarbonVPN -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $exePath })) {
+                    try {
+                        # Only the restored, unelevated owner can open its DPAPI receipt.
+                        Start-CarbonDeElevated $exePath (@($originalArgs) + '--after-rollback' + '--parent-pid' + [string]$waitPids[0]) $installDir
+                    }
+                    catch { $launchFailed = $true; Write-Log 'Manual client restart required.' }
+                }
+                $lang = [Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName
+                if (!$changed) {
+                    $message = switch ($lang) {
+                        'ru' { 'Обновление не началось. Файлы CarbonVPN не изменены. Если приложение занято, повторите обновление позже.' }
+                        'zh' { '更新未开始。CarbonVPN 文件未更改。如果应用正忙，请稍后重试。' }
+                        default { 'The update did not start. CarbonVPN files are unchanged. If the app is busy, try again later.' }
+                    }
+                } elseif ($restored) {
+                    $message = switch ($lang) {
+                        'ru' { 'Обновление не удалось. Файлы прежней версии сохранены. Проверьте подключение и защиту в CarbonVPN.' }
+                        'zh' { '更新失败。已保留旧版本文件，请在 CarbonVPN 中检查连接与保护状态。' }
+                        default { 'Update failed. The previous files are in place. Check connection and protection in CarbonVPN.' }
+                    }
+                } else {
+                    $message = switch ($lang) {
+                        'ru' { 'Возврат не подтверждён. Не отключайте Guard и не удаляйте данные. Закройте сетевые приложения. Запустите сохранённый официальный установщик прежней версии в ту же папку или распакуйте её Portable в пустую папку. Проверьте защиту до работы. Резервная папка' }
+                        'zh' { '无法确认恢复。请保留 Guard 和个人数据，关闭联网应用。使用已保存的旧版官方安装程序安装到原目录，或将旧版便携包解压到空目录。请先确认保护状态。备份目录' }
+                        default { 'Recovery could not be confirmed. Keep Guard and your data. Close network apps. Run the saved previous official Setup in the same folder, or unpack the previous Portable into an empty folder. Verify protection before use. Backup location' }
+                    }
+                    $message += [Environment]::NewLine + $backupDir
+                }
+                if ($launchFailed) {
+                    $message += ' ' + $(switch ($lang) {
+                        'ru' { 'Откройте CarbonVPN вручную.' }
+                        'zh' { '请手动打开 CarbonVPN。' }
+                        default { 'Open CarbonVPN manually.' }
+                    })
+                }
+                if (![Environment]::UserInteractive) { return }
+                try {
+                    $shell = New-Object -ComObject WScript.Shell
+                    [void]$shell.Popup($message, 60, 'CarbonVPN', 48)
+                } catch { Write-Log 'Could not display the recovery instructions.' }
             }
 
             function Restore-Carbon {
@@ -449,25 +472,33 @@ public sealed partial class AppUpdateService
                 # Never overwrite binaries under a live process, or kill a client the user opened.
                 $timeout = [Diagnostics.Stopwatch]::StartNew()
                 while (Get-Process -Name CarbonVPN -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $exePath }) {
-                    if ($timeout.Elapsed.TotalSeconds -ge 10) { throw 'Client still running. Backup retained.' }
+                    if (!$changed) { return }
+                    if ($timeout.Elapsed.TotalSeconds -ge 25) { throw 'Client still running. Backup retained.' }
                     Start-Sleep -Milliseconds 200
                 }
                 if ($changed) {
                     $guard = Join-Path $installDir 'guard\CarbonVPN.Guard.exe'
-                    if ($hadService -and (Get-Service 'CarbonVPNGuard').Status -eq 'Running') {
-                        $proc = Start-Process -FilePath $guard -ArgumentList '--prepare-update' -Wait -WindowStyle Hidden -PassThru
-                        if ($proc.ExitCode -ne 0) { throw 'Service busy. Backup retained.' }
-                    }
-                    try { Remove-CarbonAdditions } catch { Write-Log "[CLEANUP ERROR] $($_.Exception.Message)" }
+                    Confirm-Tree $backupDir $saved
+                    if ($managedInstall) { Suspend-CarbonServiceForRollback $installDir $hadService }
+                    $cleanupFailure = $null
+                    try { Remove-CarbonAdditions } catch { $cleanupFailure = $_ }
                     Copy-CarbonTree $backupDir $installDir
                     Confirm-Tree $installDir $saved
-                    if ($hadService) {
-                        $proc = Start-Process -FilePath $guard -ArgumentList '--install-service' -Wait -WindowStyle Hidden -PassThru
-                        if ($proc.ExitCode -ne 0) { throw 'Service recovery failed.' }
+                    if ($expectedVersion -and [IO.File]::Exists((Join-Path $installDir 'CarbonVPN.sha256'))) {
+                        [void](Read-CarbonPayload -Root $installDir)
                     }
+                    if ($hadService) {
+                        if (!$saved.ContainsKey('guard\CarbonVPN.Guard.exe') -or !$saved.ContainsKey('CarbonVPN.Guard.dll')) {
+                            throw 'Service backup incomplete.'
+                        }
+                        $proc = Start-Process -FilePath $guard -ArgumentList '--install-service' -Wait -WindowStyle Hidden -PassThru
+                        if ($proc.ExitCode -ne 0 -or (Get-Service 'CarbonVPNGuard').Status -ne 'Running') {
+                            throw 'Service recovery failed.'
+                        }
+                    }
+                    if ($cleanupFailure) { throw $cleanupFailure }
                     Write-Log 'Previous files restored.'
                 }
-                if ($expectedVersion) { Start-CarbonDeElevated $exePath $originalArgs $installDir }
             }
             """;
 }

@@ -6,6 +6,7 @@ namespace CarbonVPN.Core.Services;
 
 internal sealed class WebDavBackupCoordinatorHost
 {
+    public required Func<bool> IsSelfTestMode { get; init; }
     public required Func<bool> IsPreviewMode { get; init; }
     public required Func<int?> GetRunningMixedPort { get; init; }
     public required Func<AppStateSnapshot> EmitState { get; init; }
@@ -26,6 +27,7 @@ internal sealed class WebDavBackupCoordinator : IDisposable
 
     private CloudBackupStatus _cachedStatus = new();
     private bool _disposed;
+    private (WeakReference<SettingsBackup> Backup, string Revision, string? ETag)? _reviewed;
 
     public WebDavBackupCoordinator(
         string baseDataDir,
@@ -67,8 +69,10 @@ internal sealed class WebDavBackupCoordinator : IDisposable
         await AcquireSyncLockAsync(ct).ConfigureAwait(false);
         try
         {
-            WebDavEndpoint endpoint = WebDavClient.ValidateEndpoint(request.ServerUrl, request.RemotePath);
-            (WebDavStoredConfig? existing, _) = _store.Load();
+            WebDavEndpoint endpoint = WebDavClient.ValidateEndpoint(request.ServerUrl, request.RemotePath, _host.IsSelfTestMode());
+            (WebDavStoredConfig? existing, string? loadError) = _store.Load(out var revision);
+            if (revision is null && !string.IsNullOrWhiteSpace(loadError))
+                throw new InvalidOperationException(loadError);
 
             bool sameOrigin = IsSameOrigin(existing?.ServerUrl, endpoint.OriginKey);
             string username = ResolveSecretField(
@@ -104,10 +108,11 @@ internal sealed class WebDavBackupCoordinator : IDisposable
                 LastSyncAt: sameTarget ? existing!.LastSyncAt : null,
                 LastSyncAction: sameTarget ? existing!.LastSyncAction : null,
                 LastSyncOk: sameTarget ? existing!.LastSyncOk : null,
-                LastSyncMessage: sameTarget ? existing!.LastSyncMessage : null,
-                LastBackupCreatedAt: sameTarget ? existing!.LastBackupCreatedAt : null);
+                LastBackupCreatedAt: sameTarget ? existing!.LastBackupCreatedAt : null,
+                RemoteETag: sameTarget && username == existing!.Username ? existing.RemoteETag : null);
 
-            _store.Save(next);
+            if (!_store.SaveIfUnchanged(next, revision))
+                throw new InvalidOperationException(AppLocalization.T("webdav.syncInProgress"));
             UpdateCachedStatus(WebDavSecretStore.ToPublicStatus(next, loadError: null));
             return _host.EmitState();
         }
@@ -141,14 +146,14 @@ internal sealed class WebDavBackupCoordinator : IDisposable
         await AcquireSyncLockAsync(ct).ConfigureAwait(false);
         try
         {
-            (WebDavStoredConfig? existing, string? loadError) = _store.Load();
+            (WebDavStoredConfig? existing, string? loadError) = _store.Load(out var revision);
             WebDavEndpoint endpoint;
             WebDavCredentials credentials;
             bool matchesSaved;
 
             if (draft is not null)
             {
-                endpoint = WebDavClient.ValidateEndpoint(draft.ServerUrl, draft.RemotePath);
+                endpoint = WebDavClient.ValidateEndpoint(draft.ServerUrl, draft.RemotePath, _host.IsSelfTestMode());
                 bool sameOrigin = IsSameOrigin(existing?.ServerUrl, endpoint.OriginKey);
                 string username = ResolveSecretField(
                     draft.Username?.Trim(),
@@ -169,7 +174,7 @@ internal sealed class WebDavBackupCoordinator : IDisposable
             else
             {
                 WebDavStoredConfig saved = RequireSavedConfig(existing, loadError);
-                endpoint = WebDavClient.ValidateEndpoint(saved.ServerUrl, saved.RemotePath);
+                endpoint = WebDavClient.ValidateEndpoint(saved.ServerUrl, saved.RemotePath, _host.IsSelfTestMode());
                 WebDavClient.ValidateCredentials(saved.Username, saved.Password);
                 credentials = new WebDavCredentials(saved.Username, saved.Password);
                 matchesSaved = true;
@@ -183,7 +188,7 @@ internal sealed class WebDavBackupCoordinator : IDisposable
 
                 if (matchesSaved && existing is not null)
                 {
-                    PersistSyncMetadata(existing, "test", ok: true, result.Message, existing.LastBackupCreatedAt);
+                    PersistSyncMetadata(existing, revision!, "test", ok: true, existing.LastBackupCreatedAt);
                 }
 
                 return result;
@@ -192,7 +197,7 @@ internal sealed class WebDavBackupCoordinator : IDisposable
             {
                 if (matchesSaved && existing is not null)
                 {
-                    PersistSyncMetadata(existing, "test", ok: false, SanitizeStatusMessage(ex.Message), existing.LastBackupCreatedAt);
+                    PersistSyncMetadata(existing, revision!, "test", ok: false, existing.LastBackupCreatedAt);
                 }
 
                 throw;
@@ -210,9 +215,9 @@ internal sealed class WebDavBackupCoordinator : IDisposable
         await AcquireSyncLockAsync(ct).ConfigureAwait(false);
         try
         {
-            (WebDavStoredConfig? existing, string? loadError) = _store.Load();
+            (WebDavStoredConfig? existing, string? loadError) = _store.Load(out var revision);
             WebDavStoredConfig saved = RequireSavedConfig(existing, loadError);
-            WebDavEndpoint endpoint = WebDavClient.ValidateEndpoint(saved.ServerUrl, saved.RemotePath);
+            WebDavEndpoint endpoint = WebDavClient.ValidateEndpoint(saved.ServerUrl, saved.RemotePath, _host.IsSelfTestMode());
             WebDavClient.ValidateCredentials(saved.Username, saved.Password);
             CloudBackupCrypto.ValidatePassword(saved.EncryptionPassword);
 
@@ -232,24 +237,23 @@ internal sealed class WebDavBackupCoordinator : IDisposable
                     CryptographicOperations.ZeroMemory(plainBytes);
                 }
 
-                await _client.UploadAsync(
+                var tag = await _client.UploadAsync(
                     endpoint,
                     new WebDavCredentials(saved.Username, saved.Password),
                     encryptedBytes,
                     _host.GetRunningMixedPort(),
-                    ct).ConfigureAwait(false);
+                    ct, saved.RemoteETag).ConfigureAwait(false);
 
                 PersistSyncMetadata(
-                    saved,
+                    saved with { RemoteETag = tag }, revision!,
                     action: "upload",
                     ok: true,
-                    message: AppLocalization.T("webdav.uploaded"),
                     backupCreatedAt: backup.CreatedAt);
                 return _host.EmitState();
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                PersistSyncMetadata(saved, "upload", ok: false, SanitizeStatusMessage(ex.Message), saved.LastBackupCreatedAt);
+                PersistSyncMetadata(saved, revision!, "upload", ok: false, saved.LastBackupCreatedAt);
                 throw;
             }
         }
@@ -265,15 +269,15 @@ internal sealed class WebDavBackupCoordinator : IDisposable
         await AcquireSyncLockAsync(ct).ConfigureAwait(false);
         try
         {
-            (WebDavStoredConfig? existing, string? loadError) = _store.Load();
+            (WebDavStoredConfig? existing, string? loadError) = _store.Load(out var revision);
             WebDavStoredConfig saved = RequireSavedConfig(existing, loadError);
-            WebDavEndpoint endpoint = WebDavClient.ValidateEndpoint(saved.ServerUrl, saved.RemotePath);
+            WebDavEndpoint endpoint = WebDavClient.ValidateEndpoint(saved.ServerUrl, saved.RemotePath, _host.IsSelfTestMode());
             WebDavClient.ValidateCredentials(saved.Username, saved.Password);
             CloudBackupCrypto.ValidatePassword(saved.EncryptionPassword);
 
             try
             {
-                byte[] encryptedBytes = await _client.DownloadAsync(
+                var (encryptedBytes, tag) = await _client.DownloadAsync(
                     endpoint,
                     new WebDavCredentials(saved.Username, saved.Password),
                     _host.GetRunningMixedPort(),
@@ -293,11 +297,12 @@ internal sealed class WebDavBackupCoordinator : IDisposable
                 }
 
                 BackupSummary summary = _backup.BuildSummary(backup, undo: false, source: "cloud");
-                return (backup, summary);
+                _reviewed = (new(backup), revision!, tag);
+                return (backup, summary with { Older = summary.Older || backup.CreatedAt < saved.LastBackupCreatedAt });
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                PersistSyncMetadata(saved, "restore", ok: false, SanitizeStatusMessage(ex.Message), saved.LastBackupCreatedAt);
+                PersistSyncMetadata(saved, revision!, "restore", ok: false, saved.LastBackupCreatedAt);
                 throw;
             }
         }
@@ -307,29 +312,26 @@ internal sealed class WebDavBackupCoordinator : IDisposable
         }
     }
 
-    public void RecordRestoreCompleted(DateTimeOffset backupCreatedAt)
+    public void RecordRestoreCompleted(SettingsBackup backup)
     {
-        if (_disposed || _host.IsPreviewMode())
+        // Restoration has already committed. A later account edit or a busy
+        // sync takes precedence over this advisory status update.
+        if (_disposed || _host.IsPreviewMode() || !_syncLock.Wait(0)) return;
+        try
         {
-            return;
+            var review = _reviewed;
+            _reviewed = null;
+            if (review is not { } item || !item.Backup.TryGetTarget(out var preview) ||
+                !ReferenceEquals(backup, preview)) return;
+            var (current, error) = _store.Load(out var revision);
+            if (current == null || revision != item.Revision)
+            {
+                UpdateCachedStatus(WebDavSecretStore.ToPublicStatus(current, error));
+                return;
+            }
+            PersistSyncMetadata(current with { RemoteETag = item.ETag }, item.Revision, "restore", true, backup.CreatedAt);
         }
-
-        (WebDavStoredConfig? existing, _) = _store.Load();
-        if (existing is null)
-        {
-            return;
-        }
-
-        WebDavStoredConfig updated = existing with
-        {
-            LastSyncAt = DateTimeOffset.UtcNow,
-            LastSyncAction = "restore",
-            LastSyncOk = true,
-            LastSyncMessage = AppLocalization.T("webdav.restored"),
-            LastBackupCreatedAt = backupCreatedAt
-        };
-        _store.Save(updated);
-        UpdateCachedStatus(WebDavSecretStore.ToPublicStatus(updated, loadError: null));
+        finally { _syncLock.Release(); }
     }
 
     public void Dispose()
@@ -362,9 +364,9 @@ internal sealed class WebDavBackupCoordinator : IDisposable
 
     private void PersistSyncMetadata(
         WebDavStoredConfig current,
+        string revision,
         string action,
         bool ok,
-        string? message,
         DateTimeOffset? backupCreatedAt)
     {
         WebDavStoredConfig updated = current with
@@ -372,11 +374,23 @@ internal sealed class WebDavBackupCoordinator : IDisposable
             LastSyncAt = DateTimeOffset.UtcNow,
             LastSyncAction = action,
             LastSyncOk = ok,
-            LastSyncMessage = message,
             LastBackupCreatedAt = backupCreatedAt
         };
-        _store.Save(updated);
-        UpdateCachedStatus(WebDavSecretStore.ToPublicStatus(updated, loadError: null));
+        try
+        {
+            if (!_store.SaveIfUnchanged(updated, revision))
+            {
+                LoadStatus();
+                return;
+            }
+            UpdateCachedStatus(WebDavSecretStore.ToPublicStatus(updated, loadError: null));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            // The remote operation has already completed. Do not mask its
+            // original failure or repeat it just because the status was lost.
+            UpdateCachedStatus(WebDavSecretStore.ToPublicStatus(updated, AppLocalization.T("webdav.statusNotSaved")));
+        }
         _host.EmitState();
     }
 
@@ -436,16 +450,5 @@ internal sealed class WebDavBackupCoordinator : IDisposable
         }
 
         return string.Empty;
-    }
-
-    private static string SanitizeStatusMessage(string? message)
-    {
-        if (string.IsNullOrWhiteSpace(message))
-        {
-            return AppLocalization.T("webdav.operationFailed");
-        }
-
-        string singleLine = message.Replace('\r', ' ').Replace('\n', ' ').Trim();
-        return singleLine.Length <= 240 ? singleLine : singleLine[..240];
     }
 }

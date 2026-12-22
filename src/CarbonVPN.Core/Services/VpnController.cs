@@ -37,24 +37,39 @@ public sealed partial class VpnController : IDisposable
     private List<AdapterCandidate> _adapters = [];
     private ForeignVpnWarning _foreignVpn = new();
     private string? _lastError;
+    private ConnectionIssue? _lastIssue;
     private string? _lastToast;
     private long _snapshotBuildCount;
     private long _snapshotSequence;
+    private int _trayRefreshInFlight;
     private volatile bool _disposed;
+
+    public bool IsTrayRefreshing => Volatile.Read(ref _trayRefreshInFlight) > 0;
 
     public event Action<object>? TelemetryUpdated;
     public event Action<AppStateSnapshot>? StateChanged;
     public event Action<TrayState>? TrayStateChanged;
+    public event Action<TrayRefreshUpdate>? SubscriptionRefreshUpdated;
     public event Action<ConnectionStage, int, Exception?>? ConnectionProgress;
+
+    // Consent stays in ReportStore. Only reserve the VPN-only listener on a
+    // normal connection start. Opting in never restarts a running session.
+    public void SetReportTransportEnabled(bool enabled) => _core.ReportsEnabled = enabled;
+
+    private int? GetPrivatePort()
+    {
+        int port = _core.ActiveProbePorts.ElementAtOrDefault(MihomoConfigGenerator.DefaultProbeSlotCount);
+        return _core.IsRunning && port > 0 ? port : null;
+    }
 
     public int? GetReportProxyPort()
     {
         lock (_snapshotLock)
         {
-            if (IsPreviewMode || IsSelfTestMode || _disposed || !_config.MainVpnEnabled ||
-                !_routing.MainConfirmed || _routing.MainBlocked || _routing.MainDirect ||
+            if (IsPreviewMode || IsSelfTestMode || _disposed || !_core.ReportsEnabled || !_config.MainVpnEnabled ||
+                !MainConfirmedForDisplay || _routing.MainBlocked || _routing.MainDirect ||
                 (_config.GuardEnabled && _guard.State != "connected")) return null;
-            return GetRunningMixedPortOrNull();
+            return GetPrivatePort();
         }
     }
     public event Action<List<RadarItem>>? RadarUpdated;
@@ -160,6 +175,8 @@ public sealed partial class VpnController : IDisposable
         CoreSessionService.GetFreeLoopbackPort(requireUdp);
 
     private bool IsSystemProxyMode => CoreSessionService.IsSystemProxyMode(_config);
+    private bool SystemProxyActive => IsCoreEffectivelyRunning &&
+        (IsPreviewMode ? IsSystemProxyMode : _core.SystemProxyConfirmed);
     private bool EffectiveEnableTun => _core.EffectiveEnableTun(_config);
     private bool IsCoreEffectivelyRunning => _core.IsEffectivelyRunning;
 
@@ -189,6 +206,8 @@ public sealed partial class VpnController : IDisposable
             IsDisposed = () => _disposed,
             IsCoreRunning = () => _core.IsRunning,
             GetRunningMixedPort = GetRunningMixedPortOrNull,
+            GameInProgress = GameInProgress,
+            AllowScheduled = Unmetered,
             GetMihomoExePath = () => _core.MihomoExePath,
             GetConfig = () => _config,
             SetConfig = cfg => RunInStateLock(() => _config = cfg),
@@ -224,6 +243,7 @@ public sealed partial class VpnController : IDisposable
 
         _cloudBackup = new WebDavBackupCoordinator(_baseDataDir, _backup, new WebDavBackupCoordinatorHost
         {
+            IsSelfTestMode = () => IsSelfTestMode,
             IsPreviewMode = () => IsPreviewMode,
             GetRunningMixedPort = GetRunningMixedPortOrNull,
             EmitState = EmitState
@@ -242,7 +262,10 @@ public sealed partial class VpnController : IDisposable
             GetConfig = () => _config,
             GetNodes = () => _subscriptions.Nodes,
             GetCountries = () => _subscriptions.Countries,
-            GetActiveMainNode = () => _routing.ActiveMainNode,
+            GetActiveMainNode = () => _routing.MainSelector,
+            GetRecoveryRoutes = () => _routing.RecoveryRoutes,
+            NetworkEpoch = () => Volatile.Read(ref _networkEpoch),
+            AllowPlannedChecks = AllowPlannedChecks,
             IsPreferredHotspotInterfaceUp = IsPreferredHotspotInterfaceUp,
             UpdateAdapters = adapters => RunInStateLock(() => _adapters = adapters),
             TryAcquireOpLockZeroAsync = ct => _opLock.WaitAsync(0, ct),
@@ -307,12 +330,15 @@ public sealed partial class VpnController : IDisposable
             IsSelfTestMode = () => IsSelfTestMode,
             GetConfig = () => _config,
             SaveConfig = () => _configStore.Save(_config),
-            GetNodes = () => _config.UserChains.Count == 0 ? _subscriptions.Nodes :
-                _subscriptions.Nodes.FindAll(node => node.Chain == null),
+            GetNodes = () => RecoveryRoute.AutomaticServices(_config, _subscriptions.Nodes).Where(GoogleRoutes.Eligible).ToList(),
+            SetManagedAsync = SetGoogleEnabledAsync,
+            RequestManagedCheck = RequestGoogleCheck,
+            ProbeAllowed = () => GoogleProbeAllowed(_routing.CurrentPlan, GoogleService.Web.Host,
+                MihomoConfigGenerator.SmartGoogleAiGroupName) && GoogleGuardReady,
             NodeLabel = NodeLabel,
             IsCoreRunning = () => _core.IsRunning,
             GetLiveApiClient = () => _core.ApiClient,
-            GetActiveProbePorts = () => _core.ActiveProbePorts,
+            GetActiveProbePorts = () => _core.ActiveProbePorts.Take(MihomoConfigGenerator.DefaultProbeSlotCount).ToArray(),
             GetActivePrimaryProbePort = () => _core.ActivePrimaryProbePort,
             AcquireOpLockAsync = ct => _opLock.WaitAsync(ct),
             ReleaseOpLock = () => _opLock.Release(),
@@ -338,7 +364,9 @@ public sealed partial class VpnController : IDisposable
             isCoreRunning: () => _core.IsRunning,
             getRunningMixedPort: GetRunningMixedPortOrNull,
             emitState: EmitState,
-            dataDirectory: _baseDataDir);
+            dataDirectory: _baseDataDir,
+            canStartOnBoot: () => _subscriptions.HasEnabledProfilesWithNodes ||
+                _subscriptions.HasEnabledProfilesWithUrl || _subscriptions.AwaitingRenewal && _config.MainVpnEnabled);
 
         _ping.PingUpdated += progress => PingUpdated?.Invoke(progress);
         _radar.RadarUpdated += items => RadarUpdated?.Invoke(items);
@@ -346,24 +374,62 @@ public sealed partial class VpnController : IDisposable
         _core.UnexpectedExit += OnSupervisorUnexpectedExit;
     }
 
+    // Enumerate the local uplink without a direct Internet handshake. A gateway
+    // is only a candidate, and cannot confirm the selected VPN exit.
     internal Func<string?, CancellationToken, Task<List<AdapterCandidate>>> ProbeAdaptersAsync { get; init; }
-        = HotspotNetworkAdvisor.ProbeAdaptersAsync;
+        = (_, ct) => Task.Run(HotspotNetworkAdvisor.GetAdapters, ct);
+
+    internal ForeignVpnWarning? ForeignVpnForTests { get; init; }
+    private ForeignVpnWarning DetectForeignVpn() => IsSelfTestMode && ForeignVpnForTests is { } simulated
+        ? simulated : ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
 
     public Task InitializeAsync(CancellationToken ct = default) => InitializeAsync(ct, null);
 
+    public bool ReturnToTrayAfterUpdate { get; private set; }
+    private bool _verifyUpdatedCore;
+    private volatile bool _awaitingUpdateAcceptance;
+
     public Task InitializeAfterUpdateAsync(int parentPid, CancellationToken ct = default) =>
         InitializeAsync(ct, parentPid);
+
+    public async Task InitializeAfterRollbackAsync(int parentPid, CancellationToken ct = default)
+    {
+        if (parentPid <= 0) throw new ArgumentOutOfRangeException(nameof(parentPid));
+        await Task.Run(() =>
+        {
+            // Serialize read + removal with Capture on the same data directory.
+            // Failure to remove a receipt must not block opening the restored app.
+            try
+            {
+                using var lease = DataFileLock.Acquire(_configStore.ConfigPath);
+                new UpdateProfileCheckpoint(_baseDataDir).Discard(parentPid);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }, ct).ConfigureAwait(false);
+        await InitializeAsync(ct).ConfigureAwait(false);
+    }
 
     private async Task InitializeAsync(CancellationToken ct, int? updateParent)
     {
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            _core.ConfigureStartupBackends();
+            _awaitingUpdateAcceptance = updateParent.HasValue;
+            try { _core.ConfigureStartupBackends(); }
+            catch (InvalidDataException) when (!updateParent.HasValue)
+            {
+                // Keep the UI available to explain an unreadable system proxy
+                // backup. Applying a proxy remains blocked until reconciled.
+                _lastError = AppLocalization.T("proxy.restoreFailed");
+            }
 
-            _firstRun = !File.Exists(_configStore.ConfigPath) && !File.Exists(_configStore.ConfigPath + ".bak");
-            if (updateParent.HasValue && _firstRun) throw UpdateProfileCheckpoint.Mismatch();
-            _config = await Task.Run(_configStore.Load, ct).ConfigureAwait(false);
+            if (updateParent.HasValue && !File.Exists(_configStore.ConfigPath) && !File.Exists(_configStore.ConfigPath + ".bak"))
+                throw UpdateProfileCheckpoint.Mismatch();
+            _config = await Task.Run(() => _configStore.Load(saveMigrations: !updateParent.HasValue), ct).ConfigureAwait(false);
+            if (!IsPreviewMode) _config.Google = new();
+            // The first window can be closed before adding anything. Reopen
+            // the same prompt on the next launch only for an unfinished setup.
+            _firstRun = _config.SimpleMode && CanSetUpFirstConnection(_config);
             if (AppLanguages.IsSupported(_config.Language))
             {
                 AppLocalization.SetDefaultLanguage(_config.Language);
@@ -380,24 +446,34 @@ public sealed partial class VpnController : IDisposable
                 {
                     // WFP Guard requires TUN; never leave conflicting persisted mode.
                     _config.ConnectionMode = ConnectionModes.Tun;
-                    _configStore.Save(_config);
+                    if (!updateParent.HasValue) _configStore.Save(_config);
                 }
 
                 _config.AutostartEnabled = _autostart.IsCurrent;
                 if (_autostart.IsCurrent || _autostart.IsOther)
                     _config.StartMinimizedToTray = _autostart.Minimized;
 
-                _subscriptions.LoadCatalog(_configStore);
-                _gemini.RestorePersistedActiveNodeOnStartup(_config, _subscriptions.Nodes, _configStore);
+                _subscriptions.LoadCatalog(_configStore, saveMigrations: !updateParent.HasValue);
+                _gemini.RestorePersistedActiveNodeOnStartup(_config, RecoveryRoute.AutomaticServices(_config, _subscriptions.Nodes),
+                    updateParent.HasValue ? null : _configStore);
             });
 
             if (updateParent is int pid)
-                _configStore.WithCurrentIndex(_config, () =>
-                    new UpdateProfileCheckpoint(_baseDataDir).Verify(pid, AppUpdateService.GetCurrentVersion(),
-                        _config, _subscriptions.Profiles));
+            {
+                _configStore.WithCurrentIndex(_config, saved =>
+                    ReturnToTrayAfterUpdate = new UpdateProfileCheckpoint(_baseDataDir).Verify(pid, AppUpdateService.GetCurrentVersion(),
+                        saved, _subscriptions.Profiles));
+                // Verify the actual packaged core and saved routes even when the
+                // machine has no uplink, or the user was intentionally offline.
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(TimeSpan.FromSeconds(10));
+                await MihomoConfigGenerator.ValidateWithMihomoAsync(_core.MihomoExePath,
+                    GenerateConfigForCurrentRuntime().Yaml, _core.WorkDir, limit.Token).ConfigureAwait(false);
+                _verifyUpdatedCore = true;
+            }
 
             List<AdapterCandidate> probedAdapters = await ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
-            ForeignVpnWarning detectedForeign = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
+            ForeignVpnWarning detectedForeign = DetectForeignVpn();
             RunInStateLock(() =>
             {
                 _adapters = probedAdapters;
@@ -405,9 +481,7 @@ public sealed partial class VpnController : IDisposable
             });
 
             UpdatePreviewGeneratedStatus();
-            RescheduleBackgroundMaintenance();
-            if (!IsPreviewMode && !IsSelfTestMode && _config.ZapretPreference != 0)
-                _zapretRestore = Task.Run(() => RunZapretAsync(new("resume"), _lifecycleCts.Token));
+            if (!updateParent.HasValue) ResumeMaintenance();
         }
         finally
         {
@@ -419,13 +493,22 @@ public sealed partial class VpnController : IDisposable
         NotifyStateChanged();
     }
 
+    public void ResumeMaintenance()
+    {
+        if (_disposed) return;
+        _awaitingUpdateAcceptance = false;
+        RescheduleBackgroundMaintenance();
+        if (!IsPreviewMode && !IsSelfTestMode && _config.ZapretPreference != 0 && _zapretRestore == null)
+            _zapretRestore = Task.Run(() => RunZapretAsync(new("resume"), _lifecycleCts.Token));
+    }
+
     public async Task<AppStateSnapshot> RecheckEnvironmentAsync(CancellationToken ct = default)
     {
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             List<AdapterCandidate> adapters = await ProbeAdaptersAsync(_config.RegionalDnsPreset, ct).ConfigureAwait(false);
-            ForeignVpnWarning foreignVpn = ForeignVpnDetector.Detect(_core.ProcessId, _core.RuntimeDir);
+            ForeignVpnWarning foreignVpn = DetectForeignVpn();
             RunInStateLock(() =>
             {
                 _adapters = adapters;
@@ -471,7 +554,9 @@ public sealed partial class VpnController : IDisposable
                 MainDirect: _routing.MainDirect,
                 GuardEnabled: _config.GuardEnabled,
                 GuardState: _guard.State,
-                ConnectionMode: ConnectionModes.Normalize(_config.ConnectionMode),
+                ConnectionMode: coreRunning ? _core.ActiveConnectionMode ?? ConnectionModes.Normalize(_config.ConnectionMode)
+                    : ConnectionModes.Normalize(_config.ConnectionMode),
+                SystemProxyActive: SystemProxyActive,
                 Language: Language,
                 MainSelectionMode: _config.MainSelectionMode,
                 MainCountryCode: _config.MainCountryCode,
@@ -481,7 +566,11 @@ public sealed partial class VpnController : IDisposable
                 ActiveCountryNameRu: countryNameRu,
                 LastError: _lastError,
                 SimpleMode: _config.SimpleMode,
-                WaitingForNetwork: !coreRunning && Volatile.Read(ref _startupWake) != null);
+                WaitingForNetwork: !coreRunning && WaitingForNetwork,
+                RecoveryIssue: TrayRecoveryIssue(coreRunning),
+                UpdateReady: _updates.ReadyVersion,
+                Starting: !coreRunning && Starting,
+                AutostartEnabled: _autostart.IsCurrent);
         }
     }
 
@@ -578,16 +667,18 @@ public sealed partial class VpnController : IDisposable
                 RecoverableProfiles = _config.RecoveryCandidates?.Count ?? 0,
                 LastSubscriptionCheck = _subscriptions.LastCheck,
                 CustomDataFolder = _customDataFolder,
-                FirstRun = _firstRun && !IsSelfTestMode && !IsPreviewMode && !coreRunning &&
+                InitialSetupPending = CanSetUpFirstConnection(_config),
+                FirstRun = _firstRun && CanSetUpFirstConnection(_config) && !coreRunning &&
                     !_config.GuardEnabled && _subscriptions.Profiles.Length == 0 && _subscriptions.Nodes.Count == 0,
                 CoreRunning = coreRunning,
-                WaitingForNetwork = !coreRunning && Volatile.Read(ref _startupWake) != null,
+                WaitingForNetwork = !coreRunning && WaitingForNetwork,
+                Starting = !coreRunning && Starting,
                 ConnectedSinceUtc = coreRunning && _config.MainVpnEnabled ? _core.ConnectedSinceUtc : null,
                 ConnectionMode = ConnectionModes.Normalize(_config.ConnectionMode),
                 ActiveConnectionMode = coreRunning
                     ? (_core.ActiveConnectionMode ?? ConnectionModes.Normalize(_config.ConnectionMode))
                     : null,
-                SystemProxyActive = IsPreviewMode ? coreRunning && IsSystemProxyMode : _core.IsSystemProxyApplied,
+                SystemProxyActive = SystemProxyActive,
                 SystemProxyPort = IsPreviewMode ? (coreRunning && IsSystemProxyMode ? _config.MixedPort : null) : _core.AppliedSystemProxyPort,
                 SuggestSystemProxyFallback = !coreRunning && !IsSystemProxyMode && !_config.GuardEnabled && _core.SuggestSystemProxyFallback,
                 IsElevated = isElevated,
@@ -601,13 +692,16 @@ public sealed partial class VpnController : IDisposable
                 MainPinnedServer = _config.MainPinnedServer,
                 MainRecovery = _config.MainRecovery.Copy(),
                 SimpleMode = _config.SimpleMode,
+                ExpiryReminders = _config.ExpiryReminders,
                 Zapret = GetZapretStatus(serviceModeAvailable),
                 GameServer = _config.GameServer,
+                GameRegion = _config.GameRegion,
                 GamePriority = _config.GamePriority,
                 GamePriorityActive = _gamePriorityActive,
                 RouteHealth = ReferenceEquals(_publishedRecovery, _routing.RecoveryRoutes) ? _routeHealth : [],
                 ActiveMainNode = _routing.ActiveMainNode,
                 MainBlocked = _routing.MainBlocked,
+                MainAccessWithdrawn = _subscriptions.MainAccessWithdrawn,
                 MainConfirmed = MainConfirmedForDisplay,
                 MainDirect = _routing.MainDirect,
                 SpecialRoutes = _routing.BuildSpecialRoutes(_config, _subscriptions.Countries),
@@ -678,8 +772,13 @@ public sealed partial class VpnController : IDisposable
                 UploadSpeedBps = _radar.UploadSpeedBps,
                 DownloadSpeedBps = _radar.DownloadSpeedBps,
                 AppUpdate = _updates.GetSnapshot(),
-                GeminiCalibration = _gemini.BuildStatusSnapshot(_config.GeminiCalibrationEnabled),
+                AppMaintenance = _config.AppMaintenance,
+                OfferAppMaintenance = _config.OfferAppMaintenance && _config.AppMaintenance == "manual",
+                SubscriptionRequestsPaused = _config.SubscriptionRequestsPaused,
+                AppMaintenancePaused = _appMaintenancePaused,
+                GeminiCalibration = _config.ManagedGoogle ? GoogleStatus() : _gemini.BuildStatusSnapshot(_config.GeminiCalibrationEnabled),
                 CloudBackup = _cloudBackup.GetStatus(),
+                RecentIssue = _lastIssue,
                 LastError = _lastError,
                 LastToast = _lastToast
             };
@@ -703,7 +802,7 @@ public sealed partial class VpnController : IDisposable
     public async Task<AppStateSnapshot> RestoreCloudBackupAsync(SettingsBackup backup, CancellationToken ct = default)
     {
         await _backup.RestoreBackupAsync(backup, ct).ConfigureAwait(false);
-        _cloudBackup.RecordRestoreCompleted(backup.CreatedAt);
+        _cloudBackup.RecordRestoreCompleted(backup);
         return EmitState();
     }
 
@@ -754,27 +853,46 @@ public sealed partial class VpnController : IDisposable
 
     public Task<AppStateSnapshot> CheckForUpdatesAsync(CancellationToken ct = default) =>
         _updates.CheckForUpdatesAsync(ct);
-    public Task<AppStateSnapshot> DownloadAppUpdateAsync(CancellationToken ct = default) => _updates.DownloadAsync(ct);
+    public Task<AppStateSnapshot> DownloadAppUpdateAsync(CancellationToken ct = default) => DownloadAndScheduleAsync(ct, background: false);
     public AppStateSnapshot CancelAppUpdate() => _updates.CancelDownload();
     public AppStateSnapshot RetryAppInstall(string error) => _updates.RetryInstall(error);
 
-    public async Task CaptureUpdateProfilesAsync(PreparedAppUpdate prepared, CancellationToken ct = default)
+    public async Task CaptureUpdateProfilesAsync(PreparedAppUpdate prepared, CancellationToken ct = default,
+        bool returnToTray = false)
     {
+        using var profiles = await _subscriptions.LockProfilesAsync(ct).ConfigureAwait(false);
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await Task.Run(() => _configStore.WithCurrentIndex(_config, () =>
+            await Task.Run(() => _configStore.WithCurrentIndex(_config, saved =>
                 new UpdateProfileCheckpoint(_baseDataDir).Capture(prepared.ParentPid, prepared.Version,
-                    _config, _subscriptions.Profiles)), ct).ConfigureAwait(false);
+                    saved, _subscriptions.Profiles, returnToTray), prepared.ParentPid), ct).ConfigureAwait(false);
         }
         finally { _opLock.Release(); }
     }
 
-    public void DiscardUpdateProfiles(PreparedAppUpdate prepared) =>
+    public void DiscardUpdateProfiles(PreparedAppUpdate prepared)
+    {
+        _configStore.EndHandoff(prepared.ParentPid);
         new UpdateProfileCheckpoint(_baseDataDir).Discard(prepared.ParentPid);
+    }
 
-    public Task<PreparedAppUpdate?> PrepareAppUpdateAsync(CancellationToken ct = default) =>
-        _updates.PrepareAppUpdateAsync(ct);
+    public bool HasScheduledUpdate => _autostart.IsCurrent && _updates.Scheduled;
+
+    public async Task<AppStateSnapshot> ScheduleUpdateAsync(bool enabled, string version, string digest, CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try { return await _updates.ScheduleAsync(enabled, version, digest, _autostart.IsCurrent, ct).ConfigureAwait(false); }
+        finally { _opLock.Release(); }
+    }
+
+    public Task<PreparedAppUpdate?> PrepareAppUpdateAsync(CancellationToken ct = default, long? startup = null,
+        UpdatePackage? selected = null)
+    {
+        if (startup.HasValue && (!HasScheduledUpdate || _foreignVpn.HasConflict || IsCoreEffectivelyRunning))
+            return Task.FromResult<PreparedAppUpdate?>(null);
+        return _updates.PrepareAppUpdateAsync(ct, startup, selected);
+    }
     public AppStateSnapshot MarkUpdateFailed(string errorMessage) => _updates.MarkUpdateFailed(errorMessage);
 
     public static int NormalizeAutoUpdateSubscriptionIntervalHours(int hours) =>
@@ -797,6 +915,7 @@ public sealed partial class VpnController : IDisposable
         StopRecovery();
         BackgroundChecks.WaitForStop(_recoveryTask, TimeSpan.FromSeconds(2));
         DisposeSmartRules();
+        BackgroundChecks.WaitForStop(_appMaintenanceTask, TimeSpan.FromSeconds(2));
 
         Task? pendingExit;
         lock (_unexpectedExitLock)
@@ -851,7 +970,7 @@ public sealed partial class VpnController : IDisposable
             force,
             beforeHotReloadAsync: _guard.IsMonitoring ? () => _guard.StopAsync(required: true) : null,
             ct).ConfigureAwait(false);
-        await _routing.SyncSelectorsAfterReloadAsync(_core, generated, _config, ct).ConfigureAwait(false);
+        await VerifyLivePlanAsync(_config, generated, syncSelectors: true, ct).ConfigureAwait(false);
         await UpdateGeneratedAndRefreshActiveAsync(generated, ct).ConfigureAwait(false);
         _guard.Start();
         _radar.NotifyRouteChanged();
@@ -907,6 +1026,7 @@ public sealed partial class VpnController : IDisposable
         AppConfig oldConfig,
         AppConfig proposed,
         IReadOnlyList<ServerNode> nodes,
+        IReadOnlySet<string> modifiedNodes,
         CancellationToken ct)
     {
         if (_core.IsRunning && !oldConfig.SpeedLimits.SequenceEqual(proposed.SpeedLimits))
@@ -914,6 +1034,7 @@ public sealed partial class VpnController : IDisposable
             var api = _core.ApiClient ?? throw new InvalidOperationException(AppLocalization.T("limits.failed"));
             await api.SetSpeedLimitsAsync(ActiveSpeedLimits(proposed.SpeedLimits), ct).ConfigureAwait(false);
         }
+        if (!IsPreviewMode) proposed.Google = new();
         bool forceReload = oldConfig.AllowLanEnabled != proposed.AllowLanEnabled;
         GeneratedMihomoConfig generated = await RegenerateAndHotReloadIfRunningAsync(ct, force: forceReload)
             .ConfigureAwait(false);
@@ -922,8 +1043,9 @@ public sealed partial class VpnController : IDisposable
             _core.IsRunning,
             proposed,
             generated.AllSelectorTargets(proposed.Tunnels),
-            ct).ConfigureAwait(false);
-        _gemini.PruneUnavailableNodes(nodes);
+            ct,
+            modifiedNodes).ConfigureAwait(false);
+        _gemini.PruneUnavailableNodes(RecoveryRoute.AutomaticServices(proposed, nodes));
     }
 
     private async Task OnCatalogRollbackReloadAsync()
@@ -934,7 +1056,11 @@ public sealed partial class VpnController : IDisposable
             if (_core.ApiClient is { } api)
                 await api.SetSpeedLimitsAsync(ActiveSpeedLimits(_config.SpeedLimits), CancellationToken.None).ConfigureAwait(false);
         }
-        catch { await FailClosedAsync().ConfigureAwait(false); }
+        catch (Exception rollback)
+        {
+            await FailClosedAsync().ConfigureAwait(false);
+            throw new InvalidOperationException(_lastError, rollback);
+        }
     }
 
     private void OnPostBackupRestoreSync()
@@ -966,8 +1092,11 @@ public sealed partial class VpnController : IDisposable
         long uploadSpeedBps,
         long downloadSpeedBps,
         long totalUploadBytes,
-        long totalDownloadBytes) => new
+        long totalDownloadBytes) => RunInStateLock(() => new
         {
+            // A sample is a delta from a full snapshot, never a new snapshot.
+            sequence = _snapshotSequence,
+            systemProxyActive = SystemProxyActive,
             sampledAt,
             uploadSpeedBps,
             downloadSpeedBps,
@@ -979,7 +1108,7 @@ public sealed partial class VpnController : IDisposable
             mainDirect = _routing.MainDirect,
             specialRoutes = _routing.BuildSpecialRoutes(_config, _subscriptions.Countries),
             tunnelStatuses = _routing.CloneTunnelStatuses()
-        };
+        });
 
     private int? GetRunningMixedPortOrNull() => _core.IsRunning ? _core.EffectiveRunningMixedPort(_config) : null;
 
@@ -1020,6 +1149,13 @@ public sealed partial class VpnController : IDisposable
         }
     }
 
+    internal async Task SimulateIsolatedCoreLossForTestsAsync()
+    {
+        if (!IsSelfTestMode || EffectiveEnableTun || !_core.IsRunning) throw new InvalidOperationException();
+        await _core.StopSupervisorOnlyAsync().ConfigureAwait(false);
+        OnSupervisorUnexpectedExit(1, string.Empty);
+    }
+
     internal void SimulateUnexpectedExitForTests(int exitCode) =>
         OnSupervisorUnexpectedExit(exitCode, string.Empty);
 
@@ -1028,6 +1164,7 @@ public sealed partial class VpnController : IDisposable
 
     private async Task HandleUnexpectedExitSerializedAsync(int exitCode, long exitedGeneration)
     {
+        int? restart = null;
         CancellationToken ct;
         try
         {
@@ -1066,8 +1203,21 @@ public sealed partial class VpnController : IDisposable
             // The core log may contain hosts or a proxy URI. Keep it out of IPC.
             string msg = _core.IsSystemProxyApplied ? AppLocalization.T("proxy.restoreFailed") : AppLocalization.F("controller.coreUnexpectedExit", exitCode);
 
-            RunInStateLock(() => _lastError = msg);
-            EmitToast("error", msg);
+            long now = Environment.TickCount64;
+            // Do not turn a crash loop into repeated UAC, startup or proxy changes.
+            // A successful explicit start is required before scheduling any repair.
+            if (!_core.IsSystemProxyApplied && _connectedRequest == Volatile.Read(ref _connectionRequests) &&
+                (_lastCrashRestart == null || now - _lastCrashRestart >= TimeSpan.FromMinutes(5).TotalMilliseconds) &&
+                (!IsSelfTestMode || RecoveryProbeForTests != null) &&
+                (IsSelfTestMode || IsSystemProxyMode || CoreSessionService.IsProcessElevated() ||
+                    CoreServiceClient.IsInstalledInProgramFiles() && CoreServiceClient.IsServiceRunning()))
+            {
+                restart = _connectedRequest;
+                _lastCrashRestart = now;
+                Volatile.Write(ref _scheduledRestart, _connectedRequest);
+            }
+            RunInStateLock(() => _lastError = _crashMessage = msg);
+            if (restart == null) EmitToast("error", msg);
             NotifyStateChanged();
         }
         catch (Exception ex) when (_disposed && ex is OperationCanceledException or ObjectDisposedException)
@@ -1077,6 +1227,24 @@ public sealed partial class VpnController : IDisposable
         finally
         {
             try { _opLock.Release(); } catch (ObjectDisposedException) { }
+        }
+
+        if (restart is not int request) return;
+        try
+        {
+            await Task.Delay(RouteRecovery.RetryMs, ct).ConfigureAwait(false);
+            if (request != Volatile.Read(ref _connectionRequests) || _disposed || _core.SessionGeneration != exitedGeneration) return;
+            await WaitForNetworkAsync(request, ct, startIfOnline: true, unattended: true).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception) when (_lastError != null || _disposed)
+        {
+            // The start path has already reported the conflict or error.
+        }
+        finally
+        {
+            if (Interlocked.CompareExchange(ref _scheduledRestart, -1, request) == request &&
+                !_disposed && request == Volatile.Read(ref _connectionRequests)) NotifyStateChanged();
         }
     }
 
@@ -1096,8 +1264,47 @@ public sealed partial class VpnController : IDisposable
         }
     }
 
+    // Only a cause category and the first observation time are kept in
+    // memory, including while the WebView sleeps. A retry is not a new incident.
+    private void ObserveConnectionIssue()
+    {
+        if (_appMaintenancePaused == "vpn" && IsCoreEffectivelyRunning && MainConfirmedForDisplay &&
+            _config.MainVpnEnabled && !_routing.MainBlocked && !_routing.MainDirect)
+            RecheckPausedMaintenance("vpn");
+        lock (_snapshotLock)
+        {
+            string? cause = TrayRecoveryIssue(IsCoreEffectivelyRunning);
+            if (cause is "retrying" or "failed") cause = "route";
+            if (_lastError != null && _foreignVpn.HasConflict) cause = "conflict";
+            if (_guard.State == "error") cause = "guard";
+            if (cause is null or "empty" or "route")
+            {
+                foreach (var e in _subscriptions.Profiles)
+                {
+                    if (!e.Profile.Enabled) continue;
+                    if (e.StorageStatus is not (null or "recovered")) { cause = "storage"; break; }
+                    if (e.Profile.Meta.DeviceLimitReached || e.Profile.Meta.AccessIssue == "DEVICE_LIMIT")
+                        { cause = "device"; break; }
+                    if (e.Profile.AccessWithdrawn) { cause = "access"; break; }
+                    if (e.Profile.Meta.HwidConsentNeeded) { cause = "consent"; break; }
+                    if (e.Profile.Meta.LastError != null) cause ??= "subscription";
+                }
+            }
+            if (_lastError != null) cause ??= "unknown";
+            if (cause == null)
+            {
+                // Starting a retry alone does not resolve a previous failure.
+                if (Starting && !IsCoreEffectivelyRunning) return;
+                if (_lastIssue is { Active: true }) _lastIssue = _lastIssue with { Active = false };
+            }
+            else if (_lastIssue is not { Active: true } || _lastIssue.Kind != cause)
+                _lastIssue = new(cause, DateTimeOffset.UtcNow, true);
+        }
+    }
+
     private void NotifyStateChanged()
     {
+        ObserveConnectionIssue();
         TrayStateChanged?.Invoke(GetTrayState());
         if (StateChanged is { } handler)
         {
@@ -1107,6 +1314,7 @@ public sealed partial class VpnController : IDisposable
 
     private AppStateSnapshot EmitState()
     {
+        ObserveConnectionIssue();
         TrayStateChanged?.Invoke(GetTrayState());
         AppStateSnapshot snap = GetSnapshot();
         StateChanged?.Invoke(snap);

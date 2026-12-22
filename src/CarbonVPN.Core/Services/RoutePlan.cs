@@ -12,6 +12,41 @@ internal sealed record PlannedRoute(
     internal bool Editable => Source == RouteSource.Tunnel || Feature != null;
     internal string SourceName => Feature?.ToString() ?? Source.ToString();
     public bool Blocked => Target == "REJECT";
+
+    // AND expressions are generated locally from the allowed, non-nested schema.
+    internal IEnumerable<(string Kind, string Value)> Conditions()
+    {
+        foreach (var part in Value[2..^2].Split("),("))
+        {
+            string[] fields = part.Split(',');
+            yield return (fields[0], fields[1]);
+        }
+    }
+
+    // The core reports both IP families as IPCIDR, and renders logical rules
+    // using the API type names, without the optional no-resolve parameter.
+    private static string ApiKind(string kind) => kind switch
+    {
+        "IP-CIDR" or "IP-CIDR6" => "IPCIDR",
+        "PROCESS-NAME" => "ProcessName",
+        "PROCESS-PATH" => "ProcessPath",
+        "DOMAIN-SUFFIX" => "DomainSuffix",
+        "DOMAIN-KEYWORD" => "DomainKeyword",
+        "RULE-SET" => "RuleSet",
+        "DST-PORT" => "DstPort",
+        _ => kind
+    };
+
+    internal bool Matches(MihomoRuleInfo live)
+    {
+        if (live.Proxy != Group || !live.Type.Equals(ApiKind(Kind), StringComparison.OrdinalIgnoreCase)) return false;
+        string expected = Kind == "AND"
+            ? "(" + string.Join(" && ", Conditions().Select(p => $"({ApiKind(p.Kind)},{p.Value})")) + ")"
+            : Value;
+        return string.Equals(live.Payload, expected, StringComparison.OrdinalIgnoreCase);
+    }
+    internal bool EnforceExit => Blocked && (Source != RouteSource.Default || Feature != null) ||
+        Source is RouteSource.Gemini or RouteSource.Faceit && Target != "DIRECT";
     public string? TunnelId => Source == RouteSource.Tunnel ? Group["TUNNEL_".Length..] : null;
     public string DnsMode => Dns is null ? "default" :
         Dns[0].Contains('#') && !Dns[0].EndsWith("#DIRECT", StringComparison.Ordinal) ? "vpn" : "direct";
@@ -25,6 +60,14 @@ internal sealed class RoutePlan
     private readonly Dictionary<string, (string Target, string Fallback, string? Reason)> _targets = new(StringComparer.Ordinal);
     private readonly Dictionary<(RouteSource, string), List<string>> _presetDns = [];
     private readonly Dictionary<string, List<string>> _tunnelDns = [];
+    public HashSet<string> StrictGroups { get; } = new(StringComparer.Ordinal);
+    public Dictionary<string, HashSet<string>> AutoGroupMembers { get; } = new(StringComparer.Ordinal);
+    public HashSet<string> TcpOnly { get; } = new(StringComparer.Ordinal);
+    internal string MainTarget => _targets["MAIN-VPN"].Target;
+    public HashSet<string>? GoogleExits { get; set; }
+    public bool EnforceMainExit { get; set; }
+    public bool RequiresSocketCheck => GoogleExits != null || EnforceMainExit || StrictGroups.Count > 0 || AutoGroupMembers.Count > 0 ||
+        _rules.Any(r => r.EnforceExit);
     public Dictionary<string, string[]> SmartDomains { get; } = new();
     public IReadOnlyList<PlannedRoute> Rules => _rules;
     internal string? GameTarget => _rules.FindLast(rule => rule.Feature == RouteChange.Game)?.Target;
@@ -51,21 +94,30 @@ internal sealed class RoutePlan
             group, target, fallback, expression, reason) { Feature = feature });
     }
 
+    internal bool MatchesLiveRules(IReadOnlyList<MihomoRuleInfo> actual)
+    {
+        if (actual.Count != _rules.Count) return false;
+        for (int i = 0; i < actual.Count; i++)
+            if (!_rules[i].Matches(actual[i])) return false;
+        return true;
+    }
+
     public void Truncate(int count) => _rules.RemoveRange(count, Count - count);
 
     public void CompileDns(IEnumerable<string> regional, List<string> direct, List<string> defaults)
     {
-        List<string> blocked = [];
-        HashSet<string> claimed = new(StringComparer.OrdinalIgnoreCase);
-        bool Covered(string domain)
+        List<(string Domain, bool Suffix)> blocked = [];
+        Dictionary<string, RouteSource> claimed = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> exact = new(StringComparer.OrdinalIgnoreCase);
+        RouteSource? Covering(string domain)
         {
-            while (!claimed.Contains(domain))
+            while (true)
             {
+                if (claimed.TryGetValue(domain, out var source)) return source;
                 int dot = domain.IndexOf('.');
-                if (dot < 0) return false;
+                if (dot < 0) return null;
                 domain = domain[(dot + 1)..];
             }
-            return true;
         }
 
         for (int i = 0; i < Count; ++i)
@@ -73,9 +125,10 @@ internal sealed class RoutePlan
             var rule = _rules[i];
             if (rule.Kind is not ("DOMAIN-SUFFIX" or "DOMAIN")) continue;
             // Keep explicit Gemini aliases even when the preset lists a parent first.
-            if (Covered(rule.Value) && rule.Source != RouteSource.Gemini) continue;
+            if (Covering(rule.Value) is { } source && (rule.Source != RouteSource.Gemini || source != RouteSource.Gemini)) continue;
             bool suffix = rule.Kind == "DOMAIN-SUFFIX";
-            if (suffix) claimed.Add(rule.Value);
+            if (suffix) claimed.TryAdd(rule.Value, rule.Source);
+            else if (!exact.Add(rule.Value)) continue;
             var servers = rule.Source switch
             {
                 RouteSource.System => direct,
@@ -84,21 +137,26 @@ internal sealed class RoutePlan
             };
             if (servers is null)
             {
-                if (suffix && rule.Blocked) blocked.Add(rule.Value);
+                if (rule.Blocked) blocked.Add((rule.Value, suffix));
                 continue;
             }
             _rules[i] = rule with { Dns = servers };
             DnsPolicy[suffix ? "+." + rule.Value : rule.Value] = servers;
-            if (rule.Source == RouteSource.Tunnel && rule.Target == "DIRECT") DirectDomains.Add(rule.Value);
+            if (rule.Source == RouteSource.Tunnel && rule.Target == "DIRECT") DirectDomains.Add(suffix ? "+." + rule.Value : rule.Value);
         }
 
         foreach (var key in regional)
-            if (!string.IsNullOrWhiteSpace(key) && !Covered(key.TrimStart('+', '.')))
+            if (!string.IsNullOrWhiteSpace(key) && Covering(key.TrimStart('+', '.')) == null)
                 DnsPolicy.TryAdd(key, direct);
 
         // A later broad suffix must not give an earlier blocked child its resolver.
-        foreach (var domain in blocked)
+        foreach (var (domain, suffix) in blocked)
         {
+            if (!suffix)
+            {
+                DnsPolicy.TryAdd(domain, defaults);
+                continue;
+            }
             string parent = domain;
             for (int dot = parent.IndexOf('.'); dot >= 0; dot = parent.IndexOf('.'))
             {

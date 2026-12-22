@@ -745,6 +745,13 @@ export function BackupCard({
             <p className="muted">
               {backup.source === 'cloud' ? t('backup.dialogCloudNote') : t('backup.dialogFileNote')}
             </p>
+            {backup.older && <p className="warn-text" data-backup-older="">{t('backup.older')}</p>}
+            {(backup.unresolvedServers ?? 0) > 0 && (
+              <p className="warn-text" data-backup-unresolved="">
+                {t('backup.unresolved', { count: backup.unresolvedServers! })}
+              </p>
+            )}
+            <p className="muted" data-backup-privacy="">{t('backup.privacyKept')}</p>
             {backup.changesRouting && <p className="warn-text">{t('backup.dialogRoutingWarn')}</p>}
             <div className="dialog-actions">
               <button type="button" className="soft" disabled={anyBusy} onClick={cancel}>

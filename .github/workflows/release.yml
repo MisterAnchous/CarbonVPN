@@ -167,16 +167,20 @@ jobs:
 
       - name: Run Playwright UI feature & motion suites
         run: |
-          python -m pip install --disable-pip-version-check playwright==1.60.0
+          python -m pip install --disable-pip-version-check playwright==1.60.0 Pillow==12.2.0 psutil==7.2.2
           if ($LASTEXITCODE -ne 0) { throw "Failed to install playwright" }
           python -m playwright install chromium
           if ($LASTEXITCODE -ne 0) { throw "Failed to install Chromium for Playwright" }
+          python scripts/Test-RoadmapMetrics.py
+          if ($LASTEXITCODE) { throw "Roadmap metrics tests failed" }
           python scripts/Test-UiStartup.py
           if ($LASTEXITCODE) { throw "UI startup tests failed" }
-          python scripts/Test-UiFeatures.py
-          if ($LASTEXITCODE -ne 0) { throw "Test-UiFeatures.py failed ($LASTEXITCODE)" }
-          python scripts/Test-RoadmapUi.py
-          if ($LASTEXITCODE -ne 0) { throw "Test-RoadmapUi.py failed ($LASTEXITCODE)" }
+          python scripts/Test-UiReports.py
+          if ($LASTEXITCODE) { throw "Report consent tests failed" }
+          python scripts/Test-UiSuites.py Test-UiFeatures.py Test-RoadmapUi.py
+          if ($LASTEXITCODE -ne 0) { throw "UI feature or roadmap tests failed ($LASTEXITCODE)" }
+          python scripts/Capture-Readme.py --test-only
+          if ($LASTEXITCODE -ne 0) { throw "First-run and distribution UI tests failed ($LASTEXITCODE)" }
           python scripts/Test-UiMotion.py
           if ($LASTEXITCODE -ne 0) { throw "Test-UiMotion.py failed ($LASTEXITCODE)" }
 
@@ -185,16 +189,62 @@ jobs:
           $version = '${{ steps.meta.outputs.version }}'
           dotnet build CarbonVPN.sln -c Release -p:Platform=x64 -p:Version=$version -warnaserror
           if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+          python scripts/Test-DesktopPreview.py
+          if ($LASTEXITCODE) { throw "Desktop preview tests failed" }
+
+          $outDir = Resolve-Path 'src\CarbonVPN.App\bin\x64\Release\net10.0-windows'
+          foreach ($required in @(
+            'CarbonVPN.exe', 'CarbonVPN.Guard.dll', 'CarbonVPN.Guard.runtimeconfig.json',
+            'guard\CarbonVPN.Guard.exe', 'runtime\mihomo.exe', 'runtime\mihomo-LICENSE.txt',
+            'Renci.SshNet.dll', 'BouncyCastle.Cryptography.dll', 'licenses\VPS-dependencies.txt',
+            'wwwroot\index.html', 'Unlock-CarbonVPN.bat'
+          )) {
+            if (-not (Test-Path -LiteralPath (Join-Path $outDir $required) -PathType Leaf)) {
+              throw "Missing expected build output: $required"
+            }
+          }
+          foreach ($forbidden in @(
+            'sing-box.exe', 'winws2.exe', 'WinDivert64.sys', 'runtime\sing-box.exe', 'runtime\winws2.exe',
+            'runtime\geoip.dat', 'runtime\geosite.dat', 'runtime\Country.mmdb', 'runtime\ASN.mmdb',
+            'runtime\mihomo-carbon-source.zip', 'guard\CarbonVPN.Guard.dll', 'guard\coreclr.dll'
+          )) {
+            if (Test-Path -LiteralPath (Join-Path $outDir $forbidden)) {
+              throw "Unexpected bloat/duplicate file in build output: $forbidden"
+            }
+          }
+          $psi = New-Object System.Diagnostics.ProcessStartInfo((Join-Path $outDir 'guard\CarbonVPN.Guard.exe'))
+          $psi.WorkingDirectory = [Environment]::SystemDirectory
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardError = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $stderr = $proc.StandardError.ReadToEnd()
+          if (-not $proc.WaitForExit(15000)) { throw "Guard apphost check timed out" }
+          if ($proc.ExitCode -ne 87) { throw "Guard apphost failed (exit $($proc.ExitCode)): $stderr" }
+
           $env:CARBONVPN_TEST_SING_BOX = .\scripts\Get-LoopbackServer.ps1
+          $env:CARBONVPN_REPORT_CONTRACT_OUTPUT = Join-Path $PWD 'artifacts/client-synthetic.json'
           $env:CARBONVPN_TEST_RUNTIME_DIR = (Resolve-Path 'src\CarbonVPN.App\bin\x64\Release\net10.0-windows\runtime').Path
           dotnet test tests/CarbonVPN.Tests -c Release -p:Platform=x64 --no-build --filter "FullyQualifiedName!~LiveIsolated" --results-directory artifacts/test-results --logger "trx;LogFileName=isolated-tests.trx"
           if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
+          node telemetry/contract-check.mjs artifacts/client-synthetic.json
+          if ($LASTEXITCODE) { throw "Report contract mismatch" }
+          node --test telemetry/worker.test.mjs
+          if ($LASTEXITCODE) { throw "Report receiver tests failed" }
           .\scripts\Test-UpdateIsolation.ps1
           .\scripts\Test-UpdatePayload.ps1
           .\scripts\Test-ReleaseSigningIsolation.ps1
           .\scripts\Test-GuardVmIsolation.ps1
           .\scripts\Test-PerfBenchIsolation.ps1
-          .\scripts\Write-CiSkipReport.ps1 -TrxPath 'artifacts\test-results\isolated-tests.trx' -OutputPath 'artifacts\ci-skipped-checks.md'
+          .\scripts\Test-CiSkipReport.ps1
+          .\scripts\Write-CiSkipReport.ps1 -TrxPath 'artifacts\test-results\isolated-tests.trx' -OutputPath 'artifacts\ci-skipped-checks.md' -RequireIsolatedSuite -ExecutedChecks @(
+            'Go core and managed fork loopback tests'
+            'UI build, locales and Playwright checks'
+            '.NET Release x64 build and isolated tests'
+            'Shared Guard runtime layout'
+            'Telemetry contract and receiver'
+            'Updater payload, signing and rollback'
+            'Guard VM simulation and benchmark harness'
+          )
 
       - name: Build Setup.exe, portable ZIP, GPL-3.0 core source archive, SHA256SUMS.txt, and unsigned release.json
         run: |

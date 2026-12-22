@@ -16,6 +16,7 @@ internal sealed class ReportSession
     private readonly string _client;
     private readonly Func<AppStateSnapshot> _snapshot;
     private readonly Func<int?> _proxy;
+    private readonly Func<Uri, int, CancellationToken, Task<bool>> _verifyRoute;
     private readonly Func<int, HttpMessageHandler> _handler;
     private readonly Task _writer;
     private readonly Task _sender;
@@ -23,12 +24,14 @@ internal sealed class ReportSession
     private readonly SemaphoreSlim _wake = new(0, 1);
 
     internal ReportSession(ReportStore store, string client, Func<AppStateSnapshot> snapshot,
-        Func<int?> proxy, Func<int, HttpMessageHandler>? handler = null)
+        Func<int?> proxy, Func<Uri, int, CancellationToken, Task<bool>> verifyRoute,
+        Func<int, HttpMessageHandler>? handler = null)
     {
         _store = store;
         _client = client;
         _snapshot = snapshot;
         _proxy = proxy;
+        _verifyRoute = verifyRoute;
         _handler = handler ?? (port => new SocketsHttpHandler
         {
             Proxy = new WebProxy(IPAddress.Loopback.ToString(), port),
@@ -64,6 +67,7 @@ internal sealed class ReportSession
         {
             try
             {
+                if (_store.ReadChoice() != _client) return;
                 var state = _snapshot();
                 for (int i = 0; i < 32 && _queue.Reader.TryRead(out var item); i++)
                 {
@@ -107,23 +111,33 @@ internal sealed class ReportSession
 
     internal async Task<bool> SendBatchAsync(int port, CancellationToken ct)
     {
+        bool Authorized() => !ct.IsCancellationRequested && !_stop.IsCancellationRequested &&
+            _proxy() == port && _store.ReadChoice() == _client;
+        if (!Authorized()) return false;
         List<(string Path, System.Text.Json.JsonElement Event)> rows;
         lock (_disk) rows = _store.Batch(_client);
         if (rows.Count == 0) return false;
-        if (_store.ReadChoice() != _client || _proxy() != port) return false;
 
+        var destination = new Uri(ReportStore.Endpoint);
+        using var verify = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        verify.CancelAfter(TimeSpan.FromSeconds(8));
+        if (!await _verifyRoute(destination, port, verify.Token).ConfigureAwait(false) || !Authorized()) return false;
         using var http = new HttpClient(_handler(port)) { Timeout = TimeSpan.FromSeconds(12) };
         string batch = Guid.NewGuid().ToString("N");
-        using var request = new HttpRequestMessage(HttpMethod.Post, ReportStore.Endpoint)
+        using var request = new HttpRequestMessage(HttpMethod.Post, destination)
         {
             Content = JsonContent.Create(new { client = _client, batch, events = rows.Select(r => r.Event) })
         };
+        if (!Authorized()) return false;
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.NoContent ||
             !response.Headers.TryGetValues("x-carbon-batch", out var ack) || !ack.SequenceEqual([batch]))
             throw new HttpRequestException();
         lock (_disk)
         {
+            // The server might already have received the POST when consent
+            // changed. A late acknowledgement cannot commit this session.
+            if (!Authorized()) return false;
             foreach (var row in rows) File.Delete(row.Path);
         }
         return true;

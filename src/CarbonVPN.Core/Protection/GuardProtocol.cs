@@ -40,7 +40,7 @@ internal sealed record GuardRequest(GuardMode Mode, int ProcessId, long Token, b
 {
     internal static readonly GuardRequest Locked = new(GuardMode.Lock, 0, 0, false, 0, 0, []);
     internal bool Valid =>
-        Addresses.Length <= GuardProtocol.MaxAddresses &&
+        Addresses.Length <= GuardProtocol.MaxAddresses && (Mode == GuardMode.Probe || Protocol == 0) &&
         (Mode switch
         {
             GuardMode.Lock => ProcessId == 0 && Token == 0 && Port == 0 && !Resolve && Addresses.Length == 0,
@@ -49,7 +49,7 @@ internal sealed record GuardRequest(GuardMode Mode, int ProcessId, long Token, b
                 Addresses.Length > 0 && Addresses.All(a => !IPAddress.IsLoopback(a) && !a.IsIPv6Multicast &&
                     !a.IsIPv6LinkLocal && !a.Equals(IPAddress.Any) && !a.Equals(IPAddress.IPv6Any) &&
                     !a.Equals(IPAddress.Broadcast) && !a.IsIPv4MappedToIPv6 &&
-                    (a.AddressFamily != AddressFamily.InterNetwork || a.GetAddressBytes()[0] is > 0 and < 224)),
+                    (a.AddressFamily != AddressFamily.InterNetwork || a.GetAddressBytes() is [> 0 and < 224, ..] and not [169, 254, ..])),
             GuardMode.Connected or GuardMode.Validate => ProcessId > 0 && Token != 0 && !Resolve && Port == 0 && Addresses.Length == 0,
             _ => false
         });
@@ -79,7 +79,7 @@ internal sealed record GuardRequest(GuardMode Mode, int ProcessId, long Token, b
         var mode = (GuardMode)r.ReadByte();
         int pid = r.ReadInt32();
         long token = r.ReadInt64();
-        bool resolve = r.ReadBoolean();
+        bool resolve = r.ReadByte() switch { 0 => false, 1 => true, _ => throw new InvalidDataException() };
         byte protocol = r.ReadByte();
         ushort port = r.ReadUInt16();
         int count = r.ReadByte();
@@ -91,6 +91,7 @@ internal sealed record GuardRequest(GuardMode Mode, int ProcessId, long Token, b
             addresses[i] = ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
         }
         var result = new GuardRequest(mode, pid, token, resolve, protocol, port, addresses);
+        if (frame.AsSpan((int)r.BaseStream.Position).ContainsAnyExcept((byte)0)) throw new InvalidDataException();
         return result.Valid ? result : throw new InvalidDataException();
     }
 }

@@ -44,16 +44,17 @@ internal static partial class SubscriptionMetadataExtractor
             switch (key)
             {
                 case "upload":
-                    meta.UploadBytes = val;
+                    meta.UploadBytes = val >= 0 && val <= long.MaxValue - Math.Max(0, meta.DownloadBytes) ? val : 0;
                     break;
                 case "download":
-                    meta.DownloadBytes = val;
+                    meta.DownloadBytes = val >= 0 && val <= long.MaxValue - Math.Max(0, meta.UploadBytes) ? val : 0;
                     break;
                 case "total":
-                    meta.TotalBytes = val;
+                    meta.TotalBytes = Math.Max(0, val);
                     break;
                 case "expire":
-                    meta.ExpireUnix = val;
+                    if (val is >= 1_000_000_000_000L and < 10_000_000_000_000L) val /= 1000;
+                    meta.ExpireUnix = val is > 0 and <= 253402300799L ? val : 0;
                     break;
                 case "device_limit":
                 case "devicelimit":
@@ -81,6 +82,9 @@ internal static partial class SubscriptionMetadataExtractor
         }
     }
 
+    [GeneratedRegex(@"^tg://resolve\?domain=[A-Za-z0-9_]{3,32}(?:&start=[A-Za-z0-9_-]{1,64})?\z", RegexOptions.CultureInvariant)]
+    private static partial Regex TelegramSupport();
+
     public static string? SanitizeExternalUrl(string? raw, bool allowTelegram = false)
     {
         if (string.IsNullOrWhiteSpace(raw))
@@ -100,32 +104,16 @@ internal static partial class SubscriptionMetadataExtractor
         }
 
         string scheme = uri.Scheme.ToLowerInvariant();
-        bool allowedScheme = scheme is "https" or "http" || (allowTelegram && scheme == "tg");
-        if (!allowedScheme || !string.IsNullOrEmpty(uri.UserInfo))
-        {
-            return null;
-        }
-
+        if (uri.UserInfo.Length > 0 || Uri.UnescapeDataString(candidate).Any(char.IsControl)) return null;
         if (scheme == "tg")
         {
-            if (string.IsNullOrWhiteSpace(uri.Host) || candidate.Any(char.IsWhiteSpace))
-            {
-                return null;
-            }
-
-            string path = uri.AbsolutePath is "/" or "" ? string.Empty : uri.AbsolutePath;
-            return $"tg://{uri.Host}{path}{uri.Query}";
+            // No other Telegram actions may be launched by subscription metadata.
+            return allowTelegram && TelegramSupport().IsMatch(candidate) ? candidate : null;
         }
-
-        if (scheme is "http" or "https")
-        {
-            if (string.IsNullOrWhiteSpace(uri.Host) ||
-                uri.IsLoopback ||
-                uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-            {
-                return null;
-            }
-        }
+        if (scheme != "https" || uri.IsLoopback || string.IsNullOrWhiteSpace(uri.Host) ||
+            uri.IdnHost.TrimEnd('.').EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
+            IPAddress.TryParse(uri.IdnHost, out var address) && !DnsSettings.IsAllowedRemoteIp(address))
+            return null;
 
         return uri.AbsoluteUri;
     }
@@ -214,7 +202,8 @@ internal static partial class SubscriptionMetadataExtractor
             string joined = string.Join("; ", kv.Value).Trim();
             if (!string.IsNullOrEmpty(joined))
             {
-                map[kv.Key] = joined;
+                map[kv.Key] = kv.Key.Equals("Subscription-Userinfo", StringComparison.OrdinalIgnoreCase) &&
+                    map.TryGetValue(kv.Key, out var previous) ? previous + "; " + joined : joined;
             }
         }
 
@@ -430,6 +419,7 @@ internal static partial class SubscriptionMetadataExtractor
                 DownloadBytes = existing.DownloadBytes,
                 TotalBytes = existing.TotalBytes,
                 ExpireUnix = existing.ExpireUnix,
+                ExpiryConfirmedAt = existing.ExpiryConfirmedAt,
                 AnnounceText = existing.AnnounceText,
                 UpdatedAt = existing.UpdatedAt,
                 NodeCount = existing.NodeCount,

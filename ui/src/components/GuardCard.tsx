@@ -52,7 +52,7 @@ export function GuardCard({ state, onSnapshot }: {
       setError(ex instanceof Error ? ex.message : t('guard.changeFailed'));
     } finally { setBusy(false); }
   };
-  return <div id="guard-card" className="guard-card" data-state={state.guardState || 'off'}>
+  return <div id="guard-card" tabIndex={-1} role="group" aria-label={t('guard.title')} className="guard-card" data-state={state.guardState || 'off'}>
     <div className="profile-heading">
       <Icon size={17} aria-hidden className="guard-symbol" />
       <div className="guard-heading">
@@ -90,6 +90,7 @@ export function GuardCard({ state, onSnapshot }: {
           <p>{t('guard.dialogCallout')}</p>
         </div>
         <p className="muted">{t('guard.descSecondary')}</p>
+        <p className="muted">{t('privacy.guardExceptions')}</p>
         <p className="muted">{t('guard.dialogServiceNote')}</p>
         <p className="muted">{t('guard.dialogDisableNote')}</p>
         <div className="dialog-actions">

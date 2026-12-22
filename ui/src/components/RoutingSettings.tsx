@@ -1,70 +1,68 @@
 import React, { useMemo, useState } from 'react';
-import { AlertCircle, AlertTriangle, Archive, CheckCircle2, ChevronDown, Gamepad2, RotateCcw, Orbit } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, Gamepad2 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { RefreshGlyph, SwitchThumb, Disclosure } from '../motion';
-import type { AppStateSnapshot, TunnelRule } from '../types';
+import type { AppStateSnapshot } from '../types';
 import { formatPing, formatProtocolLabel, stripFlagEmojis } from '../utils/formatters';
 import { serverId, serverLabel, targetLabel } from '../utils/servers';
 import { SpeedLimits } from './SpeedLimits';
 import { SmartRulesCard } from './SmartRulesCard';
-import { TunnelIcon } from './TunnelIcon';
-import type { DnsSettings } from './useDnsSettings';
 
 export interface RoutingSettingsProps {
   state: AppStateSnapshot;
   onSnapshot: (state: AppStateSnapshot) => void;
-  onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
   isBusyCore: boolean;
-  onSetProviderRules: (enabled: boolean) => void;
+  onSetProviderRules: (enabled: boolean, reviewed?: string[]) => void;
   onSetFaceitRoutingSettings: (
     enabled: boolean,
     moscowServer: string | null,
     farServer: string | null,
   ) => Promise<void> | void;
   onSetGeminiCalibrationSettings: (enabled: boolean) => Promise<void> | void;
-  onRunGeminiCalibration: () => Promise<void> | void;
+  onRunGeminiCalibration: (switchServer: boolean) => Promise<void> | void;
 }
 
 interface Props extends RoutingSettingsProps {
-  dns: DnsSettings;
   active: boolean;
 }
 
 export function RoutingSettings({
   state,
   onSnapshot,
-  onToggleHidden,
   isBusyCore,
   onSetProviderRules,
   onSetFaceitRoutingSettings,
   onSetGeminiCalibrationSettings,
   onRunGeminiCalibration,
-  dns,
   active,
 }: Props) {
   const { t, language, locale, getCountryName } = useI18n();
-  const {
-    dnsSaving, dnsError, handleRegionalDnsChange,
-  } = dns;
+  const [googleCommand, setGoogleCommand] = useState<'switch' | 'check' | null>(null);
+  const runGoogleCommand = async (command: 'switch' | 'check') => {
+    if (googleCommand) return;
+    setGoogleCommand(command);
+    try {
+      if (command === 'check') await onRunGeminiCalibration(canSwitchServer);
+      else await onSetGeminiCalibrationSettings(!state.geminiCalibration?.enabled);
+    } finally {
+      setGoogleCommand(null);
+    }
+  };
   const [showSmartCalibration, setShowSmartCalibration] = useState(false);
-  const [scenarios, setScenarios] = useState(state.faceitWebBlocked);
   const [showFaceitRouting, setShowFaceitRouting] = useState(state.faceitWebBlocked);
-  const [showArchive, setShowArchive] = useState(false);
   // The dashboard sends blocked FACEIT users directly to the server picker.
   const faceitCard = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
     if (!active || !state.faceitWebBlocked) return;
-    setScenarios(true);
     setShowFaceitRouting(true);
   }, [active, state.faceitWebBlocked]);
   React.useEffect(() => {
-    if (!active || !state.faceitWebBlocked || !scenarios) return;
+    if (!active || !state.faceitWebBlocked) return;
     // App resets the main scroll position on navigation. Reveal the picker afterwards.
     const frame = requestAnimationFrame(() => faceitCard.current?.scrollIntoView({ block: 'start' }));
     return () => cancelAnimationFrame(frame);
-  }, [active, state.faceitWebBlocked, scenarios]);
+  }, [active, state.faceitWebBlocked]);
 
-  const hiddenTunnels = useMemo(() => state.tunnels.filter((t) => Boolean(t.isHidden)), [state.tunnels]);
 
   const conflictingGoogleTunnels = useMemo(
     () => state.tunnels.filter(t => state.geminiConflicts?.includes(t.id)),
@@ -157,14 +155,34 @@ export function RoutingSettings({
     lastError: null,
   };
   const hasSubscription = Boolean(state.subscription.hasSourceUrl || state.servers.length > 0);
-  const isCalibratingGemini = geminiCalibration.status === 'calibrating';
+  const web = geminiCalibration.webCheck;
+  const preparingStandby = Boolean(web?.activeNode && (web.state === 'checking' || web.state === 'seeking'));
+  const canSwitchServer = Boolean(web?.activeNode && (web.standby || preparingStandby));
+  const webVerified = Boolean(web?.activeNode && ['ready', 'empty', 'exhausted'].includes(web.state));
+  const isCalibratingGemini = googleCommand === 'check' || (web
+    ? !preparingStandby && (web.state === 'checking' || web.state === 'recovering')
+    : geminiCalibration.status === 'calibrating');
+  const checkNotice = () => {
+    const check = [geminiCalibration.webCheck, geminiCalibration.codeCheck].find(item => item && item.state !== 'ready');
+    switch (check?.state) {
+      case 'empty': return t('routes.googleAiEmpty');
+      case 'exhausted': return t('routes.googleAiExhausted', { total: check.total });
+      case 'waiting': return t('routes.googleAiWaiting');
+      case 'policy': return t('routes.googleAiPolicy');
+      case 'limited': return t('routes.googleAiLimited');
+      case 'access': return t('routes.googleAiAccess');
+      case 'unchanged': return t('routes.googleAiUnchanged');
+      case 'retry': return t('routes.googleAiRetry');
+      default: return t('routes.googleAiNotSelected');
+    }
+  };
   const hasGeminiError =
     !isCalibratingGemini &&
     (geminiCalibration.status === 'error' || Boolean(geminiCalibration.lastError));
   const canRecalibrateGemini =
-    hasSubscription && geminiCalibration.enabled && state.coreRunning && !isCalibratingGemini;
+    hasSubscription && geminiCalibration.enabled && state.coreRunning && !isCalibratingGemini && !googleCommand;
   const showGeminiStatusRow =
-    isCalibratingGemini ||
+    googleCommand === 'switch' || isCalibratingGemini ||
     hasGeminiError ||
     geminiCalibration.enabled ||
     Boolean(geminiCalibration.activeNode);
@@ -172,46 +190,16 @@ export function RoutingSettings({
   if (!active) return null;
 
   return (
-    <>
+    <div className="studio"><div className="stack routelist">
       <SmartRulesCard state={state} onSnapshot={onSnapshot} busy={isBusyCore}
         onSetProviderRules={onSetProviderRules} />
       <SpeedLimits state={state} onSnapshot={onSnapshot} busy={isBusyCore} />
-      <section className="space-y-3">
-        <button type="button" className="service-card w-full px-5 py-4 flex items-center justify-between text-sm font-semibold"
-          data-testid="scenarios" aria-expanded={scenarios} onClick={() => setScenarios(!scenarios)}>
-          {t('start.scenarios')}<ChevronDown size={16} className={scenarios ? 'rotate-180' : ''} />
-        </button>
-        {scenarios && <>
+      <section className="card pad route-services">
         <SmartRulesCard regional state={state} onSnapshot={onSnapshot} busy={isBusyCore}
-          onSetProviderRules={onSetProviderRules}>
-          <div className="pt-2.5 border-t border-zinc-800/70 space-y-1.5">
-            <label
-              htmlFor="regional-dns-preset"
-              className="block text-[12px] font-semibold text-zinc-300"
-            >
-              {t('advanced.regionalDnsTitle')}
-            </label>
-            <p className="text-[12px] text-zinc-400 leading-relaxed">
-              {t('advanced.regionalDnsDesc')}
-            </p>
-            <select
-              id="regional-dns-preset"
-              aria-label={t('advanced.regionalDnsAria')}
-              data-testid="regional-dns-select"
-              disabled={dnsSaving}
-              value={state.regionalDnsPreset || 'none'}
-              onChange={(e) => void handleRegionalDnsChange(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs font-medium text-zinc-100 cursor-pointer disabled:opacity-60"
-            >
-              <option value="none">{t('advanced.regionalDnsUniversal')}</option>
-              <option value="ru">{t('advanced.regionalDnsRu')}</option>
-            </select>
-          </div>
-          {dnsError && <p role="alert" className="error-box">{dnsError}</p>}
-        </SmartRulesCard>
+          onSetProviderRules={onSetProviderRules} />
       <div
         data-testid="smart-calibration-card"
-        className="service-card overflow-hidden"
+        className="route-fold"
       >
         <button
           type="button"
@@ -221,7 +209,14 @@ export function RoutingSettings({
           className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#15151a] transition-colors cursor-pointer"
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <Orbit className="w-4 h-4 text-zinc-500 shrink-0" />
+            <span className="route-symbol" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor" stroke="var(--rail)" strokeWidth="0.85">
+                <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.19 3.32l3.57 2.76c2.09-1.92 3.26-4.74 3.26-8.09Z" />
+                <path d="M12 23c2.97 0 5.46-.98 7.3-2.66l-3.57-2.76c-.99.66-2.25 1.06-3.73 1.06-2.86 0-5.29-1.93-6.16-4.53l-3.66 2.84A11 11 0 0 0 12 23Z" />
+                <path d="M5.84 14.11a6.6 6.6 0 0 1 0-4.22L2.18 7.05a11 11 0 0 0 0 9.9Z" />
+                <path d="M12 5.36c1.62 0 3.06.56 4.2 1.64l3.15-3.15C17.45 2.08 14.97 1 12 1a11 11 0 0 0-9.82 6.05l3.66 2.84C6.71 7.29 9.14 5.36 12 5.36Z" />
+              </svg>
+            </span>
             <span className="text-xs font-semibold text-zinc-100">{t('routes.googleAiTitle')}</span>
           </div>
           <span className="service-state" data-enabled={geminiCalibration.enabled}
@@ -249,8 +244,13 @@ export function RoutingSettings({
                 <div className="text-xs font-semibold text-zinc-100">
                   {t('routes.googleAiAutoTitle')}
                 </div>
-                <div className="text-[11px] text-zinc-400 leading-relaxed">
+                <div className="text-xs text-zinc-400 leading-normal" data-gemini-scope="">
                   {t('routes.googleAiAutoDesc')}
+                  {canSwitchServer && (
+                    <p className="mt-1 text-zinc-300">
+                      {t('routes.googleAiRegionHelp')}
+                    </p>
+                  )}
                 </div>
                 {!hasSubscription && (
                   <div
@@ -267,8 +267,9 @@ export function RoutingSettings({
                 data-testid="gemini-calibration-switch"
                 aria-label={t('routes.googleAiTitle')}
                 aria-checked={geminiCalibration.enabled}
-                disabled={!hasSubscription}
-                onClick={() => void onSetGeminiCalibrationSettings(!geminiCalibration.enabled)}
+                disabled={!hasSubscription || googleCommand === 'switch'}
+                aria-busy={googleCommand === 'switch'}
+                onClick={() => void runGoogleCommand('switch')}
                 className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border disabled:opacity-45 disabled:cursor-not-allowed ${
                   geminiCalibration.enabled
                     ? 'bg-zinc-200 border-zinc-100'
@@ -283,12 +284,16 @@ export function RoutingSettings({
             {showGeminiStatusRow && (
               <div data-testid="gemini-calibration-status" className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80">
-                  <div className="flex items-center gap-2 text-xs text-zinc-300 min-w-0 flex-1">
-                    {isCalibratingGemini ? (
+                  <div className="flex items-center gap-2 text-xs text-zinc-300 min-w-0 flex-1" role="status">
+                    {googleCommand === 'switch' ? (
+                      <><RefreshGlyph busy size={14} />{t('routes.googleAiApplying')}</>
+                    ) : isCalibratingGemini ? (
                       <>
                         <RefreshGlyph busy size={14} />
                         <span className="text-zinc-200 tabular-nums">
-                          {t('routes.googleAiProbing', { count: geminiCalibration.probedCount })}
+                          {googleCommand === 'check' || !geminiCalibration.probedCount
+                            ? t('routes.googleAiChecking')
+                            : t('routes.googleAiProbing', { count: geminiCalibration.probedCount })}
                         </span>
                       </>
                     ) : hasGeminiError ? (
@@ -301,18 +306,25 @@ export function RoutingSettings({
                           {geminiCalibration.lastError || t('routes.googleAiNoServersError')}
                         </span>
                       </div>
+                    ) : geminiCalibration.enabled && preparingStandby ? (
+                      <><RefreshGlyph busy size={14} />
+                        <span>{t('routes.googleAiChecking')}</span>
+                        <span className="shrink-0">{t('routes.googleAiReserve')}<span data-testid="gemini-reserve-count">{geminiCalibration.reserveCount}</span></span>
+                      </>
+                    ) : geminiCalibration.enabled && web && !webVerified ? (
+                      <span className="text-zinc-400">{checkNotice()}</span>
                     ) : geminiCalibration.enabled && geminiCalibration.activeNode ? (
                       <>
                         <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                         <div
-                          className="truncate tabular-nums"
+                          className="flex items-center gap-1 min-w-0 tabular-nums"
                           title={targetLabel(state.servers, geminiCalibration.activeNode)}
                         >
-                          <span className="text-zinc-200 font-medium">{t('routes.googleAiWorking')}</span>
+                          <span className="shrink-0 text-zinc-200 font-medium">{t('routes.googleAiWorking')}</span>
                           <span className="text-zinc-500"> · </span>
                           <span
                             data-testid="gemini-active-node"
-                            className="text-zinc-100 font-medium"
+                            className="truncate text-zinc-100 font-medium"
                           >
                             {stripFlagEmojis(targetLabel(state.servers, geminiCalibration.activeNode))}
                           </span>
@@ -329,7 +341,7 @@ export function RoutingSettings({
                               </>
                             )}
                           <span className="text-zinc-500"> · </span>
-                          <span className="text-zinc-400">
+                          <span className="shrink-0 text-zinc-400">
                             {t('routes.googleAiReserve')}
                             <span data-testid="gemini-reserve-count">
                               {geminiCalibration.reserveCount}
@@ -357,12 +369,14 @@ export function RoutingSettings({
                       type="button"
                       data-testid="gemini-recalibrate-btn"
                       disabled={!canRecalibrateGemini}
-                      onClick={() => void onRunGeminiCalibration()}
+                      aria-busy={isCalibratingGemini}
+                      onClick={() => void runGoogleCommand('check')}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#18181c] hover:bg-[#222228] text-zinc-100 border border-zinc-700/80 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
                     >
                       <RefreshGlyph busy={isCalibratingGemini} size={15} />
                       <span>
-                        {isCalibratingGemini ? t('routes.googleAiSearching') : t('routes.googleAiCheckBtn')}
+                        {isCalibratingGemini ? t('routes.googleAiSearching')
+                          : canSwitchServer ? t('routes.googleAiSwitchBtn') : t('routes.googleAiCheckBtn')}
                       </span>
                     </button>
                   )}
@@ -391,7 +405,7 @@ export function RoutingSettings({
       <div
         ref={faceitCard}
         data-testid="faceit-routing-card"
-        className="service-card overflow-hidden"
+        className="route-fold"
       >
         <button
           type="button"
@@ -401,7 +415,7 @@ export function RoutingSettings({
           className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#15151a] transition-colors cursor-pointer"
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <Gamepad2 className="w-4 h-4 text-zinc-500 shrink-0" />
+            <span className="route-symbol"><Gamepad2 size={18} aria-hidden /></span>
             <span className="text-xs font-semibold text-zinc-100">{t('routes.faceitTitle')}</span>
           </div>
           <span className="service-state" data-testid="faceit-routing-badge"
@@ -427,6 +441,7 @@ export function RoutingSettings({
                 <div className="text-xs font-semibold text-zinc-100">{t('routes.faceitPriorityTitle')}</div>
                 <div className="text-[11px] text-zinc-400 leading-relaxed">
                   {t('routes.faceitPriorityDesc')}
+                  <span className="block mt-1" data-service-scope="">{t('route.serviceScope')} {t('route.manualService')}</span>
                 </div>
               </div>
               <button
@@ -493,7 +508,7 @@ export function RoutingSettings({
                     <option value="" disabled={!state.hasMoscowServers}>
                       {state.hasMoscowServers ? t('routes.faceitMoscowAuto') : t('routes.faceitSelectServer')}
                     </option>
-                    <option value="DIRECT">{t('common.directNoVpn')}</option>
+                    <option value="DIRECT" disabled={state.guardEnabled}>{t('common.directNoVpn')}</option>
                     {faceitMoscowServerMissing && (
                       <option value={faceitMoscowServer}>
                         {t('routes.faceitMissingInSub', {
@@ -512,6 +527,14 @@ export function RoutingSettings({
                       </optgroup>
                     ))}
                   </select>
+                  {state.guardEnabled && faceitMoscowServer === 'DIRECT' && (
+                    <p
+                      data-testid="faceit-guard-direct-hint"
+                      className="text-[11px] leading-relaxed text-amber-300/90"
+                    >
+                      {t('routes.faceitDirectBlockedByGuard')}
+                    </p>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -570,58 +593,7 @@ export function RoutingSettings({
         </Disclosure>
       </div>
 
-        </>}
       </section>
-
-      <div className="route-archive overflow-hidden">
-        <button
-          type="button"
-          aria-expanded={showArchive}
-          onClick={() => setShowArchive((v) => !v)}
-          className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#15151a] transition-colors cursor-pointer"
-        >
-          <div className="flex items-center gap-2.5">
-            <Archive className="w-4 h-4 text-zinc-500" />
-            <span className="text-xs font-medium text-zinc-400">
-              {t('routes.archiveTitle', { count: hiddenTunnels.length })}
-            </span>
-          </div>
-          <ChevronDown
-            className={`w-4 h-4 text-zinc-500 transition-transform ${
-              showArchive ? 'rotate-180' : ''
-            }`}
-          />
-        </button>
-
-        <Disclosure open={showArchive}>
-          <div className="px-5 pb-4 pt-2 border-t border-zinc-800/60 space-y-2">
-            {hiddenTunnels.length === 0 ? (
-              <div className="py-2 text-xs text-zinc-500">{t('routes.archiveEmpty')}</div>
-            ) : (
-              hiddenTunnels.map((tunnel) => (
-                <div
-                  key={tunnel.id}
-                  className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#0c0c0f] border border-zinc-800/80"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <TunnelIcon icon={tunnel.icon} className="w-4 h-4 text-zinc-400 shrink-0" />
-                    <span className="text-xs font-medium text-zinc-300 truncate">{tunnel.name}</span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => void onToggleHidden(tunnel)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#18181c] hover:bg-[#232329] text-zinc-200 border border-zinc-700/80 transition-colors cursor-pointer shrink-0"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>{t('routes.archiveRestore')}</span>
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-        </Disclosure>
-      </div>
-    </>
+    </div></div>
   );
 }

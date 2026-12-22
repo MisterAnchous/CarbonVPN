@@ -27,7 +27,7 @@ internal sealed class WindowLifecycleManager : IDisposable
     private readonly VpnController _controller;
     private readonly Dispatcher _dispatcher;
     private readonly Func<bool, Task<AppStateSnapshot>> _startCoreHandler;
-    private readonly Func<Task<AppStateSnapshot>> _installUpdateHandler;
+    private readonly Func<UpdatePackage, Task<AppStateSnapshot>> _installUpdateHandler;
     private readonly UiPreferencesStore _preferencesStore;
     private readonly UiSessionState _sessionState = new();
     private readonly AppImportSession _importSession = new();
@@ -61,7 +61,7 @@ internal sealed class WindowLifecycleManager : IDisposable
         VpnController controller,
         Dispatcher dispatcher,
         Func<bool, Task<AppStateSnapshot>> startCoreHandler,
-        Func<Task<AppStateSnapshot>> installUpdateHandler,
+        Func<UpdatePackage, Task<AppStateSnapshot>> installUpdateHandler,
         string? preferencesDataDir = null,
         bool enableDeepSleep = true,
         TimeSpan? deepSleepDelay = null,
@@ -268,7 +268,7 @@ internal sealed class WindowLifecycleManager : IDisposable
         }
         catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException)
         {
-            _importSession.StageError(ex.Message);
+            _importSession.StageError(MihomoConfigGenerator.SanitizeUiError(ex.Message));
             MainWindow? errWindow = ShowWindow();
             if (errWindow is { UiReadyReceived: true })
             {
@@ -533,6 +533,17 @@ internal sealed class WindowLifecycleManager : IDisposable
             return;
         }
 
+        var clamped = NormalizePlacement(window, saved);
+        window.WindowStartupLocation = WindowStartupLocation.Manual;
+        window.Left = clamped.Left;
+        window.Top = clamped.Top;
+        window.Width = clamped.Width;
+        window.Height = clamped.Height;
+        window.WindowState = clamped.Maximized ? WindowState.Maximized : WindowState.Normal;
+    }
+
+    private static WindowPlacementPreferences NormalizePlacement(MainWindow window, WindowPlacementPreferences saved)
+    {
         Rect virtualScreen = new(
             SystemParameters.VirtualScreenLeft,
             SystemParameters.VirtualScreenTop,
@@ -540,19 +551,13 @@ internal sealed class WindowLifecycleManager : IDisposable
             SystemParameters.VirtualScreenHeight);
         Rect primaryWorkArea = SystemParameters.WorkArea;
 
-        WindowPlacementPreferences clamped = UiSessionState.ClampPlacement(
+        return UiSessionState.ClampPlacement(
             saved,
             virtualScreen,
             primaryWorkArea,
             window.MinWidth,
-            window.MinHeight);
-
-        window.WindowStartupLocation = WindowStartupLocation.Manual;
-        window.Left = clamped.Left;
-        window.Top = clamped.Top;
-        window.Width = clamped.Width;
-        window.Height = clamped.Height;
-        window.WindowState = clamped.Maximized ? WindowState.Maximized : WindowState.Normal;
+            window.MinHeight,
+            window.DefaultWindowSize);
     }
 
     private void CaptureAndPersistPlacement(MainWindow window)
@@ -568,6 +573,7 @@ internal sealed class WindowLifecycleManager : IDisposable
             return;
         }
 
+        placement = NormalizePlacement(window, placement);
         bool changed = !Equals(_sessionState.WindowPlacement, placement);
         _sessionState.WindowPlacement = placement;
         if (!changed)

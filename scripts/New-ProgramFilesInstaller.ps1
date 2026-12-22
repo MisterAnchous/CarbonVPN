@@ -57,6 +57,7 @@ exit /b %RC%
 $sb = New-Object Text.StringBuilder
 [void]$sb.Append($header.Replace("`r`n", "`n").Replace("`n", "`r`n"))
 [void]$sb.Append("#__CVPN_PS_BEGIN__`r`n")
+[void]$sb.AppendLine([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Update-Service.ps1'), [Text.Encoding]::UTF8))
 [void]$sb.Append(([IO.File]::ReadAllText($template, [Text.Encoding]::UTF8)).Replace("`r`n", "`n").Replace("`n", "`r`n"))
 [void]$sb.Append("`r`n#SOURCE $releaseDir`r`n")
 Get-ChildItem -LiteralPath $releaseDir -Recurse -File -Force | Sort-Object FullName | ForEach-Object {

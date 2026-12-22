@@ -1,15 +1,15 @@
 import { serverId, serverLabel, targetLabel } from '../utils/servers';
-import { ImportConfirmation, importPrompt, type ImportPrompt } from './ImportConfirmation';
+import { bridge } from '../bridge';
 import { SourceDialog } from './SourceDialog';
-import { MainRecovery } from './RouteRecovery';
+import { MainRecovery, useRetryRecovery } from './RouteRecovery';
 import { CompatibilityDialog } from './CompatibilityDialog';
 import { profilesOf } from '../subscriptions';
 import { RefreshGlyph } from '../motion';
 import { Dial, Confirm, Dialog } from './Controls';
 import { Traffic } from './Traffic';
 import { PingPanel, PingButton, usePingRow, clearPing } from '../ping';
-import { connection } from '../power';
-import { SwitchThumb, SaveLabel, PingResult, Digits, useDeepSleepBlocker, usePresentationState } from '../motion';
+import { connection, nextSignIn } from '../power';
+import { SaveLabel, PingResult, Digits, useDeepSleepBlocker, usePresentationState } from '../motion';
 import { Favorite, useMovingRows } from '../rows';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -21,13 +21,10 @@ import {
   ArrowRight,
   Shield,
   Check,
-  ChevronDown,
   Search,
-  RadioTower,
   Square,
-  Wifi,
 } from 'lucide-react';
-import type { AppStateSnapshot, ConnectionMode, EditSubscription, SubscriptionChange, ServerNodeDto } from '../types';
+import type { AppStateSnapshot, ConnectionMode, EditSubscription, ImportPreview, SubscriptionChange, ServerNodeDto } from '../types';
 import { matchesCountryQuery, useI18n } from '../i18n';
 import { formatDuration, formatPing, formatProtocolLabel, getPingTone, stripFlagEmojis } from '../utils/formatters';
 import { CountryFlag } from './CountryFlag';
@@ -50,10 +47,9 @@ interface DashboardViewProps {
   onStopCore: () => void;
   onSetConnectionMode: (mode: ConnectionMode, startCore?: boolean, bypassForeignCheck?: boolean) => Promise<void> | void;
   onRecheckForeignVpn: () => Promise<void> | void;
-  onToggleMainVpn: (enabled: boolean) => void;
+  onToggleMainVpn: (...args: [true] | [false, boolean]) => void;
   onSelectAndConnectServer: (countryCode: string, serverName: string) => Promise<void> | void;
-  onToggleHotspotLte: (enabled: boolean, interfaceName?: string | null) => void;
-  onPingServer: (name: string) => Promise<void>;
+  onPingServer: (name: string) => Promise<number | null>;
   goRadar: () => void;
   goStatistics: () => void;
   goTunnels: () => void;
@@ -130,7 +126,9 @@ function ServerDetails({ srv, query }: { srv: ServerNodeDto; query: string }) {
     [t('dashboard.detailSecurity'), srv.security],
     [t('dashboard.detailFormat'), srv.sourceFormat],
   ].filter((pair): pair is [string, string] => !!pair[1]);
-  const hint = parts.map(([label, value]) => label + ' — ' + value).join('\n');
+  const details = parts.map(([label, value]) => label + ' — ' + value);
+  if (srv.isLte) details.push(['LTE', srv.lteMultiplier].filter(Boolean).join(' ') + ' — ' + t('route.lteCost'));
+  const hint = details.join('\n');
   return (
     <span className="server-type" title={hint} aria-label={hint}>
       {parts.map(([kind, value]) => (
@@ -201,7 +199,6 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   onRecheckForeignVpn,
   onToggleMainVpn,
   onSelectAndConnectServer,
-  onToggleHotspotLte,
   onPingServer,
   goRadar,
   goStatistics,
@@ -216,7 +213,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   onSyncState,
 }) => {
   const { t, language, getCountryName } = useI18n();
-  const [importing, setImporting] = useState(false);
+  const [importing, setImporting] = useState<boolean | ImportPreview>(false);
   const allProfiles = profilesOf(state);
   const unreadable = allProfiles.find(p => p.storageStatus && p.storageStatus !== 'recovered');
   const recovery = (state.recoverableProfiles ?? 0) > 0;
@@ -225,7 +222,10 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   const selectedProvider = providers.some(p => p.id === provider) ? provider : '';
   const [isRecheckingEnv, setIsRecheckingEnv] = useState(false);
   const [search, setSearch] = useState(view.search);
-  const [modal, setModal] = useState<'stop' | 'routes' | 'lock' | null>(null);
+  const [modal, setModal] = useState<'stop' | 'routes' | 'lock' | 'tunnels' | null>(null);
+  useEffect(() => {
+    setModal(current => current === 'routes' ? current : null);
+  }, [state.guardEnabled, state.mainVpnEnabled, state.coreRunning]);
   const [compatServer, setCompatServer] = useState<ServerNodeDto | null>(null);
   const [compact, setCompact] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -254,7 +254,6 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   const [subUrlInput, setSubUrlInput] = useState('');
   useDeepSleepBlocker(Boolean(subUrlInput.trim()));
   const [subError, setSubError] = useState('');
-  const [prompt, setPrompt] = useState<ImportPrompt | null>(null);
   const [isSavingSub, setIsSavingSub] = useState(false);
 
   const handleRecheckEnv = async () => {
@@ -266,26 +265,6 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
       setIsRecheckingEnv(false);
     }
   };
-
-  const wifiAdapter = useMemo(
-    () =>
-      state.networkAdapters.find((a) => a.type === 'Wi-Fi' && a.isUp) ??
-      state.networkAdapters.find((a) => a.type === 'Wi-Fi') ??
-      null,
-    [state.networkAdapters],
-  );
-
-  const selectedInterface =
-    state.preferredHotspotInterface || wifiAdapter?.name || state.networkAdapters[0]?.name || '';
-
-  const selectedAdapterObj = useMemo(
-    () => state.networkAdapters.find((a) => a.name === selectedInterface) ?? null,
-    [state.networkAdapters, selectedInterface],
-  );
-
-  const isDeadAdapterSelected = Boolean(
-    !selectedAdapterObj || !selectedAdapterObj.isUp || !selectedAdapterObj.hasInternetAccess,
-  );
 
   const activeFavoriteNames = dragFavoriteOrder ?? state.favoriteServers ?? [];
 
@@ -335,26 +314,20 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
     search,
   );
 
+  const { mode, label, action, retry } = connection(state);
+  const recoveryAction = useRetryRecovery();
+  const canCancel = !state.coreRunning && (state.waitingForNetwork || state.starting);
   const handlePowerClick = () => {
+    if (canCancel) return onStopCore();
     if (isBusyCore) return;
-    if (state.waitingForNetwork && !state.coreRunning) {
-      onStopCore();
-      return;
-    }
-    if (state.coreRunning && state.guardEnabled && state.mainVpnEnabled && mode === 'mainOn') {
-      setModal('lock');
-      return;
-    }
-    if (state.coreRunning && (state.mainBlocked || mode === 'direct' ||
-        (state.guardEnabled && state.mainVpnEnabled))) {
-      inputRef.current?.focus();
-      return;
-    }
-    if (!state.coreRunning) {
-      onStartCore(false);
-    } else {
-      onToggleMainVpn(!state.mainVpnEnabled);
-    }
+    if (!state.coreRunning) return onStartCore(false);
+    if (mode === 'proxyInactive') return setModal('stop');
+    if (!state.mainVpnEnabled) return onToggleMainVpn(true);
+    if (retry) return recoveryAction.retry();
+    if (mode === 'mainOn' || mode === 'partial') return setModal(state.guardEnabled ? 'lock' : 'tunnels');
+    if (mode === 'pending') return setModal('stop');
+    if (state.servers.length === 0) openProfiles();
+    else inputRef.current?.focus();
   };
 
   const handlePingSingle = async (name: string) => {
@@ -474,20 +447,18 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
     setIsSavingSub(true);
     setSubError('');
     try {
-      await editSubscription(change);
+      if (bridge.isNativeHost && change.action === 'add' && change.source) {
+        setImporting(await bridge.inspectSource(change.source));
+      } else await editSubscription(change);
       setSubUrlInput('');
-      setPrompt(null);
     } catch (ex) {
-      const next = importPrompt(change, ex);
-      setPrompt(next);
-      if (!next) setSubError(ex instanceof Error ? ex.message : t('app.loadSubFailed'));
+      setSubError(ex instanceof Error ? ex.message : t('app.loadSubFailed'));
     } finally {
       setIsSavingSub(false);
     }
   };
 
   const isSystemProxy = state.connectionMode === 'SystemProxy';
-  const { mode, label, action } = connection(state);
   const main = state.servers.find((s) => serverId(s) === state.activeMainNode);
   const mainPing = usePingRow(main ? serverId(main) : '');
   const latency = mainPing === null ? null : typeof mainPing === 'number' ? mainPing : main?.pingMs;
@@ -514,6 +485,8 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   const explanation =
     state.guardEnabled && state.guardState !== 'connected'
       ? t('dashboard.explGuardBlocked')
+      : mode === 'proxyInactive' ? t('power.proxyHint')
+      : mode === 'partial' ? t('power.partialHint')
       : mode === 'mainOn'
         ? !state.hotspotLteMode &&
           state.mainSelectionMode === 'PinnedServer' &&
@@ -608,7 +581,15 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
         </div>
       )}
 
-      {intro && (recovery || unreadable || (allProfiles.length > 0 && !providers.length)) ? (
+      {intro && canCancel ? (
+        <div className="intro" data-testid="pending-empty">
+          <section className="material carbon-surface" data-light>
+            <h1 role="status">{label}</h1>
+            {state.guardEnabled && <p>{t('power.internetBlocked')}</p>}
+            <button type="button" className="primary" onClick={onStopCore}>{action}</button>
+          </section>
+        </div>
+      ) : intro && (recovery || unreadable || (allProfiles.length > 0 && !providers.length)) ? (
         <div className="intro" data-testid="saved-subscription">
           <section className="material carbon-surface" data-light>
             <Shield className="mx-auto" size={46} strokeWidth={1.4} />
@@ -643,7 +624,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
             <form onSubmit={event => {
               event.preventDefault();
               const source = subUrlInput.trim();
-              if (source && !prompt) void saveSubscription({ action: 'add', source });
+              if (source && !importing) void saveSubscription({ action: 'add', source });
             }}>
               <div className="field">
                 <input
@@ -681,7 +662,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
               )}
               <button className="primary" disabled={!subUrlInput.trim() || isSavingSub}>
                 <SaveLabel busy={isSavingSub}>
-                  {isSavingSub ? t('dashboard.loadingSub') : t('dashboard.addSubscription')}
+                  {t(isSavingSub ? 'dashboard.loadingSub' : bridge.isNativeHost ? 'start.continue' : 'dashboard.addSubscription')}
                 </SaveLabel>
               </button>
               {state.subscription.hasSourceUrl && (
@@ -704,16 +685,8 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                 </button>
               )}
             </div>
-            {prompt && (
-              <Dialog title={t('sourceDialog.titleAdd')} close={() => { if (!isSavingSub) setPrompt(null); }}>
-                <ImportConfirmation prompt={prompt} busy={isSavingSub} submit={saveSubscription}
-                  cancel={() => {
-                    setPrompt(null);
-                    if (prompt.kind === 'identity') setSubError(t('profiles.hwidConsentDeclined'));
-                  }} />
-              </Dialog>
-            )}
-            {importing && <SourceDialog edit={editSubscription} close={() => setImporting(false)} />}
+            {importing && <SourceDialog state={state} edit={editSubscription}
+              initialPreview={importing === true ? null : importing} close={() => setImporting(false)} />}
           </section>
         </div>
       ) : (
@@ -721,17 +694,17 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
           <section ref={hero} className="hero">
             <div className="material carbon-surface console" data-light>
               <div className="disc-wrap">
-                <Dial mode={mode} busy={isBusyCore} action={action} onClick={handlePowerClick} />
+                <Dial mode={mode} busy={isBusyCore && !canCancel} action={action} onClick={handlePowerClick} />
                 {mode === 'mainOn' && <Uptime state={state} />}
               </div>
               <div className="power-copy" data-mode={mode} aria-label={label}>
                 {(isBusyCore || mode !== 'mainOn') && (
                   <small>
                     <i />
-                    {isBusyCore ? t('dashboard.switchingMode') : label}
+                    {isBusyCore && !canCancel ? t('dashboard.switchingMode') : label}
                   </small>
                 )}
-                {mode === 'mainOn' ? (
+                {mode === 'mainOn' || mode === 'partial' ? (
                   <>
                     <h1 title={exit}>
                       {main && <CountryFlag code={main.countryCode} serverName={main.name} />}
@@ -749,7 +722,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                     </div>
                   </>
                 ) : (
-                  <h1>{isBusyCore ? t('dashboard.connecting') : action}</h1>
+                  <h1>{isBusyCore && !canCancel ? t('dashboard.connecting') : action}</h1>
                 )}
                 {explanation && <p>{explanation}</p>}
                 {!isSystemProxy && !state.serviceModeAvailable && !state.isElevated && !state.coreRunning && !state.isPreviewMode && !state.guardEnabled && (
@@ -790,11 +763,8 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
               <Traffic state={state} open={goStatistics} upload />
             </div>
           </section>
-          {error && (
-            <div className="error-box" role="alert">
-              {error}
-            </div>
-          )}
+          {(error || retry && recoveryAction.failed) &&
+            <div className="error-box" role="alert" tabIndex={0}>{error || t('app.commandFailed')}</div>}
           {state.suggestSystemProxyFallback && !isSystemProxy && !state.coreRunning && !state.guardEnabled && (
             <div
               data-testid="system-proxy-fallback-banner"
@@ -826,23 +796,28 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                 {w}
               </p>
             ))}
+          {modal === 'tunnels' && (
+            <Confirm
+              title={t('power.switchToTunnelsOnly')}
+              body={t('dashboard.confirmTunnels') + ' ' + nextSignIn(state, false)}
+              action={t('power.switchToTunnelsOnly')}
+              close={() => setModal(null)}
+              accept={() => onToggleMainVpn(false, false)}
+            />
+          )}
           {modal === 'lock' && (
             <Confirm
               title={t('dashboard.confirmLockTitle')}
-              body={t('dashboard.confirmLockBody')}
+              body={t('dashboard.confirmLockBody') + ' ' + nextSignIn(state, false)}
               action={t('dashboard.confirmLockAction')}
               close={() => setModal(null)}
-              accept={() => onToggleMainVpn(false)}
+              accept={() => onToggleMainVpn(false, true)}
             />
           )}
           {modal === 'stop' && (
             <Confirm
               title={t('dashboard.confirmStopTitle')}
-              body={
-                state.guardEnabled
-                  ? t('dashboard.confirmStopBodyGuard')
-                  : t('dashboard.confirmStopBodyNormal')
-              }
+              body={t(state.guardEnabled ? 'dashboard.confirmStopBodyGuard' : 'dashboard.confirmStopBodyNormal') + ' ' + nextSignIn(state)}
               action={t('dashboard.confirmStopAction')}
               close={() => setModal(null)}
               accept={onStopCore}
@@ -900,99 +875,13 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
               </button>
             </Dialog>
           )}
-          <div className="dashboard-options">
-          <div
-            className={`lte-strip rounded-xl border transition-colors ${
-              state.hotspotLteMode ? 'lte-active' : 'bg-[#0d0d10] border-[#24242a]'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border ${
-                    state.hotspotLteMode
-                      ? 'bg-sky-400/10 text-sky-300 border-sky-300/20'
-                      : 'bg-[#18181c] text-zinc-400 border-[#282830]'
-                  }`}
-                >
-                  <RadioTower className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-zinc-100 truncate">
-                    {t('dashboard.lteTitle')}
-                  </div>
-                  {state.hotspotLteMode && isDeadAdapterSelected && (
-                    <div className="text-xs text-zinc-400">
-                      {state.networkAdapters.length
-                        ? t('dashboard.lteAdapterUnavailable')
-                        : t('dashboard.lteNoAdapters')}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <button
-                type="button"
-                role="switch"
-                aria-label={t('dashboard.lteTitle')}
-                aria-checked={state.hotspotLteMode}
-                onClick={() => onToggleHotspotLte(!state.hotspotLteMode, selectedInterface || null)}
-                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
-                  state.hotspotLteMode ? 'bg-zinc-200 border-zinc-200' : 'bg-[#1b1b20] border-[#2e2e36]'
-                }`}
-              >
-                <SwitchThumb checked={state.hotspotLteMode} muted />
-              </button>
-            </div>
-
-            {state.hotspotLteMode && state.networkAdapters.length > 0 && (
-              <div className="relative flex items-center gap-2 bg-[#0a0a0d] border border-[#2a2a32] rounded-lg px-2.5 py-1.5">
-                <Wifi
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    isDeadAdapterSelected
-                      ? 'text-zinc-200'
-                      : wifiAdapter && selectedInterface === wifiAdapter.name
-                        ? 'text-zinc-200'
-                        : 'text-zinc-500'
-                  }`}
-                />
-                <select
-                  value={selectedInterface}
-                  onChange={(e) => onToggleHotspotLte(state.hotspotLteMode, e.target.value)}
-                  className="w-full appearance-none bg-transparent text-xs font-medium text-zinc-200 pr-5 focus:outline-none cursor-pointer truncate"
-                  title={t('dashboard.lteAdapterSelectTitle')}
-                >
-                  {!selectedAdapterObj && (
-                    <option value={selectedInterface} disabled>
-                      {selectedInterface}
-                      {t('dashboard.adapterUnavailableSuffix')}
-                    </option>
-                  )}
-                  {state.networkAdapters.map((ad) => (
-                    <option key={ad.name} value={ad.name} className="bg-[#121215] text-zinc-100">
-                      {ad.type === 'Wi-Fi' && !/wi-?fi/i.test(ad.name) ? 'Wi-Fi · ' : ''}
-                      {ad.name}
-                      {!ad.isUp
-                        ? t('dashboard.adapterOfflineSuffix')
-                        : !ad.hasInternetAccess
-                          ? t('dashboard.adapterNoInternetSuffix')
-                          : ''}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="w-3.5 h-3.5 text-zinc-400 pointer-events-none absolute right-2.5" />
-              </div>
-            )}
-          </div>
-
-          <MainRecovery state={state} sync={onSyncState} />
-          </div>
           <section className="server-list">
+            <MainRecovery state={state} sync={onSyncState} />
             <div className="server-tools">
               {compact && <div className="mini-state">{mode === 'mainOn' ? exit : label}</div>}
-              <div className="flex items-center gap-3">
+              <div className="server-filters">
                 <div className="field flex-1">
-                  <Search size={16} />
+                  <Search size={18} />
                   <input
                     ref={inputRef}
                     aria-label={t('dashboard.searchAria')}

@@ -18,6 +18,7 @@ $baselineHashes = [ordered]@{
     '2.1.2' = 'd0ed3a25484dfb49ddbf921097850ce9e3d099d296109292bde206bf701a3be8'
     '2.1.3' = '27c3f6a28b695dbb7ea79220d59a29250943a8ce499015f399a71919e52a91a4'
     '2.1.4' = '108a0605f5a8ecce84cec19747e07eb8db665c81ec159e97d8efdfa37218f0bf'
+    '2.1.6' = '20623d57a66005e3735b77a5f3c0fb72c62e4761c5058474bdbfcc6ec1b388c8'
 }
 
 function Test-Window([string]$Directory, [string]$Case, [switch]$ExpectFailure) {
@@ -43,6 +44,10 @@ function Test-Window([string]$Directory, [string]$Case, [switch]$ExpectFailure) 
             if (!$proc.ExitCode -or $r.ok -or $r.uiReadyReceived) { throw "$Case accepted incomplete UI." }
         } elseif ($proc.ExitCode -or !$r.ok -or !$r.uiReadyReceived -or !$r.ipcGetStateVerified -or
             !$r.isSelfTestMode -or !(Test-Path -LiteralPath $shot)) { throw "$Case failed: $($r.error)" }
+        if (!$ExpectFailure) {
+            python "$PSScriptRoot/Test-DesktopPreview.py" --validate-shot $shot
+            if ($LASTEXITCODE) { throw "$Case failed screenshot validation." }
+        }
         Write-Host "$Case OK"
     } finally { $proc.Dispose() }
 }
@@ -84,6 +89,12 @@ function Test-SetupUpgrade {
         throw 'Unexpected 2.1.4 installer.'
     }
     Install-CarbonTestPackage $previousSetup '2.1.4'
+    $previousSetup = Join-Path $scratch.FullName 'CarbonVPN-Setup-2.1.6-win-x64.exe'
+    Invoke-WebRequest 'https://github.com/MisterAnchous/CarbonVPN/releases/download/v2.1.6/CarbonVPN-Setup-2.1.6-win-x64.exe' -OutFile $previousSetup -MaximumRetryCount 3
+    if ((Get-CarbonHash $previousSetup) -ne 'b3ccc32a87bc3b15f3efb48cc05a54813fbdc5a4143e4b03751e72f9256ca90d') {
+        throw 'Unexpected 2.1.6 installer.'
+    }
+    Install-CarbonTestPackage $previousSetup '2.1.6'
     $candidate = (Resolve-Path (Join-Path $ReleaseDir "CarbonVPN-Setup-$version-win-x64.exe")).Path
     Install-CarbonTestPackage $candidate $version -ReusePath
     if ([IO.File]::ReadAllText((Join-Path $dir 'CarbonVPN.mode')) -cne 'installer') { throw 'Incorrect Setup mode.' }
@@ -118,7 +129,10 @@ try {
             $archive = Join-Path $Baselines "$($v.Replace('.',''))-public\$filename"
         } else {
             # 2.1.2 is retained offline for the final pre-publication matrix.
-            if ($v -eq '2.1.2') { continue }
+            if ($v -eq '2.1.2') {
+                Write-Warning "SKIP from-$case. The 2.1.2 archive was withdrawn. Full matrix requires -Baselines."
+                continue
+            }
             $archive = Join-Path $scratch.FullName $filename
             Invoke-WebRequest "https://github.com/MisterAnchous/CarbonVPN/releases/download/v$v/$filename" -OutFile $archive -MaximumRetryCount 3
         }
@@ -137,21 +151,16 @@ try {
         }
         if (!$target.StartsWith($scratch.FullName + '\') -or !$target.EndsWith("upgrade-$case")) { throw 'Unexpected target.' }
         if ([version]$v -ge [version]'2.1.3') {
-            # Mirror the 2.1.3 updater's per-file transaction with user data alongside the client.
-            $prior = Read-CarbonPayload $target -Exact
+            # Exercise the embedded portable copy and verification with data alongside the client.
+            $null = Read-CarbonPayload $target -Exact
             $personal = @('profiles\local.dat','profiles\local.dat.bak','config.json','config.json.bak',
                 'hwid_seed.dat','hwid_seed.dat.bak','webdav.dat','keep.txt','wwwroot\assets\user.js')
             [void][IO.Directory]::CreateDirectory((Join-Path $target 'profiles'))
             foreach ($rel in $personal) { [IO.File]::WriteAllText((Join-Path $target $rel), 'preserve') }
-            foreach ($rel in $expected.Keys) {
-                $destination = Resolve-CarbonFile $target $rel
-                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
-                [IO.File]::Copy((Resolve-CarbonFile $source $rel), $destination, $true)
-            }
-            foreach ($rel in $prior.Keys) {
-                if ($rel -notmatch '^wwwroot\\assets\\[a-zA-Z0-9._-]+-[a-zA-Z0-9_-]+\.(js|css)$' -or $expected.ContainsKey($rel)) { continue }
-                $file = Resolve-CarbonFile $target $rel
-                if ((Get-CarbonHash $file) -eq $prior[$rel]) { [IO.File]::Delete($file) }
+            $retired = @(Get-PreviousAssets $target | Where-Object { !$expected.ContainsKey($_) })
+            Install-CarbonPayload $source $target $expected $retired
+            foreach ($rel in $retired) {
+                if ([IO.File]::Exists((Resolve-CarbonFile $target $rel))) { throw "Stale asset $rel." }
             }
             foreach ($rel in $personal) {
                 if ([IO.File]::ReadAllText((Join-Path $target $rel)) -cne 'preserve') { throw "Changed $rel." }

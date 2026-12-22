@@ -1,9 +1,10 @@
+import { usingSavedServers } from '../subscriptions';
 import { PingBadge } from '../ping';
 import { NavHighlight, useValueFlash } from '../motion';
 import { useActiveRadarCount } from '../radarStore';
 import { useI18n } from '../i18n';
 import React from 'react';
-import { Activity, Gamepad2, Home, KeyRound, Route, Settings } from 'lucide-react';
+import { Activity, Gamepad2, Home, KeyRound, Route, Server, Settings } from 'lucide-react';
 import type { AppStateSnapshot, NavTabId } from '../types';
 import { formatBytes, formatExpireDate } from '../utils/formatters';
 
@@ -31,8 +32,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
 
   const disabled = !!state.subscriptions?.length && state.subscriptions.every(p => !p.enabled);
   const recovery = (state.recoverableProfiles ?? 0) > 0;
+  const cached = usingSavedServers(state.subscription);
   const status = recovery ? t('sidebar.subStatusRecover')
     : disabled ? t('sidebar.subStatusDisabled')
+    : cached ? t('sidebar.subStatusSaved')
     : state.subscription.lastError ? t('sidebar.subStatusError')
     : state.subscription.hasSourceUrl ? t('sidebar.subStatusReady')
     : state.subscription.nodeCount > 0 ? t('sidebar.subStatusLocal')
@@ -69,7 +72,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       id: 'game',
       label: t('game.title'),
       icon: <Gamepad2 className="w-4 h-4" />,
-      badge: state.gameServer ? 'CS2' : null,
+    },
+    {
+      id: 'vps',
+      label: 'VPS',
+      icon: <Server className="w-4 h-4" />,
     },
     {
       id: 'settings',
@@ -158,7 +165,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               </div>
             </>
           )}
-          {state.subscription.expireUnix > 0 && (
+          {state.subscription.expiryConfirmedAt && (!state.subscription.accessIssue || cached) && state.subscription.expireUnix > 0 && (
             <span>{formatExpireDate(state.subscription.expireUnix, language)}</span>
           )}
           {state.subscription.deviceLimitReached && (

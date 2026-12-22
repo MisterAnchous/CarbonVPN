@@ -52,6 +52,7 @@ internal sealed class ClashYamlSubscriptionParser : ISubscriptionFormatParser
 
         Interlocked.Increment(ref _totalYamlParses);
 
+        SubscriptionValidationReport report = new() { Format = detected.FormatId };
         YamlStream stream = new();
         try
         {
@@ -60,9 +61,11 @@ internal sealed class ClashYamlSubscriptionParser : ISubscriptionFormatParser
             IParser parser = new BoundedYamlParser(new Parser(reader), limits.MaxParserDepth, maxEvents);
             stream.Load(parser);
         }
-        catch
+        catch (Exception ex) when (ex is YamlException or InvalidDataException or ArgumentException)
         {
-            return null;
+            // A duplicate key makes the entire mapping ambiguous. Do not publish a partial profile.
+            report.RecordInvalidNode();
+            return new NormalizedSubscription([], null, new(), detected, report);
         }
 
         if (stream.Documents.Count == 0 || stream.Documents[0].RootNode is not YamlMappingNode root)
@@ -75,7 +78,6 @@ internal sealed class ClashYamlSubscriptionParser : ISubscriptionFormatParser
             e.Key is YamlScalarNode key && string.Equals(key.Value, name, StringComparison.OrdinalIgnoreCase)).Value;
 
         DocumentSubscriptionMeta docMeta = ExtractDocumentMetadata(root);
-        SubscriptionValidationReport report = new() { Format = detected.FormatId };
 
         YamlSequenceNode? rawList = (Section("proxies") ?? Section("proxy")) as YamlSequenceNode;
         if (rawList == null)
@@ -223,6 +225,19 @@ internal sealed class ClashYamlSubscriptionParser : ISubscriptionFormatParser
             case YamlMappingNode mapping:
             {
                 Dictionary<string, object?> dict = new(StringComparer.Ordinal);
+                if (mapping.Children.TryGetValue("<<", out var merge))
+                {
+                    // Earlier aliases override later ones. Explicit keys always take precedence.
+                    // Expand only this proxy's inputs and charge every visit to the same budget.
+                    IEnumerable<YamlNode> sources = merge is YamlSequenceNode seq ? seq.Children : [merge];
+                    foreach (var source in sources)
+                    {
+                        if (source is not YamlMappingNode ||
+                            ConvertNode(source, null, ref budget, maxDepth, depth + 1) is not Dictionary<string, object?> inherited)
+                            throw new InvalidDataException();
+                        foreach (var pair in inherited) dict.TryAdd(pair.Key, pair.Value);
+                    }
+                }
                 foreach (KeyValuePair<YamlNode, YamlNode> entry in mapping.Children)
                 {
                     if (entry.Key is not YamlScalarNode keyScalar)
@@ -231,7 +246,7 @@ internal sealed class ClashYamlSubscriptionParser : ISubscriptionFormatParser
                     }
 
                     string key = keyScalar.Value ?? string.Empty;
-                    dict[key] = ConvertNode(entry.Value, key, ref budget, maxDepth, depth + 1);
+                    if (key != "<<") dict[key] = ConvertNode(entry.Value, key, ref budget, maxDepth, depth + 1);
                 }
 
                 return dict;

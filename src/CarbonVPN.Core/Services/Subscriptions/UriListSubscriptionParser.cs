@@ -107,6 +107,12 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
         List<ServerNode> nodes = rawProxies.Count > 0
             ? NodeCatalog.ParseNodes(rawProxies, "URI", heuristics: null, report: report, maxNodes: limits.MaxNodeCount)
             : [];
+        nodes.RemoveAll(node =>
+        {
+            if (ProtocolCapabilities.Inspect(node).Incompatibility is not { } error) return false;
+            report.RecordIncompatibleNode(node.Name, node.Protocol, error);
+            return true;
+        });
         report.ImportedNodes = nodes.Count;
         return new NormalizedSubscription(nodes, null, docMeta, detected, report);
     }
@@ -211,17 +217,11 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
         if (security == "reality")
         {
             Dictionary<string, object?> realityOpts = new(StringComparer.Ordinal);
-            string pbk = GetParam(q, "pbk");
-            if (!string.IsNullOrWhiteSpace(pbk))
-            {
-                realityOpts["public-key"] = pbk;
-            }
-
-            string sid = GetParam(q, "sid");
-            if (!string.IsNullOrWhiteSpace(sid))
-            {
-                realityOpts["short-id"] = sid;
-            }
+            if (!JsonSubscriptionHelpers.IsValidRealityPublicKey(GetParam(q, "pbk"), out string pbk) ||
+                !JsonSubscriptionHelpers.IsValidRealityShortId(GetParam(q, "sid"), out string sid))
+                return null;
+            realityOpts["public-key"] = pbk;
+            if (sid.Length > 0) realityOpts["short-id"] = sid;
 
             string mlkem = GetParam(q, "support-x25519mlkem768");
             if (TryParseBoolValue(mlkem, out bool mlkemEnabled))
@@ -229,12 +229,10 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
                 realityOpts["support-x25519mlkem768"] = mlkemEnabled;
             }
 
-            if (realityOpts.Count > 0)
-            {
-                proxy["reality-opts"] = realityOpts;
-            }
+            proxy["reality-opts"] = realityOpts;
         }
 
+        if (!ProtocolCapabilities.IsTransportSupported((string)proxy["type"]!, GetParam(q, "type"))) return null;
         ApplyTransportParams(proxy, q, jsonOptions);
         ApplyAntiDpiUriParams(proxy, q);
         return proxy;
@@ -291,6 +289,7 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
         }
 
         ApplyAlpnParam(proxy, q);
+        if (!ProtocolCapabilities.IsTransportSupported((string)proxy["type"]!, GetParam(q, "type"))) return null;
         ApplyTransportParams(proxy, q, jsonOptions);
         ApplyAntiDpiUriParams(proxy, q);
         return proxy;
@@ -367,6 +366,9 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
         JsonDocumentOptions jsonOptions)
     {
         string payload = line["vmess://".Length..].Trim();
+        int fragment = payload.IndexOf('#');
+        string label = fragment < 0 ? "" : UnescapeUriComponentSafe(payload[(fragment + 1)..]).Trim();
+        if (fragment >= 0) payload = payload[..fragment];
         int vmessMaxBytes = Math.Min(limits.MaxBase64DecodedBytes, 256 * 1024);
         if (!FormatDetector.TryDecodeBase64Text(payload, vmessMaxBytes, out string jsonText))
         {
@@ -391,6 +393,7 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             }
 
             string name = GetJsonString(root, "ps");
+            if (string.IsNullOrWhiteSpace(name)) name = label;
             if (string.IsNullOrWhiteSpace(name))
             {
                 name = $"{server}:{port}";
@@ -433,6 +436,7 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             }
 
             string net = GetJsonString(root, "net").ToLowerInvariant();
+            if (net is not ("" or "tcp" or "raw" or "ws" or "grpc")) return null;
             string host = GetJsonString(root, "host");
             string path = GetJsonString(root, "path");
             if (net == "ws")
@@ -512,9 +516,9 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
                 return null;
             }
 
-            string decodedUserInfo = userInfoPart.Contains(':') || userInfoPart.Contains("%3A", StringComparison.OrdinalIgnoreCase)
-                ? UnescapeUriComponentSafe(userInfoPart)
-                : (FormatDetector.TryDecodeBase64Text(userInfoPart, maxInlineBase64, out string b64User) ? b64User : string.Empty);
+            string userInfo = UnescapeUriComponentSafe(userInfoPart);
+            string decodedUserInfo = userInfo.Contains(':') ? userInfo :
+                (FormatDetector.TryDecodeBase64Text(userInfo, maxInlineBase64, out string b64User) ? b64User : string.Empty);
 
             int colonIdx = decodedUserInfo.IndexOf(':');
             if (colonIdx <= 0)
@@ -589,6 +593,7 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             if (!string.IsNullOrWhiteSpace(pluginSpec))
             {
                 ApplyShadowsocksPluginParam(proxy, pluginSpec, maxInlineBase64, jsonOptions);
+                if (!proxy.ContainsKey("plugin")) return null;
             }
         }
 
@@ -661,14 +666,11 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             return false;
         }
 
-        if (pluginLower is "obfs" or "obfs-local" or "simple-obfs" or "obfs-client" ||
-            pluginLower.Contains("obfs", StringComparison.Ordinal))
+        if (pluginLower is "obfs" or "obfs-local" or "simple-obfs" or "obfs-client")
         {
             string mode = GetFirstNonEmptyParam(opts, "obfs", "mode").ToLowerInvariant();
-            if (mode is not ("tls" or "http"))
-            {
-                mode = "http";
-            }
+            if (mode.Length == 0) mode = "http";
+            if (mode is not ("tls" or "http")) return;
 
             Dictionary<string, object?> pluginOpts = new(StringComparer.Ordinal)
             {
@@ -684,11 +686,9 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             proxy["plugin"] = "obfs";
             proxy["plugin-opts"] = pluginOpts;
         }
-        else if (pluginLower is "v2ray-plugin" or "gost-plugin" ||
-                 pluginLower.Contains("v2ray-plugin", StringComparison.Ordinal) ||
-                 pluginLower.Contains("gost-plugin", StringComparison.Ordinal))
+        else if (pluginLower is "v2ray-plugin" or "gost-plugin")
         {
-            bool isGost = pluginLower.Contains("gost-plugin", StringComparison.Ordinal);
+            bool isGost = pluginLower == "gost-plugin";
             string mode = GetFirstNonEmptyParam(opts, "mode", "obfs").ToLowerInvariant();
             if (string.IsNullOrWhiteSpace(mode) || mode == "ws")
             {
@@ -748,8 +748,7 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             proxy["plugin"] = isGost ? "gost-plugin" : "v2ray-plugin";
             proxy["plugin-opts"] = pluginOpts;
         }
-        else if (pluginLower is "shadow-tls" or "shadowtls" ||
-                 pluginLower.Contains("shadow-tls", StringComparison.Ordinal))
+        else if (pluginLower is "shadow-tls" or "shadowtls")
         {
             if (opts.Count == 0 && bareTokens.Count == 1 &&
                 FormatDetector.TryDecodeBase64Text(bareTokens[0], maxInlineBase64, out string decodedJson))
@@ -770,9 +769,14 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
                 pluginOpts["password"] = pass;
             }
 
-            if (TryGetIntParam(opts, "version", out int ver) && ver is >= 1 and <= 3)
+            int? parsedVersion = TryGetIntParam(opts, "version", out int ver) && ver is >= 1 and <= 3 ? ver : null;
+            if (string.IsNullOrWhiteSpace(host) || (parsedVersion != 1 && string.IsNullOrWhiteSpace(pass)))
             {
-                pluginOpts["version"] = ver;
+                return;
+            }
+            if (parsedVersion is int validVer)
+            {
+                pluginOpts["version"] = validVer;
             }
 
             string alpn = GetParam(opts, "alpn");
@@ -815,10 +819,11 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             }
 
             string pass = GetParam(opts, "password");
-            if (!string.IsNullOrWhiteSpace(pass))
+            if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(pass))
             {
-                pluginOpts["password"] = pass;
+                return;
             }
+            pluginOpts["password"] = pass;
 
             string versionHint = GetFirstNonEmptyParam(opts, "version-hint", "versionHint");
             if (!string.IsNullOrWhiteSpace(versionHint))
@@ -868,10 +873,11 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             }
 
             string pass = GetParam(opts, "password");
-            if (!string.IsNullOrWhiteSpace(pass))
+            if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(pass))
             {
-                pluginOpts["password"] = pass;
+                return;
             }
+            pluginOpts["password"] = pass;
 
             string alpn = GetParam(opts, "alpn");
             if (!string.IsNullOrWhiteSpace(alpn))

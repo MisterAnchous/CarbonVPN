@@ -104,20 +104,18 @@ jobs:
 
       - name: Run Playwright UI feature & motion suites
         run: |
-          python -m pip install --disable-pip-version-check playwright==1.60.0
+          python -m pip install --disable-pip-version-check playwright==1.60.0 Pillow==12.2.0 psutil==7.2.2
           if ($LASTEXITCODE -ne 0) { throw "Failed to install playwright" }
           python -m playwright install chromium
           if ($LASTEXITCODE -ne 0) { throw "Failed to install Chromium for Playwright" }
+          python scripts/Test-RoadmapMetrics.py
+          if ($LASTEXITCODE) { throw "Roadmap metrics tests failed" }
           python scripts/Test-UiStartup.py
           if ($LASTEXITCODE) { throw "UI startup tests failed" }
           python scripts/Test-UiReports.py
           if ($LASTEXITCODE) { throw "Report consent tests failed" }
-          python scripts/Test-UiFeatures.py
-          if ($LASTEXITCODE -ne 0) { throw "Test-UiFeatures.py failed ($LASTEXITCODE)" }
-          python scripts/Test-RoadmapUi.py
-          if ($LASTEXITCODE -ne 0) { throw "Test-RoadmapUi.py failed ($LASTEXITCODE)" }
-          python scripts/Capture-Readme.py --test-only
-          if ($LASTEXITCODE -ne 0) { throw "First-run and distribution UI tests failed ($LASTEXITCODE)" }
+          python scripts/Test-UiSuites.py Test-UiFeatures.py Test-RoadmapUi.py Capture-Readme.py
+          if ($LASTEXITCODE -ne 0) { throw "UI feature, roadmap or first-run tests failed ($LASTEXITCODE)" }
           python scripts/Test-UiMotion.py
           if ($LASTEXITCODE -ne 0) { throw "Test-UiMotion.py failed ($LASTEXITCODE)" }
 
@@ -125,6 +123,8 @@ jobs:
         run: |
           dotnet build CarbonVPN.sln -c Release -p:Platform=x64 -warnaserror
           if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+          python scripts/Test-DesktopPreview.py
+          if ($LASTEXITCODE) { throw "Desktop preview tests failed" }
 
       - name: Verify clean runtime and shared Guard layout
         run: |
@@ -200,7 +200,17 @@ jobs:
 
       - name: Generate & enforce mandatory skipped-checks report
         run: |
-          .\scripts\Write-CiSkipReport.ps1 -TrxPath 'artifacts\test-results\isolated-tests.trx' -OutputPath 'artifacts\ci-skipped-checks.md'
+          .\scripts\Test-CiSkipReport.ps1
+          .\scripts\Write-CiSkipReport.ps1 -TrxPath 'artifacts\test-results\isolated-tests.trx' -OutputPath 'artifacts\ci-skipped-checks.md' -RequireIsolatedSuite -ExecutedChecks @(
+            'Go core and managed fork loopback tests'
+            'UI build, locales and Playwright checks'
+            '.NET Release x64 build and isolated tests'
+            'Shared Guard runtime layout'
+            'Telemetry contract and receiver'
+            'Updater payload, signing and rollback'
+            'Guard VM simulation and benchmark harness'
+            'Package and unsigned manifest checks'
+          )
 
       - name: Upload mandatory skipped-checks report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

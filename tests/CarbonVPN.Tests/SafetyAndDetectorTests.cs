@@ -1,3 +1,4 @@
+using System.Net.NetworkInformation;
 using System.Text;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
@@ -192,7 +193,7 @@ public sealed class SafetyAndDetectorTests
             Assert.Equal(["198.51.100.0/24"], work.IpCidrs);
 
             TunnelRule media = Assert.Single(migrated.Tunnels, t => t.Id == "direct_media");
-            Assert.True(media.IsHidden);
+            Assert.False(media.IsHidden);
             Assert.False(media.Enabled);
             Assert.Equal(TunnelRouteMode.Direct, media.RouteMode);
 
@@ -215,11 +216,13 @@ public sealed class SafetyAndDetectorTests
     public void ConfigStore_MaskUrl_MasksTokenWithoutLeakingSecrets()
     {
         string masked = ConfigStore.MaskUrl("https://sub.example.com/YZFj1234567890abcdefskQ");
-        Assert.Equal("https://sub.example.com/YZFj...skQ", masked);
+        Assert.Equal("https://sub.example.com/••••", masked);
         Assert.DoesNotContain("1234567890abcdef", masked);
 
         string maskedWithQuery = ConfigStore.MaskUrl("https://example.com/sub/secretToken999?token=abc");
-        Assert.StartsWith("https://example.com/sub/...999?***", maskedWithQuery);
+        Assert.Equal("https://example.com/••••", maskedWithQuery);
+        Assert.Equal("https://example.com/••••", ConfigStore.MaskUrl("https://user:pw@example.com/abcdef01"));
+        Assert.Equal("••••", ConfigStore.MaskUrl("abc12345"));
         Assert.DoesNotContain("secretToken", maskedWithQuery);
         Assert.DoesNotContain("abc", maskedWithQuery);
     }
@@ -309,13 +312,40 @@ public sealed class SafetyAndDetectorTests
         }
     }
 
-    [Fact]
-    public void ForeignVpnDetector_DetectsReadOnlyWithoutModifyingLiveAdapters()
+    private sealed class Adapter(string name, string description, NetworkInterfaceType type, bool up = true) : NetworkInterface
     {
-        ForeignVpnWarning warning = ForeignVpnDetector.Detect();
-        Assert.NotNull(warning);
-        Assert.NotNull(warning.ActiveAdapters);
-        Assert.NotNull(warning.ActiveProcesses);
+        public override string Name => name;
+        public override string Description => description;
+        public override NetworkInterfaceType NetworkInterfaceType => type;
+        public override OperationalStatus OperationalStatus => up ? OperationalStatus.Up : OperationalStatus.Down;
+        public override IPInterfaceProperties GetIPProperties() => throw new NetworkInformationException();
+    }
+
+    private static NetworkInterface[] SyntheticAdapters() =>
+    [
+        new Adapter("Home", "Wireless", NetworkInterfaceType.Wireless80211),
+        new Adapter("Ethernet", "Ethernet", NetworkInterfaceType.Ethernet, false),
+        new Adapter("CarbonVPN-TUN", "Wintun", NetworkInterfaceType.Ethernet),
+        new Adapter("Meta Tunnel", "foreign", NetworkInterfaceType.Ethernet),
+        new Adapter("Foreign", "wInTuN", NetworkInterfaceType.Ethernet),
+        new Adapter("sing-tun", "foreign", NetworkInterfaceType.Tunnel, false),
+        new Adapter("Local", "Local", NetworkInterfaceType.Loopback)
+    ];
+
+    [Fact]
+    public void ForeignVpnDetector_DistinguishesOwnInactiveAndCompetingAdapters()
+    {
+        var warning = ForeignVpnDetector.Detect(SyntheticAdapters, []);
+        Assert.True(warning.HasConflict);
+        Assert.Equal(["Meta Tunnel (Up)", "Foreign (Up)"], warning.ActiveAdapters);
+        Assert.Empty(warning.ActiveProcesses);
+        Assert.False(string.IsNullOrWhiteSpace(warning.Summary));
+        var clean = ForeignVpnDetector.Detect(() => SyntheticAdapters()[..3], []);
+        Assert.False(clean.HasConflict);
+        Assert.Empty(clean.ActiveAdapters);
+        var process = ForeignVpnDetector.Detect(() => [], ["verge-mihomo"]);
+        Assert.True(process.HasConflict);
+        Assert.Equal("verge-mihomo", Assert.Single(process.ActiveProcesses));
     }
 
     [Fact]
@@ -344,10 +374,20 @@ public sealed class SafetyAndDetectorTests
     [Fact]
     public void HotspotNetworkAdvisor_ExcludesVirtualTunAdapters()
     {
-        List<AdapterCandidate> adapters = HotspotNetworkAdvisor.GetAdapters();
-        Assert.DoesNotContain(adapters, a => a.Name.Contains("CarbonVPN-TUN", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(adapters, a => a.Name.Contains("Meta Tunnel", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(adapters, a => a.Name.Contains("sing-tun", StringComparison.OrdinalIgnoreCase));
+        var adapters = HotspotNetworkAdvisor.GetAdapters(SyntheticAdapters);
+        Assert.Collection(adapters,
+            wifi =>
+            {
+                Assert.Equal("Home", wifi.Name);
+                Assert.Equal("Wi-Fi", wifi.Type);
+                Assert.True(wifi.IsUp);
+                Assert.False(wifi.HasInternetAccess);
+            },
+            wired =>
+            {
+                Assert.Equal("Ethernet", wired.Name);
+                Assert.False(wired.IsUp);
+            });
     }
 
     [Fact]
@@ -596,7 +636,7 @@ public sealed class SafetyAndDetectorTests
     }
 
     [Fact]
-    public async Task SetTunnelHidden_HidesDisablesAndRestoresAcrossRestart()
+    public async Task LegacyHiddenTunnelIsRestoredDisabledAcrossRestart()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), "CarbonVPN_HideTest_" + Guid.NewGuid().ToString("N"));
         try
@@ -617,22 +657,17 @@ public sealed class SafetyAndDetectorTests
             TunnelRule target = controller.GetSnapshot().Tunnels.First(t => t.Id == "sample_rule");
             Assert.False(target.IsHidden);
 
-            AppStateSnapshot afterHide = await controller.SetTunnelHiddenAsync(target.Id, true);
-            TunnelRule hidden = afterHide.Tunnels.Single(t => t.Id == target.Id);
-            Assert.True(hidden.IsHidden);
-            Assert.False(hidden.Enabled);
-
-            AppConfig reloadedHidden = new ConfigStore(tempDir).Load();
-            TunnelRule persistedHidden = reloadedHidden.Tunnels.Single(t => t.Id == target.Id);
-            Assert.True(persistedHidden.IsHidden);
-            Assert.False(persistedHidden.Enabled);
-
-            AppStateSnapshot afterRestore = await controller.SetTunnelHiddenAsync(target.Id, false);
-            TunnelRule restored = afterRestore.Tunnels.Single(t => t.Id == target.Id);
-            Assert.False(restored.IsHidden);
-
-            AppConfig reloadedRestored = new ConfigStore(tempDir).Load();
-            Assert.False(reloadedRestored.Tunnels.Single(t => t.Id == target.Id).IsHidden);
+            var store = new ConfigStore(tempDir);
+            var cfg = store.Load();
+            cfg.Tunnels.Single(t => t.Id == target.Id).IsHidden = true;
+            store.Save(cfg);
+            for (int i = 0; i < 2; i++)
+            {
+                TunnelRule restored = new ConfigStore(tempDir).Load().Tunnels.Single(t => t.Id == target.Id);
+                Assert.False(restored.IsHidden);
+                Assert.False(restored.Enabled);
+                Assert.Equal(["sample.exe"], restored.Processes);
+            }
         }
         finally
         {
@@ -699,15 +734,17 @@ public sealed class SafetyAndDetectorTests
                 });
             }
 
-            await controller.SetTunnelHiddenAsync("t2", true);
+            var disabled = controller.GetSnapshot().Tunnels.Single(t => t.Id == "t2");
+            disabled.Enabled = false;
+            await controller.SaveTunnelAsync(disabled);
 
             AppStateSnapshot reordered = await controller.ReorderTunnelsAsync(["t4", "t1", "unknown_id", "t4", "t3"]);
             Assert.Equal(["t4", "t1", "t3", "t2"], [.. reordered.Tunnels.Select(t => t.Id)]);
-            Assert.True(reordered.Tunnels.Single(t => t.Id == "t2").IsHidden);
+            Assert.False(reordered.Tunnels.Single(t => t.Id == "t2").Enabled);
 
             AppConfig reloaded = new ConfigStore(tempDir).Load();
             Assert.Equal(["t1", "t2", "t3", "t4"], [.. reloaded.Tunnels.Select(t => t.Id)]);
-            Assert.True(reloaded.Tunnels.Single(t => t.Id == "t2").IsHidden);
+            Assert.False(reloaded.Tunnels.Single(t => t.Id == "t2").Enabled);
 
             using VpnController controller2 = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null);
             await controller2.InitializeAsync();
@@ -833,55 +870,21 @@ public sealed class SafetyAndDetectorTests
     }
 
     [Fact]
-    public void SelectAutoPingTargets_PingsAllUpTo60AndPrioritizesFavoritesActiveAndTop40ForLargeLists()
+    public void PlannedMeasurementsRespectBlockedPinnedAndOverlappingSelectors()
     {
-        List<ServerNode> smallList =
-        [
-            .. Enumerable.Range(1, 60).Select(i => new ServerNode
-            {
-                Name = $"Node #{i}",
-                CountryCode = "DE",
-                CountryNameRu = "Германия",
-                Protocol = "vless"
-            })
-        ];
-
-        List<ServerNode> smallTargets = PingOrchestrator.SelectAutoPingTargets(
-            smallList,
-            favoriteServers: ["Node #50"],
-            activeMainNode: "Node #10",
-            mainPinnedServer: null);
-        Assert.Equal(60, smallTargets.Count);
-
-        List<ServerNode> largeList =
-        [
-            .. Enumerable.Range(1, 180).Select(i => new ServerNode
-            {
-                Name = $"Node #{i}",
-                CountryCode = "DE",
-                CountryNameRu = "Германия",
-                Protocol = "vless"
-            })
-        ];
-
-        List<ServerNode> largeTargets = PingOrchestrator.SelectAutoPingTargets(
-            largeList,
-            favoriteServers: ["Node #150", "Node #5", "Node #170", "Missing Node"],
-            activeMainNode: "Node #120",
-            mainPinnedServer: "Node #130");
-
-        // Favorites (3 valid: #150, #5, #170), active (#120), pinned (#130), plus top 40 (#1..#40, minus #5 already added) = 44 unique nodes.
-        Assert.Equal(44, largeTargets.Count);
-        Assert.Equal(largeTargets.Count, largeTargets.Select(n => n.Name).Distinct(StringComparer.Ordinal).Count());
-        Assert.Equal("Node #150", largeTargets[0].Name);
-        Assert.Equal("Node #5", largeTargets[1].Name);
-        Assert.Equal("Node #170", largeTargets[2].Name);
-        Assert.Equal("Node #120", largeTargets[3].Name);
-        Assert.Equal("Node #130", largeTargets[4].Name);
-        Assert.Contains(largeTargets, n => n.Name == "Node #1");
-        Assert.Contains(largeTargets, n => n.Name == "Node #40");
-        Assert.DoesNotContain(largeTargets, n => n.Name == "Node #41");
-        Assert.DoesNotContain(largeTargets, n => n.Name == "Node #180");
+        ServerNode[] nodes = [.. Enumerable.Range(1, 180).Select(i => new ServerNode
+            { Name = $"Node #{i}", CountryCode = "DE", Protocol = "vless" })];
+        var main = new RecoveryRoute("MAIN-VPN", new() { Enabled = true }, "DE", null, nodes[..60]);
+        var other = main with { Group = "TUNNEL_work", Eligible = [nodes[1], nodes[2], nodes[119]] };
+        string[] favorites = ["Node #150", "Node #5", "Node #170", "Missing Node"];
+        var targets = PingOrchestrator.SelectAutoPingTargets([main, other], nodes[179], favorites, 0);
+        Assert.Equal(["Node #1", "Node #5", "Node #2", "Node #3", "Node #120"], targets.Select(n => n.Name));
+        Assert.Empty(PingOrchestrator.SelectAutoPingTargets([main with { Eligible = [] }], nodes[0], favorites, 0));
+        Assert.Equal(nodes[120], Assert.Single(PingOrchestrator.SelectAutoPingTargets([], nodes[120], favorites, 0)));
+        Assert.Empty(PingOrchestrator.SelectAutoPingTargets([], null, favorites, 1));
+        var wrap = PingOrchestrator.SelectAutoPingTargets([main], null, favorites, uint.MaxValue);
+        Assert.Equal(3, wrap.Select(n => n.Name).Distinct().Count());
+        Assert.All(wrap, n => Assert.Contains(n, main.Eligible));
     }
 
     [Fact]
@@ -1737,6 +1740,8 @@ public sealed class SafetyAndDetectorTests
             """;
 
         string payload = subV2;
+        bool unmetered = false;
+        int requests = 0;
         using System.Net.Sockets.TcpListener subServer = new(System.Net.IPAddress.Loopback, subPort);
         subServer.Start();
 
@@ -1750,6 +1755,7 @@ public sealed class SafetyAndDetectorTests
                     using System.Net.Sockets.NetworkStream ns = client.GetStream();
                     byte[] reqBuf = new byte[1024];
                     _ = await ns.ReadAsync(reqBuf, bgCts.Token);
+                    Interlocked.Increment(ref requests);
                     byte[] body = Encoding.UTF8.GetBytes(Volatile.Read(ref payload));
                     byte[] hdr = Encoding.ASCII.GetBytes(
                         $"HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
@@ -1779,6 +1785,7 @@ public sealed class SafetyAndDetectorTests
             using (VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir(), seedSubscriptionFile: null)
             {
                 IsSelfTestMode = true,
+                TestUnmetered = () => Volatile.Read(ref unmetered),
                 AutoUpdateSubscriptionCheckIntervalOverride = TimeSpan.FromMilliseconds(80)
             })
             {
@@ -1790,6 +1797,10 @@ public sealed class SafetyAndDetectorTests
                 Assert.True(enabledSnap.AutoUpdateSubscriptionEnabled);
                 Assert.Equal(hours, enabledSnap.AutoUpdateSubscriptionIntervalHours);
 
+                using var wakeLimit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while (controller.BackgroundMaintenanceWakeCountForTests < 2) await Task.Delay(10, wakeLimit.Token);
+                Assert.Equal(0, Volatile.Read(ref requests));
+                Volatile.Write(ref unmetered, true);
                 // Wait for background auto-update tick to fetch subV2
                 DateTime deadline = DateTime.UtcNow.AddSeconds(4);
                 while (DateTime.UtcNow < deadline &&

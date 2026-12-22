@@ -12,9 +12,10 @@ internal readonly record struct TrayMenuState(
     bool CoreRunning,
     bool MainVpnEnabled,
     bool Busy = false,
-    TrayQuickSelectData? QuickSelect = null,
     bool SimpleMode = false,
-    bool WaitingForNetwork = false);
+    bool WaitingForNetwork = false,
+    bool Stopping = false,
+    bool RefreshingSubscriptions = false);
 
 internal readonly record struct TrayMenuEntry(
     uint Command,
@@ -32,11 +33,6 @@ internal static class TrayMenu
     internal const uint DisconnectVpn = 3;
     internal const uint RefreshSubscription = 4;
     internal const uint Exit = 5;
-    internal const uint SelectAutoMode = 6;
-    internal const uint FavoriteServerBase = 1000;
-    internal const uint FavoriteServerMax = 1999;
-    internal const uint CountryBase = 2000;
-    internal const uint CountryMax = 2999;
 
     private const uint MiimState = 0x0001;
     private const uint MiimId = 0x0002;
@@ -69,7 +65,7 @@ internal static class TrayMenu
 
         if (state.WaitingForNetwork)
         {
-            entries.Add(new(DisconnectVpn, AppLocalization.T("app.tray.cancelStart"), Disabled: state.Busy));
+            entries.Add(new(DisconnectVpn, AppLocalization.T("app.tray.cancelStart"), Disabled: state.Stopping));
         }
         else if (!state.CoreRunning)
         {
@@ -85,86 +81,10 @@ internal static class TrayMenu
             entries.Add(new(DisconnectVpn, AppLocalization.T("app.tray.disconnectVpn"), Disabled: state.Busy));
         }
 
-        if (!state.SimpleMode && state.QuickSelect is { } quick)
-        {
-            entries.Add(new(0, null));
-
-            bool isPinnedMode = string.Equals(quick.MainSelectionMode, "PinnedServer", StringComparison.OrdinalIgnoreCase) &&
-                                !string.IsNullOrWhiteSpace(quick.MainPinnedServer);
-            TrayCountryItem? currentCountry = quick.Countries.FirstOrDefault(
-                c => string.Equals(c.CountryCode, quick.MainCountryCode, StringComparison.OrdinalIgnoreCase));
-            string autoLabel = !string.IsNullOrWhiteSpace(quick.MainCountryCode)
-                ? AppLocalization.F(
-                    "app.tray.autoMode",
-                    AppLocalization.CountryName(quick.MainCountryCode, currentCountry?.CountryNameRu ?? quick.ActiveCountryNameRu))
-                : AppLocalization.T("app.tray.autoModeNoCountry");
-
-            entries.Add(new(
-                SelectAutoMode,
-                autoLabel,
-                Disabled: state.Busy || !quick.HasNodes,
-                Checked: quick.HasNodes && !isPinnedMode,
-                RadioCheck: true));
-
-            List<TrayMenuEntry> favoriteChildren = [];
-            if (quick.FavoriteServers.Count == 0)
-            {
-                favoriteChildren.Add(new(0, AppLocalization.T("app.tray.favoritesEmpty"), Disabled: true));
-            }
-            else
-            {
-                int count = Math.Min(quick.FavoriteServers.Count, (int)(FavoriteServerMax - FavoriteServerBase + 1));
-                for (int i = 0; i < count; i++)
-                {
-                    TrayFavoriteServerItem fav = quick.FavoriteServers[i];
-                    string label = FormatFavoriteLabel(fav);
-                    favoriteChildren.Add(new(
-                        FavoriteServerBase + (uint)i,
-                        label,
-                        Disabled: state.Busy,
-                        Checked: fav.IsSelected,
-                        RadioCheck: true));
-                }
-            }
-
-            entries.Add(new(
-                0,
-                AppLocalization.T("app.tray.favoritesMenu"),
-                Disabled: state.Busy,
-                SubMenu: favoriteChildren));
-
-            List<TrayMenuEntry> countryChildren = [];
-            if (quick.Countries.Count == 0)
-            {
-                countryChildren.Add(new(0, AppLocalization.T("app.tray.countriesEmpty"), Disabled: true));
-            }
-            else
-            {
-                int count = Math.Min(quick.Countries.Count, (int)(CountryMax - CountryBase + 1));
-                for (int i = 0; i < count; i++)
-                {
-                    TrayCountryItem country = quick.Countries[i];
-                    string label = FormatCountryLabel(country);
-                    countryChildren.Add(new(
-                        CountryBase + (uint)i,
-                        label,
-                        Disabled: state.Busy,
-                        Checked: country.IsSelected,
-                        RadioCheck: true));
-                }
-            }
-
-            entries.Add(new(
-                0,
-                AppLocalization.T("app.tray.countriesMenu"),
-                Disabled: state.Busy,
-                SubMenu: countryChildren));
-        }
-
         if (!state.SimpleMode)
         {
             entries.Add(new(0, null));
-            entries.Add(new(RefreshSubscription, AppLocalization.T("app.tray.refreshSubscriptions"), Disabled: state.Busy));
+            entries.Add(new(RefreshSubscription, AppLocalization.T("app.tray.refreshSubscriptions"), Disabled: state.Busy || state.RefreshingSubscriptions));
         }
         entries.Add(new(0, null));
         entries.Add(new(Exit, AppLocalization.T("app.tray.exit")));
@@ -207,33 +127,6 @@ internal static class TrayMenu
         }
 
         return sb.ToString().Trim();
-    }
-
-    private static string FormatFavoriteLabel(TrayFavoriteServerItem fav)
-    {
-        string label = fav.DisplayName;
-        if (!string.IsNullOrWhiteSpace(fav.ProviderTitle))
-        {
-            label = $"{label} · {fav.ProviderTitle}";
-        }
-
-        if (fav.PingMs is > 0)
-        {
-            label = $"{label} · {AppLocalization.F("app.tray.pingMs", fav.PingMs.Value)}";
-        }
-
-        return label;
-    }
-
-    private static string FormatCountryLabel(TrayCountryItem country)
-    {
-        string name = AppLocalization.CountryName(country.CountryCode, country.CountryNameRu);
-        if (country.BestPingMs is > 0)
-        {
-            return $"{name} · {AppLocalization.F("app.tray.pingMs", country.BestPingMs.Value)}";
-        }
-
-        return name;
     }
 
     internal static uint Show(nint owner, Rectangle iconBounds, TrayMenuState state)

@@ -44,7 +44,7 @@ internal sealed class SettingsBackupCoordinator
         try
         {
             var accent = new UiPreferencesStore(_baseDataDir).Read().Accent;
-            return SettingsBackup.Capture(_host.GetConfig(), accent);
+            return SettingsBackup.Capture(_host.GetConfig(), accent, _subscriptions.Profiles);
         }
         finally { _host.ReleaseOpLock(); }
     }
@@ -57,7 +57,7 @@ internal sealed class SettingsBackupCoordinator
         try
         {
             var accent = new UiPreferencesStore(_baseDataDir).Read().Accent;
-            var backup = SettingsBackup.Capture(_host.GetConfig(), accent);
+            var backup = SettingsBackup.Capture(_host.GetConfig(), accent, _subscriptions.Profiles);
             await Task.Run(() => backup.Write(path)).ConfigureAwait(false);
         }
         finally { _host.ReleaseOpLock(); }
@@ -67,18 +67,21 @@ internal sealed class SettingsBackupCoordinator
     {
         AppConfig config = _host.GetConfig();
         CatalogEntry[] profiles = _subscriptions.Profiles;
+        _ = CatalogIdentity.RestoreKeys(backup, profiles, out int unresolved);
         return new BackupSummary(
             backup.CreatedAt,
             backup.Tunnels.Length,
             config.Tunnels.Count,
             backup.Favorites.Length,
             backup.Profiles.Length,
-            backup.Profiles.Count(slot => !profiles.Any(e => e.Source != null && e.Profile.Id == slot.Id)),
+            backup.Profiles.Count(slot => !profiles.Any(e => e.Source != null &&
+                string.Equals(e.Profile.Id, slot.Id, StringComparison.OrdinalIgnoreCase))),
             backup.Accent,
             _host.IsCoreEffectivelyRunning(),
             undo,
             source,
-            backup.Language is not null ? AppLanguages.Normalize(backup.Language) : null);
+            backup.Language is not null ? AppLanguages.Normalize(backup.Language) : null, unresolved,
+            !undo && File.GetLastWriteTimeUtc(Path.Combine(_baseDataDir, "config.json")) > backup.CreatedAt.UtcDateTime);
     }
 
     public (SettingsBackup Backup, BackupSummary Summary) InspectBackup(string? path)
@@ -100,19 +103,18 @@ internal sealed class SettingsBackupCoordinator
                 var entries = backup.Apply(proposed, _subscriptions.Profiles);
                 var oldTunnels = currentConfig.Tunnels.Select(t => t.Clone()).ToList();
                 var oldStatuses = _host.CloneRawTunnelStatuses();
-                var previous = SettingsBackup.Capture(currentConfig, oldPrefs.Accent);
+                var previous = SettingsBackup.Capture(currentConfig, oldPrefs.Accent, _subscriptions.Profiles);
                 using var undo = new PendingFile(UndoPath, previous.SerializeToUtf8Bytes());
-                store.Update(prefs => prefs with { Accent = backup.Accent });
+                await _subscriptions.CommitCatalogAsync(entries, true, ct, proposed).ConfigureAwait(false);
+                undo.Commit();
                 try
                 {
-                    await _subscriptions.CommitCatalogAsync(entries, true, ct, proposed).ConfigureAwait(false);
+                    store.Update(prefs => prefs with { Accent = backup.Accent });
                 }
-                catch
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
                 {
-                    store.Update(prefs => prefs with { Accent = oldPrefs.Accent });
-                    throw;
+                    // Catalog restore already succeeded; do not roll back VPN profiles over a locked UI preference file.
                 }
-                undo.Commit();
 
                 AppConfig updatedConfig = _host.GetConfig();
                 if (AppLanguages.TryNormalize(updatedConfig.Language, out string restoredLang))

@@ -162,8 +162,8 @@ public sealed class GuardTransitionTests
             lab.Now += 1000;
             fail(lab);
             lab.Session.Check();
+            lab.AssertLocked();
             lab.Session.Check();
-            lab.Session.Revoke();
             lab.AssertLocked();
         }
     }

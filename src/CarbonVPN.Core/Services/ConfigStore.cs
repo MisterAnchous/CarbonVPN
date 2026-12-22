@@ -77,12 +77,20 @@ public sealed class ConfigStore
     private bool HasProfileFiles()
     {
         string directory = Path.Combine(_dataDir, "profiles");
-        return Directory.Exists(directory) && Directory.EnumerateFiles(directory, "*.dat*").Any();
+        // An interrupted staging write is not a profile index. Never remove
+        // unknown files or ignore a nonempty primary or its recovery copy.
+        return Directory.Exists(directory) && new DirectoryInfo(directory).EnumerateFiles("*.dat*")
+            .Any(f => f.Length > 0 && (f.Name.EndsWith(".dat", StringComparison.OrdinalIgnoreCase) ||
+                f.Name.EndsWith(".dat.bak", StringComparison.OrdinalIgnoreCase)));
     }
 
     private static string Digest(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
-    public AppConfig Load()
+    public AppConfig Load() => Load(saveMigrations: true);
+
+    // Keep the last compatible index intact until an updated client is accepted.
+    // Repairs and migrations run on the next save or ordinary launch.
+    internal AppConfig Load(bool saveMigrations)
     {
         lock (_gate)
         {
@@ -97,10 +105,11 @@ public sealed class ConfigStore
             AppConfig ReadConfig(bool backup)
             {
                 string json = ReadIndex(backup ? BackupPath : _configPath);
-                bool matches = File.Exists(DigestPath) && File.ReadAllText(DigestPath) == Digest(Encoding.UTF8.GetBytes(json));
+                string? recorded = ReadDigest();
+                bool matches = recorded == Digest(Encoding.UTF8.GetBytes(json));
                 // Older clients have no digest. A newer backup must match the committed generation,
                 // even if the old payload files could not be retired after a profile was removed.
-                if (backup && File.Exists(DigestPath) && !matches) throw new JsonException();
+                if (backup && recorded != null && !matches) throw new JsonException();
 
                 using var document = JsonDocument.Parse(json, new JsonDocumentOptions { AllowDuplicateProperties = false });
                 var root = document.RootElement;
@@ -112,8 +121,9 @@ public sealed class ConfigStore
                 {
                     // Null lists occurred in the single-source format. Do not mistake a truncated
                     // multi-profile manifest for that format and overwrite the only usable index.
-                    if (!matches && HasProfileFiles() && string.IsNullOrWhiteSpace(parsed.SubscriptionUrl) &&
-                        !File.Exists(_subscriptionDataPath) && !File.Exists(Path.Combine(_dataDir, "subscription_cache.yaml")))
+                    if (!matches && HasProfileFiles() && (File.Exists(BackupPath) ||
+                        string.IsNullOrWhiteSpace(parsed.SubscriptionUrl) && !File.Exists(_subscriptionDataPath) &&
+                        !File.Exists(Path.Combine(_dataDir, "subscription_cache.yaml"))))
                         throw new JsonException();
                     parsed.Tunnels ??= [];
                     parsed.FavoriteServers ??= [];
@@ -130,8 +140,11 @@ public sealed class ConfigStore
                 hasLegacySubscriptionField = root.TryGetProperty("subscriptionUrl", out _);
                 hasLegacyApiSecretField = root.TryGetProperty("apiSecret", out _);
                 hasRegionalDnsPresetField = root.TryGetProperty("regionalDnsPreset", out _);
-                repair = backup || !matches;
-                if (!repair) RepairIndexBackup(Encoding.UTF8.GetBytes(json));
+                if (!root.TryGetProperty("appMaintenance", out _))
+                    parsed.OfferAppMaintenance = true;
+                bool migrateLinks = ProviderLinks.Restore(parsed, root);
+                repair = backup || !matches || migrateLinks;
+                if (saveMigrations && !repair) RepairIndexBackup(Encoding.UTF8.GetBytes(json));
                 return parsed;
             }
 
@@ -157,9 +170,15 @@ public sealed class ConfigStore
             {
                 if (HasProfileFiles())
                     throw new InvalidDataException(AppLocalization.T("config.readFailed"));
-                config = new AppConfig();
+                bool fresh = !File.Exists(_subscriptionDataPath) && !File.Exists(Path.Combine(_dataDir, "subscription_cache.yaml"));
+                config = new AppConfig
+                {
+                    SimpleMode = fresh, InitialSetupPending = fresh,
+                    AppMaintenance = fresh ? "prepare" : "manual"
+                };
             }
 
+            if (config.AppMaintenance is not ("prepare" or "check" or "boot")) config.AppMaintenance = "manual";
             string legacyPlaintextUrl = config.Profiles == null ? config.SubscriptionUrl?.Trim() ?? "" : "";
 
             if (!string.IsNullOrEmpty(legacyPlaintextUrl))
@@ -207,14 +226,23 @@ public sealed class ConfigStore
             }
 
             bool changed = Normalize(config, existed, _detectSystemLanguage);
-            if (repair || !existed || changed || hasLegacySubscriptionField || hasLegacyApiSecretField || migratedRegionalPreset || migratedHwidModes)
+            if (saveMigrations && (repair || !existed || changed || hasLegacySubscriptionField ||
+                hasLegacyApiSecretField || migratedRegionalPreset || migratedHwidModes))
             {
                 SaveConfigJsonInternal(config, persistSubscription: legacyPlaintextUrl.Length > 0);
             }
 
+            if (!saveMigrations && !File.Exists(_configPath)) throw UpdateProfileCheckpoint.Mismatch();
             config.Generation = new ConfigGeneration(Digest(File.ReadAllBytes(_configPath)));
             return config;
         }
+    }
+
+    private string? ReadDigest()
+    {
+        if (!File.Exists(DigestPath)) return null;
+        string digest = File.ReadAllText(DigestPath).Trim();
+        return digest.Length == 64 && digest.All(char.IsAsciiHexDigit) ? digest.ToLowerInvariant() : null;
     }
 
     private void RepairIndexBackup(byte[] verified)
@@ -250,7 +278,7 @@ public sealed class ConfigStore
     {
         if (!File.Exists(BackupPath) || !File.Exists(DigestPath)) return;
         byte[] bytes = File.ReadAllBytes(BackupPath);
-        if (Digest(bytes) != File.ReadAllText(DigestPath)) return;
+        if (Digest(bytes) != ReadDigest()) return;
         AppConfig? previous;
         try
         {
@@ -271,22 +299,58 @@ public sealed class ConfigStore
         }
     }
 
-    internal void WithCurrentIndex(AppConfig config, Action action)
+    private int? _handoffParent;
+
+    // Compare the saved choices, independent of temporary OS observations
+    // (e.g. unavailable task scheduler). Guard itself is machine-owned.
+    internal void WithCurrentIndex(AppConfig config, Action<AppConfig> action, int? handoffParent = null)
     {
         lock (_gate)
         {
             using var lease = DataFileLock.Acquire(_configPath);
             if (config.Generation == null) throw new ConfigConflictException();
             EnsureCurrent(config);
-            action();
+            var saved = JsonSerializer.Deserialize<AppConfig>(File.ReadAllBytes(_configPath), JsonOptions)
+                ?? throw UpdateProfileCheckpoint.Mismatch();
+            saved.GuardEnabled = config.GuardEnabled;
+            saved.RecoveryCandidates = config.RecoveryCandidates;
+            action(saved);
+            _handoffParent = handoffParent;
         }
+    }
+
+    internal void EndHandoff(int parent)
+    {
+        lock (_gate)
+            if (_handoffParent == parent) _handoffParent = null;
     }
 
     private void EnsureCurrent(AppConfig config)
     {
+        if (_handoffParent.HasValue) throw new ConfigConflictException();
         if (config.Generation is { } generation &&
             (!File.Exists(_configPath) || Digest(File.ReadAllBytes(_configPath)) != generation.Digest))
             throw new ConfigConflictException();
+    }
+
+    // A competing UI-only edit must not cause an endless conflict on every
+    // retry. Compare the exact prior file with just that field reverted.
+    internal void AdoptDisplayChange(AppConfig config)
+    {
+        lock (_gate)
+        {
+            using var lease = DataFileLock.Acquire(_configPath);
+            if (config.Generation is not { } generation || !File.Exists(_configPath)) return;
+            var bytes = File.ReadAllBytes(_configPath);
+            JsonObject? root;
+            try { root = JsonNode.Parse(bytes) as JsonObject; }
+            catch (JsonException) { return; }
+            if (root?["simpleMode"] is not JsonValue value || !value.TryGetValue<bool>(out bool mode)) return;
+            root["simpleMode"] = config.SimpleMode;
+            if (Digest(JsonSerializer.SerializeToUtf8Bytes(root, JsonOptions)) != generation.Digest) return;
+            config.SimpleMode = mode;
+            generation.Digest = Digest(bytes);
+        }
     }
 
     public void Save(AppConfig config)
@@ -312,34 +376,8 @@ public sealed class ConfigStore
             return string.Empty;
         }
 
-        string trimmed = url.Trim();
-        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
-        {
-            string hostPart = $"{uri.Scheme}://{uri.Authority}";
-            string path = uri.AbsolutePath.Trim('/');
-            string maskedPath = string.IsNullOrEmpty(path)
-                ? string.Empty
-                : "/" + MaskToken(path);
-            string maskedQuery = string.IsNullOrEmpty(uri.Query) ? string.Empty : "?***";
-            return hostPart + maskedPath + maskedQuery;
-        }
-
-        return MaskToken(trimmed);
-    }
-
-    private static string MaskToken(string value)
-    {
-        if (value.Length <= 3)
-        {
-            return "***";
-        }
-
-        if (value.Length <= 7)
-        {
-            return $"{value[..2]}...{value[^1..]}";
-        }
-
-        return $"{value[..4]}...{value[^3..]}";
+        return Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+            ? $"{uri.Scheme}://{uri.Authority}/••••" : "••••";
     }
 
     private static bool LooksLikeLegacyProfile(AppConfig config) =>
@@ -630,6 +668,7 @@ public sealed class ConfigStore
         }
 
         config.Tunnels ??= [];
+        foreach (var rule in config.Tunnels) changed |= rule.RestoreLegacyRule();
         config.FavoriteServers ??= [];
 
         if (config.Profiles is { Count: > 0 })
@@ -662,7 +701,9 @@ public sealed class ConfigStore
         if (config.CachedMeta is not null && config.Profiles is null)
         {
             config.CachedMeta.HasSourceUrl = !string.IsNullOrWhiteSpace(config.SubscriptionUrl);
-            config.CachedMeta.MaskedSourceUrl = MaskUrl(config.SubscriptionUrl);
+            string masked = MaskUrl(config.SubscriptionUrl);
+            changed |= config.CachedMeta.MaskedSourceUrl != masked;
+            config.CachedMeta.MaskedSourceUrl = masked;
         }
 
         return changed;
@@ -703,11 +744,14 @@ public sealed class ConfigStore
     }
 
     // Route and settings edits leave the separately encrypted subscription untouched.
-    internal void SaveProfileJson(AppConfig config)
+    internal void SaveProfileJson(AppConfig config) => SaveProfileJson(config, CancellationToken.None);
+
+    internal void SaveProfileJson(AppConfig config, CancellationToken ct)
     {
         lock (_gate)
         {
             using var lease = DataFileLock.Acquire(_configPath);
+            ct.ThrowIfCancellationRequested();
             EnsureCurrent(config);
             SaveConfigJsonInternal(config);
         }
@@ -736,7 +780,8 @@ public sealed class ConfigStore
             throw new InvalidDataException(AppLocalization.T("limits.invalid"));
         if (!RecoveryPolicy.Valid(config.MainRecovery) || config.Tunnels.Any(t => !RecoveryPolicy.Valid(t.Recovery)))
             throw new InvalidDataException(AppLocalization.T("recovery.invalid"));
-        if (config.ZapretPreference != 0 && !CarbonVPN.Protection.ZapretBundle.ValidChoice(config.ZapretPreference))
+        if (config.ZapretPendingAction is not (null or "disable" or "remove") ||
+            config.ZapretPreference != 0 && !CarbonVPN.Protection.ZapretBundle.ValidChoice(config.ZapretPreference))
             throw new InvalidDataException(AppLocalization.T("config.readFailed"));
     }
 
@@ -747,6 +792,7 @@ public sealed class ConfigStore
         var document = JsonSerializer.SerializeToNode(config, JsonOptions)!.AsObject();
         document.Remove("subscriptionUrl");
         document.Remove("apiSecret");
+        ProviderLinks.Protect(config, document);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions);
 
         // Publish the primary last. A failed replacement rolls back the other files in reverse order.

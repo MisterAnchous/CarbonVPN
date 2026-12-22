@@ -27,7 +27,7 @@ public sealed class BackgroundPerfTests
         """;
 
     [Fact]
-    public async Task TrayUpdates_AndQuickSelect_NeverBuildAppStateSnapshotOrWakeWebView2()
+    public async Task TrayUpdates_AndCompactMenu_NeverBuildAppStateSnapshotOrWakeWebView2()
     {
         await RunOnStaDispatcherAsync(async dispatcher =>
         {
@@ -44,13 +44,13 @@ public sealed class BackgroundPerfTests
                 };
                 await controller.InitializeAsync();
 
+                // A populated catalog must not reintroduce a server submenu.
+                await controller.SetSimpleModeAsync(new(false));
                 // Configure favorites without touching WebView2.
                 var quickBefore = controller.GetTrayQuickSelectData();
                 Assert.True(quickBefore.HasNodes);
                 Assert.True(quickBefore.Countries.Count >= 3);
 
-                // Seed a favorite server directly via config so SnapshotBuildCount stays strictly 0.
-                string favKey = controller.GetTrayState().ActiveMainNode ?? "Germany & Fast";
                 await controller.SetFavoriteServersAsync(["Germany & Fast", "Japan Tokyo"]);
                 long baselineSnapshots = controller.SnapshotBuildCount;
 
@@ -60,7 +60,7 @@ public sealed class BackgroundPerfTests
                     controller,
                     dispatcher,
                     _ => controller.StartCoreAsync(bypassForeignCheck: true),
-                    () => Task.FromResult(controller.GetSnapshot()),
+                    _ => Task.FromResult(controller.GetSnapshot()),
                     preferencesDataDir: tempDir,
                     enableDeepSleep: true)
                 {
@@ -83,46 +83,17 @@ public sealed class BackgroundPerfTests
                         return await controller.StartCoreForTrayAsync(bypassForeignCheck: true);
                     },
                     () => Task.CompletedTask,
-                    iconSurface: fakeIcon);
+                    iconSurface: fakeIcon, guardConfirmOverride: (_, _) => Task.FromResult(true));
 
-                // Opening tray menu & switching favorite server / country / auto mode must produce 0 full snapshots
-                // and must NEVER create MainWindow or wake WebView2.
                 TrayMenuState menuState = tray.BuildMenuState();
-                Assert.NotNull(menuState.QuickSelect);
-                Assert.Equal(2, menuState.QuickSelect!.FavoriteServers.Count);
-                Assert.Equal(3, menuState.QuickSelect.Countries.Count);
-
-                // 1) Pick favorite server #1 ("Japan Tokyo") -> starts isolated core + pins server without UI!
-                await tray.DispatchMenuCommandAsync(TrayMenu.FavoriteServerBase + 1);
-                TrayState afterFav = controller.GetTrayState();
-                Assert.True(afterFav.CoreRunning);
-                Assert.Equal("PinnedServer", afterFav.MainSelectionMode);
-                Assert.Equal("JP", afterFav.MainCountryCode);
-                Assert.NotNull(afterFav.MainPinnedServer);
+                Assert.DoesNotContain(TrayMenu.BuildEntries(menuState), item => item.SubMenu != null);
+                foreach (uint command in new uint[] { 6, 7, 1000, 1001, 2000 })
+                    await tray.DispatchMenuCommandAsync(command);
+                Assert.Equal(0, startCoreCalls);
+                Assert.False(controller.GetTrayState().CoreRunning);
+                await tray.DispatchMenuCommandAsync(TrayMenu.ConnectVpn);
+                Assert.True(controller.GetTrayState().CoreRunning);
                 Assert.Equal(1, startCoreCalls);
-
-                // 2) Pick country "NL" from Countries (Auto) submenu while core is already running (no restart/no UI).
-                TrayMenuState menuAfterFav = tray.BuildMenuState();
-                int nlIndex = menuAfterFav.QuickSelect!.Countries
-                    .Select((c, idx) => (c, idx))
-                    .First(x => x.c.CountryCode == "NL").idx;
-                await tray.DispatchMenuCommandAsync(TrayMenu.CountryBase + (uint)nlIndex);
-                TrayState afterNl = controller.GetTrayState();
-                Assert.True(afterNl.CoreRunning);
-                Assert.Equal("CountryAuto", afterNl.MainSelectionMode);
-                Assert.Equal("NL", afterNl.MainCountryCode);
-                Assert.Null(afterNl.MainPinnedServer);
-                Assert.Equal(1, startCoreCalls);
-
-                // 3) Pin Germany favorite, then switch back via SelectAutoMode -> returns to CountryAuto.
-                await tray.DispatchMenuCommandAsync(TrayMenu.FavoriteServerBase + 0);
-                Assert.Equal("PinnedServer", controller.GetTrayState().MainSelectionMode);
-                await tray.DispatchMenuCommandAsync(TrayMenu.SelectAutoMode);
-                TrayState afterAuto = controller.GetTrayState();
-                Assert.Equal("CountryAuto", afterAuto.MainSelectionMode);
-                Assert.Null(afterAuto.MainPinnedServer);
-
-                // 4) Disconnect via tray.
                 await tray.DispatchMenuCommandAsync(TrayMenu.DisconnectVpn);
                 Assert.False(controller.GetTrayState().CoreRunning);
 
@@ -141,82 +112,23 @@ public sealed class BackgroundPerfTests
     }
 
     [Theory]
-    [InlineData("ru", "Авторежим", "Избранные серверы", "Страна (Авто)", "Нет избранных серверов", "Нет доступных стран")]
-    [InlineData("en", "Auto", "Favorite servers", "Country (Auto)", "No favorite servers", "No available countries")]
-    [InlineData("zh-CN", "自动模式", "收藏服务器", "国家（自动）", "暂无收藏服务器", "暂无可用国家")]
-    public void TrayMenu_QuickSelect_LocalizesAllThreeLanguagesAndEscapesAmpersands(
-        string language,
-        string expectedAutoPrefix,
-        string expectedFavTitle,
-        string expectedCountriesTitle,
-        string expectedEmptyFav,
-        string expectedEmptyCountries)
+    [InlineData("ru", "Открыть CarbonVPN", "Обновить подписки", "Выход")]
+    [InlineData("en", "Open CarbonVPN", "Refresh subscriptions", "Exit")]
+    [InlineData("zh-CN", "打开 CarbonVPN", "刷新订阅", "退出")]
+    public void TrayMenu_OnlyMainActionsInEveryLanguage(string language, string open, string refresh, string exit)
     {
         using var scope = AppLocalization.PushScope(language);
-
-        var populatedQuick = new TrayQuickSelectData(
-            MainSelectionMode: "PinnedServer",
-            MainCountryCode: "DE",
-            MainPinnedServer: "cvpn-de-1",
-            ActiveCountryCode: "DE",
-            ActiveCountryNameRu: "Германия",
-            HasNodes: true,
-            FavoriteServers:
-            [
-                new TrayFavoriteServerItem("cvpn-de-1", "Fast & Clean #1", "DE", "Alpha & Beta", 42, IsSelected: true),
-                new TrayFavoriteServerItem("cvpn-jp-1", "Tokyo Node", "JP", null, null, IsSelected: false)
-            ],
-            Countries:
-            [
-                new TrayCountryItem("DE", "Германия", 4, 38, IsSelected: false),
-                new TrayCountryItem("NL", "Нидерланды", 2, 51, IsSelected: false)
-            ]);
-
-        var entries = TrayMenu.BuildEntries(new TrayMenuState(
-            CoreRunning: true,
-            MainVpnEnabled: true,
-            Busy: false,
-            QuickSelect: populatedQuick));
-
-        var autoItem = Assert.Single(entries, e => e.Command == TrayMenu.SelectAutoMode);
-        Assert.Contains(expectedAutoPrefix, autoItem.Label);
-        Assert.False(autoItem.Checked);
-        Assert.True(autoItem.RadioCheck);
-
-        var favMenu = Assert.Single(entries, e => e.Label == expectedFavTitle && e.SubMenu is not null);
-        Assert.Equal(2, favMenu.SubMenu!.Count);
-        Assert.Equal(TrayMenu.FavoriteServerBase, favMenu.SubMenu[0].Command);
-        Assert.True(favMenu.SubMenu[0].Checked);
-        Assert.True(favMenu.SubMenu[0].RadioCheck);
-        Assert.Contains("42", favMenu.SubMenu[0].Label);
-        Assert.Equal("Fast && Clean #1", TrayMenu.EscapeMenuLabel("Fast & Clean #1\r\n"));
-
-        var countryMenu = Assert.Single(entries, e => e.Label == expectedCountriesTitle && e.SubMenu is not null);
-        Assert.Equal(2, countryMenu.SubMenu!.Count);
-        Assert.Equal(TrayMenu.CountryBase, countryMenu.SubMenu[0].Command);
-        Assert.Contains("38", countryMenu.SubMenu[0].Label);
-
-        var emptyQuick = new TrayQuickSelectData(
-            MainSelectionMode: "CountryAuto",
-            MainCountryCode: "DE",
-            MainPinnedServer: null,
-            ActiveCountryCode: "DE",
-            ActiveCountryNameRu: "Германия",
-            HasNodes: false,
-            FavoriteServers: [],
-            Countries: []);
-
-        var emptyEntries = TrayMenu.BuildEntries(new TrayMenuState(
-            CoreRunning: false,
-            MainVpnEnabled: false,
-            Busy: false,
-            QuickSelect: emptyQuick));
-
-        var emptyFavMenu = Assert.Single(emptyEntries, e => e.Label == expectedFavTitle && e.SubMenu is not null);
-        Assert.Single(emptyFavMenu.SubMenu!, c => c.Disabled && c.Label == expectedEmptyFav);
-
-        var emptyCountryMenu = Assert.Single(emptyEntries, e => e.Label == expectedCountriesTitle && e.SubMenu is not null);
-        Assert.Single(emptyCountryMenu.SubMenu!, c => c.Disabled && c.Label == expectedEmptyCountries);
+        foreach (bool connected in new[] { true, false })
+        {
+            var entries = TrayMenu.BuildEntries(new(connected, connected));
+            Assert.Equal([TrayMenu.OpenWindow, 0u, connected ? TrayMenu.DisconnectVpn : TrayMenu.ConnectVpn,
+                0u, TrayMenu.RefreshSubscription, 0u, TrayMenu.Exit], entries.Select(e => e.Command));
+            Assert.Equal(open, entries[0].Label);
+            Assert.Equal(refresh, entries[4].Label);
+            Assert.Equal(exit, entries[6].Label);
+            Assert.All(entries, e => Assert.Null(e.SubMenu));
+        }
+        Assert.Equal("A && B", TrayMenu.EscapeMenuLabel("A & B"));
     }
 
     [Fact]
@@ -227,7 +139,8 @@ public sealed class BackgroundPerfTests
         int connectionsHits = 0;
         int trafficHits = 0;
         int proxiesHits = 0;
-        long currentCursor = 0;
+        var pollingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var visibleSample = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         string sessionId = Guid.NewGuid().ToString("D");
         string providerId = Guid.NewGuid().ToString("N");
 
@@ -236,7 +149,8 @@ public sealed class BackgroundPerfTests
         listener.Start();
 
         using var serverCts = new CancellationTokenSource();
-        Task serverTask = Task.Run(async () =>
+        Task serverTask = ServeAsync();
+        async Task ServeAsync()
         {
             while (!serverCts.IsCancellationRequested)
             {
@@ -260,11 +174,11 @@ public sealed class BackgroundPerfTests
                 else if (path == "/carbon/traffic")
                 {
                     int hit = Interlocked.Increment(ref trafficHits);
-                    long nextCursor = Interlocked.Increment(ref currentCursor);
-                    long dl = hit * 1024;
-                    long ul = hit * 512;
+                    // Only the first response contains the background sample. A later
+                    // flush cannot recreate it if the history was lost on wake.
+                    string app = hit == 1 ? "chrome.exe" : "sync.exe";
                     int today = TrafficHistory.Day(DateTime.Today);
-                    payload = $$"""{"session":"{{sessionId}}","cursor":{{nextCursor}},"rows":[{"day":{{today}},"provider":"{{providerId}}","app":"chrome.exe","download":{{dl}},"upload":{{ul}}}]}""";
+                    payload = $$"""{"session":"{{sessionId}}","cursor":{{hit}},"rows":[{"day":{{today}},"provider":"{{providerId}}","app":"{{app}}","download":{{hit * 1024}},"upload":{{hit * 512}}}]}""";
                 }
                 else if (path == "/proxies")
                 {
@@ -282,7 +196,7 @@ public sealed class BackgroundPerfTests
                 await ctx.Response.OutputStream.WriteAsync(bytes);
                 ctx.Response.Close();
             }
-        });
+        }
 
         try
         {
@@ -305,7 +219,11 @@ public sealed class BackgroundPerfTests
                 HumanizeTargetName = t => t ?? "AUTO",
                 UpdateTunnelConnectionCounts = _ => { },
                 CollectTrafficTickAsync = ct => insights.CollectTrafficAsync(ct),
-                IsMainConfirmed = () => true,
+                IsMainConfirmed = () =>
+                {
+                    pollingStarted.TrySetResult();
+                    return true;
+                },
                 TryAcquireOpLockZeroAsync = _ => Task.FromResult(true),
                 ReleaseOpLock = () => { },
                 RefreshActiveNodeTickAsync = async ct =>
@@ -322,32 +240,38 @@ public sealed class BackgroundPerfTests
                 ActiveNodeUiInterval = TimeSpan.FromMilliseconds(250)
             };
 
+            radar.RadarUpdated += _ => visibleSample.TrySetResult();
             radar.SetUiStreamingActive(false);
             radar.StartPolling();
 
-            // Wait through ~2 hidden coalesced ticks (750 ms):
-            // 0 /connections calls must occur, while /carbon/traffic & /proxies coalesce cleanly.
+            // The interval starts in the polling loop, not when Task.Run is queued.
+            await pollingStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
             await Task.Delay(850);
             int hiddenConnections = Volatile.Read(ref connectionsHits);
             int hiddenTraffic = Volatile.Read(ref trafficHits);
             long hiddenWakes = radar.BackgroundLoopWakeCount;
 
             Assert.Equal(0, hiddenConnections);
-            Assert.True(hiddenTraffic >= 1, $"Expected coalesced hidden /carbon/traffic tick, got {hiddenTraffic}");
             Assert.InRange(hiddenWakes, 1, 5);
+            Assert.InRange(hiddenTraffic, 1, hiddenWakes);
+            Assert.InRange(Volatile.Read(ref proxiesHits), 1, hiddenWakes);
+            var stored = new TrafficHistory(tempDir).Read(DateTime.Today, year: false);
+            var hidden = Assert.Single(stored, r => r.App == "chrome.exe");
+            Assert.Equal((providerId, 1024L, 512L), (hidden.Provider, hidden.Download, hidden.Upload));
 
-            // Restore UI streaming -> wakes immediately and fetches /connections + preserves cumulative stats!
             radar.SetUiStreamingActive(true);
-            await WaitUntilAsync(() => Volatile.Read(ref connectionsHits) >= 1, TimeSpan.FromSeconds(3));
+            await visibleSample.Task.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.True(Volatile.Read(ref connectionsHits) >= 1);
+            radar.StopPolling();
 
-            // Final flush and verify traffic report persisted cumulative counters without loss.
             await insights.CollectTrafficAsync(CancellationToken.None, final: true);
             TrafficReport report = await insights.GetTrafficAsync(year: false);
-            var row = Assert.Single(report.Rows, r => r.App == "chrome.exe");
-            Assert.True(row.Download > 0 && row.Upload > 0);
-
-            radar.StopPolling();
+            Assert.Null(report.Warning);
+            Assert.Equal(hidden, Assert.Single(report.Rows, r => r.App == "chrome.exe"));
+            var updated = Assert.Single(report.Rows, r => r.App == "sync.exe");
+            int hits = Volatile.Read(ref trafficHits);
+            Assert.True(hits > hiddenTraffic);
+            Assert.Equal((1024L * hits, 512L * hits), (updated.Download, updated.Upload));
         }
         finally
         {
@@ -450,7 +374,7 @@ public sealed class BackgroundPerfTests
                 string path = ctx.Request.Url?.AbsolutePath ?? string.Empty;
                 if (path == "/version")
                 {
-                    byte[] body = JsonSerializer.SerializeToUtf8Bytes(new { version = MihomoProcessSupervisor.RequiredVersion });
+                    byte[] body = JsonSerializer.SerializeToUtf8Bytes(new { version = MihomoProcessSupervisor.RequiredVersion, listenersReady = true });
                     ctx.Response.ContentType = "application/json";
                     ctx.Response.ContentLength64 = body.Length;
                     await ctx.Response.OutputStream.WriteAsync(body);
@@ -589,7 +513,7 @@ public sealed class BackgroundPerfTests
                 string path = ctx.Request.Url?.AbsolutePath ?? string.Empty;
                 if (path == "/version")
                 {
-                    byte[] body = JsonSerializer.SerializeToUtf8Bytes(new { version = MihomoProcessSupervisor.RequiredVersion });
+                    byte[] body = JsonSerializer.SerializeToUtf8Bytes(new { version = MihomoProcessSupervisor.RequiredVersion, listenersReady = true });
                     ctx.Response.ContentType = "application/json";
                     ctx.Response.ContentLength64 = body.Length;
                     await ctx.Response.OutputStream.WriteAsync(body);

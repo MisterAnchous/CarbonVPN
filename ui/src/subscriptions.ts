@@ -8,6 +8,25 @@ import type {
   SubscriptionView,
 } from './types';
 
+const TEMPORARY_SAVED_SERVER_ISSUES = new Set([
+  'SUBSCRIPTION_TIMEOUT',
+  'SUBSCRIPTION_NETWORK',
+  'SUBSCRIPTION_RATE_LIMIT',
+  'SUBSCRIPTION_PROVIDER_ERROR',
+  'SUBSCRIPTION_INCOMPLETE',
+]);
+
+export function usingSavedServers(meta: AppStateSnapshot['subscription']) {
+  return !!meta.lastError && meta.hasSourceUrl && meta.nodeCount > 0 && !!meta.updatedAt &&
+    !meta.deviceLimitReached && !meta.hwidConsentNeeded &&
+    (!!meta.accessIssue && TEMPORARY_SAVED_SERVER_ISSUES.has(meta.accessIssue));
+}
+
+export function hasSavedList(profile: SubscriptionView) {
+  return profile.enabled && !profile.isLocal && !profile.needsSource && !profile.accessWithdrawn &&
+    (!profile.storageStatus || profile.storageStatus === 'recovered') && usingSavedServers(profile.meta);
+}
+
 export function affectedImportNodes(report: SubscriptionImportReport | null) {
   return (report?.nodeDetails ?? []).filter(node => node.status !== 'compatible');
 }

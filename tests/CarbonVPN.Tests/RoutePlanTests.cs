@@ -86,7 +86,7 @@ public sealed class RoutePlanTests : IDisposable
             Assert.Equal("REJECT", (await api.GetSelectorTargetsAsync())["TUNNEL_test"]);
 
             // Simulate an unwritable core config for both reload and recovery.
-            using (File.Open(Path.Combine(_root, "work", "config.yaml"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (File.Open(Path.Combine(_root, "work", "config.yaml"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read))
             {
                 await Assert.ThrowsAsync<InvalidOperationException>(() => app.DeleteTunnelAsync("test"));
             }

@@ -12,7 +12,8 @@ public enum GeminiProbeVerdict
 {
     Clean,
     GeoBlocked,
-    NetworkError
+    NetworkError,
+    Inconclusive
 }
 
 public sealed record GeminiProbeResult(
@@ -39,9 +40,8 @@ public interface IGeminiNodeProber
 }
 
 /// <summary>
-/// Probes individual subscription nodes for Google Gemini / Generative Language API geo-blocks
-/// via Mihomo's isolated loopback HTTP listener bound to PROBE-SELECT, never touching MAIN-VPN
-/// or active user tunnels.
+/// Isolated, cookie-free checks of fixed public endpoints. A successful
+/// transport check does not imply access to a signed-in account or model.
 /// </summary>
 public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
 {
@@ -54,7 +54,6 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
     {
         public string GroupName { get; }
         public HttpClient ApiHttp { get; }
-        public HttpClient WebHttp { get; }
 
         public ProbeSlot(int slotIndex, int probePort, TimeSpan probeTimeout)
         {
@@ -72,8 +71,7 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
                 UseProxy = true,
                 Proxy = loopbackProxy,
                 UseCookies = false,
-                AllowAutoRedirect = true,
-                MaxAutomaticRedirections = 3,
+                AllowAutoRedirect = false,
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
                 PooledConnectionLifetime = TimeSpan.Zero,
                 ConnectTimeout = probeTimeout
@@ -82,29 +80,9 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
             {
                 Timeout = Timeout.InfiniteTimeSpan
             };
-
-            SocketsHttpHandler webHandler = new()
-            {
-                UseProxy = true,
-                Proxy = loopbackProxy,
-                UseCookies = false,
-                AllowAutoRedirect = true,
-                MaxAutomaticRedirections = 3,
-                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
-                PooledConnectionLifetime = TimeSpan.Zero,
-                ConnectTimeout = probeTimeout
-            };
-            WebHttp = new HttpClient(webHandler)
-            {
-                Timeout = Timeout.InfiniteTimeSpan
-            };
         }
 
-        public void Dispose()
-        {
-            ApiHttp.Dispose();
-            WebHttp.Dispose();
-        }
+        public void Dispose() => ApiHttp.Dispose();
     }
 
     private readonly MihomoApiClient _api;
@@ -128,6 +106,12 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
         MihomoApiClient api,
         IReadOnlyList<int> probePorts,
         TimeSpan? probeTimeout = null)
+        : this(api, probePorts, 0, probeTimeout)
+    {
+    }
+
+    internal MihomoGeminiNodeProber(MihomoApiClient api, IReadOnlyList<int> probePorts,
+        int firstSlot, TimeSpan? probeTimeout = null)
     {
         _api = api ?? throw new ArgumentNullException(nameof(api));
         ArgumentNullException.ThrowIfNull(probePorts);
@@ -145,7 +129,7 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
         _slots = new ProbeSlot[validPorts.Count];
         for (int i = 0; i < validPorts.Count; i++)
         {
-            ProbeSlot slot = new(i, validPorts[i], _probeTimeout);
+            ProbeSlot slot = new(firstSlot + i, validPorts[i], _probeTimeout);
             _slots[i] = slot;
             _availableSlots.Enqueue(slot);
         }
@@ -155,112 +139,37 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
 
     public async Task<GeminiProbeResult> ProbeApiAsync(string nodeName, CancellationToken ct)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (string.IsNullOrWhiteSpace(nodeName))
-        {
-            return new GeminiProbeResult(GeminiProbeVerdict.NetworkError, Detail: "Empty node name.");
-        }
-
-        await _slotSemaphore.WaitAsync(ct).ConfigureAwait(false);
-        if (!_availableSlots.TryDequeue(out ProbeSlot? slot))
-        {
-            _slotSemaphore.Release();
-            return new GeminiProbeResult(GeminiProbeVerdict.NetworkError, Detail: "No probe slot available.");
-        }
-
-        try
-        {
-            using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(_probeTimeout);
-
-            await _api.SelectProxyAsync(slot.GroupName, nodeName, timeoutCts.Token)
-                .ConfigureAwait(false);
-
-            using HttpRequestMessage req = new(HttpMethod.Get, GeminiCalibrationService.ApiProbeUrl);
-            req.Headers.ConnectionClose = true;
-            req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            req.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
-            req.Headers.TryAddWithoutValidation("User-Agent", ChromeUserAgent);
-
-            Stopwatch sw = Stopwatch.StartNew();
-            using HttpResponseMessage resp = await slot.ApiHttp
-                .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
-                .ConfigureAwait(false);
-
-            string body = await ReadBoundedTextAsync(resp.Content, MaxApiBodyBytes, timeoutCts.Token)
-                .ConfigureAwait(false);
-            sw.Stop();
-            int elapsedMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
-
-            GeminiProbeResult classified = GeminiCalibrationService.ClassifyGeminiApiResponse((int)resp.StatusCode, body);
-            return classified with { ElapsedMs = elapsedMs };
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            return new GeminiProbeResult(GeminiProbeVerdict.NetworkError, Detail: "Probe timed out.");
-        }
-        catch (Exception ex)
-        {
-            return new GeminiProbeResult(GeminiProbeVerdict.NetworkError, Detail: ex.Message);
-        }
-        finally
-        {
-            _availableSlots.Enqueue(slot);
-            _slotSemaphore.Release();
-        }
+        var result = await ProbeTargetAsync(nodeName, GoogleService.Web.Host, ct).ConfigureAwait(false);
+        return result ?? new(GeminiProbeVerdict.NetworkError);
     }
 
-    public async Task<GeminiProbeVerdict> ProbeWebAsync(string nodeName, CancellationToken ct)
+    public async Task<GeminiProbeVerdict> ProbeWebAsync(string nodeName, CancellationToken ct) =>
+        (await ProbeApiAsync(nodeName, ct).ConfigureAwait(false)).Verdict;
+
+    // null means the local selector could not be verified. HTTP uncertainty is separate.
+    // Only a failure after the loopback selector is confirmed is evidence about an exit.
+    internal async Task<GeminiProbeResult?> ProbeTargetAsync(string nodeName, string host, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (string.IsNullOrWhiteSpace(nodeName))
-        {
-            return GeminiProbeVerdict.NetworkError;
-        }
-
+        if (!GoogleService.All.Any(s => s.Targets.Contains(host)) ||
+            string.IsNullOrWhiteSpace(nodeName) || nodeName is "DIRECT" or "REJECT") return null;
         await _slotSemaphore.WaitAsync(ct).ConfigureAwait(false);
-        if (!_availableSlots.TryDequeue(out ProbeSlot? slot))
+        if (!_availableSlots.TryDequeue(out var slot))
         {
             _slotSemaphore.Release();
-            return GeminiProbeVerdict.NetworkError;
+            throw new InvalidOperationException();
         }
-
         try
         {
-            using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(_probeTimeout);
-
-            await _api.SelectProxyAsync(slot.GroupName, nodeName, timeoutCts.Token)
-                .ConfigureAwait(false);
-
-            using HttpRequestMessage req = new(HttpMethod.Get, GeminiCalibrationService.WebConfirmUrl);
-            req.Headers.ConnectionClose = true;
-            req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8");
-            req.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
-            req.Headers.TryAddWithoutValidation("User-Agent", ChromeUserAgent);
-
-            using HttpResponseMessage resp = await slot.WebHttp
-                .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
-                .ConfigureAwait(false);
-
-            string? finalUrl = resp.RequestMessage?.RequestUri?.AbsoluteUri
-                ?? resp.Headers.Location?.ToString();
-            string body = await ReadBoundedTextAsync(resp.Content, MaxWebBodyBytes, timeoutCts.Token)
-                .ConfigureAwait(false);
-
-            return GeminiCalibrationService.ClassifyGeminiWebResponse((int)resp.StatusCode, finalUrl, body);
+            await _api.SelectProxyAsync(slot.GroupName, nodeName, ct).ConfigureAwait(false);
+            if (await _api.SelectorAsync(slot.GroupName, ct).ConfigureAwait(false) != nodeName) return null;
+            GeminiProbeResult? result = await CheckEndpointAsync(slot.ApiHttp, host, _probeTimeout, ct).ConfigureAwait(false);
+            return await _api.SelectorAsync(slot.GroupName, ct).ConfigureAwait(false) == nodeName ? result : null;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (Exception ex) when (!ct.IsCancellationRequested &&
+            ex is HttpRequestException or IOException or InvalidOperationException or OperationCanceledException)
         {
-            throw;
-        }
-        catch
-        {
-            return GeminiProbeVerdict.NetworkError;
+            return null;
         }
         finally
         {
@@ -268,6 +177,134 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
             _slotSemaphore.Release();
         }
     }
+
+    private static HttpRequestMessage PublicRequest(HttpMethod method, string url)
+    {
+        var request = new HttpRequestMessage(method, url);
+        request.Headers.ConnectionClose = true;
+        request.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+        request.Headers.TryAddWithoutValidation("User-Agent", ChromeUserAgent);
+        return request;
+    }
+
+    internal static async Task<GeminiProbeResult?> CheckEndpointAsync(HttpClient client, string host,
+        TimeSpan timeout, CancellationToken ct)
+    {
+        bool web = host == GoogleService.Web.Host;
+        // Request the web application's entry point directly. The marketing
+        // root can redirect before any part of the application is served.
+        using var req = PublicRequest(web ? HttpMethod.Get : HttpMethod.Head,
+            web ? $"https://{host}/app" : $"https://{host}/");
+        bool voice = host == GoogleService.Code.Companion;
+        if (voice)
+        {
+            // gRPC requires ALPN h2. Probe transport without credentials,
+            // audio or a call to the transcription method.
+            req.Headers.ConnectionClose = false;
+            req.Version = HttpVersion.Version20;
+            req.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        }
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(timeout);
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            using var response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
+                .ConfigureAwait(false);
+            int ms = Math.Max(1, (int)timer.ElapsedMilliseconds);
+            int status = (int)response.StatusCode;
+            if (voice && response.Version.Major != 2)
+                return new(GeminiProbeVerdict.NetworkError, status, Detail: "tls", ElapsedMs: ms);
+            if (status >= 500 || status is 407 or 408 or 429)
+                return new(GeminiProbeVerdict.Inconclusive, status, ElapsedMs: ms);
+
+            // Anonymous HEAD can legitimately return 401/403/404. This proves
+            // transport only. Never replay a user's POST or follow a redirect.
+            if (!web) return new(GeminiProbeVerdict.Clean, status, ElapsedMs: ms);
+            var location = response.Headers.Location;
+            string? path = location != null && Uri.TryCreate(req.RequestUri, location, out var redirect) &&
+                redirect.Scheme == "https" && redirect.Host == host ? redirect.AbsolutePath : null;
+            if (status is >= 300 and < 400 && path is "/unsupported" or "/region_not_supported")
+                return new(GeminiProbeVerdict.GeoBlocked, status, ElapsedMs: ms);
+            if (status is not (200 or 403 or 451))
+                return new(GeminiProbeVerdict.Inconclusive, status, ElapsedMs: ms);
+
+            // The first HTTP response already arrived. A truncated page or slow
+            // decompression cannot retroactively be a TCP/TLS failure.
+            string body;
+            try
+            {
+                body = await ReadBoundedTextAsync(response.Content, MaxWebBodyBytes, deadline.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested &&
+                ex is HttpRequestException or IOException or OperationCanceledException or InvalidDataException)
+            {
+                return new(GeminiProbeVerdict.Inconclusive, status, ElapsedMs: ms);
+            }
+            // Measure the bounded application download before parsing the page.
+            ms = Math.Max(ms, (int)timer.ElapsedMilliseconds);
+            string text = WebUtility.HtmlDecode(NonPageText.Replace(body, " "));
+            if (GeminiCalibrationService.ClassifyGeminiWebResponse(status, null, text) == GeminiProbeVerdict.GeoBlocked)
+                return new(GeminiProbeVerdict.GeoBlocked, status, ElapsedMs: ms);
+            bool app = body.Contains("BardChatUi", StringComparison.Ordinal) ||
+                body.Contains("name=\"application-name\" content=\"Gemini\"", StringComparison.OrdinalIgnoreCase);
+            if (status != 200 || !app)
+                return new(GeminiProbeVerdict.Inconclusive, status, ElapsedMs: ms);
+
+            // Gemini can serve its entire sign-in shell to an unsupported exit.
+            // Both requests share one private selector and deadline. Keep latency
+            // specific to Gemini so a slow country lookup cannot cause a switch.
+            var region = await CheckRegionAsync(client, body, deadline.Token, ct).ConfigureAwait(false);
+            return region with { ElapsedMs = ms };
+        }
+        catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.ProxyTunnelError)
+        {
+            return ex.StatusCode is HttpStatusCode.BadGateway or HttpStatusCode.GatewayTimeout
+                ? new(GeminiProbeVerdict.NetworkError, Detail: "connect") : null;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested &&
+            ex is HttpRequestException or IOException or OperationCanceledException)
+        {
+            string stage = ex switch
+            {
+                OperationCanceledException => "timeout",
+                HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } => "tls",
+                _ => "connect"
+            };
+            return new(GeminiProbeVerdict.NetworkError, Detail: stage);
+        }
+    }
+
+    private static async Task<GeminiProbeResult> CheckRegionAsync(HttpClient client, string app,
+        CancellationToken deadline, CancellationToken ct)
+    {
+        var region = GeminiCalibrationService.ClassifyGeminiApiResponse(200, app);
+        if (region.Verdict != GeminiProbeVerdict.NetworkError) return region;
+        try
+        {
+            using var lookup = PublicRequest(HttpMethod.Get, GeminiCalibrationService.ApiProbeUrl);
+            using var page = await client.SendAsync(lookup, HttpCompletionOption.ResponseHeadersRead, deadline)
+                .ConfigureAwait(false);
+            int status = (int)page.StatusCode;
+            if (status != 200) return new(GeminiProbeVerdict.Inconclusive, status);
+            string html = await ReadBoundedTextAsync(page.Content, MaxApiBodyBytes, deadline).ConfigureAwait(false);
+            region = GeminiCalibrationService.ClassifyGeminiApiResponse(status, html);
+            return region.Verdict == GeminiProbeVerdict.NetworkError
+                ? new(GeminiProbeVerdict.Inconclusive, status) : region;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested &&
+            ex is HttpRequestException or IOException or OperationCanceledException or InvalidDataException)
+        {
+            // A failed country lookup is not evidence that Gemini is down.
+            return new(GeminiProbeVerdict.Inconclusive);
+        }
+    }
+
+    // Translation bundles frequently contain error strings for every country.
+    // The sample can end in the middle of a script, so also stop at end of input.
+    private static readonly Regex NonPageText = new(
+        @"<!--.*?(?:-->|\z)|<script\b.*?(?:</script\s*>|\z)|<style\b.*?(?:</style\s*>|\z)|<template\b.*?(?:</template\s*>|\z)|<[^>]*(?:>|\z)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.NonBacktracking);
 
     private static async Task<string> ReadBoundedTextAsync(HttpContent content, int maxBytes, CancellationToken ct)
     {
@@ -310,13 +347,13 @@ public sealed class MihomoGeminiNodeProber : IGeminiNodeProber, IDisposable
 }
 
 /// <summary>
-/// Selects static non-RU candidate nodes, verifies Google Gemini / Generative Language API
-/// availability without geo-blocking, maintains an in-memory hot reserve of 3-5 clean nodes,
-/// and performs instant failover when the active tunnel node becomes geo-blocked.
+/// Candidate ordering and the independent Gemini tunnel for sessions
+/// without a protected main VPN.
 /// </summary>
 public sealed partial class GeminiCalibrationService : IDisposable
 {
     public const string ApiProbeUrl = "https://www.google.com/";
+    internal static readonly string RegionHost = new Uri(ApiProbeUrl).Host;
     public const string WebConfirmUrl = "https://gemini.google.com/";
     public const int TargetCleanPoolSize = 5; // 1 active + up to 4 standby reserve nodes
     public const int MaxCandidatesPerRun = 60;
@@ -401,6 +438,13 @@ public sealed partial class GeminiCalibrationService : IDisposable
         "not currently available in your country",
         "not available in your country",
         "gemini is not available in your country",
+        "gemini is not available in your region",
+        "gemini isn't available in your region",
+        "gemini isn\u2019t available in your region",
+        "gemini is currently not supported in your location",
+        "недоступна в вашем регионе",
+        "недоступен в вашем регионе",
+        "недоступна в вашей стране",
         "не поддерживается в вашей стране",
         "недоступен в вашей стране",
         "недоступно в вашей стране"
@@ -730,10 +774,11 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 return new GeminiProbeResult(GeminiProbeVerdict.GeoBlocked, statusCode, code);
             }
 
-            firstCleanCountry ??= code;
+            if (code is not ("ZZ" or "XX")) firstCleanCountry ??= code;
         }
 
-        return new GeminiProbeResult(GeminiProbeVerdict.Clean, statusCode, firstCleanCountry);
+        return new GeminiProbeResult(firstCleanCountry == null ? GeminiProbeVerdict.Inconclusive : GeminiProbeVerdict.Clean,
+            statusCode, firstCleanCountry);
     }
 
     public static GeminiProbeVerdict ClassifyGeminiWebResponse(int statusCode, string? finalUrl, string? body)
@@ -1181,6 +1226,12 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 }
             }
 
+            if (probe.Verdict == GeminiProbeVerdict.Inconclusive)
+            {
+                lock (_stateLock) _lastCheckedAt = checkedAt;
+                return GeminiWatchdogOutcome.TransientNetworkError;
+            }
+
             if (probe.Verdict == GeminiProbeVerdict.Clean)
             {
                 int? liveDelayMs = measureDelayAsync is not null
@@ -1459,7 +1510,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                         : Math.Max(1, (int)probeSw.ElapsedMilliseconds);
                     int currentProbed = Interlocked.Increment(ref probed);
 
-                    if (apiResult.Verdict == GeminiProbeVerdict.NetworkError)
+                    if (apiResult.Verdict is GeminiProbeVerdict.NetworkError or GeminiProbeVerdict.Inconclusive)
                     {
                         Interlocked.Increment(ref networkErrors);
                     }
@@ -1672,7 +1723,7 @@ public sealed partial class GeminiCalibrationService : IDisposable
                 _status = "error";
                 _probedCount = probed;
                 _lastCheckedAt = DateTimeOffset.UtcNow;
-                _lastError = ex.Message;
+                _lastError = MihomoConfigGenerator.SanitizeUiError(ex.Message);
             }
 
             onProgress?.Invoke();

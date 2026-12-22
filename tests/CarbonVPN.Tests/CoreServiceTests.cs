@@ -36,14 +36,18 @@ public sealed class CoreServiceTests
         http.Prefixes.Add($"http://127.0.0.1:{port}/");
         http.Start();
         using var api = new MihomoApiClient(port, CoreSessionService.GenerateEphemeralApiSecret());
-        foreach (var version in new[] { "v1.19.34-carbon.7", MihomoProcessSupervisor.RequiredVersion })
+        string current = MihomoProcessSupervisor.RequiredVersion;
+        foreach (var (version, listenersReady) in new (string, bool?)[]
+            { ("v1.19.34-carbon.10", true), (current, null), (current, false), (current, true) })
         {
             var ready = MihomoProcessSupervisor.IsApiReadyAsync(api, limit.Token);
             var call = await http.GetContextAsync().WaitAsync(limit.Token);
             Assert.Equal("/version", call.Request.Url!.AbsolutePath);
-            call.Response.Close(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { version }), false);
-            if (version == MihomoProcessSupervisor.RequiredVersion) Assert.True(await ready);
-            else await Assert.ThrowsAsync<InvalidDataException>(() => ready);
+            call.Response.Close(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { version, listenersReady }), false);
+            if (version != current) await Assert.ThrowsAsync<InvalidDataException>(() => ready);
+            else if (listenersReady == false)
+                Assert.Equal(SocketError.AddressAlreadyInUse, (await Assert.ThrowsAsync<SocketException>(() => ready)).SocketErrorCode);
+            else Assert.Equal(listenersReady == true, await ready);
         }
     }
 
@@ -285,6 +289,134 @@ public sealed class CoreServiceTests
         Assert.Equal(expected, CoreProtocol.IsValidHelperPipeName(pipeName));
     }
 
+    private static PipeSecurity TestPipeSecurity()
+    {
+        // Only SYSTEM has the right to create additional server instances
+        // in production. In this private test pipe the test user is the server.
+        var security = CorePipeSecurity.CreateServicePipeSecurity();
+        using var identity = WindowsIdentity.GetCurrent();
+        security.AddAccessRule(new PipeAccessRule(identity.User!, PipeAccessRights.FullControl, AccessControlType.Allow));
+        return security;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IsolatingAnUntrustedDirectoryNeverDeletesItsContents(bool replacementFails)
+    {
+        var root = Directory.CreateTempSubdirectory("CarbonVPN-foreign-");
+        try
+        {
+            string target = root.CreateSubdirectory("work").FullName;
+            File.WriteAllText(Path.Combine(target, "foreign.data"), "keep");
+            void Replace() => CorePipeSecurity.ReplaceUntrustedDirectory(target, "test", () =>
+            {
+                if (replacementFails) throw new IOException("unavailable");
+                Directory.CreateDirectory(target);
+            });
+            if (replacementFails) Assert.Throws<IOException>(Replace);
+            else Replace();
+            string isolated = Assert.Single(root.GetDirectories("work.squatted.*")).FullName;
+            Assert.Equal("keep", File.ReadAllText(Path.Combine(isolated, "foreign.data")));
+            Assert.False(File.Exists(Path.Combine(target, "foreign.data")));
+            Assert.Equal(!replacementFails, Directory.Exists(target));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public async Task CorePipeServer_AnIncompleteLocalRequestCannotBlockStatus()
+    {
+        string name = "CarbonVPN-test-" + Guid.NewGuid().ToString("N");
+        using var host = new CoreHost(TestPaths.ResolveMihomoExe(), Path.Combine(Path.GetTempPath(), name), () => false,
+            enforceProtectedAcl: false);
+        using var server = new CorePipeServer(name, TestPipeSecurity(), host,
+            _ => new CoreClientIdentity(Environment.ProcessId, 1, GuardProtocol.Client, "test"));
+        server.Start();
+        using var pending = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await pending.ConnectAsync(2000);
+        var status = await CoreServiceClient.SendAsync(name, new CoreIpcRequest(CoreProtocol.Version, CoreCommand.Status),
+            pipe => CoreServiceClient.TryGetPipeServerPid(pipe, out uint id) && id == Environment.ProcessId);
+        Assert.True(status.Ok);
+        Assert.False(status.CoreRunning);
+        Assert.True(pending.IsConnected);
+        foreach (var request in new[]
+        {
+            new CoreIpcRequest(CoreProtocol.Version, CoreCommand.Status, FileBytes: new byte[1024]),
+            new CoreIpcRequest(CoreProtocol.Version, CoreCommand.StopCore, Component: 1),
+            new CoreIpcRequest(CoreProtocol.Version, CoreCommand.Status, ZapretMode: 1),
+            new CoreIpcRequest(CoreProtocol.Version, (CoreCommand)6)
+        })
+        {
+            var rejected = await CoreServiceClient.SendAsync(name, request,
+                pipe => CoreServiceClient.TryGetPipeServerPid(pipe, out uint id) && id == Environment.ProcessId);
+            Assert.False(rejected.Ok);
+            Assert.Equal("INVALID_COMMAND", rejected.ErrorCode);
+        }
+    }
+
+    [Fact]
+    public async Task RejectionSurvivesARequestLargerThanThePipeBufferWithoutExecutingIt()
+    {
+        string name = "CarbonVPN-test-" + Guid.NewGuid().ToString("N");
+        using var host = new CoreHost(TestPaths.ResolveMihomoExe(), Path.Combine(Path.GetTempPath(), name), () => false,
+            enforceProtectedAcl: false);
+        int handled = 0;
+        using var server = new CorePipeServer(name, TestPipeSecurity(), host,
+            _ => throw new UnauthorizedAccessException(), (_, _) => Interlocked.Increment(ref handled));
+        server.Start();
+
+        // The client must finish writing the frame before reading the reply.
+        // A server that consumes one byte then disconnects breaks that write.
+        var request = new CoreIpcRequest(CoreProtocol.Version, CoreCommand.StartCore, new string('x', 128 * 1024));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var result = await CoreServiceClient.SendAsync(name, request,
+            pipe => CoreServiceClient.TryGetPipeServerPid(pipe, out uint id) && id == Environment.ProcessId, timeout.Token);
+        Assert.False(result.Ok);
+        Assert.Equal("UNAUTHORIZED", result.ErrorCode);
+        Assert.False(host.IsRunning);
+        Assert.Equal(0, Volatile.Read(ref handled));
+    }
+
+    [Fact]
+    public async Task CorePipeServer_RejectedIdlePeerCannotKeepTheOnlyListener()
+    {
+        string name = "CarbonVPN-test-" + Guid.NewGuid().ToString("N");
+        using var host = new CoreHost(TestPaths.ResolveMihomoExe(), Path.Combine(Path.GetTempPath(), name), () => false,
+            enforceProtectedAcl: false);
+        int attempts = 0;
+        using var server = new CorePipeServer(name, TestPipeSecurity(), host,
+            _ => Interlocked.Increment(ref attempts) == 1
+                ? throw new UnauthorizedAccessException()
+                : new CoreClientIdentity(Environment.ProcessId, 1, GuardProtocol.Client, "test"),
+            singleParent: true);
+        server.Start();
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var idle = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await idle.ConnectAsync(2000, timeout.Token);
+        var denied = await CoreProtocol.ReadResponseAsync(idle, CoreProtocol.MaxResponseBytes, timeout.Token);
+        Assert.False(denied.Ok);
+        Assert.Equal("UNAUTHORIZED", denied.ErrorCode);
+
+        // Keep the first handle open without sending any bytes.
+        var status = await CoreServiceClient.SendAsync(name, new CoreIpcRequest(CoreProtocol.Version, CoreCommand.Status),
+            pipe => CoreServiceClient.TryGetPipeServerPid(pipe, out uint id) && id == Environment.ProcessId, timeout.Token);
+        Assert.True(status.Ok);
+        Assert.False(status.CoreRunning);
+        Assert.Equal(2, Volatile.Read(ref attempts));
+    }
+
+    [Fact]
+    public void PortableHelperChecksTheExactProcessCreationTime()
+    {
+        using var self = Process.GetCurrentProcess();
+        var started = self.StartTime.ToUniversalTime();
+        Assert.Equal(self.Id, CorePipeServer.VerifyProcessIdentity(self.Id, Environment.ProcessPath!, started, false).ProcessId);
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            CorePipeServer.VerifyProcessIdentity(self.Id, Environment.ProcessPath!, started.AddMilliseconds(10), false));
+    }
+
     [Fact]
     public async Task CorePipeServer_EndToEndLifecycle_OwnershipSecurityHotReloadAndCleanup()
     {
@@ -308,7 +440,7 @@ public sealed class CoreServiceTests
 
             using var server = new CorePipeServer(
                 pipeName,
-                CorePipeSecurity.CreateServicePipeSecurity(),
+                TestPipeSecurity(),
                 host,
                 _ =>
                 {
@@ -361,6 +493,18 @@ public sealed class CoreServiceTests
 
             string? version = await supervisor.ApiClient!.GetVersionAsync().WaitAsync(TimeSpan.FromSeconds(8));
             Assert.False(string.IsNullOrWhiteSpace(version));
+
+            // A rejected replacement must leave the working instance, its
+            // configuration and Guard lease alone.
+            int original = supervisor.ProcessId.Value;
+            var savedConfig = File.ReadAllBytes(configPath);
+            var rejected = await CoreServiceClient.StartCoreAsync(
+                "invalid: true", apiPort, ValidSecret, pipeName, VerifyLocalTestPipe);
+            Assert.Equal("INVALID_CONFIG", rejected.ErrorCode);
+            Assert.True(host.IsManagedCoreForOwner(currentPid, original));
+            Assert.Equal(savedConfig, File.ReadAllBytes(configPath));
+            Assert.Equal(0, Volatile.Read(ref stoppedCallbacks));
+            Assert.Equal(version, await supervisor.ApiClient.GetVersionAsync().WaitAsync(TimeSpan.FromSeconds(8)));
 
             // 5. Another client PID cannot hijack, write config, or stop the active core
             simulatedClientPid = currentPid + 100_000;
@@ -447,7 +591,7 @@ public sealed class CoreServiceTests
             int refusals = 0;
             using var server = new CorePipeServer(
                 pipeName,
-                CorePipeSecurity.CreateServicePipeSecurity(),
+                TestPipeSecurity(),
                 host,
                 _ => new CoreClientIdentity(Interlocked.Exchange(ref refusals, 0) > 0 ? currentPid + 100_000 : currentPid,
                     1, GuardProtocol.Client, "S-1-5-21-test"));
@@ -534,7 +678,7 @@ public sealed class CoreServiceTests
 
             using var server = new CorePipeServer(
                 pipeName,
-                CorePipeSecurity.CreateServicePipeSecurity(),
+                TestPipeSecurity(),
                 host,
                 _ => new CoreClientIdentity(currentPid, 1, GuardProtocol.Client, "S-1-5-21-test"));
             server.Start();

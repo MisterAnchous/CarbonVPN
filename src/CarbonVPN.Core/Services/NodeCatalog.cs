@@ -81,8 +81,27 @@ public static partial class NodeCatalog
             string rawProtocol = GetString(source, "type").Trim().ToLowerInvariant();
             string protocol = CanonicalizeProtocol(rawProtocol);
 
+            (string server, int port, bool hasTopLevelServer) = ExtractEndpoint(source, protocol);
+            string? ports = null;
+            if (protocol is "hysteria" or "hysteria2" && source.ContainsKey("ports"))
+            {
+                if (!TryNormalizePorts(GetString(source, "ports"), out ports, out int firstPort))
+                {
+                    report?.RecordInvalidNode();
+                    continue;
+                }
+                if (!source.ContainsKey("port")) port = firstPort;
+            }
+            if (name.Any(char.IsControl))
+            {
+                report?.RecordInvalidNode();
+                continue;
+            }
+
             if (profile.TryDetectSectionDivider(name, out string? nextSection))
             {
+                if (server.Length != 0 && !NonRoutableHosts.Contains(server) && port is > 0 and <= 65535)
+                    report?.RecordInvalidNode();
                 if (!string.IsNullOrWhiteSpace(nextSection))
                 {
                     currentSection = nextSection;
@@ -90,11 +109,9 @@ public static partial class NodeCatalog
                 continue;
             }
 
-            (string server, int port, bool hasTopLevelServer) = ExtractEndpoint(source, protocol);
-
             if (IsPlaceholderOrInvalid(name, protocol, server, port, profile))
             {
-                if (report is not null && !profile.IsDividerOrPlaceholderName(name))
+                if (report is not null)
                 {
                     if (!string.IsNullOrWhiteSpace(protocol) && !SupportedProtocols.Contains(protocol))
                     {
@@ -118,6 +135,7 @@ public static partial class NodeCatalog
                 rawCopy["server"] = server;
             }
 
+            if (ports != null) rawCopy["ports"] = ports;
             NormalizeProtocolFields(protocol, rawCopy);
 
             if ((!rawCopy.ContainsKey("udp") || rawCopy["udp"] is null) && ShouldDefaultUdp(protocol, rawCopy))
@@ -168,7 +186,8 @@ public static partial class NodeCatalog
                 IsGaming = ProviderHeuristicsProfile.ContainsToken(name, profile.GamingTokens, ordinalCaseSensitive: true),
                 IsAiReady = ProviderHeuristicsProfile.ContainsToken(name, profile.AiReadyTokens, ordinalCaseSensitive: true),
                 IsAdFreeYt = ProviderHeuristicsProfile.ContainsToken(name, profile.AdFreeYtTokens, ordinalCaseSensitive: true),
-                IsLte = ProviderHeuristicsProfile.ContainsToken(name, profile.LteTokens),
+                IsLte = lteMult != null || ProviderHeuristicsProfile.ContainsToken(name, profile.LteTokens) ||
+                    ProviderHeuristicsProfile.ContainsToken(currentSection, profile.LteTokens),
                 LteMultiplier = lteMult,
                 IsAuto = ProviderHeuristicsProfile.ContainsToken(name, profile.AutoTokens),
                 IsBridge = ProviderHeuristicsProfile.ContainsToken(name, profile.BridgeTokens),
@@ -587,13 +606,6 @@ public static partial class NodeCatalog
                 port = rangeStart;
             }
         }
-        else if (protocol is "hysteria" or "hysteria2" && port <= 0)
-        {
-            if (TryParseFirstPortFromPortList(GetString(source, "ports"), out int firstPort))
-            {
-                port = firstPort;
-            }
-        }
 
         return (server, port, hasTopLevelServer);
     }
@@ -627,33 +639,43 @@ public static partial class NodeCatalog
         return true;
     }
 
-    private static bool TryParseFirstPortFromPortList(string rawPorts, out int firstPort)
+    // Match mihomo's NewUnsignedRanges limit. Merge overlaps before the
+    // core expands them so a port is never repeated thousands of times.
+    internal static bool TryNormalizePorts(string raw, out string ports, out int first)
     {
-        firstPort = 0;
-        if (string.IsNullOrWhiteSpace(rawPorts))
+        ports = "";
+        first = 0;
+        if (raw.Length is 0 or > 4096) return false;
+        string[] fields = raw.Split([',', '/'], StringSplitOptions.TrimEntries);
+        if (fields.Length > 28) return false;
+        var ranges = new List<(int Start, int End)>(fields.Length);
+        foreach (string field in fields)
         {
-            return false;
+            string[] bounds = field.Split([':', '-'], StringSplitOptions.TrimEntries);
+            if (bounds.Length > 2 ||
+                !ushort.TryParse(bounds[0], NumberStyles.None, CultureInfo.InvariantCulture, out var from) || from == 0 ||
+                !ushort.TryParse(bounds[^1], NumberStyles.None, CultureInfo.InvariantCulture, out var to) || from > to)
+                return false;
+            if (first == 0) first = from;
+            ranges.Add((from, to));
         }
 
-        foreach (string segment in rawPorts.Split([',', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        ranges.Sort();
+        var merged = new List<string>(ranges.Count);
+        var (start, end) = ranges[0];
+        foreach (var (from, to) in ranges.Skip(1))
         {
-            if (segment.Contains('-', StringComparison.Ordinal))
+            if (from <= end)
+                end = Math.Max(end, to);
+            else
             {
-                if (TryParsePortRangeFirstPort(segment, out int rangeStart))
-                {
-                    firstPort = rangeStart;
-                    return true;
-                }
-            }
-            else if (int.TryParse(segment, NumberStyles.Integer, CultureInfo.InvariantCulture, out int singlePort) &&
-                     singlePort is >= 1 and <= 65535)
-            {
-                firstPort = singlePort;
-                return true;
+                merged.Add(start == end ? $"{start}" : $"{start}-{end}");
+                (start, end) = (from, to);
             }
         }
-
-        return false;
+        merged.Add(start == end ? $"{start}" : $"{start}-{end}");
+        ports = string.Join(",", merged);
+        return true;
     }
 
     private static string GetString(Dictionary<string, object?> dict, string key)

@@ -1,10 +1,11 @@
+import { HelpButton } from './Diagnostics';
 import { CompatibilityList } from './CompatibilityList';
 import { useEffect, useState } from 'react';
 import { AlertCircle, CalendarClock, Clock3, ExternalLink, Fingerprint, KeyRound, LifeBuoy, Link2, MonitorSmartphone, MoreHorizontal, Pencil, Plus, Route, Server, ShieldOff, Trash2 } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useI18n } from '../i18n';
 import { ActionIcon, Disclosure, SwitchThumb, useDeepSleepBlocker } from '../motion';
-import { affectedImportNodes, extractHwidConsentRequest, profilesOf } from '../subscriptions';
+import { affectedImportNodes, extractHwidConsentRequest, hasSavedList, profilesOf } from '../subscriptions';
 import type {
   AppStateSnapshot,
   EditSubscription,
@@ -19,7 +20,7 @@ import { formatBytes, formatExpireDate, formatUpdatedTime } from '../utils/forma
 import { Confirm, Dialog } from './Controls';
 import { ImportConfirmation } from './ImportConfirmation';
 import { SourceDialog } from './SourceDialog';
-import { VpsWizard } from './VpsWizard';
+import { noRecovery, sourceIds } from './RouteRecovery';
 
 function Toggle({ label, checked, onChange, disabled = false }: {
   label: string; checked: boolean; onChange: () => void; disabled?: boolean;
@@ -29,7 +30,7 @@ function Toggle({ label, checked, onChange, disabled = false }: {
 }
 
 type Action = {
-  mode: 'add' | 'source' | 'rename' | 'remove' | 'disable' | 'routing' | 'hwidConsent';
+  mode: 'add' | 'source' | 'rename' | 'remove' | 'disable' | 'routing' | 'hwidConsent' | 'support' | 'renew';
   profile?: SubscriptionView;
   hwidConsent?: HwidConsentRequest;
 };
@@ -124,7 +125,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
   busy: string | null;
   done: number;
   lastRefresh?: string;
-  onOpenSubscriptionUrl: (id: string, kind: 'renew' | 'support') => Promise<void> | void;
+  onOpenSubscriptionUrl: (id: string, kind: 'renew' | 'support', origin: string) => Promise<void> | void;
 }) {
   const { t, language, formatNodeCount } = useI18n();
   const profiles = profilesOf(state);
@@ -177,10 +178,23 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
     }
   };
   const current = state.servers.find(s => (s.id ?? s.name) === state.activeMainNode)?.providerId;
-  const impacts = (id: string) => state.tunnels.filter(t => t.routeMode === 'PinnedServer' && t.targetKey.startsWith('cvpn-' + id + '-'));
+  const pinnedTo = (id: string, key?: string | null) => {
+    const prefix = 'cvpn-' + id + '-';
+    const chain = state.userChains?.find(c => c.id === key);
+    return key?.startsWith(prefix) || chain?.firstId.startsWith(prefix) || chain?.exitId.startsWith(prefix);
+  };
+  const mainPin = state.mainSelectionMode === 'PinnedServer' ? state.mainPinnedServer : null;
+  const mainSources = sourceIds(state.mainRecovery ?? noRecovery, state, mainPin);
+  const usesMainSource = (id: string) => current === id || pinnedTo(id, mainPin) ||
+    (!mainPin || state.mainRecovery?.enabled) && mainSources.includes(id);
+  const impacts = (id: string) => state.tunnels.filter(t => {
+    if (t.routeMode === 'PinnedServer')
+      return pinnedTo(id, t.targetKey) || t.recovery?.enabled && t.recovery.profileIds?.includes(id);
+    return (t.routeMode === 'CountryAuto' || t.routeMode === 'MoscowAuto') &&
+      sourceIds(t.recovery ?? noRecovery, state).includes(id);
+  });
   const selected = dialog?.profile;
   const removing = dialog?.mode === 'remove';
-  const [vps, setVps] = useState(false);
 
   return <section className="provider-list" onKeyDown={e => { if (e.key === 'Escape') setMenu(''); }}>
     <div className="provider-toolbar">
@@ -193,13 +207,10 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
         </p>
       </div>
       <div className="flex flex-wrap gap-2">
-      <button className="soft" data-testid="vps-open" disabled={!!busy} onClick={() => setVps(true)}>
-        <Server size={16} />{t('vps.title')}</button>
       <button className="primary" disabled={!!busy} onClick={() => setDialog({ mode: 'add' })}>
         <Plus size={17} />{t('dashboard.addSubscription')}</button>
       </div>
     </div>
-    {vps && <VpsWizard state={state} close={() => setVps(false)} />}
     {!dialog && error && <p role="alert" className="error-box">{error}</p>}
     {(state.recoverableProfiles ?? 0) > 0 && (
       <div className="material profile-card" data-testid="recovery-offer">
@@ -218,16 +229,25 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
     )}
     {profiles.map(p => {
       const { meta, id } = p;
-      const used = meta.uploadBytes + meta.downloadBytes;
+      const used = Math.max(0, meta.uploadBytes) + Math.max(0, meta.downloadBytes);
       const unreadable = !!p.storageStatus && p.storageStatus !== 'recovered';
       const active = p.enabled && !p.needsSource && !unreadable;
       const nowMs = Date.now();
-      const expired = meta.expireUnix > 0 && meta.expireUnix * 1000 < nowMs;
-      const expiringSoon = !expired && meta.expireUnix > 0 && meta.expireUnix * 1000 - nowMs <= 7 * 86400 * 1000;
-      const trafficAlmostOut = meta.totalBytes > 0 && used / meta.totalBytes >= 0.9;
       const hasDeviceInfo = meta.deviceLimit != null || meta.activeDevices != null || Boolean(meta.deviceLimitReached);
       const deviceAtLimit = !!meta.deviceLimitReached;
-      const renewUrgent = expired || expiringSoon || trafficAlmostOut || Boolean(meta.deviceLimitReached);
+      const allowed = active && !p.accessWithdrawn && !deviceAtLimit && !meta.hwidConsentNeeded &&
+        (!meta.accessIssue || ['SUBSCRIPTION_TIMEOUT', 'SUBSCRIPTION_NETWORK', 'SUBSCRIPTION_RATE_LIMIT',
+          'SUBSCRIPTION_PROVIDER_ERROR', 'SUBSCRIPTION_INCOMPLETE'].includes(meta.accessIssue));
+      const cached = hasSavedList(p);
+      const knownExpiry = allowed && !!meta.expiryConfirmedAt && meta.expireUnix > 0;
+      const expired = knownExpiry && meta.expireUnix * 1000 <= nowMs;
+      // Match the logon reminder through the end of the third local calendar day.
+      const cutoff = new Date(nowMs);
+      cutoff.setDate(cutoff.getDate() + 4);
+      cutoff.setHours(0, 0, 0, 0);
+      const renewUrgent = knownExpiry && meta.expireUnix * 1000 < cutoff.getTime();
+      const cabinetLabel = deviceAtLimit ? t('profiles.devicesAction')
+        : renewUrgent ? t('profiles.renewBtn') : t('profiles.account');
       const deviceText = meta.activeDevices != null && meta.deviceLimit != null
         ? t('profiles.devicesCount', { active: meta.activeDevices, limit: meta.deviceLimit })
         : meta.deviceLimit != null
@@ -238,12 +258,12 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
             ? t('profiles.devicesActive', { active: meta.activeDevices })
             : t('profiles.devicesLimitGeneric');
       const last = meta.updatedAt
-        ? t('profiles.updatedAt', { time: formatUpdatedTime(meta.updatedAt, language) })
+        ? t(cached ? 'profiles.savedAt' : 'profiles.updatedAt', { time: formatUpdatedTime(meta.updatedAt, language) })
         : t('profiles.neverUpdated');
       const open = (mode: Action['mode']) => {
         setMenu(''); setError(''); setTitle(p.title); setDialog({ mode, profile: p });
       };
-      return <article key={id} className="material profile-card" data-active={active} data-open={menu === id}>
+      return <article key={id} className="material profile-card" data-active={active && !p.accessWithdrawn} data-open={menu === id}>
         <div className="profile-heading">
           <div className="tile-symbol">{p.isLocal ? <Server size={19} /> : <KeyRound size={19} />}</div>
           <div className="min-w-0 flex-1">
@@ -255,8 +275,12 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
                 ? t('profiles.needsLink')
                 : !active
                   ? t('common.disabled')
+                  : p.accessWithdrawn ? t('profiles.noAccess')
                   : `${formatNodeCount(meta.nodeCount)} · ${p.isLocal ? t('profiles.localSource') : last}`}
             </p>
+            {cached && <p className="muted" data-testid="saved-servers" title={meta.lastError ?? undefined}>
+              {t('profiles.savedServers')}
+            </p>}
           </div>
           {p.needsSource ?
             <button className="soft" disabled={!!busy} onClick={() => open('source')}>{t('profiles.connectBtn')}</button> : <>
@@ -269,7 +293,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
                   done={lastRefresh === id || (lastRefresh === '*' && active) ? done : 0} />
               </button>}
               <Toggle label={t('profiles.useAria', { title: p.title })} checked={active} disabled={!!busy || unreadable}
-                onChange={() => active && (impacts(id).length > 0 || current === id)
+                onChange={() => active && (impacts(id).length > 0 || usesMainSource(id))
                   ? open('disable') : void submit({ action: 'edit', id, enabled: !active })} />
             </>}
           <button className="icon-btn" aria-expanded={menu === id} aria-label={t('tunnels.actionsAria', { name: p.title })}
@@ -297,7 +321,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
                   <Fingerprint size={15} />{t('profiles.hwidResetDeny')}
                 </button>
               )}
-              {meta.supportUrl && <button onClick={() => { setMenu(''); void onOpenSubscriptionUrl(id, 'support'); }}>
+              {meta.supportOrigin && <button onClick={() => open('support')}>
                 <LifeBuoy size={15} />{t('profiles.support')}
               </button>}
               <button className="danger" onClick={() => open('remove')}><Trash2 size={15} />{t('common.delete')}</button>
@@ -309,9 +333,18 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
           <div className="quota-details">
             <div className="flex items-center justify-between gap-3">
               <span className="truncate" title={meta.maskedSourceUrl}>{meta.maskedSourceUrl}</span>
-              {meta.expireUnix > 0 && <span className={expired ? 'warn-text' : ''}><CalendarClock size={14} />
-                {expired ? t('profiles.expired') : formatExpireDate(meta.expireUnix, language)}</span>}
+              {knownExpiry && <span className={renewUrgent ? 'warn-text' : ''}><CalendarClock size={14} />
+                {expired && t('profiles.expired') + ' '}{formatExpireDate(meta.expireUnix, language)}</span>}
             </div>
+            {active && !deviceAtLimit && !meta.hwidConsentNeeded && (renewUrgent || !knownExpiry || (meta.lastError && !cached)) &&
+              <div className="quota-meta-row" data-testid="expiry-status">
+                <small>{knownExpiry ? t('profiles.expirySeen', { date: formatUpdatedTime(meta.expiryConfirmedAt!, language, true) })
+                  : t('profiles.expiryUnknown')}</small>
+                <button type="button" disabled={!!busy} className="soft" data-testid="expiry-check"
+                  onClick={() => void submit({ action: 'refresh', id }, p)}>
+                  {renewUrgent || p.accessWithdrawn ? t('profiles.renewed') : t('profiles.checkExpiry')}
+                </button>
+              </div>}
             {(used > 0 || meta.totalBytes > 0) && <>
               <div className="run-track"><i style={{transform: 'scaleX(' + (meta.totalBytes ? Math.min(1, used / meta.totalBytes) : 0) + ')'}} /></div>
               <div className="flex justify-between gap-3">
@@ -324,7 +357,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
                 )}
               </div>
             </>}
-            {(hasDeviceInfo || meta.providerWebPageUrl) && (
+            {(hasDeviceInfo || meta.providerOrigin) && (
               <div className="quota-meta-row">
                 {hasDeviceInfo && (
                   <span data-testid="profile-device-limit" className={deviceAtLimit ? 'quota-device warn-text' : 'quota-device'}>
@@ -332,16 +365,16 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
                     {deviceText}
                   </span>
                 )}
-                {meta.providerWebPageUrl && (
+                {meta.providerOrigin && (
                   <button
                     type="button"
                     data-testid="profile-renew-btn"
                     data-urgent={renewUrgent ? 'true' : 'false'}
                     className="profile-renew"
-                    onClick={() => void onOpenSubscriptionUrl(id, 'renew')}
-                    title={t('profiles.renewTitle')}
+                    onClick={() => open('renew')}
+                    title={meta.providerOrigin}
                   >
-                    <span>{meta.renewLabel || t('profiles.renewBtn')}</span>
+                    <span>{cabinetLabel}</span>
                     <ExternalLink size={13} />
                   </button>
                 )}
@@ -360,6 +393,8 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
             <Toggle checked={p.autoUpdate} label={t('profiles.autoUpdateAria')} disabled={!!busy || !active}
               onChange={() => void submit({ action: 'edit', id, autoUpdate: !p.autoUpdate })} />
           </div>
+          {state.providerRulesEnabled && p.clashRules && !p.clashRules.approved &&
+            <p className="inline-warning"><AlertCircle size={16} />{t('profiles.reviewPending')}</p>}
           {meta.routingOffer && meta.routingOffer.totalRules > 0 && (
             <div className="profile-routing-row" data-testid="profile-routing-row">
               <div className="min-w-0 flex items-center gap-2">
@@ -440,7 +475,7 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
             </details>
           );
         })()}
-        <Disclosure open={!unreadable && !!meta.lastError}><div className="inline-warning"><AlertCircle size={16} />{meta.lastError}</div></Disclosure>
+        <Disclosure open={!unreadable && !cached && !!meta.lastError}><div className="inline-warning"><AlertCircle size={16} />{meta.lastError}</div><HelpButton /></Disclosure>
       </article>;
     })}
     {protocolStatus && !protocolStatus.clashRegistered && (
@@ -459,7 +494,23 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
       </div>
     )}
     {dialog && (dialog.mode === 'add' || dialog.mode === 'source') &&
-      <SourceDialog profile={selected} available={profiles.filter(p => !p.needsSource)} edit={edit} close={close} />}
+      <SourceDialog state={state} profile={selected} available={profiles.filter(p => !p.needsSource)} edit={edit} close={close} />}
+    {(dialog?.mode === 'support' || dialog?.mode === 'renew') && selected && (() => {
+      const kind = dialog.mode;
+      const origin = kind === 'support' ? selected.meta.supportOrigin : selected.meta.providerOrigin;
+      return origin && <Dialog title={t('profiles.openLink')} close={close}>
+        <div className="source-form" data-testid="provider-link">
+          <p>{t('profiles.linkWarning')}</p>
+          <strong dir="ltr" className="break-all">{origin}</strong>
+          <div className="dialog-actions">
+            <button type="button" className="soft" onClick={close}>{t('common.cancel')}</button>
+            <button type="button" className="primary" onClick={() => {
+              close(); void onOpenSubscriptionUrl(selected.id, kind, origin);
+            }}>{t('profiles.openLinkAction')}</button>
+          </div>
+        </div>
+      </Dialog>;
+    })()}
     {dialog?.mode === 'rename' && selected && <Dialog title={t('profiles.renameDialogTitle')} close={close}>
       <form className="source-form" onSubmit={e => { e.preventDefault(); void submit({ action: 'edit', id: selected.id, title: title.trim() }); }}>
         <label>{t('profiles.nameLabel')}<div className="field"><input maxLength={80} required value={title} autoFocus onChange={e => setTitle(e.target.value)} /></div></label>
@@ -544,9 +595,9 @@ export function Profiles({ state, edit, busy, done, lastRefresh, onOpenSubscript
             {t('profiles.removeServersGone', { title: selected.title })}
             {removing && t('profiles.removeNeedLinkAgain')}
           </p>
-          {selected.id === current && (
+          {usesMainSource(selected.id) && (
             <p className="warn-text">
-              {state.mainSelectionMode === 'PinnedServer'
+              {pinnedTo(selected.id, mainPin) || !mainPin && mainSources.length === 1 && mainSources.includes(selected.id)
                 ? t('profiles.removeMainBlocked')
                 : t('profiles.removeMainChanges')}
             </p>

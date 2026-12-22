@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Check, Fingerprint, SlidersHorizontal } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { RefreshGlyph } from '../motion';
@@ -28,10 +29,14 @@ export function ImportConfirmation({ prompt, busy, cancel, submit }: {
 }) {
   const { t } = useI18n();
   const { change } = prompt;
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => { panel.current?.focus(); }, [prompt.kind]);
   if (prompt.kind === 'identity') {
     const hwidConsent = prompt.consent;
     return (
-      <div className="hwid-consent-box" data-testid="hwid-consent-box">
+      <div ref={panel} tabIndex={-1} role="group"
+        aria-label={t(hwidConsent.renewal ? 'profiles.hwidRenewTitle' : 'profiles.hwidConsentTitle')}
+        className="hwid-consent-box" data-testid="hwid-consent-box">
         <div className="hwid-consent-head">
           <Fingerprint size={20} />
           <div>
@@ -73,7 +78,7 @@ export function ImportConfirmation({ prompt, busy, cancel, submit }: {
   const partialCount = partialConfirm.partialNodes;
   const incompatibleCount = partialConfirm.incompatibleNodes;
   return (
-    <div className="hwid-consent-box" data-testid="partial-compat-box">
+    <div ref={panel} tabIndex={-1} className="hwid-consent-box" data-testid="partial-compat-box">
       <div className="hwid-consent-head">
         <SlidersHorizontal size={20} />
         <div>

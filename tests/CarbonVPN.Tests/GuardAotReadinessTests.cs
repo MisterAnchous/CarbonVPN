@@ -121,22 +121,62 @@ public sealed class GuardAotReadinessTests
     }
 
     [Fact]
-    public void GuardProject_EnforcesAotAndTrimAnalyzersWithoutSuppressionsAndStaysManaged()
+    public async Task GuardProject_EnforcesAotAndTrimAnalyzersWithoutSuppressionsAndStaysManaged()
     {
         string repoRoot = ResolveRepoRoot();
-        string guardCsproj = File.ReadAllText(Path.Combine(repoRoot, "src", "CarbonVPN.Guard", "CarbonVPN.Guard.csproj"));
-        string coreProtocol = File.ReadAllText(Path.Combine(repoRoot, "src", "CarbonVPN.Core", "Protection", "CoreProtocol.cs"));
+        using var build = new System.Diagnostics.Process
+        {
+            StartInfo = new("dotnet")
+            {
+                WorkingDirectory = repoRoot, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                ArgumentList =
+                {
+                    "msbuild", "src/CarbonVPN.Guard/CarbonVPN.Guard.csproj", "-nologo", "-p:Configuration=Release", "-p:Platform=x64",
+                    "-getProperty:NoWarn,WarningsNotAsErrors,EnableTrimAnalyzer,EnableAotAnalyzer,EnableSingleFileAnalyzer,PublishAot,SuppressTrimAnalysisWarnings,RunAnalyzers,RunAnalyzersDuringBuild",
+                    "-getItem:Compile"
+                }
+            }
+        };
+        Assert.True(build.Start());
+        var output = build.StandardOutput.ReadToEndAsync();
+        var error = build.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        try { await build.WaitForExitAsync(timeout.Token); }
+        catch (OperationCanceledException) { if (!build.HasExited) build.Kill(); throw; }
+        Assert.True(build.ExitCode == 0, await error);
+        using var json = JsonDocument.Parse(await output);
+        var properties = json.RootElement.GetProperty("Properties");
+        string Value(string key) => properties.GetProperty(key).GetString()!.ToLowerInvariant();
+        foreach (string key in new[] { "EnableAotAnalyzer", "EnableTrimAnalyzer", "EnableSingleFileAnalyzer" })
+            Assert.Equal("true", Value(key));
+        foreach (string key in new[] { "RunAnalyzers", "RunAnalyzersDuringBuild" })
+            Assert.NotEqual("false", Value(key));
+        Assert.NotEqual("true", Value("PublishAot"));
+        Assert.NotEqual("true", Value("SuppressTrimAnalysisWarnings"));
+        foreach (string key in new[] { "NoWarn", "WarningsNotAsErrors" })
+            Assert.DoesNotContain("il", Value(key), StringComparison.Ordinal);
 
-        Assert.Contains("<EnableAotAnalyzer>true</EnableAotAnalyzer>", guardCsproj, StringComparison.Ordinal);
-        Assert.Contains("<EnableTrimAnalyzer>true</EnableTrimAnalyzer>", guardCsproj, StringComparison.Ordinal);
-        Assert.Contains("<EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>", guardCsproj, StringComparison.Ordinal);
-        Assert.DoesNotContain("<PublishAot>true</PublishAot>", guardCsproj, StringComparison.Ordinal);
-
-        Assert.Contains("[JsonSerializable(typeof(CoreIpcRequest))]", coreProtocol, StringComparison.Ordinal);
-        Assert.Contains("[JsonSerializable(typeof(CoreIpcResponse))]", coreProtocol, StringComparison.Ordinal);
-        Assert.DoesNotContain("pragma warning disable IL", coreProtocol, StringComparison.Ordinal);
-        Assert.DoesNotContain("UnconditionalSuppressMessage", coreProtocol, StringComparison.Ordinal);
+        var files = json.RootElement.GetProperty("Items").GetProperty("Compile").EnumerateArray()
+            .Select(item => item.GetProperty("FullPath").GetString()!).ToArray();
+        Assert.Contains(files, p => Path.GetFileName(p) == "CoreProtocol.cs");
+        Assert.Contains(files, p => Path.GetFileName(p) == "Program.cs");
+        foreach (string file in files)
+            Assert.False(SuppressesAnalyzer(File.ReadAllText(file)), file);
     }
+
+    private static bool SuppressesAnalyzer(string code) =>
+        System.Text.RegularExpressions.Regex.IsMatch(code,
+            @"(?im)^\s*#\s*pragma\s+warning\s+disable(?:[ \t]*$|[^\r\n]*\bIL\d+)|\b(?:Unconditional)?SuppressMessage(?:Attribute)?\s*\(");
+
+    [Theory]
+    [InlineData("#pragma warning disable IL2026", true)]
+    [InlineData("#pragma warning disable CS4000,IL3050", true)]
+    [InlineData("#pragma warning disable", true)]
+    [InlineData("[UnconditionalSuppressMessage(\"Trim\", \"IL2026\")]", true)]
+    [InlineData("#pragma warning disable CS4000", false)]
+    public void DetectsSuppressionInAnyCompiledSource(string code, bool expected) =>
+        Assert.Equal(expected, SuppressesAnalyzer(code));
 
     private static string ResolveRepoRoot()
     {

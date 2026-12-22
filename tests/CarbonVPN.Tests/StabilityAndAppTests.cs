@@ -19,6 +19,16 @@ namespace CarbonVPN.Tests;
 [Collection("ClashLoopback")]
 public sealed class StabilityAndAppTests
 {
+    [Theory]
+    [InlineData("invalid frame!")]
+    [InlineData("AAEC")]
+    public void InvalidCameraFrameHasOnlyLocalizedImageError(string frame)
+    {
+        var failure = Assert.Throws<InvalidDataException>(() => MainWindow.ReadCameraFrame(frame));
+        Assert.Equal(AppLocalization.T("app.qr.readImageFailed"), failure.Message);
+        Assert.DoesNotContain(frame, failure.Message);
+    }
+
     private const string SampleSeedYaml = """
         proxies:
           - name: "🇩🇪 Germany Frankfurt"
@@ -241,40 +251,57 @@ public sealed class StabilityAndAppTests
     {
         using IDisposable langScope = AppLocalization.BeginIsolatedDefaultScope(AppLanguages.Ru);
         string tempDir = CreateTempDir("dispose-clean");
-        string seedFile = Path.Combine(tempDir, "seed.yaml");
-        File.WriteAllText(seedFile, SampleSeedYaml, Encoding.UTF8);
-
         try
         {
-            VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir(), seedFile)
+            string seedFile = Path.Combine(tempDir, "seed.yaml");
+            File.WriteAllText(seedFile, "proxies:\n  - {name: Germany, type: socks5, server: 127.0.0.2, port: 34567}");
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var controller = new VpnController(tempDir, TestPaths.ResolveRuntimeDir(), seedFile)
             {
-                IsPreviewMode = true
+                IsSelfTestMode = true,
+                ProbeAdaptersAsync = (_, _) => Task.FromResult(new List<AdapterCandidate>()),
+                RecoveryProbeForTests = async (_, ct) =>
+                {
+                    entered.TrySetResult();
+                    try { await Task.Delay(Timeout.Infinite, ct); }
+                    finally { if (ct.IsCancellationRequested) cancelled.TrySetResult(); }
+                    return false;
+                }
             };
             await controller.InitializeAsync();
-            await controller.StartCoreAsync(bypassForeignCheck: true);
-
-            // Trigger concurrent snapshot reads, preview calibration, and repeated Dispose calls.
-            Task snapLoop = Task.Run(() =>
-            {
-                for (int i = 0; i < 50; i++)
-                {
-                    _ = controller.GetSnapshot();
-                }
-            });
-
-            await snapLoop;
+            var state = await controller.StartCoreAsync(bypassForeignCheck: true);
+            Assert.True(state.CoreRunning);
+            using var process = Process.GetProcessById(controller.CoreProcessId!.Value);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(cancelled.Task.IsCompleted);
+            Assert.All(await Task.WhenAll(Enumerable.Range(0, 50).Select(_ => Task.Run(controller.GetSnapshot))),
+                snapshot => Assert.True(snapshot.CoreRunning));
             controller.Dispose();
-            controller.Dispose(); // Idempotent second dispose must never throw.
+            controller.Dispose();
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(process.WaitForExit(3000));
+            Assert.False(File.Exists(Path.Combine(tempDir, "work", "config.yaml")));
         }
-        finally
-        {
-            CleanupDir(tempDir);
-        }
+        finally { CleanupDir(tempDir); }
     }
 
     [Fact]
     public async Task PingOrchestrator_CancelsInFlightPingAndDisposesManualSlotsCleanly()
     {
+        using var localOnly = new System.Net.Sockets.TcpListener(System.Net.Sockets.Socket.OSSupportsIPv6 ?
+            System.Net.IPAddress.IPv6Loopback : System.Net.IPAddress.Loopback, 0);
+        localOnly.Start();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using LocalHttpServer server = new((_, _) =>
+        {
+            entered.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(4));
+            return (200, "OK", [], """{"delay":24}"""u8.ToArray());
+        });
+        using MihomoApiClient api = new(server.Port, "synthetic");
+        bool connected = false;
         string tempDir = CreateTempDir("ping-dispose");
         try
         {
@@ -282,8 +309,9 @@ public sealed class StabilityAndAppTests
             AppConfig cfg = new();
             List<ServerNode> nodes =
             [
-                new() { Name = "Node-1", Server = "198.51.100.1", Port = 443 },
-                new() { Name = "Node-2", Server = "198.51.100.2", Port = 443 }
+                new() { Name = "Node-1", Server = "127.0.0.1", Port = 1 },
+                new() { Name = "Node-2", Server = ((System.Net.IPEndPoint)localOnly.LocalEndpoint).Address.ToString(),
+                    Port = ((System.Net.IPEndPoint)localOnly.LocalEndpoint).Port }
             ];
             using SemaphoreSlim opLock = new(1, 1);
 
@@ -293,14 +321,17 @@ public sealed class StabilityAndAppTests
                 ThrowIfDisposed = () => ObjectDisposedException.ThrowIf(disposed, typeof(PingOrchestrator)),
                 IsPreviewMode = () => false,
                 IsSelfTestMode = () => false,
-                IsCoreRunning = () => false,
-                GetLiveApiClient = () => null,
+                IsCoreRunning = () => connected,
+                GetLiveApiClient = () => connected ? api : null,
                 GetMihomoExePath = () => Path.Combine(tempDir, "missing-mihomo.exe"),
                 GetProbeWorkDir = () => Path.Combine(tempDir, "probe"),
                 GetConfig = () => cfg,
                 GetNodes = () => nodes,
                 GetCountries = () => [],
                 GetActiveMainNode = () => null,
+                GetRecoveryRoutes = () => [],
+                NetworkEpoch = () => 0,
+                AllowPlannedChecks = () => false,
                 IsPreferredHotspotInterfaceUp = () => true,
                 UpdateAdapters = _ => { },
                 TryAcquireOpLockZeroAsync = ct => opLock.WaitAsync(0, ct),
@@ -310,12 +341,21 @@ public sealed class StabilityAndAppTests
             });
 
             using CancellationTokenSource cts = new();
+            // A missing probe core must never contact a bare endpoint directly
+            // or report a TCP handshake as a verified path through its chain.
+            Assert.Null(await orchestrator.PingServerAsync("Node-2", cts.Token));
+            Assert.False(localOnly.Pending());
+            connected = true;
+            Assert.Null(await orchestrator.PingServerAsync("DIRECT", cts.Token));
+            Assert.False(entered.Task.IsCompleted);
             Task<int?> inFlight = orchestrator.PingServerAsync("Node-1", cts.Token);
-            await Task.Delay(50);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(inFlight.IsCompleted);
 
             disposed = true;
             orchestrator.Dispose();
             orchestrator.Dispose(); // Must be idempotent.
+            release.Set();
 
             int? result = await inFlight.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Null(result);
@@ -442,12 +482,14 @@ public sealed class StabilityAndAppTests
         App.App.CliOptions update = App.App.ParseArgs([
             "--apply-update",
             "--parent-pid", "4242",
+            "--staged-sha256", new string('b', 64),
             "--staged-file", "\"C:\\Temp\\CarbonVPN-Setup.exe\"",
             "--proxy-port", "10808",
             "--start-on-launch"
         ]);
         Assert.True(update.ApplyUpdate);
         Assert.Equal(4242, update.ParentPid);
+        Assert.Equal(new string('b', 64), update.StagedSha256);
         Assert.Equal(@"C:\Temp\CarbonVPN-Setup.exe", update.StagedUpdateFile);
         Assert.Equal(10808, update.ProxyPort);
         Assert.True(update.StartOnLaunch);
@@ -473,6 +515,48 @@ public sealed class StabilityAndAppTests
             Assert.Equal(running, copy.Path);
         }
         Assert.Null(SingleInstanceChannel.DescribeRunningCopy(current, running, _ => null));
+    }
+
+    [Fact]
+    public async Task RequestStopAsyncHonorsCallerCancellationWhenOpLockIsHeld()
+    {
+        string folder = CreateTempDir("stop-ct");
+        try
+        {
+            using var controller = new VpnController(folder, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
+            await controller.InitializeAsync();
+            var opLock = (SemaphoreSlim)typeof(VpnController)
+                .GetField("_opLock", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(controller)!;
+
+            await opLock.WaitAsync();
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(120));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                    () => controller.StopCoreAsync(cts.Token).WaitAsync(TimeSpan.FromSeconds(2)));
+            }
+            finally
+            {
+                opLock.Release();
+            }
+        }
+        finally { CleanupDir(folder); }
+    }
+
+    [Fact]
+    public void WindowsStartAllowsSearchHostAndSkipsUnavailableIpv6Family()
+    {
+        var processes = new[]
+        {
+            new CarbonVPN.App.WindowsStart.Owner(10, 1, "CarbonVPN"),
+            new CarbonVPN.App.WindowsStart.Owner(20, 1, "SearchHost")
+        };
+        var windows = new[] { new CarbonVPN.App.WindowsStart.Window(20, "Windows.UI.Core.CoreWindow") };
+        Assert.True(CarbonVPN.App.WindowsStart.IsQuiet(10, 1, processes, windows, []));
+        Assert.True(CarbonVPN.App.WindowsStart.IsOptionalTcpFamilyUnavailable(23, 50));
+        Assert.True(CarbonVPN.App.WindowsStart.IsOptionalTcpFamilyUnavailable(23, 232));
+        Assert.False(CarbonVPN.App.WindowsStart.IsOptionalTcpFamilyUnavailable(2, 50));
     }
 
     [Fact]
@@ -592,11 +676,29 @@ public sealed class StabilityAndAppTests
             MainVpnEnabled = true,
             MainConfirmed = true,
             MainCountryCode = "DE",
-            ConnectionMode = ConnectionModes.SystemProxy
+            ConnectionMode = ConnectionModes.SystemProxy,
+            SystemProxyActive = true
         });
         Assert.Equal(TrayController.TrayIconState.MainActive, activeIcon);
         Assert.Contains(AppLocalization.CountryName("DE", "DE", language), activeText);
         Assert.Contains(AppLocalization.T("app.tray.proxySuffix", language), activeText);
+
+        var working = stopped with { CoreRunning = true, MainVpnEnabled = true, MainConfirmed = true };
+        foreach (var (state, icon, key) in new[]
+        {
+            (working with { ConnectionMode = ConnectionModes.SystemProxy }, TrayController.TrayIconState.Stopped, "proxy.inactive"),
+            (working with { RecoveryIssue = "empty" }, TrayController.TrayIconState.Stopped, "recovery.checkRoute"),
+            (working with { RecoveryIssue = "failed" }, TrayController.TrayIconState.Stopped, "recovery.unconfirmed"),
+            (working with { RecoveryIssue = "retrying" }, TrayController.TrayIconState.Stopped, "recovery.retrying"),
+            (working with { RecoveryIssue = "tunnel" }, TrayController.TrayIconState.CoreOnly, "recovery.tunnel"),
+            (working with { MainDirect = true }, TrayController.TrayIconState.Stopped, "app.tray.status.direct")
+        })
+        {
+            var visual = TrayController.ComputeVisualState(state);
+            Assert.Equal(icon, visual.IconState);
+            Assert.Equal(AppLocalization.T(key, language), visual.StatusText);
+            Assert.NotEqual(key, visual.StatusText);
+        }
 
         var (tunnelsIcon, tunnelsText) = TrayController.ComputeVisualState(stopped with
         {
@@ -642,6 +744,8 @@ public sealed class StabilityAndAppTests
                 int exitCalls = 0;
                 bool confirmResult = false;
                 int confirmPrompts = 0;
+                string message = "";
+                bool changeGuard = false;
                 FakeTrayIconSurface iconSurface = new();
 
                 using TrayController tray = new(
@@ -659,9 +763,11 @@ public sealed class StabilityAndAppTests
                         return Task.CompletedTask;
                     },
                     iconSurface: iconSurface,
-                    guardConfirmOverride: (_, _) =>
+                    guardConfirmOverride: (prompt, _) =>
                     {
                         confirmPrompts++;
+                        message = prompt;
+                        if (changeGuard) controller.SetGuardEnabledForTests(false);
                         return Task.FromResult(confirmResult);
                     });
 
@@ -678,10 +784,15 @@ public sealed class StabilityAndAppTests
                 Assert.Equal(1, startCoreCalls);
                 Assert.True(tray.BuildMenuState().CoreRunning);
 
-                // DisconnectVpn stops core.
+                // Without Guard, warn about direct traffic before the rules stop.
+                await tray.DispatchMenuCommandAsync(TrayMenu.DisconnectVpn);
+                Assert.True(tray.BuildMenuState().CoreRunning);
+                Assert.Equal(1, confirmPrompts);
+                confirmResult = true;
                 await tray.DispatchMenuCommandAsync(TrayMenu.DisconnectVpn);
                 Assert.False(tray.BuildMenuState().CoreRunning);
-
+                Assert.Equal(2, confirmPrompts);
+                confirmPrompts = 0;
                 // Exit without Guard exits directly without prompt.
                 await tray.DispatchMenuCommandAsync(TrayMenu.Exit);
                 Assert.Equal(0, confirmPrompts);
@@ -712,6 +823,29 @@ public sealed class StabilityAndAppTests
                 Assert.Equal(4, confirmPrompts);
                 Assert.Equal(2, exitCalls);
 
+                // A modeless confirmation can remain open while the main
+                // window changes Guard. Do not apply a different consequence.
+                await tray.DispatchMenuCommandAsync(TrayMenu.ConnectVpn);
+                Assert.True(tray.BuildMenuState().CoreRunning);
+                changeGuard = true;
+                await tray.DispatchMenuCommandAsync(TrayMenu.Exit);
+                Assert.Equal(5, confirmPrompts);
+                Assert.Equal(2, exitCalls);
+                controller.SetGuardEnabledForTests(true);
+                await tray.DispatchMenuCommandAsync(TrayMenu.DisconnectVpn);
+                Assert.True(tray.BuildMenuState().CoreRunning);
+                Assert.Equal(6, confirmPrompts);
+                changeGuard = false;
+                await tray.DispatchMenuCommandAsync(TrayMenu.DisconnectVpn);
+                Assert.False(tray.BuildMenuState().CoreRunning);
+                Assert.Contains("IP", message);
+                Assert.Contains(AppLocalization.T("recovery.nextManual"), message);
+
+                var auto = controller.GetTrayState() with { AutostartEnabled = true, MainVpnEnabled = false };
+                Assert.Equal(AppLocalization.T("recovery.nextTunnels"), TrayController.NextStart(auto));
+                Assert.Equal(AppLocalization.T("recovery.nextLocked"), TrayController.NextStart(auto with { GuardEnabled = true }));
+                Assert.Equal(AppLocalization.T("recovery.nextAuto"), TrayController.NextStart(auto with { MainVpnEnabled = true }));
+
                 tray.Dispose();
                 Assert.True(iconSurface.Disposed);
 
@@ -724,6 +858,340 @@ public sealed class StabilityAndAppTests
         {
             CleanupDir(tempDir);
         }
+    }
+
+    [Fact]
+    public async Task TrayController_RefreshSubscription_ReportsOutcomesBusyGuardAndZeroSnapshots()
+    {
+        using IDisposable langScope = AppLocalization.BeginIsolatedDefaultScope(AppLanguages.En);
+        string tempDir = CreateTempDir("tray-refresh");
+        const string bodyV1 = """
+            proxies:
+              - name: "DE Alpha"
+                type: vless
+                server: 127.0.0.2
+                port: 31242
+                uuid: 11111111-1111-1111-1111-111111111111
+              - name: "FI Keep"
+                type: vless
+                server: 127.0.0.3
+                port: 31243
+                uuid: 22222222-2222-2222-2222-222222222222
+            """;
+        const string bodyV2 = """
+            proxies:
+              - name: "DE Alpha"
+                type: vless
+                server: 127.0.0.9
+                port: 31242
+                uuid: 11111111-1111-1111-1111-111111111111
+              - name: "FI Keep"
+                type: vless
+                server: 127.0.0.3
+                port: 31243
+                uuid: 22222222-2222-2222-2222-222222222222
+            """;
+
+        int statusCode = 200;
+        string responseBody = bodyV1;
+        int requestCount = 0;
+        ManualResetEventSlim? enteredServer = null;
+        ManualResetEventSlim? releaseServer = null;
+
+        using var server = new LocalHttpServer((_, _) =>
+        {
+            Interlocked.Increment(ref requestCount);
+            enteredServer?.Set();
+            releaseServer?.Wait(TimeSpan.FromSeconds(10));
+            return statusCode == 200
+                ? (200, "OK", [], Encoding.UTF8.GetBytes(responseBody))
+                : (statusCode, "Error", [], Encoding.UTF8.GetBytes("temporary failure"));
+        });
+
+        try
+        {
+            await RunOnStaDispatcherAsync(async dispatcher =>
+            {
+                using VpnController controller = new(tempDir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
+                await controller.InitializeAsync();
+                await controller.ManageSubscriptionAsync(new("add", Source: server.Origin, Title: "Panel"));
+                await controller.SetSimpleModeAsync(new(false));
+
+                List<TrayRefreshUpdate> updates = [];
+                controller.SubscriptionRefreshUpdated += updates.Add;
+
+                FakeTrayIconSurface iconSurface = new();
+                using TrayController tray = new(
+                    controller,
+                    dispatcher,
+                    showWindowAction: () => { },
+                    startCoreForTrayAction: _ => Task.FromResult(controller.GetTrayState()),
+                    exitApplicationAction: () => Task.CompletedTask,
+                    iconSurface: iconSurface);
+
+                long baselineSnapshots = controller.SnapshotBuildCount;
+
+                // 1. Successful refresh (unchanged catalog) still shows Info balloon and notifies UI, with 0 snapshots.
+                await tray.DispatchMenuCommandAsync(TrayMenu.RefreshSubscription);
+                Assert.Equal(baselineSnapshots, controller.SnapshotBuildCount);
+                Assert.Equal([TrayRefreshOutcomeKind.Started, TrayRefreshOutcomeKind.Succeeded], updates.Select(u => u.Kind));
+                var firstBalloon = Assert.Single(iconSurface.Balloons);
+                Assert.Equal(Forms.ToolTipIcon.Info, firstBalloon.Icon);
+                Assert.Equal(AppLocalization.T("app.tray.refreshDone"), firstBalloon.Message);
+
+                // 2. Successful refresh with updated endpoint commits new catalog and shows Info balloon.
+                updates.Clear();
+                iconSurface.Balloons.Clear();
+                responseBody = bodyV2;
+                await tray.DispatchMenuCommandAsync(TrayMenu.RefreshSubscription);
+                Assert.Equal(baselineSnapshots, controller.SnapshotBuildCount);
+                Assert.Equal([TrayRefreshOutcomeKind.Started, TrayRefreshOutcomeKind.Succeeded], updates.Select(u => u.Kind));
+                Assert.Single(iconSurface.Balloons);
+                Assert.Equal(Forms.ToolTipIcon.Info, iconSurface.Balloons[0].Icon);
+
+                // 3. Temporary HTTP 500 error reports SavedServers on BOTH first and repeated clicks.
+                statusCode = 500;
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    updates.Clear();
+                    iconSurface.Balloons.Clear();
+                    await tray.DispatchMenuCommandAsync(TrayMenu.RefreshSubscription);
+                    Assert.Equal([TrayRefreshOutcomeKind.Started, TrayRefreshOutcomeKind.SavedServers], updates.Select(u => u.Kind));
+                    Assert.True(updates[1].OpenProfiles);
+                    var balloon = Assert.Single(iconSurface.Balloons);
+                    Assert.Equal(Forms.ToolTipIcon.Warning, balloon.Icon);
+                    Assert.Equal(AppLocalization.T("app.tray.refreshSavedServers"), balloon.Message);
+                }
+
+                // 4. Hard failure (HTTP 404 panel refusal) reports Failed with OpenProfiles=true and Warning balloon.
+                statusCode = 404;
+                updates.Clear();
+                iconSurface.Balloons.Clear();
+                await tray.DispatchMenuCommandAsync(TrayMenu.RefreshSubscription);
+                Assert.Equal([TrayRefreshOutcomeKind.Started, TrayRefreshOutcomeKind.Failed], updates.Select(u => u.Kind));
+                Assert.True(updates[1].OpenProfiles);
+                var hardBalloon = Assert.Single(iconSurface.Balloons);
+                Assert.Equal(Forms.ToolTipIcon.Warning, hardBalloon.Icon);
+                Assert.Contains("Panel", hardBalloon.Message);
+
+                // 5. Busy guard disables only RefreshSubscription in tray menu and ignores overlapping clicks.
+                statusCode = 200;
+                updates.Clear();
+                iconSurface.Balloons.Clear();
+                using var entered = new ManualResetEventSlim(false);
+                using var release = new ManualResetEventSlim(false);
+                enteredServer = entered;
+                releaseServer = release;
+                try
+                {
+                    int beforeInFlight = Volatile.Read(ref requestCount);
+                    Task inFlight = tray.DispatchMenuCommandAsync(TrayMenu.RefreshSubscription);
+                    Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+                    TrayMenuState busyMenu = tray.BuildMenuState();
+                    Assert.True(busyMenu.RefreshingSubscriptions);
+                    IReadOnlyList<TrayMenuEntry> entries = TrayMenu.BuildEntries(busyMenu);
+                    Assert.Contains(entries, e => e.Command == TrayMenu.RefreshSubscription && e.Disabled);
+                    Assert.Contains(entries, e => e.Command == TrayMenu.ConnectVpn && !e.Disabled);
+
+                    // Second click while in-flight must be ignored.
+                    await tray.DispatchMenuCommandAsync(TrayMenu.RefreshSubscription);
+                    release.Set();
+                    await inFlight;
+
+                    Assert.Equal(beforeInFlight + 1, Volatile.Read(ref requestCount));
+                    Assert.False(tray.BuildMenuState().RefreshingSubscriptions);
+                    Assert.Equal([TrayRefreshOutcomeKind.Started, TrayRefreshOutcomeKind.Succeeded], updates.Select(u => u.Kind));
+                }
+                finally
+                {
+                    enteredServer = null;
+                    releaseServer = null;
+                    release.Set();
+                }
+            });
+        }
+        finally
+        {
+            CleanupDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task CatalogReload_ClosesStaleConnectionsOnModifiedNodeOnly()
+    {
+        var before = SubscriptionPipeline.Default.Parse("""
+            proxies:
+              - name: "DE Alpha"
+                type: vless
+                server: 127.0.0.2
+                port: 31242
+                uuid: 11111111-1111-1111-1111-111111111111
+              - name: "FI Keep"
+                type: vless
+                server: 127.0.0.3
+                port: 31243
+                uuid: 22222222-2222-2222-2222-222222222222
+            """).Nodes;
+        var after = SubscriptionPipeline.Default.Parse("""
+            proxies:
+              - name: "DE Alpha"
+                type: vless
+                server: 127.0.0.9
+                port: 31242
+                uuid: 11111111-1111-1111-1111-111111111111
+              - name: "FI Keep"
+                type: vless
+                server: 127.0.0.3
+                port: 31243
+                uuid: 22222222-2222-2222-2222-222222222222
+            """).Nodes;
+
+        HashSet<string> modified = CatalogIdentity.ChangedNodeNames(before, after);
+        Assert.Equal(["DE Alpha"], modified.ToArray());
+
+        List<string> closedIds = [];
+        string connectionsJson = """
+            {
+              "connections": [
+                { "id": "conn-modified", "chains": ["DE Alpha", "MAIN-VPN"], "metadata": { "host": "2ip.ru", "destinationIP": "195.201.201.32" } },
+                { "id": "conn-unchanged", "chains": ["FI Keep", "TUNNEL-1"], "metadata": { "host": "example.com", "destinationIP": "93.184.216.34" } },
+                { "id": "conn-direct", "chains": ["DIRECT"], "metadata": { "host": "local.test", "destinationIP": "192.168.1.5" } },
+                { "id": "conn-loopback", "chains": ["DE Alpha", "MAIN-VPN"], "metadata": { "host": "localhost", "destinationIP": "127.0.0.1" } }
+              ]
+            }
+            """;
+
+        using var apiServer = new LocalHttpServer((path, _) =>
+        {
+            if (string.Equals(path, "/connections", StringComparison.Ordinal))
+                return (200, "OK", [], Encoding.UTF8.GetBytes(connectionsJson));
+            if (path.StartsWith("/connections/", StringComparison.Ordinal))
+            {
+                closedIds.Add(path["/connections/".Length..]);
+                return (204, "No Content", [], []);
+            }
+            return (404, "Not Found", [], []);
+        });
+
+        using var api = new MihomoApiClient(apiServer.Port, "secret");
+        var routing = new RoutingEngine();
+        await routing.CloseMainConnectionsBestEffortAsync(
+            api,
+            isRunning: true,
+            new AppConfig(),
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["MAIN-VPN"] = "DE Alpha", ["TUNNEL-1"] = "FI Keep" },
+            CancellationToken.None,
+            modified);
+
+        Assert.Equal(["conn-modified"], closedIds);
+    }
+
+    [Fact]
+    public void TrayClicksBelongToTheirOwnNotificationEvenAfterFailuresAndDismissals()
+    {
+        var actions = new TrayBalloonActions();
+        List<string> opened = [];
+        actions.Send(() => true, () => opened.Add("profiles"));
+        actions.Send(() => false, () => opened.Add("unsent"));
+        actions.Send(() => true, () => opened.Add("dismissed"));
+        actions.Send(() => true, () => opened.Add("help"));
+        actions.Complete(true);
+        Assert.Equal(["profiles"], opened);
+        actions.Complete(false);
+        actions.Complete(true);
+        actions.Send(() => true, () => opened.Add("stale"));
+        actions.Clear();
+        actions.Complete(true);
+        Assert.Equal(["profiles", "help"], opened);
+
+        // Sending more than 16 unacknowledged balloons must evict the oldest entry instead of going permanently silent.
+        int published = 0;
+        for (int i = 0; i < 20; i++)
+        {
+            int idx = i;
+            actions.Send(() => { published++; return true; }, () => opened.Add($"n{idx}"));
+        }
+        Assert.Equal(20, published);
+        opened.Clear();
+        actions.Complete(true);
+        Assert.Equal(["n4"], opened);
+    }
+
+    [Fact]
+    public async Task SuspendedWindowDeliversCommandsOnceInOrderAndCancelsReviewOnClose()
+    {
+        string folder = CreateTempDir("window-events");
+        try
+        {
+            await RunOnStaDispatcherAsync(async _ =>
+            {
+                using var app = new VpnController(folder, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
+                await app.InitializeAsync();
+                var delivered = new List<string>();
+                string? importToken = null;
+                bool blocked = false;
+                var window = new MainWindow(app, _ => throw new InvalidOperationException(),
+                    _ => throw new InvalidOperationException(), preferencesDataDir: folder)
+                {
+                    SkipWebViewInitForTests = true,
+                    WebMessageSinkForTests = json =>
+                    {
+                        if (blocked) return false;
+                        using var doc = JsonDocument.Parse(json);
+                        var message = doc.RootElement;
+                        string name = message.GetProperty("event").GetString()!;
+                        if (name == "deepLinkImport") importToken = message.GetProperty("data").GetProperty("token").GetString();
+                        if (name == "toast") delivered.Add("toast:" + message.GetProperty("data").GetProperty("kind").GetString());
+                        if (name is "openHelp" or "openProfiles" or "deepLinkImport") delivered.Add(name);
+                        return true;
+                    }
+                };
+                window.PrepareForBackgroundTest();
+                window.ShowAndActivate();
+                try
+                {
+                    Assert.True((await window.HandleIpcMessageAsync("""{"action":"getState"}""")).Ok);
+                    Assert.True((await window.HandleIpcMessageAsync("""{"action":"uiReady"}""")).Ok);
+                    using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                    listener.Start();
+                    var endpoint = (System.Net.IPEndPoint)listener.LocalEndpoint;
+                    var url = Uri.EscapeDataString($"http://127.0.0.1:{endpoint.Port}/synthetic");
+                    window.SetWebViewSuspendingForTests(true);
+                    window.ShowHelp();
+                    window.HandleIncomingDeepLink("carbonvpn://install-config?url=not-a-valid-url");
+                    window.HandleIncomingDeepLink("carbonvpn://install-config?url=" + url);
+                    window.ShowProfiles();
+                    Assert.Empty(delivered);
+                    window.SetWebViewSuspendingForTests(false);
+                    blocked = true;
+                    window.TriggerActivityChangedForTests();
+                    Assert.Empty(delivered);
+                    blocked = false;
+                    window.TriggerActivityChangedForTests();
+                    window.TriggerActivityChangedForTests();
+                    Assert.Equal(["openHelp", "toast:error", "deepLinkImport", "openProfiles"], delivered);
+                    Assert.False(string.IsNullOrEmpty(importToken));
+                    var review = window.HandleIpcMessageAsync(JsonSerializer.Serialize(new
+                    {
+                        action = "reviewImport", payload = new { action = "add", importToken }
+                    }));
+                    using var pending = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(4));
+                    Assert.False(review.IsCompleted);
+                    window.AllowClose = true;
+                    window.Close();
+                    Assert.False((await review.WaitAsync(TimeSpan.FromSeconds(3))).Ok);
+                    window.ShowHelp();
+                    Assert.Equal(4, delivered.Count);
+                    Assert.Empty(app.GetSnapshot().Subscriptions);
+                }
+                finally
+                {
+                    if (window.IsVisible) { window.AllowClose = true; window.Close(); }
+                }
+            });
+        }
+        finally { CleanupDir(folder); }
     }
 
     [Fact]
@@ -747,7 +1215,7 @@ public sealed class StabilityAndAppTests
                 MainWindow window = new(
                     controller,
                     startCoreHandler: bypass => controller.StartCoreAsync(bypass),
-                    installUpdateHandler: () => Task.FromResult(controller.GetSnapshot()),
+                    installUpdateHandler: _ => Task.FromResult(controller.GetSnapshot()),
                     prewarmedEnvironmentTask: null,
                     preferencesDataDir: tempDir)
                 {

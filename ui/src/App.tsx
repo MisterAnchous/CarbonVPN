@@ -1,7 +1,7 @@
 import { Dialog } from './components/Controls';
 import { Reports } from './components/Reports';
 import { checkDemoUpdate, installDemoUpdate, runDemoGeminiCalibration } from './demoActions';
-import { editDemoProfile } from './subscriptions';
+import { editDemoProfile, hasSavedList } from './subscriptions';
 import { serverId } from './utils/servers';
 import { usePingEvents } from './ping';
 import { recordTraffic, useTrafficSession } from './components/Traffic';
@@ -19,12 +19,15 @@ import { RadarView } from './components/RadarView';
 import { Statistics } from './components/Statistics';
 import { DnsView } from './components/DnsView';
 import { ServersSettingsView } from './components/ServersSettingsView';
+import { VpsWizard } from './components/VpsWizard';
+import './studio.css';
 import { GameView } from './components/GameView';
 import { Sidebar } from './components/Sidebar';
 import { ToastStack } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
 import { GuardNotice } from './components/GuardCard';
-import { FirstConnection } from './components/FirstConnection';
+import { ConnectionHelp } from './components/ConnectionHelp';
+import { HelpContext } from './components/Diagnostics';
 import { SimpleHome } from './components/SimpleMode';
 import { ImportConfirmation, importPrompt, type ImportPrompt } from './components/ImportConfirmation';
 import { SourceDialog } from './components/SourceDialog';
@@ -41,6 +44,7 @@ import type {
 } from './types';
 
 function sameRoutingTelemetry(prev: AppStateSnapshot, packet: Partial<Telemetry>): boolean {
+  if (packet.systemProxyActive !== undefined && packet.systemProxyActive !== prev.systemProxyActive) return false;
   if (packet.activeMainNode !== undefined && packet.activeMainNode !== prev.activeMainNode) return false;
   if (packet.mainBlocked !== undefined && packet.mainBlocked !== prev.mainBlocked) return false;
   if (packet.mainConfirmed !== undefined && packet.mainConfirmed !== prev.mainConfirmed) return false;
@@ -78,10 +82,14 @@ export const App: React.FC = () => {
   const { toasts, pushToast, dismissToast, showError } = useToasts();
   const pageRef = useRef<HTMLDivElement>(null);
   const [refreshDone, setRefreshDone] = useState(0);
-  const [welcome, setWelcome] = useState<'source' | 'connect' | null>(null);
-  const [profileBusy, setProfileBusy] = useState<string | null>(null);
-  const profileBusyRef = useRef(profileBusy);
-  profileBusyRef.current = profileBusy;
+  const [welcome, setWelcome] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const showHelp = useCallback(() => setHelpOpen(true), []);
+  useEffect(() => bridge.onOpenHelp(showHelp), [showHelp]);
+  const [profileRequest, setProfileRequest] = useState<Pick<SubscriptionChange, 'id' | 'action'> | null>(null);
+  const [trayRefreshing, setTrayRefreshing] = useState(false);
+  const profileBusy = profileRequest ? profileRequest.id ?? '*' : null;
+  const profileBusyRef = useRef(false);
   const [refreshPrompt, setRefreshPrompt] = useState<ImportPrompt | null>(null);
   const [lastRefresh, setLastRefresh] = useState<string>();
   const [pendingDeepLink, setPendingDeepLink] = useState<ImportPreview | null>(null);
@@ -111,12 +119,13 @@ export const App: React.FC = () => {
   useEffect(
     () =>
       bridge.onTelemetry((packet) => {
-        if (!stateRef.current.coreRunning) return;
+        if (!stateRef.current.coreRunning || (packet.sequence ?? 0) < (stateRef.current.sequence ?? 0)) return;
         recordTraffic(packet);
         setState((prev) => {
-          if (!prev.coreRunning || sameRoutingTelemetry(prev, packet)) return prev;
+          if (!prev.coreRunning || (packet.sequence ?? 0) < (prev.sequence ?? 0) || sameRoutingTelemetry(prev, packet)) return prev;
           return {
             ...prev,
+            ...(packet.systemProxyActive !== undefined ? { systemProxyActive: packet.systemProxyActive } : {}),
             ...(packet.activeMainNode !== undefined ? { activeMainNode: packet.activeMainNode } : {}),
             ...(packet.mainBlocked !== undefined ? { mainBlocked: packet.mainBlocked } : {}),
             ...(packet.mainConfirmed !== undefined ? { mainConfirmed: packet.mainConfirmed } : {}),
@@ -171,6 +180,22 @@ export const App: React.FC = () => {
         setPendingDeepLink(preview);
       }
     });
+    const unsubSubRefresh = bridge.onSubscriptionRefresh((ev) => {
+      if (!active) return;
+      if (ev.phase === 'started') {
+        setTrayRefreshing(true);
+        return;
+      }
+      setTrayRefreshing(false);
+      if (ev.phase === 'succeeded') {
+        setLastRefresh('*');
+        setRefreshDone(n => n + 1);
+      } else if (ev.phase === 'savedServers') {
+        pushToast({ kind: 'info', message: ev.message || translate('profiles.savedServers') });
+      } else if (ev.phase === 'failed' && ev.message) {
+        pushToast({ kind: 'error', message: ev.message });
+      }
+    });
 
     bridge
       .getState()
@@ -180,19 +205,17 @@ export const App: React.FC = () => {
             || typeof snapshot.coreRunning !== 'boolean') throw new Error(translate('app.loadStateFailed'));
           setState(snapshot);
           const current = (snapshot.sequence ?? 0) >= (stateRef.current.sequence ?? 0);
-          if (current && snapshot.firstRun) setWelcome('source');
-          if (current && snapshot.appUpdate && snapshot.appUpdate.status !== 'idle' && !presentation.initialSession?.tunnelDraft) {
+          if (current && snapshot.firstRun) setWelcome(true);
+          if (current && snapshot.appUpdate && snapshot.appUpdate.status !== 'idle' &&
+              !snapshot.appUpdate.checkUnavailable && !presentation.initialSession?.tunnelDraft) {
             setCategory(4);
             setActiveTab('settings');
           }
           setLoaded(true);
         }
       })
-      .catch((err: unknown) => {
-        if (!active) return;
-        bridge.notifyUiFailed();
-        const msg = err instanceof Error ? err.message : translate('app.loadStateFailed');
-        pushToast({ kind: 'error', message: msg });
+      .catch(() => {
+        if (active) bridge.notifyUiFailed();
       })
       .finally(() => {
         if (active) setIsInitialLoading(false);
@@ -203,7 +226,7 @@ export const App: React.FC = () => {
       .then((pending) => {
         if (!active || !pending) return;
         if (pending.preview) {
-          setPendingDeepLink(pending.preview);
+          setPendingDeepLink(current => current ?? pending.preview);
         } else if (pending.error) {
           pushToast({ kind: 'error', message: pending.error });
         }
@@ -216,18 +239,18 @@ export const App: React.FC = () => {
       unsubRadar();
       unsubToast();
       unsubDeepLink();
+      unsubSubRefresh();
     };
   }, [isNative, pushToast]);
 
 
-  const editSubscription = useCallback(async (change: SubscriptionChange) => {
+  const editSubscription = useCallback(async (change: SubscriptionChange, reviewToken?: string) => {
     if (profileBusyRef.current) throw new Error(translate('app.waitRefreshFinish'));
-    const token = change.id ?? '*';
-    profileBusyRef.current = token;
-    setProfileBusy(token);
+    profileBusyRef.current = true;
+    setProfileRequest({ id: change.id, action: change.action });
     try {
       const result = isNative
-        ? await bridge.manageSubscription(change)
+        ? reviewToken ? await bridge.acceptImport(reviewToken, { autoUpdate: change.autoUpdate }) : await bridge.manageSubscription(change)
         : editDemoProfile(stateRef.current, change);
       setState(result);
       if (change.action === 'retryLocal' && result.subscriptions?.some(p =>
@@ -237,15 +260,19 @@ export const App: React.FC = () => {
       if (change.action === 'refresh' && change.hwidConsent !== false) {
         const failed = result.subscriptions?.filter(p =>
           (change.id ? p.id === change.id : p.enabled) && p.meta.lastError);
-        if (failed?.length) throw new Error(failed.map(p => p.title + ' — ' + p.meta.lastError).join(' · '));
+        if (failed?.length && failed.every(hasSavedList)) {
+          pushToast({ kind: 'info', message: translate('profiles.savedServers') });
+          return;
+        }
+        if (failed?.length) throw new Error(failed.filter(p => !hasSavedList(p)).map(p => p.title + ' — ' + p.meta.lastError).join(' · '));
         setLastRefresh(change.id ?? '*');
         setRefreshDone(n => n + 1);
       }
     } finally {
-      profileBusyRef.current = null;
-      setProfileBusy(null);
+      profileBusyRef.current = false;
+      setProfileRequest(null);
     }
-  }, [isNative]);
+  }, [isNative, pushToast]);
 
   const refreshProfiles = useCallback(async (change: SubscriptionChange) => {
     try {
@@ -271,9 +298,11 @@ export const App: React.FC = () => {
           ...prev,
           servers: prev.servers.map((s) => (serverId(s) === res.name ? { ...s, pingMs: res.pingMs } : s)),
         }));
+        return res.pingMs;
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : translate('app.pingError');
         pushToast({ kind: 'error', message: msg });
+        return null;
       }
     } else {
       const mockPing = 25 + Math.floor(Math.random() * 65);
@@ -281,12 +310,13 @@ export const App: React.FC = () => {
         ...prev,
         servers: prev.servers.map((s) => (serverId(s) === name ? { ...s, pingMs: mockPing } : s)),
       }));
+      return mockPing;
     }
   }, [isNative, pushToast]);
 
-  const handleSaveTunnel = useCallback(async (rule: TunnelRule) => {
+  const handleSaveTunnel = useCallback(async (rule: TunnelRule, confirmDirect = false) => {
     if (isNative) {
-      return runAction(() => bridge.saveTunnel(rule));
+      return runAction(() => bridge.saveTunnel(rule, confirmDirect));
     } else {
       setState((prev) => {
         const exists = prev.tunnels.some((t) => t.id === rule.id);
@@ -389,26 +419,6 @@ export const App: React.FC = () => {
     });
   }, [isNative, runAction]);
 
-  const handleToggleTunnelHidden = useCallback(async (rule: TunnelRule) => {
-    const nextHidden = !rule.isHidden;
-    if (isNative) {
-      await runAction(() => bridge.setTunnelHidden(rule.id, nextHidden));
-    } else {
-      setState((prev) => ({
-        ...prev,
-        tunnels: prev.tunnels.map((t) =>
-          t.id === rule.id ? { ...t, isHidden: nextHidden, enabled: nextHidden ? false : t.enabled } : t,
-        ),
-      }));
-      pushToast({
-        kind: nextHidden ? 'info' : 'success',
-        message: nextHidden
-          ? translate('app.demo.tunnelHidden', { name: rule.name })
-          : translate('app.demo.tunnelRestored', { name: rule.name }),
-      });
-    }
-  }, [isNative, pushToast, runAction]);
-
   const handleLoadRunningApps = useCallback(async (): Promise<RunningAppInfo[]> => {
     if (isNative) {
       try {
@@ -446,7 +456,10 @@ export const App: React.FC = () => {
           enabled: true,
           alwaysOn: true,
           killSwitch: false,
-          routeMode: params.routeMode ?? 'MoscowAuto',
+          routeMode: params.routeMode ?? 'MainVpn',
+          processPaths: params.processPath ? [params.processPath] : [],
+          exactDomains: params.exactDomains,
+          recovery: params.profileId ? { enabled: false, restricted: false, countries: [], profileIds: [params.profileId] } : undefined,
           targetKey: params.targetKey ?? '',
           processes: params.processName ? [params.processName] : [],
           domains: params.host && !/^\d+\.\d+\.\d+\.\d+$/.test(params.host) ? [params.host] : [],
@@ -581,9 +594,9 @@ export const App: React.FC = () => {
     }
   }, [isNative, runAction]);
 
-  const handleRunGeminiCalibration = useCallback(async () => {
+  const handleRunGeminiCalibration = useCallback(async (switchServer: boolean) => {
     if (isNative) {
-      await runAction(() => bridge.runGeminiCalibration());
+      await runAction(() => switchServer ? bridge.switchGeminiServer() : bridge.runGeminiCalibration());
     } else {
       if (!stateRef.current.geminiCalibration?.enabled) return;
       await runDemoGeminiCalibration(stateRef.current, setState);
@@ -598,9 +611,9 @@ export const App: React.FC = () => {
     }
   }, [isNative, runAction]);
 
-  const handleInstallAppUpdate = useCallback(async () => {
+  const handleInstallAppUpdate = useCallback(async (version: string, sha256: string) => {
     if (isNative) {
-      await runAction(() => bridge.installAppUpdate());
+      await runAction(() => bridge.installAppUpdate(version, sha256));
     } else {
       await installDemoUpdate(stateRef.current, setState);
     }
@@ -620,10 +633,10 @@ export const App: React.FC = () => {
     }
   }, [isNative, pushToast]);
 
-  const handleOpenSubscriptionUrl = useCallback(async (id: string, kind: 'renew' | 'support') => {
+  const handleOpenSubscriptionUrl = useCallback(async (id: string, kind: 'renew' | 'support', origin: string) => {
     if (isNative) {
       try {
-        await bridge.openSubscriptionUrl(id, kind);
+        await bridge.openSubscriptionUrl(id, kind, origin);
       } catch (err: unknown) {
         pushToast({
           kind: 'error',
@@ -633,11 +646,6 @@ export const App: React.FC = () => {
       return;
     }
 
-    const profile = stateRef.current.subscriptions?.find((p) => p.id === id);
-    const url = kind === 'renew' ? profile?.meta.providerWebPageUrl : profile?.meta.supportUrl;
-    if (url) {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    }
   }, [isNative, pushToast]);
 
   const handleSetAntiDpiSettings = useCallback(async (params: AntiDpiSettingsPayload) => {
@@ -663,22 +671,6 @@ export const App: React.FC = () => {
     }
   }, [isNative]);
 
-  const handlePingTunnelTarget = useCallback(async (rule: TunnelRule) => {
-    const mainCc = stateRef.current.mainCountryCode.toUpperCase();
-    const target =
-      rule.routeMode === 'PinnedServer'
-        ? rule.targetKey
-        : rule.routeMode === 'MoscowAuto'
-          ? 'MOSCOW-AUTO'
-          : rule.routeMode === 'CountryAuto'
-            ? `COUNTRY_${(rule.targetKey || mainCc).toUpperCase()}`
-            : rule.routeMode === 'MainVpn'
-              ? `COUNTRY_${mainCc}`
-              : '';
-    if (!target) return;
-    await handlePingServer(target);
-  }, [handlePingServer]);
-
   const handleWindowAction = useCallback((action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') => {
     if (isNative) {
       if (action === 'minimize' || action === 'close' || action === 'hideToTray') flushSession();
@@ -700,6 +692,16 @@ export const App: React.FC = () => {
     navigate('settings');
     mainRef.current?.scrollTo(0, 0);
   }, [navigate]);
+
+  const openGuard = useCallback(() => {
+    setCategory(0);
+    navigate('settings');
+    requestAnimationFrame(() => {
+      const card = document.getElementById('guard-card');
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: 'center' });
+    });
+  }, [navigate, setCategory]);
 
   const handleShowPing = useCallback(() => {
     navigate('dashboard');
@@ -730,13 +732,15 @@ export const App: React.FC = () => {
     navigate('settings');
   }, [navigate]);
 
+  useEffect(() => bridge.onOpenProfiles(handleOpenProfiles), [handleOpenProfiles]);
+
   const handleSetChromeCompatibility = useCallback((enabled: boolean) => {
     if (isNative) void runAction(() => bridge.setChromeCompatibility(enabled));
     else setState((prev) => ({ ...prev, chromeCompatibilityEnabled: enabled }));
   }, [isNative, runAction]);
 
-  const handleSetProviderRules = useCallback((enabled: boolean) => {
-    if (isNative) void runAction(() => bridge.setProviderRules(enabled));
+  const handleSetProviderRules = useCallback((enabled: boolean, reviewed?: string[]) => {
+    if (isNative) void runAction(() => bridge.setProviderRules(enabled, reviewed));
     else setState((prev) => ({ ...prev, providerRulesEnabled: enabled }));
   }, [isNative, runAction]);
 
@@ -824,30 +828,53 @@ export const App: React.FC = () => {
     >
       <PresentationContext.Provider value={presentation}>
       <DeepSleepBlockerContext.Provider value={adjustModalBlocker}>
+      <HelpContext.Provider value={showHelp}>
       <div className="h-screen w-screen flex flex-col shell text-zinc-100 overflow-hidden">
         <TopBar
           state={state}
           showMode={!state.simpleMode && activeTab !== 'dashboard'}
           isNativeHost={isNative}
           refreshDone={refreshDone}
-          isRefreshingSub={profileBusy === "*"}
-          busy={!!profileBusy}
+          isRefreshingSub={profileRequest?.action === 'refresh' || trayRefreshing}
+          busy={!!profileBusy || trayRefreshing}
+          onHelp={showHelp}
           onRefreshSubscription={handleRefreshSubClick}
           onWindowAction={handleWindowAction}
         />
 
-        {state.simpleMode ?
-          <SimpleHome state={state} update={setState} openProfiles={handleOpenProfiles}
+        {activeTab === 'dashboard' && !welcome && !pendingDeepLink && !isBusyCore &&
+          state.offerAppMaintenance && state.appMaintenance === 'manual' && !!state.subscriptions?.length &&
+          !state.lastError && !state.recentIssue?.active && !state.starting && !state.waitingForNetwork &&
+          !state.mainBlocked && (!state.guardEnabled || state.guardState === 'connected') &&
+          (!state.coreRunning || state.mainConfirmed) && (
+          <section aria-label={t('updates.background')} data-maintenance-offer=""
+            className="flex shrink-0 items-center flex-wrap gap-3 px-5 py-3 bg-zinc-900 text-sm">
+            <p className="flex-1 min-w-48">{t('updates.offer')}</p>
+            <button type="button" className="soft" onClick={() => { setCategory(4); navigate('settings'); }}>
+              {t('updates.configure')}
+            </button>
+            <button type="button" className="soft" onClick={() => {
+              if (isNative) void runAction(() => bridge.setAppMaintenance('manual'));
+              else setState(prev => ({ ...prev, offerAppMaintenance: false }));
+            }}>{t('updates.keepManual')}</button>
+          </section>
+        )}
+
+        {state.simpleMode && activeTab !== 'settings' ?
+          <SimpleHome mainRef={mainRef} state={state} assign={handleReassignRadarItem}
+            undo={() => runAction(() => bridge.undoRoute())} openProfiles={handleOpenProfiles}
+            openGuard={openGuard} openSettings={() => { setCategory(0); navigate('settings'); }}
+            add={() => setWelcome(true)}
             start={() => state.coreRunning ? void handleToggleMainVpn(true) : void handleStartCore()}
             stop={() => void handleStopCore()} busy={isBusyCore} error={powerMessage} />
           : <div className="flex-1 flex min-h-0">
-          <Sidebar
+          {!state.simpleMode && <Sidebar
             activeTab={activeTab}
             onSelectTab={navigate}
             openSubscription={handleOpenSubscriptionTab}
             showPing={handleShowPing}
             state={state}
-          />
+          />}
 
           <main ref={mainRef} className="flex-1 overflow-y-auto px-5 py-5 sm:px-7 sm:py-6">
             <div
@@ -855,10 +882,7 @@ export const App: React.FC = () => {
               data-direction={direction}
               ref={pageRef}
             >
-              {activeTab === 'dashboard' && <GuardNotice state={state} open={() => {
-                setCategory(0); navigate('settings');
-                requestAnimationFrame(() => document.getElementById('guard-card')?.scrollIntoView({ block: 'center' }));
-              }} />}
+              {activeTab === 'dashboard' && <GuardNotice state={state} open={openGuard} />}
               {state.lastError &&
                 activeTab !== 'dashboard' &&
                 state.lastError !== state.subscription.lastError && (
@@ -882,14 +906,13 @@ export const App: React.FC = () => {
                   onRecheckForeignVpn={handleRecheckForeignVpn}
                   onToggleMainVpn={handleToggleMainVpn}
                   onSelectAndConnectServer={handleSelectAndConnectServer}
-                  onToggleHotspotLte={handleToggleHotspotLte}
                   onPingServer={handlePingServer}
                   view={dashboardView.current}
                   goRadar={handleGoRadar}
                   goStatistics={handleGoStatistics}
                   goTunnels={handleGoTunnels}
                   goFaceit={handleGoFaceit}
-                  error={powerMessage || (!state.foreignVpn.hasConflict && state.lastError) || ''}
+                  error={powerMessage || (state.lastError !== state.foreignVpn.summary && state.lastError) || ''}
                   onSetFavoriteServers={handleSetFavoriteServers}
                   editSubscription={editSubscription}
                   openProfiles={handleOpenProfiles}
@@ -904,15 +927,15 @@ export const App: React.FC = () => {
                   initialDraft={tunnelDraft}
                   onDraftChange={setTunnelDraft}
                   onSaveTunnel={handleSaveTunnel}
+                  onUndo={() => runAction(() => bridge.undoRoute())}
                   onToggleFavorite={handleToggleTunnelFavorite}
-                  onToggleHidden={handleToggleTunnelHidden}
                   onReorderTunnels={handleReorderTunnels}
                   onCreateChain={(first, exit) => runAction(() => bridge.createChain(first, exit))}
                   onDeleteChain={(id) => runAction(() => bridge.deleteChain(id))}
                   onApplyPriority={(ids) => runAction(() => bridge.applyPriority(ids))}
                   onDeleteTunnel={handleDeleteTunnel}
                   onLoadRunningApps={handleLoadRunningApps}
-                  onPingTunnelTarget={handlePingTunnelTarget}
+                  onPingServer={handlePingServer}
                 />
               )}
 
@@ -951,20 +974,24 @@ export const App: React.FC = () => {
                 </div>
               )}
 
+              {activeTab === 'vps' && <VpsWizard state={state} connect={handleSelectAndConnectServer} disconnect={(guard) => void handleToggleMainVpn(false, guard)} sync={setState} />}
               {activeTab === 'game' && <GameView state={state} openProfiles={handleOpenProfiles} />}
+              {activeTab === 'settings' && state.simpleMode &&
+                <button type="button" className="soft" data-testid="simple-back" onClick={() => navigate('dashboard')}>{t('simple.home')}</button>}
               {activeTab === 'settings' && (
                 <ServersSettingsView
-                  category={category}
+                  category={state.simpleMode && category === 3 ? 0 : category}
                   onCategory={setCategory}
+                  onOpenTunnels={handleGoTunnels}
                   refreshDone={refreshDone}
                   profileBusy={profileBusy}
                   lastRefresh={lastRefresh}
                   editSubscription={editSubscription}
                   onSnapshot={setState}
                   state={state}
-                  onToggleHidden={handleToggleTunnelHidden}
                   isBusyCore={isBusyCore}
                   onSetConnectionMode={handleSetConnectionMode}
+                  onToggleHotspotLte={handleToggleHotspotLte}
                   onSetAutostart={handleSetAutostart}
                   onSetChromeCompatibility={handleSetChromeCompatibility}
                   onSetAutoPing={handleSetAutoPing}
@@ -990,31 +1017,47 @@ export const App: React.FC = () => {
           </main>
         </div>}
 
-        {welcome === 'source' ? (
-          <SourceDialog initialPreview={pendingDeepLink} customDataFolder={state.customDataFolder && !state.isPreviewMode}
+        {loaded && (welcome || (pendingDeepLink && state.initialSetupPending)) ? (
+          <SourceDialog state={state} initialPreview={pendingDeepLink}
+            settings={() => { setCategory(0); navigate('settings'); }} customDataFolder={state.customDataFolder && !state.isPreviewMode}
             withoutSubscription={() => { setCategory(6); navigate('settings'); }}
             edit={editSubscription}
-            welcome={async token => {
-              setState(await bridge.acceptImport(token));
-              setPendingDeepLink(null);
-              setWelcome('connect');
+            welcome={async (token, options) => {
+              let next = await bridge.acceptImport(token, { setup: {
+                autoUpdate: options.autoUpdate, recovery: options.recovery, allowMetered: options.allowMetered,
+              } });
+              setState(next);
+              setPendingDeepLink(current => current?.token === pendingDeepLink?.token ? null : current);
+              setWelcome(false);
+              navigate('dashboard');
+              try {
+                if (options.mode !== next.connectionMode) {
+                  next = await bridge.setConnectionMode(options.mode);
+                  setState(next);
+                  if (next.connectionMode !== options.mode || next.lastError) throw Error(next.lastError || t('start.failed'));
+                }
+                if (next.autostartEnabled !== options.autostart &&
+                    (next.autostartStatus === 'off' || next.autostartStatus === 'current')) {
+                  try { setState(await bridge.setAutostart(options.autostart, true)); }
+                  catch { showError(t('start.autostartFailed')); }
+                }
+                await handleStartCore();
+              } catch (ex) { showError(ex instanceof Error ? ex.message : t('start.failed')); }
             }}
             close={() => {
-              setWelcome(null);
+              setWelcome(false);
               setPendingDeepLink(null);
               void bridge.dismissWelcome().catch(() => showError(translate('app.commandFailed')));
             }} />
-        ) : welcome === 'connect' ? (
-          <FirstConnection state={state} update={setState} close={() => setWelcome(null)} />
-        ) : pendingDeepLink && (
-          <SourceDialog
+        ) : loaded && pendingDeepLink && (
+          <SourceDialog state={state}
             initialPreview={pendingDeepLink}
             edit={editSubscription}
             close={() => setPendingDeepLink(null)}
           />
         )}
 
-        {loaded && !isInitialLoading && !welcome && !pendingDeepLink && <Reports prompt />}
+        {loaded && !isInitialLoading && !welcome && !pendingDeepLink && <Reports prompt defer={state.simpleMode || state.initialSetupPending} />}
         {refreshPrompt && (
           <Dialog title={t('profiles.title')} close={() => { if (!profileBusy) setRefreshPrompt(null); }}>
             <ImportConfirmation prompt={refreshPrompt} busy={!!profileBusy} submit={refreshProfiles}
@@ -1026,6 +1069,8 @@ export const App: React.FC = () => {
           onDismiss={dismissToast}
         />
       </div>
+      {helpOpen && <ConnectionHelp state={state} close={() => setHelpOpen(false)} profiles={handleOpenProfiles} />}
+      </HelpContext.Provider>
       </DeepSleepBlockerContext.Provider>
       </PresentationContext.Provider>
     </I18nProvider>

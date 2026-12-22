@@ -33,10 +33,11 @@ public static class ForeignVpnDetector
     ];
 
     public static ForeignVpnWarning Detect(int? ownMihomoPid = null, string? ownRuntimeDir = null)
-    {
-        List<string> adapters = DetectAdapters();
-        List<string> processes = DetectProcesses(ownMihomoPid, ownRuntimeDir);
+        => Detect(NetworkInterface.GetAllNetworkInterfaces, DetectProcesses(ownMihomoPid, ownRuntimeDir));
 
+    internal static ForeignVpnWarning Detect(Func<NetworkInterface[]> enumerate, List<string> processes)
+    {
+        List<string> adapters = DetectAdapters(enumerate);
         bool hasConflict = adapters.Count > 0 || processes.Count > 0;
         return new ForeignVpnWarning
         {
@@ -119,12 +120,12 @@ public static class ForeignVpnDetector
         return false;
     }
 
-    private static List<string> DetectAdapters()
+    private static List<string> DetectAdapters(Func<NetworkInterface[]> enumerate)
     {
         List<string> found = [];
         try
         {
-            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            foreach (NetworkInterface nic in enumerate())
             {
                 string name = nic.Name ?? string.Empty;
                 string desc = nic.Description ?? string.Empty;

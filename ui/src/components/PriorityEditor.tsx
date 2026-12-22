@@ -20,11 +20,15 @@ export function PriorityEditor({ state, apply, close }: Props) {
   const [rows, setRows] = useState<PriorityRow[]>();
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const unavailable = failed || report === null;
 
   useEffect(() => {
     let current = true;
     bridge.previewPriority(ids).then(result => {
-      if (current) setRows(result);
+      if (!current) return;
+      if (result.length !== ids.length || !ids.every(id => result.some(row => row.id === id)))
+        setFailed(true);
+      else setRows(result);
     }).catch(() => { if (current) setFailed(true); });
     return () => { current = false; };
   }, [ids]);
@@ -42,7 +46,7 @@ export function PriorityEditor({ state, apply, close }: Props) {
     <h2>{t('route.priorityTitle')}</h2>
     <p className="muted">{t('route.priorityInfo')}</p>
     <div aria-live="polite">
-      {failed && <p role="alert">{t('route.previewError')}</p>}
+      {unavailable && <p role="alert">{t('route.previewError')}</p>}
       {ids.map((id, i) => {
         const name = state.tunnels.find(t => t.id === id)?.name;
         const row = rows?.find(r => r.id === id);
@@ -57,7 +61,7 @@ export function PriorityEditor({ state, apply, close }: Props) {
             {old !== i && <span className="route-caption">{t('route.oldPosition', { number: old + 1 })}</span>}
           </div>
           <span className="muted truncate max-w-[42%]" title={info}>
-            {!row ? '…' : !row.first ? t('route.inactive') : target}
+            {!row ? (unavailable ? '—' : '…') : !row.first ? t('route.inactive') : target}
           </span>
           <button className="icon-btn" disabled={busy || !i} aria-label={t('tunnels.actionMoveUp') + ' ' + name}
             onClick={() => move(i, i - 1)}><ArrowUp size={15} /></button>
@@ -76,7 +80,7 @@ export function PriorityEditor({ state, apply, close }: Props) {
         </li>)}
       </ul>
     </details>}
-    <Report state={state} report={report} preview />
+    {!unavailable && <Report state={state} report={report} preview />}
     <div className="route-actions">
       <button className="soft" disabled={busy} onClick={close}>{t('common.cancel')}</button>
       <button className="primary" disabled={!report || !rows || busy || ids.every((id, i) => original[i] === id)}

@@ -4,17 +4,9 @@
 
 # Marzban Integration Guide
 
-CarbonVPN automatically negotiates **Clash Meta (`clash-meta`)** YAML with **Marzban** and also supports Marzban's default Base64 URI subscriptions.
+## 1. Format selection
 
-## 1. Automatic format selection
-
-Because CarbonVPN's official User-Agent includes **`mihomo/1.19.34`**:
-
-```text
-CarbonVPN/2.0.0 mihomo/1.19.34 Windows/x64
-```
-
-Modern Marzban instances (`clash-meta` User-Agent matcher checks for `mihomo` / `clash.meta` / `clash-verge`) serve `clash-meta` YAML on the very first request without extra templates.
+CarbonVPN reads Clash Meta YAML and Base64 URI lists. Response selection depends on the panel version and configuration. Compare your deployment with [Marzban’s subscription router](https://github.com/Gozargah/Marzban/blob/master/app/routers/subscription.py). Match `CarbonVPN/` in the User-Agent without fixing a client or core version.
 
 ### Optional explicit URL or reverse-proxy routing
 

@@ -1,3 +1,4 @@
+using CarbonVPN.Core.Services;
 using System.ComponentModel;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -11,6 +12,27 @@ internal interface ITrayIconSurface : IDisposable
     void ShowBalloon(string title, string message, Forms.ToolTipIcon icon);
 }
 
+// Shell queues balloons for one icon. Completion callbacks refer to the oldest
+// accepted notification, including dismissals that do not activate anything.
+internal sealed class TrayBalloonActions
+{
+    private readonly Queue<Action> _pending = new();
+
+    internal void Send(Func<bool> publish, Action click)
+    {
+        if (!publish()) return;
+        while (_pending.Count >= 16) _pending.Dequeue();
+        _pending.Enqueue(click);
+    }
+
+    internal void Complete(bool clicked)
+    {
+        if (_pending.TryDequeue(out var click) && clicked) click();
+    }
+
+    internal void Clear() => _pending.Clear();
+}
+
 internal sealed class NativeTrayIcon : Forms.NativeWindow, ITrayIconSurface
 {
     private const int TrayCallback = 0x8001;
@@ -19,6 +41,10 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, ITrayIconSurface
     private const int WmRightButtonUp = 0x0205;
     private const int NinSelect = 0x0400;
     private const int NinKeySelect = 0x0401;
+    private const int NinBalloonUserClick = 0x0405;
+    private const int NinBalloonHide = 0x0403;
+    private const int NinBalloonTimeout = 0x0404;
+    private readonly TrayBalloonActions _balloons = new();
 
     private const uint NimAdd = 0;
     private const uint NimModify = 1;
@@ -82,13 +108,17 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, ITrayIconSurface
         Shell_NotifyIconW(NimModify, ref data);
     }
 
-    public void ShowBalloon(string title, string message, Forms.ToolTipIcon icon)
+    public void ShowBalloon(string title, string message, Forms.ToolTipIcon icon) =>
+        ShowBalloon(title, message, icon, _activate);
+
+    internal void ShowBalloon(string title, string message, Forms.ToolTipIcon icon, Action click)
     {
+        if (_disposed) return;
         var data = IconData(NifInfo);
         data.Info = Limit(message, 255);
         data.InfoTitle = Limit(title, 63);
         data.InfoFlags = (uint)icon;
-        Shell_NotifyIconW(NimModify, ref data);
+        _balloons.Send(() => Shell_NotifyIconW(NimModify, ref data), click);
     }
 
     protected override void WndProc(ref Forms.Message message)
@@ -101,6 +131,7 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, ITrayIconSurface
 
         if (TaskbarCreated != 0 && message.Msg == TaskbarCreated)
         {
+            _balloons.Clear();
             AddToTaskbar();
             return;
         }
@@ -116,6 +147,13 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, ITrayIconSurface
                     case WmContextMenu when _version4:
                     case WmRightButtonUp when !_version4:
                         OpenMenu();
+                        break;
+                    case NinBalloonHide:
+                    case NinBalloonTimeout:
+                        _balloons.Complete(clicked: false);
+                        break;
+                    case NinBalloonUserClick:
+                        _balloons.Complete(clicked: true);
                         break;
                     case NinSelect when _version4:
                     case NinKeySelect when _version4:
@@ -180,7 +218,7 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, ITrayIconSurface
         }
         catch (Win32Exception ex)
         {
-            ShowBalloon("CarbonVPN", ex.Message, Forms.ToolTipIcon.Warning);
+            ShowBalloon("CarbonVPN", MihomoConfigGenerator.SanitizeUiError(ex.Message), Forms.ToolTipIcon.Warning);
         }
         finally
         {
@@ -211,6 +249,7 @@ internal sealed class NativeTrayIcon : Forms.NativeWindow, ITrayIconSurface
         }
 
         _disposed = true;
+        _balloons.Clear();
         var data = IconData(0);
         Shell_NotifyIconW(NimDelete, ref data);
         DestroyHandle();

@@ -1,4 +1,7 @@
 """Real Carbon core, two disposable SOCKS5 + STUN simulators and no upstream traffic."""
+if not __debug__:
+    raise SystemExit("CarbonVPN checks require Python assertions. Remove -O and PYTHONOPTIMIZE.")
+
 import json
 import http.client
 import secrets

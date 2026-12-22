@@ -16,6 +16,8 @@ namespace CarbonVPN.App;
 
 public sealed class TrayController : IDisposable
 {
+    internal Action? ShowHelp { get; init; }
+    internal Action? ShowProfiles { get; init; }
     internal enum TrayIconState
     {
         Stopped,
@@ -37,8 +39,11 @@ public sealed class TrayController : IDisposable
     private readonly Drawing.Icon _cyanIcon;
     private readonly Drawing.Icon _grayIcon;
 
-    private TrayQuickSelectData? _lastMenuQuickSelect;
+    private readonly TrayOutage _outage = new();
+    private DispatcherTimer? _outageTimer;
     private bool _vpnActionBusy;
+    private bool _stopping;
+    private bool _refreshingSubscriptions;
     private Window? _activeGuardConfirmWindow;
     private bool _disposed;
 
@@ -114,45 +119,20 @@ public sealed class TrayController : IDisposable
         ApplyTrayState(_controller.GetTrayState());
 
         _controller.TrayStateChanged += OnControllerTrayStateChanged;
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
     }
 
     internal TrayMenuState BuildMenuState()
     {
         TrayState state = _controller.GetTrayState();
-        TrayQuickSelectData? quickSelect = state.SimpleMode ? null : _controller.GetTrayQuickSelectData();
-        _lastMenuQuickSelect = quickSelect;
-        return new TrayMenuState(state.CoreRunning, state.MainVpnEnabled, _vpnActionBusy, quickSelect,
-            state.SimpleMode, state.WaitingForNetwork);
+        return new TrayMenuState(state.CoreRunning, state.MainVpnEnabled, _vpnActionBusy || _stopping,
+            state.SimpleMode, state.WaitingForNetwork || state.Starting, _stopping, _refreshingSubscriptions);
     }
 
     internal Task DispatchMenuCommandAsync(uint command)
     {
         if (_disposed)
         {
-            return Task.CompletedTask;
-        }
-
-        if (command is >= TrayMenu.FavoriteServerBase and <= TrayMenu.FavoriteServerMax)
-        {
-            int idx = (int)(command - TrayMenu.FavoriteServerBase);
-            TrayQuickSelectData quick = _lastMenuQuickSelect ?? _controller.GetTrayQuickSelectData();
-            if (idx >= 0 && idx < quick.FavoriteServers.Count)
-            {
-                TrayFavoriteServerItem fav = quick.FavoriteServers[idx];
-                return SelectMainFromTrayAsync(fav.CountryCode, fav.ServerKey);
-            }
-            return Task.CompletedTask;
-        }
-
-        if (command is >= TrayMenu.CountryBase and <= TrayMenu.CountryMax)
-        {
-            int idx = (int)(command - TrayMenu.CountryBase);
-            TrayQuickSelectData quick = _lastMenuQuickSelect ?? _controller.GetTrayQuickSelectData();
-            if (idx >= 0 && idx < quick.Countries.Count)
-            {
-                TrayCountryItem country = quick.Countries[idx];
-                return SelectMainFromTrayAsync(country.CountryCode, pinnedServer: null);
-            }
             return Task.CompletedTask;
         }
 
@@ -168,14 +148,8 @@ public sealed class TrayController : IDisposable
             case TrayMenu.DisconnectVpn:
                 return DisconnectFromTrayAsync();
 
-            case TrayMenu.SelectAutoMode:
-            {
-                TrayQuickSelectData quick = _lastMenuQuickSelect ?? _controller.GetTrayQuickSelectData();
-                return SelectMainFromTrayAsync(quick.MainCountryCode, pinnedServer: null);
-            }
-
             case TrayMenu.RefreshSubscription:
-                return RunTrayActionAsync(() => _controller.RefreshSubscriptionForTrayAsync());
+                return RefreshSubscriptionsFromTrayAsync();
 
             case TrayMenu.Exit:
                 return ExitFromTrayAsync();
@@ -202,45 +176,9 @@ public sealed class TrayController : IDisposable
         return snap.LastError;
     }
 
-    private async Task SelectMainFromTrayAsync(string countryCode, string? pinnedServer)
-    {
-        if (_vpnActionBusy || _disposed)
-        {
-            return;
-        }
-
-        _vpnActionBusy = true;
-        try
-        {
-            TrayState updated = await _controller.SelectMainCountryForTrayAsync(countryCode, pinnedServer);
-            if (!string.IsNullOrWhiteSpace(updated.LastError))
-            {
-                ShowBalloon("CarbonVPN", updated.LastError, Forms.ToolTipIcon.Warning);
-                return;
-            }
-
-            if (!updated.CoreRunning)
-            {
-                string? startError = await StartCoreViaCallbackAsync(false);
-                if (!string.IsNullOrWhiteSpace(startError))
-                {
-                    ShowBalloon("CarbonVPN", startError, Forms.ToolTipIcon.Warning);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            ShowBalloon("CarbonVPN", ex.Message, Forms.ToolTipIcon.Warning);
-        }
-        finally
-        {
-            _vpnActionBusy = false;
-        }
-    }
-
     private async Task ConnectFromTrayAsync()
     {
-        if (_vpnActionBusy || _disposed)
+        if (_vpnActionBusy || _stopping || _disposed)
         {
             return;
         }
@@ -290,34 +228,25 @@ public sealed class TrayController : IDisposable
 
     private async Task DisconnectFromTrayAsync()
     {
-        if (_vpnActionBusy || _disposed)
+        if (_stopping || _disposed)
         {
             return;
         }
 
         TrayState state = _controller.GetTrayState();
-        if (!state.CoreRunning && !state.WaitingForNetwork)
+        if (!state.CoreRunning && !state.WaitingForNetwork && !state.Starting)
         {
             return;
         }
 
-        if (state.GuardEnabled && state.CoreRunning)
-        {
-            bool confirmed = await ShowNonBlockingGuardConfirmationAsync(
-                AppLocalization.T("app.tray.guardDisconnectPrompt"),
-                AppLocalization.T("app.tray.confirmDisconnect"));
-            if (!confirmed || _disposed)
-            {
-                return;
-            }
-        }
+        if (state.CoreRunning && !await ConfirmStopAsync(state, exit: false)) return;
 
-        if (_vpnActionBusy || _disposed)
+        if (state.CoreRunning && _vpnActionBusy || _stopping || _disposed)
         {
             return;
         }
 
-        _vpnActionBusy = true;
+        _stopping = true;
         try
         {
             TrayState result = await _controller.StopCoreForTrayAsync();
@@ -332,7 +261,55 @@ public sealed class TrayController : IDisposable
         }
         finally
         {
-            _vpnActionBusy = false;
+            _stopping = false;
+        }
+    }
+
+    private async Task RefreshSubscriptionsFromTrayAsync()
+    {
+        if (_refreshingSubscriptions || _vpnActionBusy || _stopping || _disposed)
+        {
+            return;
+        }
+
+        _refreshingSubscriptions = true;
+        try
+        {
+            TrayRefreshUpdate result = await _controller.RefreshSubscriptionForTrayWithResultAsync();
+            if (_disposed || string.IsNullOrWhiteSpace(result.Message))
+            {
+                return;
+            }
+
+            Forms.ToolTipIcon icon = result.Kind == TrayRefreshOutcomeKind.Succeeded
+                ? Forms.ToolTipIcon.Info
+                : Forms.ToolTipIcon.Warning;
+            if (result.OpenProfiles && _notifyIcon is NativeTrayIcon native && ShowProfiles != null)
+            {
+                native.ShowBalloon("CarbonVPN", MihomoConfigGenerator.SanitizeUiError(result.Message), icon, ShowProfiles);
+            }
+            else
+            {
+                ShowBalloon("CarbonVPN", result.Message, icon);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+            {
+                if (_notifyIcon is NativeTrayIcon native && ShowProfiles != null)
+                {
+                    native.ShowBalloon("CarbonVPN", MihomoConfigGenerator.SanitizeUiError(ex.Message), Forms.ToolTipIcon.Warning, ShowProfiles);
+                }
+                else
+                {
+                    ShowBalloon("CarbonVPN", ex.Message, Forms.ToolTipIcon.Warning);
+                }
+            }
+        }
+        finally
+        {
+            _refreshingSubscriptions = false;
         }
     }
 
@@ -343,18 +320,28 @@ public sealed class TrayController : IDisposable
             return;
         }
 
-        if (_controller.GetTrayState().GuardEnabled)
-        {
-            bool confirmed = await ShowNonBlockingGuardConfirmationAsync(
-                AppLocalization.T("app.tray.guardExitPrompt"),
-                AppLocalization.T("app.tray.confirmExit"));
-            if (!confirmed || _disposed)
-            {
-                return;
-            }
-        }
+        var state = _controller.GetTrayState();
+        if ((state.GuardEnabled || state.CoreRunning) && !await ConfirmStopAsync(state, exit: true)) return;
 
         await RunTrayActionAsync(_exitApplicationAction);
+    }
+
+    internal static string NextStart(TrayState state) => AppLocalization.T(!state.AutostartEnabled
+        ? "recovery.nextManual" : state.MainVpnEnabled ? "recovery.nextAuto" :
+        state.GuardEnabled ? "recovery.nextLocked" : "recovery.nextTunnels");
+
+    private async Task<bool> ConfirmStopAsync(TrayState state, bool exit)
+    {
+        string warning = !state.GuardEnabled ? "recovery.quit" :
+            exit ? "app.tray.guardExitPrompt" : "app.tray.guardDisconnectPrompt";
+        string nextStart = NextStart(state);
+        bool confirmed = await ShowNonBlockingGuardConfirmationAsync(
+            AppLocalization.T(warning) + " " + nextStart,
+            AppLocalization.T(exit ? "app.tray.confirmExit" : "app.tray.confirmDisconnect"));
+        if (!confirmed || _disposed) return false;
+        if (_controller.GetTrayState().GuardEnabled == state.GuardEnabled) return true;
+        ShowBalloon("CarbonVPN", AppLocalization.T("routing.guardChanged"), Forms.ToolTipIcon.Warning);
+        return false;
     }
 
     // Modeless WPF confirmation window so neither Win32 WndProc nor MainWindow is ever blocked.
@@ -408,7 +395,7 @@ public sealed class TrayController : IDisposable
         var stack = new StackPanel();
         stack.Children.Add(new TextBlock
         {
-            Text = AppLocalization.T("app.tray.guardExitTitle"),
+            Text = _controller.GetTrayState().GuardEnabled ? AppLocalization.T("app.tray.guardExitTitle") : confirmLabel,
             Foreground = textPrimary,
             FontSize = 15,
             FontWeight = FontWeights.SemiBold,
@@ -489,6 +476,11 @@ public sealed class TrayController : IDisposable
         return tcs.Task;
     }
 
+    private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs args)
+    {
+        if (!_disposed && args.Mode == Microsoft.Win32.PowerModes.Resume) _controller.NetworkResumed();
+    }
+
     private void OnControllerTrayStateChanged(TrayState state)
     {
         if (_disposed)
@@ -520,9 +512,12 @@ public sealed class TrayController : IDisposable
     internal static (TrayIconState IconState, string StatusText) ComputeVisualState(TrayState state)
     {
         bool guardLocked = state.GuardEnabled && state.GuardState != "connected";
-        var nextIconState = guardLocked || !state.CoreRunning || state.MainBlocked || !state.MainConfirmed
+        bool missingProxy = state.CoreRunning && ConnectionModes.IsSystemProxy(state.ConnectionMode) && !state.SystemProxyActive;
+        bool direct = state.MainDirect && state.MainVpnEnabled;
+        var nextIconState = guardLocked || missingProxy || !state.CoreRunning || state.MainBlocked || direct ||
+            !state.MainConfirmed || state.RecoveryIssue is "access" or "core" or "empty" or "offline" or "failed" or "retrying"
             ? TrayIconState.Stopped
-            : !state.MainDirect && state.MainVpnEnabled
+            : state.MainVpnEnabled && state.RecoveryIssue != "tunnel"
                 ? TrayIconState.MainActive
                 : TrayIconState.CoreOnly;
 
@@ -535,18 +530,28 @@ public sealed class TrayController : IDisposable
             ? state.GuardState == "error"
                 ? AppLocalization.T("app.tray.status.guardError")
                 : AppLocalization.T("app.tray.status.guardLocked")
-            : state.WaitingForNetwork ? AppLocalization.T("app.tray.status.offline")
+            : state.WaitingForNetwork || state.CoreRunning && state.RecoveryIssue == "offline" ? AppLocalization.T("app.tray.status.offline")
+            : state.Starting ? AppLocalization.T("app.tray.status.verifying")
+            : missingProxy ? AppLocalization.T("proxy.inactive")
+            : state.RecoveryIssue == "access" ? AppLocalization.T("recovery.checkSubscription")
+            : state.RecoveryIssue == "core" ? AppLocalization.T("recovery.checkCore")
+            : state.RecoveryIssue == "empty" ? AppLocalization.T("recovery.checkRoute")
+            : state.RecoveryIssue == "failed" ? AppLocalization.T("recovery.unconfirmed")
+            : state.RecoveryIssue == "retrying" ? AppLocalization.T("recovery.retrying")
             : !state.CoreRunning
             ? AppLocalization.T("app.tray.status.stopped")
             : state.MainBlocked ? AppLocalization.T("app.tray.status.mainBlocked")
+            : direct ? AppLocalization.T("app.tray.status.direct")
+            : state.RecoveryIssue == "tunnel" ? AppLocalization.T("recovery.tunnel")
             : !state.MainConfirmed ? AppLocalization.T("app.tray.status.verifying")
-            : state.MainDirect && state.MainVpnEnabled ? AppLocalization.T("app.tray.status.direct")
             : state.MainVpnEnabled
                 ? AppLocalization.F("app.tray.status.active", modeSuffix, countryLabel)
                 : AppLocalization.F("app.tray.status.tunnelsOnly", modeSuffix);
 
         return (nextIconState, statusText);
     }
+
+    private string? _lastNotifiedVersion;
 
     internal void ApplyTrayState(TrayState state)
     {
@@ -560,6 +565,43 @@ public sealed class TrayController : IDisposable
         };
 
         _notifyIcon.Update(icon, statusText);
+        UpdateRecoveryNotification(state);
+        if (state.UpdateReady is { } version && version != _lastNotifiedVersion && state.RecoveryIssue == null)
+        {
+            _lastNotifiedVersion = version;
+            ShowBalloon("CarbonVPN", AppLocalization.F("tray.updateReady", version));
+        }
+    }
+
+    private void UpdateRecoveryNotification(TrayState state)
+    {
+        _outageTimer?.Stop();
+        var (key, remaining) = _outage.Update(state.RecoveryIssue, Environment.TickCount64);
+        if (key != null)
+        {
+            if (_notifyIcon is NativeTrayIcon native && ShowHelp != null)
+                native.ShowBalloon("CarbonVPN", AppLocalization.T(key), Forms.ToolTipIcon.Warning, ShowHelp);
+            else ShowBalloon("CarbonVPN", AppLocalization.T(key), Forms.ToolTipIcon.Warning);
+        }
+        if (remaining <= 0) return;
+        if (_outageTimer == null)
+        {
+            _outageTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher);
+            _outageTimer.Tick += (_, _) =>
+            {
+                if (!_disposed) UpdateRecoveryNotification(_controller.GetTrayState());
+            };
+        }
+        _outageTimer.Interval = TimeSpan.FromMilliseconds(remaining);
+        _outageTimer.Start();
+    }
+
+    internal void ShowExpiryReminder(string message, Action openProfiles)
+    {
+        if (_disposed) return;
+        if (_notifyIcon is NativeTrayIcon native)
+            native.ShowBalloon("CarbonVPN", message, Forms.ToolTipIcon.Info, openProfiles);
+        else ShowBalloon("CarbonVPN", message);
     }
 
     public void ShowBalloon(string title, string message, Forms.ToolTipIcon icon = Forms.ToolTipIcon.Info)
@@ -569,7 +611,7 @@ public sealed class TrayController : IDisposable
             return;
         }
 
-        _notifyIcon.ShowBalloon(title, message, icon);
+        _notifyIcon.ShowBalloon(title, MihomoConfigGenerator.SanitizeUiError(message), icon);
     }
 
     private static Drawing.Icon CreateShieldIcon(TrayIconState state)
@@ -675,6 +717,8 @@ public sealed class TrayController : IDisposable
         }
 
         _disposed = true;
+        _outageTimer?.Stop();
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _controller.TrayStateChanged -= OnControllerTrayStateChanged;
 
         if (_activeGuardConfirmWindow is { } confirmWindow)

@@ -354,6 +354,31 @@ public sealed class SecurityHardeningTests : IDisposable
         Assert.Equal(["203.0.113.5/32", "2001:db8::/32"], ok.SavedRule.IpCidrs);
     }
 
+    [Theory]
+    [InlineData("https://panel.example.invalid/sub/CANARY?key=short")]
+    [InlineData("https%3A%2F%2Fpanel.example.invalid%2FCANARY")]
+    [InlineData("client_secret=CANARY access_token=CANARY sub_token=CANARY api_key=CANARY")]
+    [InlineData("user_token=CANARY x_api_key=CANARY proxy_secret=CANARY bearer_token=CANARY")]
+    [InlineData("pbk=CANARY sid=CANARY")]
+    [InlineData(@"C:\Users\CANARY\AppData\Local\CarbonVPN\profiles\private.dat")]
+    [InlineData("server=CANARY.example.invalid 198.51.100.42 [2001:db8::42]")]
+    [InlineData("CANARY.org:443")]
+    [InlineData("myvpn.org/sub/0123456789abcdef0123456789abcdefCANARY")]
+    [InlineData("token 0123456789abcdef0123456789abcdefCANARY.")]
+    public void PublicDiagnosticsKeepTheReasonButNoProviderOrPersonalData(string privateData)
+    {
+        foreach (string text in new[] { MihomoConfigGenerator.SanitizeUiError("Request failed " + privateData),
+            CoreErrorSanitizer.RedactSecrets("Request failed " + privateData) })
+        {
+            Assert.Contains("Request failed", text);
+            Assert.DoesNotContain("CANARY", text);
+            Assert.DoesNotContain("198.51.100.42", text);
+            Assert.DoesNotContain("2001:db8", text);
+        }
+        // Technical type/file names must not be falsely redacted as hostnames.
+        Assert.Contains("System.IO.IOException", CoreErrorSanitizer.RedactSecrets("System.IO.IOException"));
+    }
+
     [Fact]
     public void ErrorSanitizer_RedactsSecretsPemBlocksAndRawYamlFromUiErrors()
     {
@@ -395,6 +420,27 @@ public sealed class SecurityHardeningTests : IDisposable
         Assert.False(CoreYamlValidator.Validate(evilYaml, 28756, ValidSecret, out string? yamlErr));
         Assert.NotNull(yamlErr);
         Assert.DoesNotContain(leakedPassword, yamlErr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CleanupLocalConfigFilesRemovesOrphanedTestExitDirectories()
+    {
+        string workDir = Path.Combine(Path.GetTempPath(), $"cvpn_cleanup_{Guid.NewGuid():N}");
+        string orphan = Path.Combine(workDir, "test-exit-" + Guid.NewGuid().ToString("N"));
+        string active = Path.Combine(workDir, "test-exit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(orphan);
+        Directory.CreateDirectory(active);
+        try
+        {
+            using var activeCfg = MihomoProcessSupervisor.OpenRuntimeConfig(Path.Combine(active, "config.yaml"), "mode: rule\n");
+            MihomoProcessSupervisor.CleanupLocalConfigFiles(workDir);
+            Assert.False(Directory.Exists(orphan));
+            Assert.True(Directory.Exists(active));
+        }
+        finally
+        {
+            if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true);
+        }
     }
 
     // 03.2 GuardMaintenance lifecycle, local core crash cleanup, installer clash:// policy
@@ -466,6 +512,28 @@ public sealed class SecurityHardeningTests : IDisposable
             Log.Add(enabled ? "reg-1" : "reg-0");
         }
         public void TryCleanupWorkDir(bool removeDirectory) => Log.Add(removeDirectory ? "cleanup-dir" : "cleanup-file");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GuardMaintenance_FailedActivationDisarmsRecoveryUntilRollbackIsSafe(bool existing)
+    {
+        var ops = new FakeMaintenanceOps
+        {
+            ServiceExists = existing, Running = existing, WfpInstalled = false, GuardRequestedFlag = false,
+            ThrowOnStart = new IOException("start failed")
+        };
+        Assert.Throws<IOException>(new GuardMaintenance(ops).EnableGuard);
+        int start = ops.Log.IndexOf("start");
+        Assert.True(start > 0);
+        string[] rollback = existing
+            ? ["disable-recovery", "stop-verify", "reg-0", "wfp-off", "restore-recovery", "start"]
+            : ["disable-recovery", "stop-verify", "reg-0", "wfp-off", "delete-service"];
+        Assert.Equal(rollback, ops.Log.Skip(start + 1));
+        Assert.False(ops.WfpInstalled || ops.GuardRequestedFlag);
+        Assert.Equal(existing, ops.ServiceExists);
+        Assert.Equal(existing, ops.FailureRecoveryEnabled);
     }
 
     [Fact]
@@ -592,7 +660,9 @@ public sealed class SecurityHardeningTests : IDisposable
             .WaitAsync(TimeSpan.FromSeconds(10));
 
         string configPath = Path.Combine(workDir, "config.yaml");
-        Assert.True(File.Exists(configPath));
+        Assert.False(File.Exists(configPath));
+        await supervisor.HotReloadAsync(generated.Yaml);
+        Assert.False(File.Exists(configPath));
         int pid = Assert.IsType<int>(supervisor.ProcessId);
 
         // Kill ONLY our own isolated test mihomo.exe process to simulate unexpected local crash.

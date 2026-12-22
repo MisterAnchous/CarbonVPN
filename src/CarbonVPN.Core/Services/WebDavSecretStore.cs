@@ -17,8 +17,8 @@ internal sealed record WebDavStoredConfig(
     DateTimeOffset? LastSyncAt = null,
     string? LastSyncAction = null,
     bool? LastSyncOk = null,
-    string? LastSyncMessage = null,
-    DateTimeOffset? LastBackupCreatedAt = null);
+    DateTimeOffset? LastBackupCreatedAt = null,
+    string? RemoteETag = null);
 
 /// <summary>
 /// Persists WebDAV configuration and credentials exclusively in DPAPI-encrypted storage
@@ -41,22 +41,20 @@ internal sealed class WebDavSecretStore
 
     public string FilePath => _filePath;
 
-    public (WebDavStoredConfig? Config, string? LoadError) Load()
+    public (WebDavStoredConfig? Config, string? LoadError) Load() => Load(out _);
+
+    public (WebDavStoredConfig? Config, string? LoadError) Load(out string? revision)
     {
         lock (_gate)
         {
-            if (!File.Exists(_filePath))
-            {
-                return (null, null);
-            }
-
+            revision = null;
             try
             {
+                using var lease = DataFileLock.Acquire(_filePath);
                 byte[] protectedBytes = File.ReadAllBytes(_filePath);
+                revision = Convert.ToHexString(SHA256.HashData(protectedBytes));
                 if (protectedBytes.Length == 0)
-                {
-                    return (null, null);
-                }
+                    return (null, AppLocalization.T("webdav.storeCorrupted"));
 
                 byte[] plainBytes = ProtectedData.Unprotect(protectedBytes, Entropy, DataProtectionScope.CurrentUser);
                 try
@@ -78,6 +76,14 @@ internal sealed class WebDavSecretStore
                     CryptographicOperations.ZeroMemory(plainBytes);
                 }
             }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return (null, null);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return (null, AppLocalization.T("config.busy"));
+            }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // Never delete an unreadable DPAPI blob automatically; let the user re-enter or reset explicitly.
@@ -87,6 +93,25 @@ internal sealed class WebDavSecretStore
     }
 
     public void Save(WebDavStoredConfig config)
+    {
+        using var lease = DataFileLock.Acquire(_filePath);
+        Write(config);
+    }
+
+    // Do not hold a file lock across WebDAV I/O. Compare the exact protected
+    // file read at the beginning of the operation under the writer lock.
+    public bool SaveIfUnchanged(WebDavStoredConfig config, string? revision)
+    {
+        using var lease = DataFileLock.Acquire(_filePath);
+        string? actual;
+        try { actual = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(_filePath))); }
+        catch (FileNotFoundException) { actual = null; }
+        if (revision != actual) return false;
+        Write(config);
+        return true;
+    }
+
+    private void Write(WebDavStoredConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
         lock (_gate)
@@ -124,13 +149,8 @@ internal sealed class WebDavSecretStore
 
     public void Delete()
     {
-        lock (_gate)
-        {
-            if (File.Exists(_filePath))
-            {
-                File.Delete(_filePath);
-            }
-        }
+        using var lease = DataFileLock.Acquire(_filePath);
+        lock (_gate) File.Delete(_filePath);
     }
 
     public static CloudBackupStatus ToPublicStatus(WebDavStoredConfig? config, string? loadError)
@@ -158,9 +178,18 @@ internal sealed class WebDavSecretStore
             HasPassword = !string.IsNullOrEmpty(config.Password),
             HasEncryptionPassword = !string.IsNullOrEmpty(config.EncryptionPassword),
             LastSyncAt = config.LastSyncAt,
-            LastSyncAction = config.LastSyncAction,
+            LastSyncAction = config.LastSyncAction is "test" or "upload" or "restore" ? config.LastSyncAction : null,
             LastSyncOk = config.LastSyncOk,
-            LastSyncMessage = config.LastSyncMessage,
+            // Older files could contain exception text. Only publish locally
+            // generated details for a known outcome, never the stored string.
+            LastSyncMessage = (config.LastSyncOk, config.LastSyncAction) switch
+            {
+                (false, _) => AppLocalization.T("webdav.operationFailed"),
+                (true, "upload") => AppLocalization.T("webdav.uploaded"),
+                (true, "restore") => AppLocalization.T("webdav.restored"),
+                (true, "test") => AppLocalization.T("webdav.testOk"),
+                _ => null
+            },
             LastBackupCreatedAt = config.LastBackupCreatedAt,
             LoadError = loadError
         };

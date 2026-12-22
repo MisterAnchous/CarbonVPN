@@ -1,0 +1,308 @@
+.studio { --a: var(--accent); --mute: var(--muted); --green: #57dfaf; --soft: var(--lift); line-height: 1.45; font-size: 14px; font-variant-numeric: tabular-nums; text-align: left }
+.studio svg { display: block; flex: none }
+.studio b, .studio strong { font-weight: 600 }
+.studio small, .studio .sm { font-size: 13px; color: var(--muted); font-weight: 400 }
+.studio small { display: block; margin-top: 3px }
+.studio .dim { color: var(--mute) }
+.studio .a { color: var(--a) }
+.studio .green { color: var(--green) }
+.studio .row, .studio .btn, .studio .icon, .studio .toggle, .studio .seg, .studio .field { display: flex; align-items: center; gap: 10px }
+.studio .push { margin-left: auto }
+.studio .gap16 { gap: 16px }
+.studio .stack { display: flex; flex-direction: column; gap: 16px }
+.studio h2 { font-size: 20px; letter-spacing: -.35px; line-height: 27px }
+.studio h3 { font-size: 16px; letter-spacing: -.18px; font-weight: 600 }
+.studio .top { margin-bottom: 20px; height: 38px }
+.studio .card { background: var(--panel); border: 1px solid var(--line); border-radius: 17px; overflow: hidden }
+.studio .inner { padding: 19px 21px }
+.studio .btn { background: var(--soft); border: 1px solid var(--line); border-radius: 10px; font-weight: 600; font-size: 13px; padding: 0 15px; min-height: 38px; justify-content: center; gap: 8px; white-space: nowrap }
+.studio .primary { background: var(--a); border-color: transparent }
+.studio .toggle { width: 46px; height: 24px; padding: 3px 4px; border: 1px solid var(--line); background: #292f37; border-radius: 18px; flex-shrink: 0 }
+.studio .toggle:after { content: ''; background: #c9cdd4; width: 16px; height: 16px; border-radius: 50% }
+.studio .toggle.on { background: var(--a); border-color: transparent; justify-content: flex-end }
+.studio .toggle.on:after { background: #111318 }
+.studio .field, .studio .seg { background: #0d1014; border: 1px solid #ffffff1b; border-radius: 10px; font-weight: 600; height: 42px; gap: 11px }
+.studio .field { padding: 0 13px }
+.studio .field svg:last-child { margin-left: auto; color: var(--mute) }
+.studio .seg { gap: 2px; padding: 4px }
+.studio .seg>button { height: 100%; border-radius: 7px; flex: 1; justify-content: center; font-size: 13px; color: var(--mute); display: flex; align-items: center; gap: 8px }
+.studio .seg [aria-pressed=true] { background: var(--wash); color: var(--accent); box-shadow: 0 0 0 1px var(--rim) }
+.studio .icon { width: 44px; height: 44px; background: #21262e; border: 1px solid #ffffff0f; color: var(--mute); justify-content: center; border-radius: 12px; flex: none }
+.studio .titleicon, .studio .banner .icon { background: var(--wash); color: var(--a); border-color: var(--rim) }
+.studio .caption { font-size: 13px; color: var(--mute); margin: 0 0 8px; display: block }
+.studio .divider { height: 1px; background: var(--line) }
+.studio .point { display: inline-block; width: 7px; height: 7px; background: currentColor; border-radius: 50% }
+.studio .setting { gap: 15px; padding: 16px 0; min-height: 62px }
+.studio .setting+.setting { border-top: 1px solid var(--line) }
+.studio .setting>svg { color: #9ea9b7 }
+.studio .setting .push { flex: none }
+.studio .setting .btn, .studio .btn { color: #f2f4f7 }
+.studio .primary { color: var(--bg) }
+.studio .pad { padding: 0 21px }
+.studio .action { font-weight: 600; color: var(--a); font-size: 13px }
+.studio .hint { background: #111419; border-top: 1px solid var(--line); padding: 13px 22px; color: var(--mute); font-size: 13px }
+.studio .stretch { flex: 1 }
+.studio .mt { margin-top: 14px }
+.studio .warn { color: #f4c888 }
+.studio .quiet { color: #9ba4b2 }
+.studio .banner {
+  padding: 20px 22px; border-bottom: 1px solid var(--line);
+  background: radial-gradient(ellipse at 82% -120%,color-mix(in srgb,var(--a) 18%,transparent),transparent 71%),
+    linear-gradient(112deg,color-mix(in srgb,var(--a) 5%,var(--panel)),var(--panel) 60%,color-mix(in srgb,var(--a) 6%,var(--panel)));
+}
+.studio .banner .icon { width: 47px; height: 47px }
+.studio .selection { display: grid; grid-template-columns: 1.04fr 1.1fr auto; align-items: end; gap: 20px; padding: 20px 22px 22px }
+.studio .selection .btn { min-width: 144px; height: 42px }
+.studio .state { display: flex; gap: 8px; align-items: center; font-size: 13px; font-weight: 600 }
+.studio .flow { display: grid; grid-template-columns: auto minmax(74px,1fr) auto minmax(74px,1fr) auto; align-items: center; gap: 18px; margin: 31px 12px 25px }
+.studio .node { display: flex; align-items: center; gap: 13px }
+.studio .node b { font-size: 15px; display: block }
+.studio .path { height: 2px; background: color-mix(in srgb,var(--a) 48%,var(--panel)); position: relative }
+.studio .path:after, .studio .path:before { content: ''; position: absolute; top: -2px; border-radius: 6px; background: var(--a); width: 6px; height: 6px }
+.studio .path:after { right: 0 }
+.studio .path.wait { background: repeating-linear-gradient(90deg,#4a4e5e 0 4px,transparent 4px 8px) }
+.studio .path.wait:before, .studio .path.wait:after { background: #727884 }
+.studio .path label { position: absolute; left: 0; right: 0; top: -28px; font-size: 13px; text-align: center; color: var(--a); font-weight: 600 }
+.studio .picker { padding: 16px 21px 14px }
+.studio .server { display: grid; grid-template-columns: auto 1.45fr 1fr 100px 78px 25px; align-items: center; gap: 16px; border: 1px solid transparent; padding: 12px 14px; height: 49px }
+.studio .server[aria-pressed=true] { background: var(--wash); border-color: var(--accent); border-radius: 11px }
+.studio .server+.server:not([aria-pressed=true]) { border-top-color: var(--line) }
+.studio .box { padding: 14px 16px; background: #101419; border: 1px solid var(--line); border-radius: 11px }
+.studio .table { display: grid; grid-template-columns: 1.6fr 1fr 1fr 72px; gap: 12px; align-items: center; padding: 11px 0 }
+.studio .table+.table { border-top: 1px solid var(--line) }
+.studio .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px }
+.studio .smalltitle { font-size: 14px; font-weight: 600 }
+.studio .display { font-size: 15px }
+.studio .block { padding-left: 34px }
+.studio .note { font-size: 13px; color: var(--mute); line-height: 1.55 }
+.studio .setting .field { min-height: 36px; height: auto; padding: 8px 13px }
+.studio .tight .setting { padding: 12px 0; min-height: 52px }
+.studio .compact { justify-content: space-between }
+.studio .b2 { margin-bottom: 6px }
+.studio .info { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; color: var(--mute) }
+.studio .info svg { margin-top: 2px }
+.studio .path label { white-space: nowrap }
+.studio .textlink { font-weight: 600; color: var(--accent); font-size: 13px }
+.studio .routelist { gap: 13px }
+.studio .routelist .inner { padding: 14px 21px }
+.studio .routelist .setting { padding: 10px 0; min-height: 47px }
+.studio .routelist .table { padding: 9px 0 }
+.studio .vcard3 { background: var(--panel) }
+.studio .vbody { display: grid; grid-template-columns: 1.13fr 1fr }
+.studio .form { padding: 27px 29px 25px; min-width: 0; position: relative; z-index: 1 }
+.studio .form h2 { font-size: 21px }
+.studio .formIntro { color: #aab3c0; font-size: 14px; line-height: 1.5; margin: 6px 0 21px }
+.studio .vcard3 .caption { margin-top: 17px; font-weight: 500; color: #d4d8e0 }
+.studio .paste { width: 100%; height: 43px; background: var(--wash); color: var(--a); border-color: var(--rim); font-weight: 600; font-size: 14px }
+.studio .paste small { font-weight: 500; font-size: 12px; margin: 0 0 0 3px; color: color-mix(in srgb,var(--a) 60%,var(--muted)) }
+.studio .vinput { height: 43px; cursor: pointer; background: #0d1014; font-size: 14px; font-weight: 400 }
+.studio .vinput svg { width: 16px }
+.studio .vinput svg:first-child { color: #abb2bf }
+.studio .figure {
+  position: relative; min-height: 320px; display: flex; justify-content: center; align-items: flex-start; padding-top: 30px; overflow: hidden;
+  background: radial-gradient(ellipse at 56% 30%,color-mix(in srgb,var(--a) 10%,transparent),transparent 71%),
+    linear-gradient(100deg,var(--panel),color-mix(in srgb,var(--a) 5%,var(--panel)));
+}
+.studio .figure:before {
+  content: ''; position: absolute; inset: 0; opacity: .16;
+  background-image: radial-gradient(var(--a) .85px,transparent 1px); background-size: 16px 16px;
+  mask-image: linear-gradient(110deg,transparent 8%,black 68%,transparent);
+}
+.studio .art {
+  position: relative; width: min(99%,394px); height: auto; overflow: visible; flex-shrink: 1;
+  --shade: color-mix(in srgb,var(--a) 6%,var(--bg));
+  --face: color-mix(in srgb,var(--a) 14%,var(--bg));
+  --plate: color-mix(in srgb,var(--a) 22%,var(--rail));
+  --edge: color-mix(in srgb,var(--a) 36%,var(--rail));
+  --wire: color-mix(in srgb,var(--a) 55%,var(--rail));
+  --shine: color-mix(in srgb,var(--a) 65%,white);
+}
+.studio .tray { transition: transform .7s ease-out,opacity .7s }
+.studio .wave { animation: cvPulse 4s linear infinite; opacity: .38 }
+.studio .running .wave { animation-duration: 1.9s; opacity: 1 }
+.studio .running .rack { animation: none }
+.studio .running[data-step="0"] .t3, .studio .running[data-step="0"] .t2, .studio .running[data-step="1"] .t3 { opacity: .17 }
+.studio .running[data-step="0"] .t3 { transform: translateY(-28px) }
+.studio .running[data-step="0"] .t2 { transform: translateY(-16px) }
+.studio .running[data-step="1"] .t3 { transform: translateY(-22px) }
+.studio .running .t1, .studio .running[data-step="1"] .t2, .studio .running[data-step="2"] .t3 { animation: cvPower 1.65s ease infinite }
+.studio .finished .rack { animation: none }
+.studio .finished .wave { opacity: 1 }
+.studio .adv { font-size: 13px; color: var(--a); display: flex; align-items: center; gap: 7px; margin-top: 19px; font-weight: 500 }
+.studio .adv.on svg { transform: rotate(180deg) }
+.studio .vmore { display: grid; grid-template-columns: .75fr .49fr 1.3fr; gap: 10px }
+.studio .vmore .caption { margin: 12px 0 6px }
+.studio .vmore .field { font-size: 13px; font-weight: 500; height: 34px; padding: 0 9px; white-space: nowrap }
+.studio .vmore .field img { width: 18px; height: 13px }
+.studio .vfoot { min-height: 75px; border-top: 1px solid var(--line); padding: 17px 26px; background: #111419 }
+.studio .vfoot .btn { font-size: 14px; padding-inline: 19px; min-height: 40px }
+.studio .vfoot .btn.primary:disabled { opacity: .52 }
+.studio .ck { display: flex; gap: 10px; align-items: center; font-size: 14px; color: #d7dae3 }
+.studio .ck i { display: grid; place-items: center; width: 17px; height: 17px; background: #161a20; border: 1px solid #555d68; border-radius: 5px; color: transparent }
+.studio .ck[aria-pressed=true] i { background: var(--a); color: var(--bg); border-color: transparent }
+.studio .ck svg { stroke-width: 2.9 }
+.studio .working { display: flex; flex-direction: column; justify-content: center; min-height: 382px }
+.studio .working .formIntro { margin-bottom: 19px }
+.studio .track { height: 50px; border-bottom: 1px solid var(--line); color: #8e98a7; display: flex; align-items: center; gap: 13px; font-weight: 500 }
+.studio .track:last-child { border-bottom: 0 }
+.studio .track.now { color: var(--text) }
+.studio .track.done { color: #d7dce5 }
+.studio .track.now svg, .studio .cvSpin { animation: cvSpin 1s linear infinite; color: var(--a) }
+.studio .track.done svg { color: #63dca4 }
+.studio .srvPlace { font-size: 15px; display: flex; align-items: center; gap: 10px; margin: 21px 0 }
+.studio .completeTitle { display: flex; align-items: center; gap: 10px; margin-bottom: 8px }
+.studio .outRow { border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; padding: 14px 0 }
+.studio .outRow:last-child { border: 0 }
+.studio .outRow .dim { font-size: 13px }
+.studio .form .green { color: #63dca4 }
+.studio .server:hover { background: #252732; border-radius: 10px }
+.studio .ping { font-size: 14px; font-weight: 600 }
+.studio .testing { display: block; width: 45px; height: 7px; background: var(--a); border-radius: 4px; animation: cvGlow 1s ease-in-out infinite }
+.studio .picker input:focus { outline: none }
+.studio .picker .field:focus-within { border-color: var(--a) }
+.studio .hint .ping { margin-left: 1px }
+.studio .vstep { height: 3px; background: var(--lift); overflow: hidden }
+.studio .vstep>i { display: block; height: 100%; background: var(--a); transition: width .6s; width: 0 }
+.studio .paste-ok { height: 43px; display: flex; align-items: center; color: #73deb0; border-radius: 10px; font-weight: 600; background: #182a26; border: 1px solid #26463c; padding: 0 12px }
+.studio .paste-ok button { font-weight: 500; color: #b5c5c0; font-size: 13px }
+.studio .paste-ok button:hover { color: white }
+.studio .vcard3 .working .formIntro { margin: 8px 0 16px }
+.studio .running .vfoot { padding-block: 15px; min-height: 72px }
+@keyframes cvPower{50%{filter:brightness(1.21)}}
+@keyframes cvPulse{to{stroke-dashoffset:-141}}
+@keyframes cvSpin{to{transform:rotate(360deg)}}
+@keyframes cvGlow{0%,100%{opacity:.28}55%{opacity:1}}
+
+
+
+.studio .card, .studio .field, .studio .server { width: 100%; text-align: left; min-width: 0 }
+.studio .btn, .studio .field { font-family: inherit }
+.studio .field :is(input, select) { appearance: none; flex: 1; background: none; width: 100%; min-width: 0; border: 0; padding: 0; color: inherit; outline: none !important }
+.studio .field input { font-weight: 400 }
+.studio .field select { font-weight: 600; cursor: pointer }
+.studio .field:focus-within { border-color: var(--accent) }
+.studio .field svg:last-child { pointer-events: none }
+.studio button:disabled,.studio select:disabled { opacity: .55 }
+.studio .btn:enabled:hover,.studio .seg button:enabled:hover { filter: brightness(1.16) }
+.studio .seg button { padding: 0 6px; white-space: nowrap }
+.studio .picker > .row { margin-bottom: 12px }
+.studio .server { content-visibility: auto; contain-intrinsic-size: auto 49px }
+.studio .server .ping { text-align: right }
+.studio .ping { font-variant-numeric: tabular-nums; white-space: nowrap }
+.studio .node, .studio .node > div, .studio .selection > div { min-width: 0 }
+.studio .node b,.studio .node small,.studio .state { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 230px }
+.studio .state { min-width: 0 }
+.studio .state .truncate { min-width: 0; display: block }
+.studio .node small { max-width: 195px }
+.studio .flow { grid-template-columns: auto minmax(64px,1fr) minmax(0,max-content) minmax(64px,1fr) auto }
+.studio .vinput button { padding: 4px; color: var(--muted) }
+.studio .vinput button:hover { color: var(--accent) }
+.studio .outRow b { overflow-wrap: anywhere }
+.studio .setting .push { margin-left: auto }
+.studio .textlink { color: var(--accent) }
+.studio :is(.sm,.note) { line-height: 1.48 }
+.studio input.field { padding: 0 12px }
+.studio .caption { width: auto }
+.studio .picker .server { grid-template-columns: 24px minmax(0,1.45fr) minmax(0,1fr) 100px 70px 20px }
+@media (max-width: 1080px) {
+  .studio .selection { padding: 16px; gap: 12px }
+  .studio .seg svg { display: none }
+  .studio .node { gap: 7px }
+  .studio .node b { font-size: 13px }
+  .studio .node .icon { width: 32px; height: 32px }
+  .studio .node svg { width: 17px }
+  .studio .node small { font-size: 12px }
+  .studio .flow { gap: 10px; margin: 24px 0 17px; grid-template-columns: auto minmax(48px,1fr) minmax(0,max-content) minmax(48px,1fr) auto }
+  .studio .selection .btn { min-width: 0; padding: 0 11px }
+  .studio .form { padding: 20px }
+  .studio .form h2,.studio .banner h2 { font-size: 18px }
+  .studio .vmore { gap: 8px }
+  .studio .vbody { grid-template-columns: minmax(0,1.3fr) minmax(0,1fr) }
+  .studio .vmore .field { padding: 0 8px }
+  .studio .figure { padding-top: 42px }
+  .studio .picker .server { grid-template-columns: 24px minmax(0,1.45fr) minmax(0,.62fr) 76px 55px 17px; gap: 9px; font-size: 13px; padding: 7px 8px; height: 40px }
+  .studio .compact { min-width: 186px }
+  .studio .picker { padding: 12px 14px }
+  .studio .state { max-width: 180px }
+}
+@media (max-width: 910px) {
+  .studio .top { margin-bottom: 10px; height: 33px }
+  .studio .stack { gap: 10px }
+  .studio .selection { padding: 13px; gap: 10px; grid-template-columns: minmax(215px,1.25fr) minmax(110px,1fr) auto }
+  .studio .seg { gap: 1px }
+  .studio .seg button { padding: 0 5px }
+  .studio .field { padding: 0 10px; gap: 6px }
+  .studio .banner { padding: 12px 14px }
+  .studio .inner { padding: 13px 15px }
+  .studio .hint { padding: 11px 15px }
+  .studio .caption { margin-bottom: 5px }
+  .studio .form { padding: 17px 18px }
+  .studio .vcard3 .caption { margin-top: 13px }
+  .studio .vcard3 .adv { margin-top: 15px }
+  .studio .vcard3 .vinput,.studio .vcard3 .btn,.studio .paste-ok { height: 37px; min-height: 37px; font-size: 13px }
+  .studio .formIntro { margin: 6px 0 15px; font-size: 13px }
+  .studio .vfoot { padding: 13px 15px; min-height: 58px }
+  .studio .ck { font-size: 13px }
+  .studio .working { min-height: 326px }
+  .studio .track { height: 43px; font-size: 13px }
+  .studio .picker .server .sm { font-size: 12px }
+  .studio .form .art { width: 100% }
+  .studio .setting { padding: 9px 0; min-height: 46px; gap: 10px }
+  .studio .pad { padding: 0 14px }
+  .studio .mt { margin-top: 9px }
+  .studio .routelist .inner { padding: 9px 14px }
+  .studio .routelist .table { grid-template-columns: 1.4fr 1fr 1fr 50px; gap: 8px; padding: 6px 0 }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio .rack *, .studio .wave, .studio .testing, .studio .track svg { animation: none; transition: none }
+}
+:root[data-motion=off] .studio :is(.tray,.wave,.testing,.track svg) { animation: none; transition: none }
+
+.studio .update-card { overflow: visible; position: relative; z-index: 1 }
+.studio .policy-wrap { position: relative }
+.studio .chooser { position: absolute; right: 0; top: calc(100% + 5px); width: min(460px,55vw); box-shadow: 0 18px 48px #000b; padding: 6px; border-radius: 14px; background: #1a1e24; border: 1px solid #3c424c }
+.studio .choice { width: 100%; display: flex; gap: 14px; padding: 12px 13px; border-radius: 9px; align-items: center; text-align: left }
+.studio .choice:hover { background: #252832 }
+.studio .choice[aria-pressed=true] { background: var(--wash) }
+.studio .choice svg,.studio .choice[aria-pressed=true] b { color: var(--a) }
+.studio .choice small { display: block; margin-top: 2px }
+
+.studio .route-fold { border-top: 1px solid var(--line) }
+.studio .route-fold > button { width: calc(100% + 16px); margin: 5px -8px; padding: 6px 8px; min-height: 48px; border-radius: 11px }
+.studio .route-fold > button > div, .studio .route-services .setting.row { gap: 12px }
+.studio .route-fold > button > div > span { font-size: 14px }
+.studio .route-symbol {
+  display: grid; place-items: center; flex: none; width: 34px; height: 34px;
+  background: var(--rail); color: var(--muted); border: 1px solid var(--line); border-radius: 10px;
+}
+.studio .route-fold .service-state { margin-left: auto }
+.studio .rule-actions { display: flex; justify-content: flex-end; color: var(--muted) }
+.studio .rule-actions button { padding: 3px 6px }
+.studio .rule-actions button:hover { color: var(--accent) }
+.rule-preview { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 10px 15px; max-height: 34vh; overflow-y: auto }
+.rule-preview > div { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 0 }
+.rule-preview > div + div { border-top: 1px solid var(--line) }
+.rule-preview > div > span + span { display: flex; gap: 8px; align-items: center; min-width: 90px; overflow-wrap: anywhere }
+.rule-preview svg { flex: none }
+@media (max-width: 960px) {
+  .studio .routelist .setting.row { gap: 9px }
+  .studio .routelist .table { font-size: 13px }
+  .studio .routelist .table .row { gap: 5px }
+}
+
+.studio .policy-wrap .field { min-width: clamp(186px, 22vw, 260px); min-height: 38px }
+.studio .autoheight .update-card > .setting { padding-bottom: 3px; padding-top: 19px }
+.studio .autoheight summary.row { display: inline-flex; cursor: pointer; list-style: none }
+.studio .autoheight details[open] summary.row svg { transform: rotate(180deg) }
+.studio .report-id { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 6px; font-size: 13px; color: var(--muted) }
+.studio .report-id code { color: var(--text) }
+.studio .report-id .icon-btn { width: 26px; min-height: 26px; border-radius: 7px; background: var(--lift); border: 1px solid var(--line) }
+.studio .report-id .icon-btn:hover { color: var(--a); border-color: var(--rim) }
+.studio .game-background { padding-block: 16px }
+.studio .selection .field select { color: #eef0f5 }
+.studio .routelist .dialog { width: min(530px, 92vw) }
+.studio .routelist .dialog .row b { color: #edf0f5 }
+@media (max-width: 910px) {
+  .studio .autoheight .update-card > .setting { padding-top: 10px }
+  .studio .game-background { padding-block: 12px }
+}

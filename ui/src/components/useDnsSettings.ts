@@ -14,14 +14,11 @@ export function useDnsSettings(state: AppStateSnapshot, onSetDnsSettings: DnsSet
   const { t } = useI18n();
   const savedDnsPreset = state.dnsPreset || 'auto';
   const savedCustomDnsText = (state.customDnsServers ?? []).join('\n');
-  const [selectedDnsPreset, setSelectedDnsPreset] = useState(savedDnsPreset);
+  const [editingCustom, setEditingCustom] = useState(false);
+  const selectedDnsPreset = editingCustom ? 'custom' : savedDnsPreset;
   const [customDnsText, setCustomDnsText] = useState(savedCustomDnsText);
   const [dnsError, setDnsError] = useState<string | null>(null);
   const [dnsSaving, setDnsSaving] = useState(false);
-
-  React.useEffect(() => {
-    setSelectedDnsPreset(savedDnsPreset);
-  }, [savedDnsPreset]);
 
   React.useEffect(() => {
     setCustomDnsText(savedCustomDnsText);
@@ -29,15 +26,15 @@ export function useDnsSettings(state: AppStateSnapshot, onSetDnsSettings: DnsSet
 
   const handleDnsPresetChange = async (nextPreset: string) => {
     setDnsError(null);
-    setSelectedDnsPreset(nextPreset);
     if (nextPreset === 'custom') {
+      setEditingCustom(true);
       return;
     }
     setDnsSaving(true);
     try {
       await onSetDnsSettings({ dnsPreset: nextPreset });
+      setEditingCustom(false);
     } catch (err) {
-      setSelectedDnsPreset(savedDnsPreset);
       setDnsError(err instanceof Error ? err.message : t('advanced.dnsApplyError'));
     } finally {
       setDnsSaving(false);
@@ -57,11 +54,24 @@ export function useDnsSettings(state: AppStateSnapshot, onSetDnsSettings: DnsSet
     setDnsSaving(true);
     try {
       await onSetDnsSettings({ dnsPreset: 'custom', customDnsServers: entries });
+      setEditingCustom(false);
     } catch (err) {
       setDnsError(err instanceof Error ? err.message : t('advanced.dnsSaveError'));
     } finally {
       setDnsSaving(false);
     }
+  };
+
+  const restoreDnsDefaults = async () => {
+    setDnsError(null);
+    setDnsSaving(true);
+    try {
+      await onSetDnsSettings({ dnsPreset: 'auto', regionalDnsPreset: 'none' });
+      setEditingCustom(false);
+      setCustomDnsText(savedCustomDnsText);
+    } catch (err) {
+      setDnsError(err instanceof Error ? err.message : t('advanced.dnsApplyError'));
+    } finally { setDnsSaving(false); }
   };
 
   const handleRegionalDnsChange = async (nextRegional: string) => {
@@ -78,7 +88,7 @@ export function useDnsSettings(state: AppStateSnapshot, onSetDnsSettings: DnsSet
 
   return {
     savedDnsPreset, selectedDnsPreset, customDnsText, setCustomDnsText, dnsSaving, dnsError, setDnsError,
-    handleDnsPresetChange, handleSaveCustomDns, handleRegionalDnsChange,
+    handleDnsPresetChange, handleSaveCustomDns, handleRegionalDnsChange, restoreDnsDefaults,
   };
 }
 

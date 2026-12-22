@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Check, ChevronDown, Copy } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useI18n } from '../i18n';
 import { Dialog } from './Controls';
@@ -7,14 +8,14 @@ import { words } from '../i18n/locales/reports';
 
 type Choice = { decided: boolean; clientId: string | null };
 
-export function Reports({ prompt = false }: { prompt?: boolean }) {
-  const { language } = useI18n();
+export function Reports({ prompt = false, defer = false }: { prompt?: boolean; defer?: boolean }) {
+  const { t, language } = useI18n();
   const w = words[language];
-  const [choice, setChoice] = useState<Choice | null>(null);
+  const [choice, setChoice] = useState<Choice | null>(bridge.isNativeHost ? null : { decided: true, clientId: null });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const [copied, setCopied] = useState(false);
-  useDeepSleepBlocker(busy || (prompt && choice?.decided === false));
+  useDeepSleepBlocker(busy || (prompt && !defer && choice?.decided === false));
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 2000);
@@ -72,31 +73,34 @@ export function Reports({ prompt = false }: { prompt?: boolean }) {
     } finally { setBusy(false); }
   };
   if (!choice) return !prompt && error ? <p role="alert" className="error-box">{w.error}</p> : null;
-  if (prompt) return !choice.decided ? <Dialog title={w.title} close={() => { if (!busy) void save(false); }}>
-    <p className="mb-3 text-sm text-zinc-200 leading-relaxed">{w.intro}</p>
-    <p className="text-xs text-zinc-400 leading-relaxed">{w.text}</p>
+  if (prompt) return !defer && !choice.decided ? <Dialog title={t('reports.title')} close={() => { if (!busy) void save(false); }}>
+    <p className="mb-3 text-sm">{t('reports.info')}</p>
+    <details className="text-xs text-zinc-400 leading-relaxed"><summary>{t('reports.details')}</summary>{w.intro} {w.text}</details>
     {error && <p role="alert" className="text-red-300">{w.error}</p>}
     <div className="mt-5 flex flex-wrap justify-end gap-3">
       <button className="soft" disabled={busy} onClick={() => void save(false)}>{w.no}</button>
       <button className="soft" disabled={busy} onClick={() => void save(true)}>{w.yes}</button>
     </div>
   </Dialog> : null;
-  return <div className="p-5 rounded-2xl bg-[#121215] border border-zinc-800/80 space-y-3">
-    <div className="flex items-center justify-between gap-3 text-sm font-bold">
-      <span>{w.toggle}</span>
-      <button type="button" role="switch" aria-checked={!!choice.clientId} aria-label={w.toggle}
-        aria-describedby="reports-help" disabled={busy} onClick={() => void save(!choice.clientId)}
-        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${choice.clientId ? 'bg-zinc-200 border-zinc-100' : 'bg-zinc-800 border-zinc-700'}`}>
-        <SwitchThumb checked={!!choice.clientId} />
-      </button>
+  return <section className="card inner">
+    <div className="row"><h3>{t('reports.title')}</h3>
+      <button type="button" role="switch" aria-checked={!!choice.clientId} aria-label={t('reports.title')}
+        aria-describedby="reports-help" disabled={busy || !bridge.isNativeHost} onClick={() => void save(!choice.clientId)}
+        className="cv-toggle push" data-testid="reports-toggle"><SwitchThumb checked={!!choice.clientId} /></button>
     </div>
-    <p id="reports-help" className="text-xs text-zinc-400 leading-relaxed">{w.intro} {w.text}</p>
-    {choice.clientId && <div className="flex items-center flex-wrap gap-2 text-xs text-zinc-300">
+    <p id="reports-help" className="note mt">{t('reports.info')}</p>
+    <details className="mt"><summary className="textlink row">{t('reports.details')}<ChevronDown size={15}/></summary>
+      <p className="note mt">{w.intro} {w.text}</p>
+    {choice.clientId && <div className="report-id">
       {w.id} <code className="select-all tracking-wider">{choice.clientId}</code>
-      <button className="soft" onClick={() => void navigator.clipboard.writeText(choice.clientId!)
-        .then(() => setCopied(true)).catch(() => setError(true))}>{copied ? w.copied : w.copy}</button>
+      <button type="button" className="icon-btn" title={copied ? w.copied : w.copy}
+        aria-label={copied ? w.copied : w.copy} onClick={() => void navigator.clipboard.writeText(choice.clientId!)
+          .then(() => { setCopied(true); setError(false); }).catch(() => setError(true))}>
+        {copied ? <Check size={15} className="a" /> : <Copy size={14} />}
+      </button>
+      <span role="status" className="a">{copied && w.copied}</span>
     </div>}
-    <button className="soft" onClick={() => void bridge.invoke('openFeedback').catch(() => setError(true))}>{w.feedback}</button>
+    </details>
     {error && <p role="alert" className="text-red-300">{w.error}</p>}
-  </div>;
+  </section>;
 }

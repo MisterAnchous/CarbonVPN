@@ -25,6 +25,7 @@ internal sealed class CoreSessionService : IDisposable
     private readonly SystemProxyManager _systemProxy;
     private readonly MihomoProcessSupervisor _supervisor = new();
 
+    internal volatile bool ReportsEnabled;
     private List<int> _activeProbePorts = [];
     private int _activeApiPort;
     private string? _activeApiSecret;
@@ -94,6 +95,7 @@ internal sealed class CoreSessionService : IDisposable
     public bool RunningPreferredHotspotInterfaceIsUp => _runningPreferredHotspotInterfaceIsUp;
     public bool SuggestSystemProxyFallback => _suggestSystemProxyFallback;
     public bool IsSystemProxyApplied => _systemProxy.IsApplied;
+    public bool SystemProxyConfirmed => _systemProxy.IsActive;
     public int? AppliedSystemProxyPort => _systemProxy.AppliedPort;
 
     public static bool IsSystemProxyMode(AppConfig config) => ConnectionModes.IsSystemProxy(config.ConnectionMode);
@@ -199,36 +201,11 @@ internal sealed class CoreSessionService : IDisposable
         IReadOnlyList<ServerNode> nodes,
         bool preferredInterfaceIsUp,
         Action<GeneratedMihomoConfig> onGenerated,
-        CancellationToken ct)
+        CancellationToken ct, bool allowElevation = true)
     {
-        string mihomoExe = MihomoExePath;
-        Directory.CreateDirectory(_workDir);
-
-        (int effectiveApiPort, int effectiveMixedPort) = ResolveAvailableCorePorts(config);
-        string effectiveApiSecret = GenerateEphemeralApiSecret();
-        List<int> effectiveProbePorts = ResolveAvailableProbePorts(config, effectiveMixedPort, effectiveApiPort);
         bool useSystemProxy = IsSystemProxyMode(config);
-        GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(
-            config,
-            nodes,
-            enableTun: EffectiveEnableTun(config),
-            preferredInterfaceIsUp: preferredInterfaceIsUp,
-            overrideMixedPort: effectiveMixedPort,
-            overrideApiPort: effectiveApiPort,
-            overrideProbePorts: effectiveProbePorts,
-            overrideApiSecret: effectiveApiSecret);
-        onGenerated(generated);
-
-        await MihomoConfigGenerator.ValidateWithMihomoAsync(mihomoExe, generated.Yaml, _workDir, ct)
-            .ConfigureAwait(false);
-
-        await StartSupervisedCoreAsync(
-            generated.Yaml,
-            config,
-            mihomoExe,
-            effectiveApiPort,
-            effectiveApiSecret,
-            ct).ConfigureAwait(false);
+        var (generated, effectiveApiPort, effectiveMixedPort, effectiveApiSecret) = await StartWithAvailablePortsAsync(
+            config, nodes, preferredInterfaceIsUp, onGenerated, ct, allowElevation).ConfigureAwait(false);
 
         Interlocked.Increment(ref _sessionGeneration);
 
@@ -236,7 +213,7 @@ internal sealed class CoreSessionService : IDisposable
         {
             try
             {
-                _systemProxy.Enable(effectiveMixedPort);
+                _systemProxy.EnableWhileRunning(effectiveMixedPort, () => _supervisor.IsRunning);
             }
             catch
             {
@@ -265,30 +242,8 @@ internal sealed class CoreSessionService : IDisposable
         bool preferredInterfaceIsUp,
         Action<GeneratedMihomoConfig> onGenerated)
     {
-        string mihomoExe = MihomoExePath;
-        (int effectiveApiPort, int effectiveMixedPort) = ResolveAvailableCorePorts(config);
-        string effectiveApiSecret = GenerateEphemeralApiSecret();
-        List<int> effectiveProbePorts = ResolveAvailableProbePorts(config, effectiveMixedPort, effectiveApiPort);
-        GeneratedMihomoConfig generated = MihomoConfigGenerator.Generate(
-            config,
-            nodes,
-            enableTun: EffectiveEnableTun(config),
-            preferredInterfaceIsUp: preferredInterfaceIsUp,
-            overrideMixedPort: effectiveMixedPort,
-            overrideApiPort: effectiveApiPort,
-            overrideProbePorts: effectiveProbePorts,
-            overrideApiSecret: effectiveApiSecret);
-        onGenerated(generated);
-
-        await MihomoConfigGenerator.ValidateWithMihomoAsync(mihomoExe, generated.Yaml, _workDir, CancellationToken.None)
-            .ConfigureAwait(false);
-        await StartSupervisedCoreAsync(
-            generated.Yaml,
-            config,
-            mihomoExe,
-            effectiveApiPort,
-            effectiveApiSecret,
-            CancellationToken.None).ConfigureAwait(false);
+        var (generated, effectiveApiPort, effectiveMixedPort, effectiveApiSecret) = await StartWithAvailablePortsAsync(
+            config, nodes, preferredInterfaceIsUp, onGenerated, CancellationToken.None, allowElevation: true).ConfigureAwait(false);
 
         Interlocked.Increment(ref _sessionGeneration);
 
@@ -445,10 +400,10 @@ internal sealed class CoreSessionService : IDisposable
     public static string GenerateEphemeralApiSecret() =>
         Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
 
-    public static (int ApiPort, int MixedPort) ResolveAvailableCorePorts(AppConfig config)
+    public static (int ApiPort, int MixedPort) ResolveAvailableCorePorts(AppConfig config, bool usePreferred = true)
     {
         int apiPort = GetFreeLoopbackPort();
-        return (apiPort, ResolveMixedPort(apiPort, config.MixedPort));
+        return (apiPort, ResolveMixedPort(apiPort, usePreferred ? config.MixedPort : 0));
     }
 
     internal static int ResolveMixedPort(int apiPort, int preferredPort = 0)
@@ -470,27 +425,31 @@ internal sealed class CoreSessionService : IDisposable
         throw new SocketException((int)SocketError.AddressNotAvailable);
     }
 
-    public static List<int> ResolveAvailableProbePorts(AppConfig config, int? mixedPort = null, int? apiPort = null)
+    public static List<int> ResolveAvailableProbePorts(AppConfig config, int? mixedPort = null, int? apiPort = null,
+        bool reportsEnabled = false, IReadOnlyList<int>? excluded = null)
     {
-        int basePort = config.ProbePort is > 0 and <= 65535
+        int primary = config.ProbePort is > 0 and <= 65535
             ? config.ProbePort
             : MihomoConfigGenerator.DefaultProbePort;
 
-        List<int> ports = new(MihomoConfigGenerator.DefaultProbeSlotCount);
+        // The extra loopback listener is isolated from calibration and can never
+        // fall back to DIRECT. Allocate it only on a connection that requests it.
+        int count = MihomoConfigGenerator.DefaultProbeSlotCount + (reportsEnabled ? 1 : 0);
+        List<int> ports = new(count);
         HashSet<int> used = [mixedPort ?? config.MixedPort, apiPort ?? config.ApiPort];
+        if (excluded != null) used.UnionWith(excluded);
 
-        for (int slot = 0; slot < MihomoConfigGenerator.DefaultProbeSlotCount; slot++)
+        // Only the primary listener has a preferred port. Claiming its
+        // neighbours races another launch that just received one of them
+        // from the OS. Ask TCP for each additional listener independently.
+        if (!used.Contains(primary) && IsLoopbackPortAvailable(primary))
         {
-            int preferred = basePort + slot;
-            if (preferred is > 0 and <= 65535 &&
-                !used.Contains(preferred) &&
-                IsLoopbackPortAvailable(preferred))
-            {
-                used.Add(preferred);
-                ports.Add(preferred);
-                continue;
-            }
+            used.Add(primary);
+            ports.Add(primary);
+        }
 
+        for (int slot = ports.Count; slot < count; slot++)
+        {
             for (int attempt = 0; attempt < 8; attempt++)
             {
                 int freePort = GetFreeLoopbackPort();
@@ -502,6 +461,7 @@ internal sealed class CoreSessionService : IDisposable
             }
         }
 
+        if (ports.Count != count) throw new SocketException((int)SocketError.AddressNotAvailable);
         return ports;
     }
 
@@ -662,10 +622,44 @@ internal sealed class CoreSessionService : IDisposable
         _runningPreferredHotspotInterfaceIsUp = true;
     }
 
-    private async Task StartSupervisedCoreAsync(
-        string yaml, AppConfig config, string mihomoExe, int apiPort, string apiSecret, CancellationToken ct)
+    private async Task<(GeneratedMihomoConfig Generated, int ApiPort, int MixedPort, string Secret)> StartWithAvailablePortsAsync(
+        AppConfig config, IReadOnlyList<ServerNode> nodes, bool preferredInterfaceIsUp,
+        Action<GeneratedMihomoConfig> onGenerated, CancellationToken ct, bool allowElevation)
     {
-        await LaunchCoreAsync(yaml, config, mihomoExe, apiPort, apiSecret, ct).ConfigureAwait(false);
+        Directory.CreateDirectory(_workDir);
+        List<int>? previousPorts = null;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (apiPort, mixedPort) = ResolveAvailableCorePorts(config, usePreferred: previousPorts == null);
+            string secret = GenerateEphemeralApiSecret();
+            var ports = ResolveAvailableProbePorts(config, mixedPort, apiPort, ReportsEnabled, previousPorts);
+            var generated = MihomoConfigGenerator.Generate(
+                config, nodes, enableTun: EffectiveEnableTun(config), preferredInterfaceIsUp: preferredInterfaceIsUp,
+                overrideMixedPort: mixedPort, overrideApiPort: apiPort, overrideProbePorts: ports, overrideApiSecret: secret);
+            onGenerated(generated);
+            await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExePath, generated.Yaml, _workDir, ct)
+                .ConfigureAwait(false);
+            try
+            {
+                await StartSupervisedCoreAsync(generated.Yaml, config, MihomoExePath, apiPort, secret, ct, allowElevation)
+                    .ConfigureAwait(false);
+                return (generated, apiPort, mixedPort, secret);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse &&
+                previousPorts == null && !_supervisor.IsRunning)
+            {
+                // Allocation is only a hint. Retry once after the supervisor has
+                // stopped the incomplete core, before publishing any local port.
+                previousPorts = ports;
+            }
+        }
+    }
+
+    private async Task StartSupervisedCoreAsync(
+        string yaml, AppConfig config, string mihomoExe, int apiPort, string apiSecret, CancellationToken ct, bool allowElevation = true)
+    {
+        await LaunchCoreAsync(yaml, config, mihomoExe, apiPort, apiSecret, ct, allowElevation).ConfigureAwait(false);
         if (config.SpeedLimits.Length == 0) return;
 
         try
@@ -686,7 +680,7 @@ internal sealed class CoreSessionService : IDisposable
         string mihomoExe,
         int apiPort,
         string apiSecret,
-        CancellationToken ct)
+        CancellationToken ct, bool allowElevation)
     {
         // System Proxy mode runs mihomo.exe strictly as the current unprivileged user (no TUN, no UAC, no service).
         if (IsSystemProxyMode(config))
@@ -717,6 +711,7 @@ internal sealed class CoreSessionService : IDisposable
         {
             if (!CoreServiceClient.IsServiceRunning())
             {
+                if (!allowElevation) throw new CoreElevationRequiredException(AppLocalization.T("core.service.guardMissingWithHint"));
                 await CoreServiceClient.InstallServiceWithElevationAsync(ct).ConfigureAwait(false);
             }
 
@@ -730,6 +725,7 @@ internal sealed class CoreSessionService : IDisposable
             return;
         }
 
+        if (!allowElevation) throw new CoreElevationRequiredException(AppLocalization.T("core.service.guardMissingWithHint"));
         string? portableGuard = CoreServiceClient.ResolvePortableGuardExe(AppContext.BaseDirectory);
         if (!string.IsNullOrWhiteSpace(portableGuard))
         {

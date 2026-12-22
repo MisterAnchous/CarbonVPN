@@ -20,6 +20,87 @@ public sealed class JsonImportTests
     private const string ValidUuid = "11111111-2222-3333-4444-555555555555";
     private const string ValidEchConfig = "AEj+DQBEAQAgACAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=";
 
+    [Theory]
+    [InlineData("invalid")]
+    [InlineData("30000:10000")]
+    [InlineData("0")]
+    [InlineData("10:65536")]
+    [InlineData("")]
+    [InlineData("1:65535:2")]
+    public void HysteriaPortHoppingRejectsOutOfBoundsOrInvalidRanges(string ports)
+    {
+        const string input = """
+            {"outbounds":[{"type":"hysteria2","server":"node.invalid","server_ports":["1234","4000:4200"],
+             "password":"test","tls":{"enabled":true,"server_name":"node.invalid"}}]}
+            """;
+        var node = Assert.Single(SubscriptionPipeline.Default.Parse(input).Nodes);
+        Assert.Equal(1234, node.Port);
+        Assert.Equal("1234,4000-4200", node.RawProxy["ports"]);
+        var rejected = SubscriptionPipeline.Default.Parse(input.Replace("4000:4200", ports));
+        Assert.Empty(rejected.Nodes);
+        Assert.Equal(1, rejected.ToSafeReport().SkippedNodes);
+    }
+
+    [Fact]
+    public void HysteriaPortHoppingValidatesEveryMemberAndTheActualCoreRangeLimit()
+    {
+        static string Hy2(string list) => $$$"""
+            {"outbounds":[{"type":"hysteria2","server":"node.invalid","server_ports":[{{{list}}}],
+             "password":"test","tls":{"enabled":true,"server_name":"node.invalid"}}]}
+            """;
+        var overlap = SubscriptionPipeline.Default.Parse(Hy2("\"1234\",\"1:65535\""));
+        Assert.Equal("1-65535", Assert.Single(overlap.Nodes).RawProxy["ports"]);
+        Assert.Empty(SubscriptionPipeline.Default.Parse(Hy2("\"1234\",null")).Nodes);
+        string ports = string.Join(',', Enumerable.Range(1, 28).Select(n => n * 2));
+        Assert.Equal(ports, Assert.Single(SubscriptionPipeline.Default.Parse(Hy2(ports)).Nodes).RawProxy["ports"]);
+        foreach (var build in new Func<string, string>[] {
+            p => Hy2(System.Text.Json.JsonSerializer.Serialize(p.Split(','))[1..^1]),
+            p => $"proxies:\n  - {{name: London, type: hysteria2, server: node.invalid, port: 443, ports: '{p}', password: test}}",
+            p => $"hysteria2://test@node.invalid:443/?mport={p}#London"
+        })
+        {
+            var accepted = SubscriptionPipeline.Default.Parse(build(ports));
+            Assert.Equal(ports, Assert.Single(accepted.Nodes).RawProxy["ports"]);
+            foreach (var invalid in new[] { ports + ",58", "100,65536", "443,3-1" })
+            {
+                var rejected = SubscriptionPipeline.Default.Parse(build(invalid));
+                Assert.Empty(rejected.Nodes);
+                Assert.Equal(1, rejected.ToSafeReport().SkippedNodes);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SingleWireGuardPeerPreservesNarrowAllowedRanges(bool singBox)
+    {
+        string doc = singBox ? $$"""
+            { "endpoints": [{ "type": "wireguard", "tag": "Berlin", "address": ["10.8.0.2/32"],
+              "private_key": "{{ValidWgPrivKey}}", "peers": [{ "address": "wg.invalid", "port": 51820,
+              "public_key": "{{ValidWgPubKey}}", "allowed_ips": ["10.0.0.0/8"] }] }] }
+            """ : $$"""
+            { "outbounds": [{ "tag": "Berlin", "protocol": "wireguard", "settings": {
+              "secretKey": "{{ValidWgPrivKey}}", "address": ["10.8.0.2/32"], "peers": [{
+              "publicKey": "{{ValidWgPubKey}}", "endpoint": "wg.invalid:51820", "allowedIPs": ["10.0.0.0/8"] }] } }] }
+            """;
+        doc = singBox
+            ? doc.Replace("\"private_key\":", "\"mtu\":9001,\"private_key\":").Replace("\"public_key\":", "\"persistent_keepalive_interval\":7200,\"public_key\":")
+            : doc.Replace("\"secretKey\":", "\"mtu\":9001,\"secretKey\":").Replace("\"publicKey\":", "\"keepAlive\":7200,\"publicKey\":");
+        Assert.Empty(SubscriptionPipeline.Default.Parse(doc.Replace("9001", "500")).Nodes);
+        Assert.Empty(SubscriptionPipeline.Default.Parse(doc.Replace("7200", "65536")).Nodes);
+        var node = Assert.Single(SubscriptionPipeline.Default.Parse(doc, includePartial: false).Nodes);
+        Assert.Equal(9001, node.RawProxy["mtu"]);
+        Assert.Equal(7200, node.RawProxy["persistent-keepalive"]);
+        var peer = Assert.IsType<Dictionary<string, object?>>(Assert.Single(Assert.IsType<List<object?>>(node.RawProxy["peers"])));
+        Assert.Equal("10.0.0.0/8", Assert.Single(Assert.IsAssignableFrom<IEnumerable<object?>>(peer["allowed-ips"])));
+        string yaml = MihomoConfigGenerator.Generate(new(), [node], false).Yaml;
+        Assert.Contains("10.0.0.0/8", yaml);
+        Assert.DoesNotContain("0.0.0.0/0", yaml);
+        Assert.Empty(SubscriptionPipeline.Default.Parse(doc.Replace("10.0.0.0/8", "invalid"), includePartial: false).Nodes);
+        Assert.Empty(SubscriptionPipeline.Default.Parse(doc.Replace("\"10.0.0.0/8\"", ""), includePartial: false).Nodes);
+    }
+
     private sealed record CorpusCase(
         string Id,
         string Format,
@@ -923,7 +1004,7 @@ public sealed class JsonImportTests
             AcquireOpLockAsync = _ => Task.CompletedTask,
             ReleaseOpLock = () => { },
             OnBeforeReloadAsync = _ => Task.CompletedTask,
-            OnReloadCommittedAsync = (_, _, _, _) => Task.CompletedTask,
+            OnReloadCommittedAsync = (_, _, _, _, _) => Task.CompletedTask,
             OnRollbackReloadAsync = () => Task.CompletedTask,
             GetLastError = () => null,
             SetLastError = _ => { },
@@ -1006,6 +1087,7 @@ public sealed class JsonImportTests
                       ]
                     }
                     """;
+                    if (n == 3) body = body.Replace("\"connect_timeout\": \"5s\", ", "", StringComparison.Ordinal);
                     byte[] bytes = Encoding.UTF8.GetBytes(body);
                     ctx.Response.StatusCode = 200;
                     ctx.Response.ContentType = "application/json; charset=utf-8";
@@ -1037,7 +1119,14 @@ public sealed class JsonImportTests
                 CatalogEntry refreshed = coord.Profiles.Single(p => p.Profile.Id == remoteEntry.Profile.Id);
                 Assert.Equal(2, refreshed.Nodes.Count);
                 Assert.Contains(refreshed.Nodes, n => n.DisplayName.StartsWith("🇫🇮 FI Remote ", StringComparison.Ordinal));
-                Assert.True(serveCount >= 3);
+                Assert.Equal(3, serveCount);
+                Assert.Equal(0, refreshed.Profile.Meta.ImportReport!.PartialNodes);
+                Assert.True(refreshed.Profile.AllowPartialNodes);
+                await coord.ManageSubscriptionAsync(new SubscriptionChange("refresh", Id: remoteEntry.Profile.Id));
+                var returned = Assert.Single(coord.Profiles, p => p.Profile.Id == remoteEntry.Profile.Id);
+                Assert.Equal(2, returned.Nodes.Count);
+                Assert.True(returned.Profile.Meta.ImportReport!.PartialNodesIncluded);
+                Assert.Equal(4, serveCount);
             }
             finally
             {

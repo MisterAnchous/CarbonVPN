@@ -429,7 +429,7 @@ internal static class Program
                         // Response has already been written and flushed to the client.
                         exitSignal.Set();
                     }
-                });
+                }, singleParent: true);
 
             server.Start();
 

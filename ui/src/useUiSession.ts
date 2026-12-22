@@ -30,7 +30,7 @@ export function useUiSession(
     const current = activeTabRef.current;
     if (tab === current) return;
     if (current === 'dashboard') scroll.current = mainRef.current?.scrollTop ?? 0;
-    const order = ['dashboard', 'tunnels', 'radar', 'game', 'settings'];
+    const order = ['dashboard', 'tunnels', 'radar', 'game', 'vps', 'settings'];
     setDirection(order.indexOf(tab) > order.indexOf(current) ? 1 : -1);
     setActiveTab(tab);
   }, []);
@@ -134,23 +134,44 @@ export function useUiSession(
     return () => window.clearTimeout(timer);
   }, [canSync, tunnelDraft, flushSession]);
 
-  // Keep the native splash until the first painted frame uses the saved accent and restored session.
+  // Prefer the first painted frame. WebView2 can pause frames even when restored and laid out.
   useEffect(() => {
     if (!isNative || isInitialLoading || !presentation.ready || !sessionReady || uiReadySentRef.current) return;
-    let frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => {
-        const view = mainRef.current;
-        if (!view?.isConnected || !view.clientWidth || !view.clientHeight ||
-          !getComputedStyle(document.body).getPropertyValue('--carbon-ui').trim()) {
-          bridge.notifyUiFailed();
-          return;
-        }
+    let frame = 0, timer = 0;
+    function cancel() {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    }
+    function checkLayout(final = false) {
+      if (uiReadySentRef.current) return;
+      const view = mainRef.current;
+      const hasSize = view?.isConnected && view.clientWidth && view.clientHeight;
+      if (hasSize && getComputedStyle(document.body).getPropertyValue('--carbon-ui').trim()) {
+        cancel();
         uiReadySentRef.current = true;
         void bridge.notifyUiReady();
-      });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [isNative, isInitialLoading, presentation.ready, sessionReady]);
+        return;
+      }
+      // A minimized WebView can report a zero viewport and pause frame callbacks.
+      // Retry on restoration, retaining the deadline for a genuinely broken layout.
+      if (final && presentation.visible && !document.hidden && window.innerWidth && window.innerHeight)
+        bridge.notifyUiFailed();
+    }
+    function schedule() {
+      cancel();
+      if (uiReadySentRef.current) return;
+      frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => checkLayout()); });
+      timer = window.setTimeout(() => checkLayout(true), 750);
+    }
+    schedule();
+    window.addEventListener('resize', schedule);
+    document.addEventListener('visibilitychange', schedule);
+    return () => {
+      cancel();
+      window.removeEventListener('resize', schedule);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, [isNative, isInitialLoading, presentation.ready, presentation.visible, sessionReady]);
 
   return {
     activeTab, setActiveTab, navigate, direction, mainRef, dashboardView,

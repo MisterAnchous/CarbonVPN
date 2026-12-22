@@ -1,7 +1,11 @@
 """Built React UI against a synthetic WebView2 host. Nothing leaves the browser."""
+if not __debug__:
+    raise SystemExit("CarbonVPN checks require Python assertions. Remove -O and PYTHONOPTIMIZE.")
+
 import json
 import subprocess
 from pathlib import Path
+from uuid import UUID
 
 from playwright.sync_api import sync_playwright
 
@@ -23,9 +27,10 @@ mock = r"""
     deviceLimit: 5,
     activeDevices: 2,
     deviceLimitReached: false,
-    providerWebPageUrl: 'https://billing.example.invalid/renew',
-    supportUrl: 'https://t.me/example_support',
-    renewLabel: 'Продлить',
+    providerOrigin: 'https://billing.example.invalid',
+    supportOrigin: 'https://t.me',
+    renewLabel: 'Renew',
+    announceText: 'Maintenance OK',
   };
   const importReport = {
     format: 'base64-yaml',
@@ -72,12 +77,15 @@ mock = r"""
     {...s.servers[0],name:"Berlin | AnyTLS",protocol:"anytls",transport:"TCP",security:"TLS",sourceFormat:"URI",providerId:ids[1],providerTitle:title[1],id:'cvpn-'+ids[1]+'-'+'e'.repeat(24)},
   ];
   s.servers.forEach(n=>{n.canChain=true;n.carriesUdp=true;});
+  s.subscription = { ...meta, title: title[0] };
+  s.tunnelStatuses.discord.effectiveTarget = s.servers[0].name;
   s.userChains=[];
   s.activeMainNode=s.servers[0].id;
   s.mainPinnedServer=s.activeMainNode;
   s.mainSelectionMode='PinnedServer';
   s.favoriteServers=[];
-  s.guardEnabled=false; s.guardState='off'; s.isPreviewMode=false; s.language='ru';
+  const host=window.testHost??{};
+  s.guardEnabled=false; s.guardState='off'; s.isPreviewMode=false; s.language=host.language??'ru';
   window.s=s;
   let handle;
   const sessionState = (window.__hostSession ??= {
@@ -91,16 +99,17 @@ mock = r"""
     tunnelDraft: null,
     hasActiveModalBlocker: false,
   });
-  const prefs={accent:"amethyst",language:"ru",systemAllowed:true,visible:true,session:sessionState};
+  const prefs={accent:"amethyst",language:s.language,systemAllowed:true,visible:true,session:sessionState};
   let protoStatus={carbonVpnRegistered:true,clashRegistered:false,clashClaimedByOther:true,clashCurrentHandler:'OtherClash'};
   const calls=window.calls=[];
   window.sampleRoute=()=>handle({data:{type:'event',event:'radar',data:[{
     key:'work',processName:'chrome.exe',processPath:'C:\\Apps\\chrome.exe',host:'work.example',
     destinationIp:'203.0.113.8',network:'tcp',destinationPort:'443',dnsMode:'fake-ip',
     currentChain:'MAIN-VPN -> Berlin → WARP',matchedRule:'Match',matchedTunnelId:'',
-    uploadBytes:10,downloadBytes:20,downloadSpeedBps:0,connectionCount:1
+    uploadBytes:10,downloadBytes:2**30,downloadSpeedBps:1536,connectionCount:1
   }]}});
   window.present=visible=>handle({data:{type:'event',event:'presentation',data:{...prefs,visible}}});
+  window.helpFromTray=()=>handle({data:{type:'event',event:'openHelp',data:true}});
   window.emitDeepLink=preview=>handle({data:{type:'event',event:'deepLinkImport',data:preview}});
   window.emitToast=(kind,message)=>handle({data:{type:'event',event:'toast',data:{kind,message}}});
   window.emitState=patch=>{Object.assign(s,patch);handle({data:{type:'event',event:'state',data:structuredClone(s)}});};
@@ -114,6 +123,9 @@ mock = r"""
   const queries=Array.from({length:2000},(_,i)=>({id:i+1,source:'1.1.1.1',cached:i===0,
     domain:'dns-'+(i+1)+'.example.invalid',time:Date.now()+i,type:'A',elapsed:i%19,
     code:i===42?'NXDOMAIN':'NOERROR',answers:i===42?[]:['192.0.2.6']}));
+  const watches = new Set();
+  const approvals = new Map();
+  window.approvals = approvals;
   let watch=0;
   let restoreSource='file';
   Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>{
@@ -131,7 +143,10 @@ mock = r"""
       calls.push({action,payload});
       const send=data=>handle({data:{type:'response',id,ok:true,data:structuredClone(data)}});
       switch(action){
-        case 'getUiPreferences': return send({...prefs, session: structuredClone(sessionState)});
+        case 'getUiPreferences':
+          if(host.prefs==='timeout') return;
+          if(host.prefs==='reject') return handle({data:{type:'response',id,ok:false,error:'private detail'}});
+          return send({...prefs, session: structuredClone(sessionState)});
         case 'getUiSessionState': return send(structuredClone(sessionState));
         case 'windowAction': return send({ok:true});
         case 'syncUiSessionState':
@@ -147,16 +162,39 @@ mock = r"""
           prefs.language=payload.language;
           handle({data:{type:'event',event:'presentation',data:{...prefs}}});
           return send(s);
+        case 'switchGeminiServer':
+        case 'runGeminiCalibration': return send(s);
         case 'getPingRunStatus': return send(null);
+        case 'scheduleUpdate':
+          if(payload.version!==s.appUpdate.latestVersion || payload.sha256!==s.appUpdate.expectedSha256) throw Error('changed');
+          s.appUpdate.installAtBoot=payload.enabled;return send(s);
+        case 'previewDiagnostics':return send('{"schema":3,"mainConfirmed":false}');
+        case 'saveDiagnostics':return send(true);
+        case 'setAppMaintenance':s.appMaintenance=payload.mode;s.offerAppMaintenance=false;return send(s);
+        case 'resumeSubscriptionRequests':s.subscriptionRequestsPaused=false;return send(s);
+        case 'getReports':return send(host.choice??{decided:true,clientId:null});
+        case 'setReports':
+          if(host.rejectReports) return handle({data:{type:'response',id,ok:false,error:'private detail'}});
+          host.choice={decided:true,clientId:payload.enabled?'ABC123DEF456':null};
+          return send(host.choice);
+        case 'reportUiFault':case 'uiFailed':return send({ok:true});
+        case 'supportFile':return send(true);
+        case 'previewProviderRules':return send([
+          {type:'DOMAIN',value:'shop.example',action:'direct'},
+          {type:'DOMAIN',value:'ads.example',action:'block'},
+          {type:'DOMAIN',value:'video.example',action:'vpn',target:'Germany'}]);
+        case 'previewRegionalList':return send(['+.example.ru','site.example']);
         case 'checkAppUpdate':
           s.appUpdate={currentVersion:'2.1.1',latestVersion:'2.1.2',updateAvailable:true,
             status:'available',totalBytes:82000000,downloadedBytes:0};return send(s);
         case 'downloadAppUpdate':
-          s.appUpdate.status='ready';return send(s);
+          s.appUpdate.status='ready';s.appUpdate.expectedSha256='a'.repeat(64);return send(s);
         case 'installAppUpdate':
           s.appUpdate.status='installing';return send(s);
-        case 'getState':return send(s);
-        case 'previewPriority':return send(payload.ids.map((id,i)=>({id,first:i+5,count:1,target:'DIRECT',dns:'direct'})));
+        case 'getState':return host.getState ? host.getState({handle,id,send,s}) : send(s);
+        case 'previewPriority':
+          if (window.priorityOffline) return handle({data:{type:'response',id,ok:false,error:'offline'}});
+          return send(payload.ids.map((id,i)=>({id,first:i+5,count:1,target:'DIRECT',dns:'direct'})));
         case 'createChain': {
           const last=s.servers.find(n=>n.id===payload.exitId);
           const id='cvpn-'+last.providerId+'-chain-'+'f'.repeat(32);
@@ -173,20 +211,42 @@ mock = r"""
         case 'getRunningApps':return send(['Apps','Tools'].map(dir=>({
           processName:'chrome.exe',displayTitle:'Google Chrome',executablePath:'C:\\'+dir+'\\chrome.exe'
         })));
-        case 'analyzeRoute':return send({
-          prediction:payload.query?{priority:6,source:'Tunnel',kind:'DOMAIN-SUFFIX',value:'work.example',
-            tunnelId:s.tunnels[0].id,target:'REJECT',fallback:'REJECT',dns:'default',missing:payload.query.network?null:'NETWORK'}:null,
-          conflicts:[{earlier:4,later:6,reason:'shadow',source:'Tunnel',condition:'work.example'}],
-          affected:payload.assignment?[{process:'chrome.exe',host:'work.example',from:'Berlin',to:'DIRECT'}]:[]
-        });
+        case 'analyzeRoute': {
+          if (window.priorityOffline) return handle({data:{type:'response',id,ok:false,error:'offline'}});
+          const a=payload.assignment, q=payload.query;
+          const before=q?{priority:6,source:'Tunnel',kind:'DOMAIN-SUFFIX',value:'work.example',
+            tunnelId:s.tunnels[0].id,target:'REJECT',fallback:'REJECT',dns:'default',missing:q.network?null:'NETWORK'}:null;
+          if (q?.host==='work.example' && q.network==='UDP' && !a)
+            return send({prediction:{...before,reason:'udpUnsupported'},conflicts:[],affected:[],overridden:false});
+          const overridden=a && q.host==='blocked.example';
+          const id=payload.tunnel?.id || (a?.targetTunnelId==='__new__'?'proposed':a?.targetTunnelId);
+          const mode=a?.routeMode||payload.tunnel?.routeMode;
+          const prediction=before && id && !overridden?{...before,tunnelId:id,
+            kind:a?.exactDomains?'DOMAIN':'PROCESS-PATH',value:q.host||q.processPath||q.processName,
+            target:mode==='Direct' || (mode==='MainVpn' && !s.mainVpnEnabled)
+              ? 'DIRECT' : mode==='Block'?'REJECT':'Berlin'}:before;
+          return send({before:id?before:null, prediction, overridden,
+            conflicts:[{earlier:4,later:6,reason:'shadow',source:'Tunnel',condition:'work.example'}],
+            affected:a?[{process:'chrome.exe',host:'work.example',from:'Berlin',to:prediction.target}]:[]
+          });
+        }
         case 'reassignRadarItem':s.canUndoRoute=true;return send(s);
         case 'undoRoute':s.canUndoRoute=false;return send(s);
         case 'uiReady':window.ready=true;return send({});
         case 'getTraffic':return send(data);
         case 'clearTraffic':data.rows=[];return send(true);
-        case 'startDns':return send(String(++watch));
-        case 'getDns':return send(watch===1&&!payload.after?queries:[]);
-        case 'stopDns':case 'forgetQr':case 'exportBackup':case 'cancelRestore':case 'beginCamera':return send(true);
+        case 'startDns':{
+          const id=crypto.randomUUID();
+          watches.add(id);watch++;
+          return send(id);
+        }
+        case 'getDns':
+          if(!watches.has(payload.watch)||!Number.isSafeInteger(payload.after)) throw Error('Invalid DNS request');
+          return send(watch===1&&!payload.after?queries:[]);
+        case 'stopDns':
+          if(!watches.delete(payload.watch)) throw Error('Unknown DNS watch');
+          return send(true);
+        case 'forgetQr':case 'exportBackup':case 'cancelRestore':case 'beginCamera':return send(true);
         case 'getPendingDeepLink':return send({preview:null,error:null});
         case 'getProtocolRegistration':return send(protoStatus);
         case 'registerProtocolHandlers':
@@ -207,7 +267,7 @@ mock = r"""
         case 'previewBackup':
           restoreSource=payload.undo?'undo':'file';
           return send({createdAt:new Date().toISOString(),tunnels:5,previousTunnels:2,
-            favorites:7,profiles:3,missingSources:1,accent:'amethyst',language:s.language,changesRouting:true,undo:payload.undo,source:restoreSource});
+            favorites:7,profiles:3,missingSources:1,unresolvedServers:2,accent:'amethyst',language:s.language,changesRouting:true,undo:payload.undo,source:restoreSource});
         case 'restoreBackup':
           if(restoreSource==='cloud'&&s.cloudBackup?.configured){
             s.cloudBackup={...s.cloudBackup,lastSyncAt:'2026-12-13T20:30:00Z',lastSyncAction:'restore',lastSyncOk:true,lastSyncMessage:'Настройки восстановлены из облака.'};
@@ -248,48 +308,37 @@ mock = r"""
         case 'previewCloudBackup':
           restoreSource='cloud';
           return send({createdAt:'2026-12-13T20:25:00Z',tunnels:4,previousTunnels:2,
-            favorites:6,profiles:2,missingSources:0,accent:'amethyst',language:s.language,changesRouting:true,undo:false,source:'cloud'});
+            favorites:6,profiles:2,missingSources:0,accent:'amethyst',language:s.language,changesRouting:true,undo:false,older:true,source:'cloud'});
         case 'scanQr':return send(payload.mode==='camera'?null:
           {token:'opaque-local-token',description:'https://demo.invalid/••••',isLocal:false,
             ...(window.qrSuggestedTitle?{suggestedTitle:window.qrSuggestedTitle}:{})});
         case 'importConfigFile':return send(
           {token:'file-local-token',description:'Xray JSON · узлов: 3',isLocal:true,suggestedTitle:'ImportedXray',scheme:'file'});
+        case 'autoTuneNodeCompatibility':
         case 'diagnoseNodeCompatibility':{
-          const srv=s.servers.find(x=>(x.id||x.name)===payload.serverId)||s.servers[0];
+          const srv=s.servers.find(x=>(x.id||x.name)===payload.serverId);
+          if(!srv) throw Error('Unknown node');
+          const attempt=action==='autoTuneNodeCompatibility';
+          const ok=attempt&&!window.tuningFails;
+          if(ok) srv.compatibilityModeId='tls_fragment_balanced';
+          const lang=(ru,en,zh)=>s.language==='en'?en:s.language==='zh-CN'?zh:ru;
+          const mode=lang('TLS-фрагментация (сбалансированная)','TLS fragmentation (balanced)','TLS 分片（均衡）');
           const tuned=Boolean(srv&&srv.compatibilityModeId);
           return send({
             nodeId:payload.serverId,nodeName:srv?srv.name:payload.serverId,protocol:srv?srv.protocol:'vless',
             transport:'TCP',security:'TLS',compatible:tuned,failureKind:tuned?'ok':'tls_error',
-            summary:tuned?'Узел совместим и подтвердил выход (39 мс).':'Ошибка TLS-соединения или проверки сертификата.',
-            recommendation:tuned?'Режим сохранён только для этого узла.':'Попробуйте подобрать рабочий режим с TLS-фрагментацией или ECH.',
-            latencyMs:tuned?39:null,canAutoTune:!tuned,autoTuned:false,
+            summary:tuned?lang('Подключение подтверждено','Connection verified','连接已确认'):lang('Ошибка TLS','TLS error','TLS 错误'),
+            recommendation:tuned?mode:lang('Проверьте режим','Check the mode','检查模式'),
+            latencyMs:tuned?39:null,canAutoTune:!tuned,autoTuned:ok,
             appliedModeId:tuned?srv.compatibilityModeId:null,
-            appliedModeLabel:tuned?'TLS-фрагментация (сбалансированная)':null,
+            appliedModeLabel:tuned?mode:null,
             hasActiveOverride:tuned,usesChain:false,firstHopName:null,
             capabilities:{tlsFragment:true,ech:true,smux:true,vision:true,reality:true,xhttp:true,http3:false,udp:true,chains:true},
             steps:[
-              {id:'dns',status:'ok',label:'Разрешение DNS',detail:'Resolved 1 address(es)',elapsedMs:4},
-              {id:'tls',status:tuned?'ok':'failed',label:'Проверка TLS-соединения',detail:tuned?'Strict TLS handshake OK':'Connection reset during ClientHello',elapsedMs:19},
+              {id:'dns',status:'ok',label:'DNS',detail:'Resolved 1 address(es)',elapsedMs:4},
+              {id:attempt?'auto_tune':'tls',status:tuned?'ok':'failed',label:attempt?mode:'TLS',detail:tuned?'Strict TLS handshake OK':'Connection reset during ClientHello',elapsedMs:19},
             ],
-            testedModes:[],checkedAtUtc:'2026-12-14T18:00:00Z'
-          });
-        }
-        case 'autoTuneNodeCompatibility':{
-          const srv=s.servers.find(x=>(x.id||x.name)===payload.serverId);
-          if(srv) srv.compatibilityModeId='tls_fragment_balanced';
-          return send({
-            nodeId:payload.serverId,nodeName:srv?srv.name:payload.serverId,protocol:srv?srv.protocol:'vless',
-            transport:'TCP',security:'TLS',compatible:true,failureKind:'ok',
-            summary:'Найден рабочий режим для узла: TLS-фрагментация (сбалансированная) (41 мс).',
-            recommendation:'Режим сохранён только для этого узла. Исходная подписка не изменена, проверка сертификатов сохранена.',
-            latencyMs:41,canAutoTune:false,autoTuned:true,
-            appliedModeId:'tls_fragment_balanced',appliedModeLabel:'TLS-фрагментация (сбалансированная)',
-            hasActiveOverride:true,usesChain:false,firstHopName:null,
-            capabilities:{tlsFragment:true,ech:true,smux:true,vision:true,reality:true,xhttp:true,http3:false,udp:true,chains:true},
-            steps:[
-              {id:'auto_tune',status:'ok',label:'Подбор совместимого режима',detail:'TLS-фрагментация (сбалансированная) — HTTP 204 OK (41 ms)',elapsedMs:41},
-            ],
-            testedModes:['TLS-фрагментация (сбалансированная)'],checkedAtUtc:'2026-12-14T18:00:01Z'
+            testedModes:attempt?[mode]:[],checkedAtUtc:'2026-12-14T18:00:00Z'
           });
         }
         case 'clearNodeCompatibilityOverride':{
@@ -302,6 +351,13 @@ mock = r"""
           s.speedLimits=s.speedLimits.filter(l=>l.process!==payload.process);
           if(payload.download||payload.upload)s.speedLimits.push(payload);
           return send(s);
+        case 'reviewSmartRule':
+          approvals.set(payload.rule, crypto.randomUUID());
+          return send({token:approvals.get(payload.rule),domains:['+.example.net','voice.example.org']});
+        case 'approveSmartRule':
+          if(!approvals.has(payload.rule)||approvals.get(payload.rule)!==payload.token) throw Error('Unknown review');
+          approvals.delete(payload.rule);
+          s[payload.rule].pendingCount=0;return send(s);
         case 'setSmartRule':
           s[payload.rule]={enabled:payload.enabled,applied:payload.enabled,
             updatedAt:'2026-12-13T10:20:00Z',updateFailed:payload.rule==='adBlock'};
@@ -309,7 +365,12 @@ mock = r"""
         case 'setAutostart':
           s.autostartEnabled=payload.enabled;s.startMinimizedToTray=payload.startMinimized;return send(s);
         case 'setAutoPing':s.autoPingEnabled=payload.enabled;return send(s);
-        case 'setProviderRules':s.providerRulesEnabled=payload.enabled;return send(s);
+        case 'setExpiryReminders':s.expiryReminders=payload.enabled;return send(s);
+        case 'setProviderRules':
+          s.providerRulesEnabled=payload.enabled;
+          for(const p of s.subscriptions) if(p.clashRules)
+            p.clashRules.approved=payload.enabled && payload.reviewed.includes(p.clashRules.fingerprint);
+          return send(s);
         case 'setDnsSettings':
           if(payload.dnsPreset!==undefined) s.dnsPreset=payload.dnsPreset;
           if(payload.customDnsServers!==undefined) s.customDnsServers=payload.customDnsServers;
@@ -329,6 +390,7 @@ mock = r"""
           return send(s);
         case 'toggleMainVpn':s.mainVpnEnabled=payload.enabled;s.guardState=payload.enabled?'connected':'locked';return send(s);
         case 'startCore':s.coreRunning=true;return send(s);
+        case 'stopCore':s.coreRunning=false;s.starting=false;s.waitingForNetwork=false;return send(s);
         case 'selectMainCountry':
           s.activeMainNode=s.mainPinnedServer=payload.pinnedServer;
           if(window.selectMakesCoreRunning){s.coreRunning=true;}
@@ -342,6 +404,19 @@ mock = r"""
           if (window.favoriteQueue) return window.favoriteQueue.push(finish);
           return finish(true);
         }
+        case 'inspectSource':return send({isLocal:!payload.source.startsWith('https://'),
+          token:'typed',scheme:payload.source.startsWith('https://')?'https':'file',
+          description:payload.source.startsWith('https://')?'https://panel.provider.example/••••':'Xray JSON · 1'});
+        case 'acceptImport':{
+          if(!window.reviewed || payload.token!=='reviewed')throw Error('unknown review');
+          const item=window.reviewed;
+          if(item.action==='add')s.subscriptions.push({...s.subscriptions[0],title:item.title||'New',id:'c'.repeat(32),
+            hwidMode:item.hwidConsent?'pseudonym':'private',hwidOrigin:item.hwidConsent?'https://panel.provider.example':null});
+          else if(item.action!=='replace')throw Error('invalid review action');
+          window.reviewed=null;
+          return send(s);
+        }
+        case 'reviewImport':
         case 'manageSubscription':{
           const entry=s.subscriptions.find(p=>p.id===payload.id);
           if(payload.action==='add'&&window.requirePartialConfirm&&payload.partialMode===undefined){
@@ -362,6 +437,10 @@ mock = r"""
             handle({data:{type:'response',id,ok:false,error:'Provider requires HWID',code:'HWID_CONSENT_REQUIRED',
               details:{origin:'https://panel.provider.example',profileId:null,deviceLimit:3}}});
             return;
+          }
+          if(action==='reviewImport'){
+            window.reviewed=payload;
+            return send({token:'reviewed',count:1,skipped:0,redirected:false});
           }
           if(payload.action==='add')s.subscriptions.push({...s.subscriptions[0],title:payload.title||'New',id:'c'.repeat(32),
             hwidMode:payload.hwidConsent?'pseudonym':'private',hwidOrigin:payload.hwidConsent?'https://panel.provider.example':null});
@@ -487,6 +566,62 @@ def run(pw):
     def nav(tab):
         loc('[data-nav="'+tab+'"]').click()
 
+    def failed_priority(lang):
+        ev('() => {window.priorityOffline=true}')
+        before = len(calls('analyzeRoute'))
+        loc('[data-priority-toggle]').press('Enter')
+        editor = loc('[data-priority]')
+        editor.locator('[role=alert]').wait_for()
+        page.wait_for_function("n=>window.calls.filter(c=>c.action==='analyzeRoute').length>n", arg=before)
+        editor.locator('[role=progressbar]').wait_for(state='detached')
+        message = editor.locator('[role=alert]').inner_text()
+        assert message and editor.inner_text().count(message) == 1, (lang, editor.inner_text())
+        rows = editor.locator('.route-order > span.muted').all_inner_texts()
+        assert rows and set(rows) == {'—'}, (lang, rows)
+        assert editor.locator('button.primary').is_disabled()
+        if lang == 'ru' and (repo/'artifacts').exists():
+            loc('[data-toast-kind]').first.wait_for(state='detached', timeout=12000)
+            page.screenshot(path=repo/'artifacts'/'priority-unavailable-ru.png', animations='disabled')
+        ev('() => {window.priorityOffline=false}')
+        editor.locator('button').nth(1).press('Space')
+        editor.locator('button.primary:enabled').wait_for()
+        assert editor.locator('[role=alert]').count() == 0
+        editor.locator('.route-actions button.soft').click()
+        editor.wait_for(state='detached')
+
+    def tunnel_layout(lang):
+        form = loc('#tunnel-edit')
+        tab = form.locator('[data-domain-tab]')
+        tab.wait_for()
+        assert form.locator('.grid-cols-12 [aria-pressed=true]').count() == 1
+        for width, height in [(800,600),(1220,780)]:
+            page.set_viewport_size({'width':width,'height':height})
+            form.evaluate('e=>e.scrollTop=0')
+            layout(f'{lang}-drawer-{width}')
+            def visible_above_footer(target):
+                return target.evaluate("""e=>{
+                  const box=e.getBoundingClientRect(), form=e.closest('form').getBoundingClientRect()
+                  return box.top>=form.top-1 && box.bottom<=form.bottom+1
+                }""")
+            if (repo/'artifacts').exists() and width == 800:
+                page.screenshot(path=repo/'artifacts'/f'{lang}-tunnel-open-{width}.png', animations='disabled')
+            assert visible_above_footer(tab), (lang, width, tab.bounding_box(),form.bounding_box())
+            tab.click()
+            field = form.locator('input[placeholder][aria-invalid]')
+            field.wait_for()
+            assert field.evaluate("""e=>{
+              const css=getComputedStyle(e), ctx=document.createElement('canvas').getContext('2d')
+              ctx.font=css.font
+              return ctx.measureText(e.placeholder).width < e.clientWidth-parseFloat(css.paddingLeft)-parseFloat(css.paddingRight)
+            }""")
+            assert field.locator('..').locator('button.primary').count() == 1
+            exact = field.locator('../..').locator('label:has(input[type=checkbox])').first
+            assert visible_above_footer(field) and visible_above_footer(exact), (lang,exact.bounding_box(),form.bounding_box())
+            assert visible_above_footer(tab)
+            if (repo/'artifacts').exists():
+                page.screenshot(path=repo/'artifacts'/f'{lang}-tunnel-domain-{width}.png', animations='disabled')
+        page.set_viewport_size({'width':980,'height':640})
+
     def layout(name):
         wait(360)
         assert not errors, (name,errors)
@@ -497,6 +632,57 @@ def run(pw):
 
     def calls(name):
         return ev("action=>window.calls.filter(x=>x.action===action).map(x=>x.payload)",name)
+
+    def gemini_route(lang):
+        previous = ev("()=>({geminiCalibration:s.geminiCalibration,coreRunning:s.coreRunning,mainVpnEnabled:s.mainVpnEnabled})")
+        previous_size = page.viewport_size
+        page.set_viewport_size({'width':800,'height':600})
+        ev("""()=>emitState({coreRunning:true,mainVpnEnabled:true,geminiCalibration:{
+          enabled:true,status:'calibrating',activeNode:s.servers[0].id,reserveCount:1,
+          webCheck:{state:'ready',activeNode:s.servers[0].id,standby:s.servers[1].id},
+          codeCheck:{state:'seeking'}}})""")
+        panel = page.get_by_test_id('smart-calibration-panel')
+        button = page.get_by_test_id('gemini-recalibrate-btn')
+        layout(f'{lang}-gemini-route')
+        panel.scroll_into_view_if_needed()
+        wait(200)
+        assert button.bounding_box()['y'] + button.bounding_box()['height'] <= 600
+        assert '1060' in panel.inner_text()
+        assert page.get_by_test_id('gemini-reserve-count').inner_text() == '1'
+        assert button.inner_text().strip() == {'ru':'Сменить сервер','en':'Switch server','zh-CN':'切换节点'}[lang]
+        page.screenshot(path=repo/'artifacts'/f'gemini-route-{lang}.png')
+        before = len(calls('switchGeminiServer'))
+        button.click()
+        assert len(calls('switchGeminiServer')) == before + 1 and calls('switchGeminiServer')[-1] == {}
+        assert {'ru':'Страница доступна','en':'Page reachable','zh-CN':'网页可访问'}[lang] in panel.inner_text()
+        ev("""()=>emitState({geminiCalibration:{...s.geminiCalibration,reserveCount:0,
+          webCheck:{state:'seeking',activeNode:s.servers[0].id},codeCheck:{state:'ready'}}})""")
+        layout(f'{lang}-gemini-seeking')
+        assert '1060' in panel.inner_text() and button.is_enabled()
+        assert page.get_by_test_id('gemini-reserve-count').inner_text() == '0'
+        assert not page.get_by_test_id('gemini-active-node').count()
+        assert not page.get_by_test_id('gemini-calibration-status').locator('.text-emerald-400').count()
+        before = len(calls('switchGeminiServer'))
+        button.click()
+        assert len(calls('switchGeminiServer')) == before + 1
+        ev("""()=>emitState({geminiCalibration:{...s.geminiCalibration,status:'idle',
+          webCheck:{...s.geminiCalibration.webCheck,state:'access'},codeCheck:{state:'ready'}}})""")
+        layout(f'{lang}-gemini-access')
+        assert not page.get_by_test_id('gemini-active-node').count() and button.is_enabled()
+        ev("""()=>emitState({geminiCalibration:{...s.geminiCalibration,reserveCount:0,
+          webCheck:{state:'unchanged',activeNode:s.servers[0].id}}})""")
+        layout(f'{lang}-gemini-unchanged')
+        assert not page.get_by_test_id('gemini-active-node').count() and button.is_enabled()
+        ev("""()=>emitState({geminiCalibration:{...s.geminiCalibration,reserveCount:0,
+          webCheck:{state:'exhausted',activeNode:s.servers[0].id},codeCheck:{state:'ready',standby:'Other'}}})""")
+        layout(f'{lang}-gemini-exhausted')
+        assert '1060' not in panel.inner_text()
+        assert page.get_by_test_id('gemini-reserve-count').inner_text() == '0'
+        before = len(calls('runGeminiCalibration'))
+        button.click()
+        assert len(calls('runGeminiCalibration')) == before + 1
+        ev("data=>emitState(data)", previous)
+        page.set_viewport_size(previous_size)
 
     def startup_registration(lang):
         before=len(calls('setAutostart'))
@@ -532,6 +718,12 @@ def run(pw):
 
     try:
         layout('dashboard')
+        tools_y = loc('.server-tools').bounding_box()['y']
+        ev("()=>emitState({recentIssue:{kind:'device',active:true}})")
+        wait(350)
+        assert not loc('main [data-help-error]').count()
+        assert abs(loc('.server-tools').bounding_box()['y'] - tools_y) < 1
+        ev("()=>emitState({recentIssue:null})")
         check_favorite_writes(page)
         check_failed_post(page)
         # Check the shipped files in Chromium, including flags outside our demo providers.
@@ -555,6 +747,19 @@ def run(pw):
         for width, height in [(1220, 780), (800, 600), (980, 640)]:
             page.set_viewport_size({'width': width, 'height': height})
             layout(f'server-actions-{width}')
+            recovery = loc('.server-list .main-recovery').bounding_box()
+            filters = loc('.server-filters').bounding_box()
+            assert 0 < filters['y'] - recovery['y'] - recovery['height'] <= 9
+            assert filters['height'] >= 42
+            controls = loc('.server-filters > *').all()
+            assert len(controls) >= 2
+            right = None
+            for control in controls:
+                box = control.bounding_box()
+                assert abs(box['height'] - filters['height']) < 1
+                if right is not None:
+                    assert 0 < box['x'] - right <= 9
+                right = box['x'] + box['width']
             rows = loc('[data-server-row]')
             assert rows.count() >= 2
             ping = rows.first.locator('.ping-cell')
@@ -566,6 +771,13 @@ def run(pw):
                     button = row.locator(selector).bounding_box()
                     offset = button['y'] + button['height']/2 - bounds['y'] - bounds['height']/2
                     assert abs(offset) <= 1, (width, selector, offset)
+        nav('tunnels')
+        failed_priority('ru')
+        loc('main button.primary').first.click()
+        tunnel_layout('ru')
+        page.keyboard.press('Escape')
+        loc('#tunnel-edit').wait_for(state='detached')
+        nav('dashboard')
         # Two-hop builder on the production bundle, including stale/invalid selections.
         ev("""() => { window.savedServers=structuredClone(s.servers); s.servers[1]={...s.servers[1],name:'WARP',protocol:'wireguard',requiresUdp:true};
           s.servers[0].carriesUdp=false; emitState({}); }""")
@@ -618,6 +830,10 @@ def run(pw):
         wait(200)
         assert ev("s.mainPinnedServer===s.servers[1].id")
         nav('settings')
+        loc('[data-settings-cat="3"]').click()
+        loc('[data-testid="smart-calibration-toggle"]').click()
+        gemini_route('ru')
+        loc('[data-testid="smart-calibration-toggle"]').click()
         click('Подписки')
         layout('profiles')
         assert 'Устройства: 2 из 5' in loc('[data-testid="profile-device-limit"]').first.inner_text()
@@ -654,12 +870,20 @@ def run(pw):
         loc('dialog[open]').wait_for()
         loc('dialog input[type="password"]').fill('https://panel.provider.example/sub')
         loc('dialog .primary').click()
+        loc('[data-testid="import-preview"]').wait_for()
+        assert 'panel.provider.example' in loc('dialog').inner_text() and '/sub' not in loc('dialog').inner_text()
+        assert not calls('reviewImport')
+        loc('dialog .primary').click()
         loc('[data-testid="hwid-consent-box"]').wait_for()
+        page.wait_for_function('()=>document.querySelector("[data-testid=hwid-consent-box]").contains(document.activeElement)')
         assert 'https://panel.provider.example' in loc('[data-testid="hwid-consent-box"]').inner_text()
         layout('hwid-consent-dialog')
         loc('[data-testid="hwid-consent-allow"]').click()
+        loc('[data-testid="import-result"]').wait_for()
+        assert calls('reviewImport')[-1]['hwidConsent'] is True and not calls('acceptImport')
+        loc('dialog .primary').click()
         loc('dialog[open]').wait_for(state='detached')
-        assert calls('manageSubscription')[-1]['hwidConsent'] is True
+        assert calls('acceptImport')[-1]=={'token':'reviewed', 'autoUpdate':True}
         ev("() => { window.requireHwidConsent = false; }")
         loc('[aria-label="Действия · New"]').click()
         click('Удалить')
@@ -674,8 +898,12 @@ def run(pw):
         loc('[data-testid="import-preview"]').wait_for()
         assert 'Xray JSON' in loc('[data-testid="import-preview"]').inner_text()
         loc('[aria-label="Сбросить ссылку"]').click()
+        assert loc('dialog input').first.input_value()==''
+        loc('dialog input').first.fill('ImportedXray')
         loc('[data-testid="source-paste-text-toggle"]').click()
         loc('[data-testid="source-config-textarea"]').fill('{"outbounds":[{"tag":"proxy","protocol":"vless"}]}')
+        loc('dialog .primary').click()
+        loc('[data-testid="import-preview"]').wait_for()
         loc('dialog .primary').click()
         loc('[data-testid="partial-compat-box"]').wait_for()
         assert 'DE Mux Node' in loc('[data-testid="partial-compat-nodes"]').inner_text()
@@ -683,15 +911,72 @@ def run(pw):
         assert loc('[data-testid="partial-compat-only"]').is_visible()
         layout('partial-compat-dialog')
         loc('[data-testid="partial-compat-include"]').click()
+        loc('[data-testid="import-result"]').wait_for()
+        loc('dialog .primary').click()
         loc('dialog[open]').wait_for(state='detached')
-        assert calls('manageSubscription')[-1]['partialMode'] == 'include'
+        assert calls('reviewImport')[-1]['partialMode'] == 'include'
+        assert calls('acceptImport')[-1]=={'token':'reviewed'}
         ev("() => { window.requirePartialConfirm = false; }")
         loc('[aria-label="Действия · ImportedXray"]').click()
         click('Удалить')
         loc('dialog .danger').click()
         assert loc('.profile-card').count()==2
         loc('[data-testid="profile-renew-btn"]').first.click()
-        assert calls('openSubscriptionUrl')[-1]=={'id':'a'*32,'kind':'renew'}
+        assert 'https://billing.example.invalid' in loc('[data-testid="provider-link"]').inner_text()
+        assert not calls('openSubscriptionUrl')
+        loc('[data-testid="provider-link"] .soft').click()
+        assert not calls('openSubscriptionUrl')
+        ev("""()=>{window.originalSub=structuredClone({subscription:s.subscription,subscriptions:s.subscriptions});
+          const p=s.subscriptions[0], meta={...p.meta,hasSourceUrl:true,nodeCount:4,updatedAt:new Date().toISOString(),
+            expiryConfirmedAt:new Date().toISOString(),expireUnix:Math.floor(Date.now()/1000)+864000,
+            accessIssue:'SUBSCRIPTION_TIMEOUT',lastError:'test-timeout'};
+          emitState({subscription:meta,subscriptions:[{...p,enabled:true,isLocal:false,meta}]})}""")
+        page.get_by_test_id('saved-servers').wait_for()
+        assert 'Сохранены' in loc('.subscription-card').inner_text()
+        assert not loc('.profile-card [data-help-error]').is_visible()
+        assert not page.get_by_test_id('expiry-check').is_visible()
+        ev("""()=>{const p=s.subscriptions[0]; const meta={...p.meta,nodeCount:0};
+          emitState({subscription:meta,subscriptions:[{...p,meta}]})}""")
+        loc('.profile-card .inline-warning').filter(has_text='test-timeout').wait_for()
+        assert not page.get_by_test_id('saved-servers').count()
+        ev("()=>emitState(window.originalSub)")
+        reminder = page.get_by_test_id('expiry-reminders')
+        row = loc('.expiry-row')
+        count = len(calls('setExpiryReminders'))
+        for target in ['svg','h2','p']:
+            row.locator(target).click()
+        row.click(position={'x':row.bounding_box()['width']-62,'y':8})
+        assert len(calls('setExpiryReminders')) == count
+        assert reminder.get_attribute('aria-checked') == 'true'
+        reminder.click()
+        assert len(calls('setExpiryReminders')) == count+1
+        assert calls('setExpiryReminders')[-1]=={'enabled':False}
+        ev('''() => { window.savedMeta=structuredClone(s.subscriptions[0].meta);
+          const end = new Date();
+          end.setDate(end.getDate()+3);
+          end.setHours(23,59,59,0);
+          Object.assign(s.subscriptions[0].meta,{expireUnix:end.getTime()/1000,expiryConfirmedAt:new Date().toISOString()});
+          emitState({subscriptions:s.subscriptions}) }''')
+        loc('[data-testid="expiry-check"]').first.filter(has_text='продлил').wait_for()
+        ev('''() => {
+          s.subscriptions[0].meta.expireUnix+=1;
+          emitState({subscriptions:s.subscriptions}) }''')
+        loc('.profile-card').first.get_by_test_id('expiry-check').wait_for(state='hidden')
+        ev('''() => {
+          Object.assign(s.subscriptions[0].meta,{expireUnix:Math.floor(Date.now()/1000)-60,expiryConfirmedAt:new Date().toISOString()});
+          emitState({subscriptions:s.subscriptions}) }''')
+        loc('[data-testid="expiry-check"]').first.filter(has_text='продлил').wait_for()
+        ev("() => { s.subscriptions[0].accessWithdrawn=true;emitState({subscriptions:s.subscriptions}) }")
+        loc('.profile-card').first.get_by_text('Провайдер приостановил доступ').wait_for()
+        assert 'продлил' in loc('[data-testid="expiry-check"]').first.inner_text()
+        assert loc('[data-testid="profile-renew-btn"]').first.get_attribute('data-urgent')=='false'
+        ev("() => { s.subscriptions[0].accessWithdrawn=false;emitState({subscriptions:s.subscriptions}) }")
+        ev("() => {s.subscriptions[0].meta.deviceLimitReached=true;emitState({subscriptions:s.subscriptions})}")
+        loc('[data-testid="profile-renew-btn"]').first.filter(has_text='устройствами').wait_for()
+        ev("() => {s.subscriptions[0].meta=window.savedMeta;emitState({subscriptions:s.subscriptions})}")
+        loc('[data-testid="profile-renew-btn"]').first.click()
+        loc('[data-testid="provider-link"] .primary').click()
+        assert calls('openSubscriptionUrl')[-1]=={'id':'a'*32,'kind':'renew','origin':'https://billing.example.invalid'}
         assert loc('[data-testid="protocol-registration-strip"]').is_visible()
         loc('[data-testid="protocol-registration-strip"] button').click()
         loc('[data-testid="protocol-registration-strip"]').wait_for(state='hidden')
@@ -701,8 +986,13 @@ def run(pw):
         assert 'clash://' in loc('[data-testid="import-preview"]').inner_text()
         layout('deeplink-dialog')
         loc('dialog .primary').click()
+        loc('[data-testid="import-result"]').wait_for()
+        assert calls('reviewImport')[-1]['importToken']=='dl-token-1'
+        refresh=page.get_by_role('checkbox', name='Обновлять эту подписку автоматически')
+        assert refresh.is_checked(timeout=1500)
+        loc('dialog .primary').click()
+        assert calls('acceptImport')[-1]['autoUpdate'] is True
         page.get_by_text('OneClickVPN',exact=True).first.wait_for()
-        assert calls('manageSubscription')[-1]['importToken']=='dl-token-1'
         loc('[aria-label="Действия · OneClickVPN"]').click()
         click('Удалить')
         loc('dialog .danger').click()
@@ -721,8 +1011,13 @@ def run(pw):
                 loc('[aria-label="Сбросить QR-код"]').click()
         loc('dialog input').first.fill('Travel')
         loc('.dialog .primary').click()
+        loc('[data-testid="import-result"]').wait_for()
+        assert refresh.is_checked()
+        refresh.uncheck()
+        loc('dialog .primary').click()
         page.get_by_text('Travel',exact=True).first.wait_for()
-        req=calls('manageSubscription')[-1]
+        assert calls('acceptImport')[-1]['autoUpdate'] is False
+        req=calls('reviewImport')[-1]
         assert req['importToken']=='opaque-local-token' and 'source' not in req
         assert 'opaque-local-token' not in loc('body').inner_text()
         loc('[aria-label="Действия · Travel"]').click()
@@ -738,7 +1033,7 @@ def run(pw):
         print('Provider-specific selection, favorites, QR sources, camera shutdown, rename, delete, refresh OK')
 
         click('Общие')
-        assert loc('.categories button').evaluate_all("bs=>bs.map(b=>b.dataset.settingsCat)")==list('0123654')
+        assert loc('.categories button').evaluate_all("bs=>bs.map(b=>b.dataset.settingsCat)")==list('012354')
         assert not loc('[data-testid="smart-rules"]').count()
         assert not loc('.backup-actions').is_visible()
         for w,h in [(980,640),(1220,780)]:
@@ -757,7 +1052,7 @@ def run(pw):
         startup_registration('ru')
         click('Маршруты')
         limits = loc('[data-testid="speed-limits"]')
-        limits.get_by_text('Добавить', exact=True).click()
+        limits.get_by_text('Добавить приложение', exact=True).click()
         assert limits.locator('option[value="chrome.exe"]').count() == 1
         limits.locator('[name=process]').fill('chrome.exe')
         limits.get_by_text('Сохранить', exact=True).click()
@@ -776,49 +1071,93 @@ def run(pw):
         limits.get_by_role('button', name='Удалить chrome.exe').click()
         assert calls('setSpeedLimit')[-1] == {'process':'chrome.exe','download':0,'upload':0}
         smart = loc('[data-testid="smart-rules"]')
-        assert not loc('[data-testid="regional-rules"]').count()
-        loc('[data-testid="scenarios"]').click()
+        assert not loc('[data-testid="scenarios"]').count()
         regional = loc('[data-testid="regional-rules"]')
-        assert loc('[data-testid="regional-dns-select"]').input_value()=='none'
-        loc('[data-testid="regional-dns-select"]').select_option('ru')
-        assert calls('setDnsSettings')[-1]=={'regionalDnsPreset':'ru'}
-        ru = regional.get_by_role('switch', name='Сайты РФ напрямую')
-        ads = smart.get_by_role('switch', name='Блокировка рекламы')
+        regional.locator('.textlink').click()
+        assert 'example.ru' in loc('dialog[open] textarea').input_value()
+        page.keyboard.press('Escape')
+        ru = regional.get_by_role('switch', name='Российские сайты без VPN')
+        ads = smart.get_by_role('switch', name='Блокировать рекламу')
         assert ru.get_attribute('aria-checked') == ads.get_attribute('aria-checked') == 'false'
         assert not calls('setSmartRule')
-        regional.get_by_text('Сайты РФ напрямую', exact=True).click()
+        ru.click()
         ads.click()
         assert ru.get_attribute('aria-checked') == ads.get_attribute('aria-checked') == 'true'
-        assert 'Список обновлён' in regional.inner_text() + smart.inner_text() and 'сохранённому списку' in regional.inner_text() + smart.inner_text()
+        assert 'сохранённому списку' in smart.inner_text() and 'обычный IP' in regional.inner_text()
         assert ru.bounding_box()['width'] < 60
         layout('smart-rules')
+        for category in ('ruDirect','adBlock'):
+            ev("key=>emitState({[key]:{...s[key],pendingCount:2}})",category)
+            review_list=loc('[data-review-list="'+category+'"]')
+            review_list.press("Enter")
+            review_dialog=loc('[data-review-domains]')
+            review_dialog.wait_for()
+            review_dialog.locator('input').fill('VOICE')
+            assert review_dialog.locator('textarea').input_value()=='voice.example.org'
+            assert '2' in review_dialog.locator('.primary').inner_text()
+            page.keyboard.press('Escape')
+            review_dialog.wait_for(state='detached')
+            assert not [c for c in calls('approveSmartRule') if c['rule']==category]
+            review_list.click()
+            assert '+.example.net' in review_dialog.locator('textarea').input_value()
+            review_dialog.locator('.primary').click()
+            review_list.wait_for(state='detached')
+            approval = calls('approveSmartRule')[-1]
+            assert approval['rule'] == category and str(UUID(approval['token'])) == approval['token']
+            assert not ev("key=>approvals.has(key)",category)
         ru.click()
         ads.click()
         assert calls('setSmartRule') == [{'rule':key,'enabled':enabled}
             for enabled in (True,False) for key in ('ruDirect','adBlock')]
-        rules = loc('[aria-label="Правила подписок"]')
+        rules = loc('[aria-label="Правила от VPN-провайдера"]')
         fake_ip = loc('[aria-label="Режим Fake-IP"]')
         ipv6 = loc('[aria-label="Поддержка IPv6"]')
         allow_lan = loc('[aria-label="Доступ из локальной сети"]')
         hide_hwid = loc('[aria-label="Скрывать идентификатор устройства"]')
-        assert rules.is_visible() and not fake_ip.is_visible() and not calls('setProviderRules')
-        assert rules.get_attribute('aria-checked')=='false'
+        assert not rules.count() and not fake_ip.is_visible() and not calls('setProviderRules')
+        assert 'Провайдер не добавил правил' in smart.inner_text()
+        ev('''() => { s.subscriptions[0].clashRules={directCount:1,proxyCount:2,blockCount:3,approved:false,
+          fingerprint:'e'.repeat(64),totalRules:6};emitState({subscriptions:s.subscriptions}) }''')
+        # Undo can restore the preference without granting approval for any rule set.
+        ev("()=>emitState({providerRulesEnabled:true})")
+        smart.get_by_text('Правила пока не действуют.', exact=False).wait_for()
+        assert rules.get_attribute('aria-checked') == 'false'
         rules.click()
-        loc('[aria-label="Правила подписок"][aria-checked="true"]').wait_for()
+        dlg = loc('[data-testid="clash-review-dialog"]')
+        dlg.wait_for()
+        assert 'обычный IP' in dlg.inner_text()
+        dlg.get_by_text('shop.example').wait_for()
+        assert 'Germany' in dlg.inner_text() and 'Блокировать' in dlg.inner_text()
+        assert calls('previewProviderRules')[-1] == {'fingerprint':'e'*64,'offset':0}
+        dlg.locator('.soft').click()
+        assert not calls('setProviderRules')
         rules.click()
-        loc('[aria-label="Правила подписок"][aria-checked="false"]').wait_for()
-        assert calls('setProviderRules')==[{'enabled':True},{'enabled':False}]
+        dlg.locator('.primary').click()
+        assert calls('setProviderRules')[-1]=={'enabled':True,'reviewed':['e'*64]}
+        loc('[aria-label="Правила от VPN-провайдера"][aria-checked="true"]').wait_for()
+        rules.click()
+        ev("() => { delete s.subscriptions[0].clashRules; emitState({subscriptions:s.subscriptions}) }")
         click('Расширенные')
         assert loc('.advanced-groups [aria-expanded=false]').count()==4
         assert not rules.is_visible()
         loc('[data-testid="dns-toggle"]').press('Enter')
+        assert loc('[data-testid="regional-dns-select"]').input_value()=='none'
+        loc('[data-testid="regional-dns-select"]').select_option('ru')
+        assert calls('setDnsSettings')[-1]=={'regionalDnsPreset':'ru'}
         assert loc('[data-testid="dns-preset-select"]').input_value()=='auto'
         loc('[data-testid="dns-preset-select"]').select_option('quad9')
         assert calls('setDnsSettings')[-1]=={'dnsPreset':'quad9'}
+        loc('[data-testid="dns-toggle"] .fold-status').filter(has_text='Quad9').wait_for(state='attached')
+        assert loc('[data-testid="dns-preset-select"]').input_value() == 'quad9'
         loc('[data-testid="dns-preset-select"]').select_option('custom')
         loc('[data-testid="custom-dns-input"]').fill('https://1.1.1.1/dns-query\ntls://dns.quad9.net:853')
         loc('[data-testid="custom-dns-save"]').click()
         assert calls('setDnsSettings')[-1]=={'dnsPreset':'custom','customDnsServers':['https://1.1.1.1/dns-query','tls://dns.quad9.net:853']}
+        loc('[data-testid="dns-toggle"] .fold-status').filter(has_text='Свой DNS').wait_for(state='attached')
+        assert loc('[data-testid="dns-preset-select"]').input_value() == 'custom'
+        loc('[data-dns-restore]').click()
+        assert calls('setDnsSettings')[-1]=={'dnsPreset':'auto','regionalDnsPreset':'none'}
+        assert loc('[data-testid="dns-preset-select"]').input_value()=='auto'
         assert fake_ip.get_attribute('aria-checked')=='false'
         fake_ip.click()
         loc('[aria-label="Режим Fake-IP"][aria-checked="true"]').wait_for()
@@ -869,6 +1208,8 @@ def run(pw):
         click('Восстановить из файла')
         layout('backup')
         assert 'заново' in loc('dialog').inner_text()
+        assert '2' in loc('dialog [data-backup-unresolved]').inner_text()
+        assert 'ID' in loc('dialog [data-backup-privacy]').inner_text()
         loc('dialog .primary').click()
         click('Откатить')
         assert calls('previewBackup')[-1]['undo']
@@ -901,6 +1242,7 @@ def run(pw):
         loc('[data-testid="cloud-backup-restore"]').click()
         layout('cloud-backup-restore-dialog')
         assert 'Восстановить из облака?' in loc('dialog').inner_text()
+        assert 'старше' in loc('dialog [data-backup-older]').inner_text()
         assert 'быстрого отката' in loc('dialog').inner_text()
         loc('dialog .primary').click()
         assert 'Восстановлено из облака' in loc('[data-testid="cloud-backup-sync-status"]').inner_text()
@@ -926,6 +1268,7 @@ def run(pw):
         assert not calls('toggleMainVpn')
         loc('dialog .danger').click()
         loc('.guard-notice').wait_for()
+        assert calls('toggleMainVpn')[-1]=={'enabled':False,'expectedGuard':True}
         layout('lock')
         loc('.guard-notice').click()
         loc('#guard-card [role=switch]').click()
@@ -945,6 +1288,7 @@ def run(pw):
         click('Статистика')
         loc('.periods').wait_for()
         layout('statistics')
+        assert loc('.period strong').first.inner_text().startswith('3,00 ')
         amounts=lambda: [float(t.replace(',','.').split()[0]) for t in loc('.period strong').all_inner_texts()]
         assert amounts()==[3,4,5,6],amounts()
         loc('[aria-label="Статистика подписки"]').select_option(label='North')
@@ -986,22 +1330,13 @@ def run(pw):
         nav('settings')
         wait(150)
         assert len(calls('stopDns'))>=4
+        for request in calls('getDns') + calls('stopDns'):
+            assert str(UUID(request['watch'])) == request['watch']
         assert not errors,errors
         print('Traffic periods, provider filters, reset, DNS 2,000 rows, pause, search, privacy and resizing OK')
 
         # Multi-language (ru -> en -> zh-CN -> ru) live switching, zero Cyrillic leaks, and responsive layout
-        # Normalize provider/user fixture data to ASCII so any leaked Cyrillic in EN/ZH-CN is strictly a UI translation bug.
-        ev("""() => {
-          s.tunnels = s.tunnels.map((t, i) => ({ ...t, name: 'Tunnel ' + (i + 1) }));
-          for (const id of Object.keys(s.tunnelStatuses || {})) {
-            s.tunnelStatuses[id] = { ...s.tunnelStatuses[id], effectiveTarget: 'Berlin', warning: null };
-          }
-          s.configWarnings = [];
-          s.specialRoutes = { 'Google Gemini': 'Berlin' };
-          s.subscription = { ...s.subscription, title: 'North', announceText: 'Maintenance OK', renewLabel: null };
-          s.subscriptions = s.subscriptions.map(p => ({ ...p, meta: { ...p.meta, announceText: 'Maintenance OK', renewLabel: null } }));
-          window.present(true);
-        }""")
+        ev("() => window.present(true)")
         loc('[data-settings-cat="0"]').click()
         loc('[data-testid="language-card"]').wait_for()
         assert loc('[data-testid="language-option-ru"]').get_attribute('aria-pressed') == 'true'
@@ -1012,8 +1347,9 @@ def run(pw):
             leaked = ev("""() => {
               const text = document.body.innerText
                 .replaceAll('Русский', '')
+                .replaceAll('Telegram напрямую', '') // exact user-defined tunnel label
                 .replaceAll('.рф', '');
-              const m = text.match(/[\\u0400-\\u04FF]{2,}/g);
+              const m = text.match(/[\\u0400-\\u04FF]+/g);
               return m ? [...new Set(m)].slice(0, 12) : [];
             }""")
             assert not leaked, (tag, leaked)
@@ -1085,6 +1421,11 @@ def run(pw):
             assert_no_cyrillic(f'{lang_code}-settings-appearance')
 
             loc('[data-settings-cat="2"]').click()
+            assert not loc('[data-testid=panel-private]').count()
+            ev("()=>emitState({subscriptionRequestsPaused:true})")
+            page.get_by_test_id('resume-requests').click()
+            assert calls('resumeSubscriptionRequests')[-1] == {}
+            assert not page.get_by_test_id('resume-requests').count()
             layout(f'{lang_code}-settings-profiles')
             assert_no_cyrillic(f'{lang_code}-settings-profiles')
             loc('.provider-toolbar button.primary').click()
@@ -1094,19 +1435,99 @@ def run(pw):
             page.keyboard.press('Escape')
 
             loc('[data-settings-cat="3"]').click()
-            loc('[data-testid="scenarios"]').click()
             loc('[data-testid="smart-calibration-toggle"]').click()
+            gemini_route(lang_code)
             loc('[data-testid="faceit-routing-toggle"]').click()
+            assert loc('[data-gemini-scope]').inner_text()
+            assert loc('[data-service-scope]').count() == 1
             layout(f'{lang_code}-settings-routes')
             assert_no_cyrillic(f'{lang_code}-settings-routes')
 
             loc('[data-settings-cat="4"]').click()
             page.set_viewport_size({'width': 800, 'height': 600})
             card = loc('[data-testid="app-update-card"]')
+            ev('''()=>{window.originalUpdate=s.appUpdate;emitState({appUpdate:{...s.appUpdate,status:'error',
+              updateAvailable:false,checkedAt:new Date().toISOString(),checkUnavailable:true,error:null}})}''')
+            card.locator('[role=status]').first.wait_for()
+            assert 'GitHub' not in card.inner_text()
+            assert not card.locator('[role=status]').first.locator('svg').count()
+            layout(f'{lang_code}-update-unavailable')
+            assert_no_cyrillic(f'{lang_code}-update-unavailable')
+            ev("()=>emitState({appUpdate:{...s.appUpdate,checkUnavailable:false,error:'test-bad-signature'}})")
+            card.get_by_text('test-bad-signature').wait_for()
+            ev("()=>emitState({appUpdate:window.originalUpdate})")
+            ev("()=>{emitState({recentIssue:{kind:'device',observedAt:'2026-01-03T10:01:02Z',active:true}});helpFromTray()}")
+            help_view=loc('[data-connection-help]')
+            help_view.wait_for()
+            assert '2026' in help_view.locator('time').inner_text()
+            contact=help_view.locator('[data-help-contact] summary')
+            contact.press('Enter')
+            assert 'MisterAnchous/CarbonVPN' in help_view.inner_text()
+            contact.press('Enter')
+            guide=help_view.locator('[data-offline-guide]')
+            guide.locator('summary').press('Enter')
+            assert guide.locator('li').count() >= 4
+            assert all(name in guide.inner_text() for name in ('Windows','Guard','Setup','Portable'))
+            assert not guide.locator('a,iframe,img,button').count()
+            assert help_view.locator('[data-testid="diagnostics"]').is_enabled()
+            layout(f'{lang_code}-help')
+            assert_no_cyrillic(f'{lang_code}-help')
+            saved_before=len(calls('saveDiagnostics'))
+            help_view.locator('[data-testid="diagnostics"]').press('Enter')
+            loc('.diagnostic-preview').wait_for()
+            assert 'mainConfirmed' in loc('.diagnostic-preview').inner_text()
+            page.keyboard.press('Escape')
+            loc('.diagnostic-preview').wait_for(state='detached')
+            assert not len(calls('saveDiagnostics'))-saved_before
+            page.keyboard.press('Escape')
+            help_view.wait_for(state='detached')
+            loc('[data-open-help]').click()
+            help_view.wait_for()
+            help_view.locator('[data-testid="diagnostics"]').click()
+            help_view.locator('dialog[open] .primary').click()
+            assert len(calls('saveDiagnostics'))==saved_before+1
+            page.keyboard.press('Escape')
+            help_view.wait_for(state='detached')
+            ev('()=>emitState({recentIssue:null})')
+            startup_prev=ev("()=>s.autostartEnabled")
+            ev("()=>emitState({autostartEnabled:true})")
+            for mode in ('prepare', 'boot', 'manual'):
+                card.locator('[data-maintenance]').click()
+                assert card.locator('[data-mode]').count()==3
+                card.locator('[data-mode="'+mode+'"]').click()
+                assert calls('setAppMaintenance')[-1]=={'mode':mode}
+            ev("enabled=>emitState({autostartEnabled:enabled})", startup_prev)
+            assert not loc('[data-summary-privacy]').count()
+            for create in (True,False):
+                page.get_by_test_id('support-file').click()
+                assert calls('supportFile')[-1]=={'create':create}
+            assert_no_cyrillic(f'{lang_code}-updates')
             card.locator('button').first.click()
             card.locator('[data-testid="download-update"]').click()
             card.locator('[data-testid="restart-update"]').wait_for()
-            assert not calls('installAppUpdate')
+            startup_was=ev("()=>s.autostartEnabled")
+            ev("()=>emitState({autostartEnabled:true})")
+            schedule=card.locator('[data-schedule-update]')
+            previous_count=len(calls('scheduleUpdate'))
+            install_before=len(calls('installAppUpdate'))
+            schedule.press("Enter")
+            loc('dialog[open]').wait_for()
+            page.keyboard.press('Escape')
+            loc('dialog[open]').wait_for(state='detached')
+            assert len(calls('scheduleUpdate'))==previous_count
+            schedule.click()
+            assert '2.1.2' in loc('dialog[open]').inner_text()
+            loc('dialog[open] .danger').click()
+            card.locator('[role=status]').filter(has_text='2.1.2').wait_for()
+            assert calls('scheduleUpdate')[-1]=={'enabled':True,'version':'2.1.2','sha256':'a'*64}
+            schedule.click()
+            assert calls('scheduleUpdate')[-1]['enabled']==False
+            ev("enabled=>emitState({autostartEnabled:enabled})",startup_was)
+            card.locator('[data-testid="restart-update"]').click()
+            loc('dialog[open]').wait_for()
+            page.keyboard.press('Escape')
+            loc('dialog[open]').wait_for(state='detached')
+            assert len(calls('installAppUpdate'))==install_before
             shots = repo / 'artifacts' / 'update-ui'
             shots.mkdir(parents=True, exist_ok=True)
             card.scroll_into_view_if_needed()
@@ -1116,6 +1537,18 @@ def run(pw):
             card.locator('[data-testid="restart-update"]').wait_for()
             layout(f'{lang_code}-settings-updates')
             assert_no_cyrillic(f'{lang_code}-settings-updates')
+            card.locator('[data-testid="restart-update"]').click()
+            loc('dialog[open]').wait_for()
+            ev("()=>emitState({appUpdate:{...s.appUpdate,expectedSha256:'b'.repeat(64)}})")
+            loc('dialog[open]').wait_for(state='detached')
+            assert len(calls('installAppUpdate'))==install_before
+            card.locator('[data-testid="restart-update"]').click()
+            version_in_confirm='2.1.2' in loc('dialog[open]').inner_text()
+            loc('dialog[open] .danger').click()
+            assert len(calls('installAppUpdate'))==install_before+1
+            assert calls('installAppUpdate')[-1]=={'version':'2.1.2','sha256':'b'*64}
+            assert version_in_confirm
+            ev("()=>emitState({appUpdate:{...s.appUpdate,status:'ready'}})")
 
             # Dashboard + Active Routes dialog
             nav('dashboard')
@@ -1127,6 +1560,7 @@ def run(pw):
             loc('.power-actions button').first.click()
             loc('dialog[open]').wait_for()
             layout(f'{lang_code}-routes-dialog')
+            assert 'Telegram напрямую' in loc('dialog[open]').inner_text()
             assert_no_cyrillic(f'{lang_code}-routes-dialog')
             page.keyboard.press('Escape')
 
@@ -1134,6 +1568,7 @@ def run(pw):
             nav('tunnels')
             layout(f'{lang_code}-tunnels')
             assert_no_cyrillic(f'{lang_code}-tunnels')
+            failed_priority(lang_code)
             loc('[data-priority-toggle]').press('Enter')
             editor = loc('[data-priority]')
             editor.locator('button').nth(1).press('Space')
@@ -1148,6 +1583,7 @@ def run(pw):
             loc('dialog.drawer-shell').wait_for()
             layout(f'{lang_code}-tunnel-modal')
             assert_no_cyrillic(f'{lang_code}-tunnel-modal')
+            tunnel_layout(lang_code)
             page.keyboard.press('Escape')
 
             # Flow Manager: Connections, Statistics, DNS
@@ -1158,16 +1594,40 @@ def run(pw):
                 if tab_id == 'connections':
                     ev('sampleRoute()')
                     loc('.radar-exit [title="Berlin → WARP"]').first.wait_for()
+                    values = loc('.monitor-content .text-right.tabular-nums').first.inner_text()
+                    assert '1.5 ' in values and '1.00 ' in values, (lang_code, values)
                     if lang_code == 'en' and (repo/'artifacts').exists():
                         layout('chain-monitor')
                         page.screenshot(path=repo/'artifacts'/'chains-monitor.png')
+                    before = len(calls('analyzeRoute'))
+                    # Measure the simulator independently of the monitor tab's entrance.
+                    loc('.monitor-content').evaluate('e => Promise.all(e.getAnimations().map(a => a.finished))')
                     loc('[data-debug-toggle]').press('Enter')
                     sim = loc('[data-simulator]')
+                    sim.wait_for()
+                    panel = loc('.radar-panel')
+                    top = panel.bounding_box()['y']
+                    wait(320)
+                    assert len(calls('analyzeRoute')) == before
+                    assert not sim.locator('.route-report').count()
+                    assert abs(panel.bounding_box()['y'] - top) < 1
+                    assert sim.bounding_box()['height'] < 150
+                    assert top >= sim.bounding_box()['y'] + sim.bounding_box()['height']
+                    sim.locator('[data-rule-conflicts]').press('Enter')
+                    sim.locator('.route-list li').first.wait_for()
+                    assert len(calls('analyzeRoute')) == before + 1
+                    sim.locator('[data-rule-conflicts]').press('Enter')
+                    assert abs(panel.bounding_box()['y'] - top) < 1
                     sim.locator('select').first.select_option(index=2)
                     sim.locator('input').nth(1).fill('work.example')
                     sim.locator('[data-prediction]').wait_for()
                     assert calls('analyzeRoute')[-1]['query']['processPath'] == r'C:\Tools\chrome.exe'
                     assert 'work.example' in sim.inner_text()
+                    sim.locator('[data-route-conditions]').press('Enter')
+                    sim.locator('.route-advanced select').select_option('UDP')
+                    sim.locator('.route-explanation').filter(has_text='UDP').wait_for(timeout=4000)
+                    assert 'udpUnsupported' not in sim.inner_text()
+                    sim.locator('[data-route-conditions]').press('Enter')
                     row = loc('[data-radar-row]').first
                     row.locator('button').nth(1).press('Space')
                     row.locator('[data-prediction]').wait_for()
@@ -1177,14 +1637,34 @@ def run(pw):
                     assert 'fake-ip' in row.locator('dl').first.inner_text() and 'Berlin' in row.locator('dl').first.inner_text()
                     row.locator('.route-fold summary').last.press('Enter')
                     row.locator('.route-tools button').first.press('Enter')
-                    row.locator('select').first.select_option('path')
+                    row.locator('[data-scope]').select_option('path')
+                    assert row.locator('button.primary').is_disabled()
+                    row.locator('[data-destination]').select_option(':MainVpn')
                     row.locator('[data-impact]').wait_for()
                     row.locator('[data-impact] summary').press('Enter')
                     assert 'work.example' in row.locator('[data-impact]').inner_text()
+                    main_off=not ev('s.mainVpnEnabled')
+                    consent=row.locator('.route-consent input')
+                    if main_off:
+                        assert row.locator('button.primary').is_disabled()
+                        consent.check()
+                        ev("()=>emitState({mainVpnEnabled:true})")
+                        row.locator('[data-impact]').wait_for()
+                        consent.wait_for(state='detached')
+                        ev("()=>emitState({mainVpnEnabled:false})")
+                        consent.wait_for()
+                        assert not consent.is_checked() and row.locator('button.primary').is_disabled()
+                        consent.check()
+                    else:
+                        assert not consent.count()
+                    assert row.locator('button.primary').is_enabled()
                     row.locator('button.primary').press('Enter')
                     sim.locator('[data-undo] summary').first.wait_for()
                     assert calls('reassignRadarItem')[-1]['processPath'] == r'C:\Apps\chrome.exe'
-                    assert not calls('reassignRadarItem')[-1]['host']
+                    choice=calls('reassignRadarItem')[-1]
+                    assert choice['confirmDirect']==main_off
+                    assert not choice['host'] and not choice['processName']
+                    assert choice['context']['host'] and choice['context']['processPath']==choice['processPath']
                     sim.locator('[data-undo] summary').first.press('Space')
                     sim.locator('[data-undo] button').press('Enter')
                     sim.locator('[data-undo] summary').first.wait_for(state='detached')
@@ -1205,6 +1685,47 @@ def run(pw):
         page.screenshot(path=str(shots / 'ru.png'))
         loc('[data-settings-cat="0"]').click()
         assert len(calls('stopCore')) == stop_before and len(calls('startCore')) == start_before
+
+        # Verify Russian locale decimal comma formatting in Flow Monitor (formatSpeed / formatBytes)
+        nav('radar')
+        loc('[data-monitor-tab="connections"]').click()
+        ev('sampleRoute()')
+        ru_values = loc('.monitor-content .text-right.tabular-nums').first.inner_text()
+        assert '1,5 ' in ru_values and '1,00 ' in ru_values, ('ru', ru_values)
+
+        # Verify Faceit DIRECT option is disabled and shows Guard hint when Guard is enabled
+        nav('settings')
+        loc('[data-settings-cat="3"]').click()
+        prev_faceit = ev("() => ({ guardEnabled: s.guardEnabled, faceitMoscowWhitelistEnabled: s.faceitMoscowWhitelistEnabled, faceitMoscowServer: s.faceitMoscowServer })")
+        ev("() => emitState({ guardEnabled: true, faceitMoscowWhitelistEnabled: true, faceitMoscowServer: 'DIRECT' })")
+        if loc('[data-testid="faceit-routing-toggle"]').get_attribute('aria-expanded') != 'true':
+            loc('[data-testid="faceit-routing-toggle"]').click()
+        loc('[data-testid="faceit-moscow-server-select"]').wait_for()
+        assert loc('[data-testid="faceit-moscow-server-select"] option[value="DIRECT"]').is_disabled()
+        loc('[data-testid="faceit-guard-direct-hint"]').wait_for()
+        ev("p => emitState(p)", prev_faceit)
+
+        # Verify usingSavedServers banner renders for SUBSCRIPTION_PROVIDER_ERROR and SUBSCRIPTION_RATE_LIMIT
+        loc('[data-settings-cat="2"]').click()
+        prev_subs = ev("() => ({ subscriptions: s.subscriptions, subscription: s.subscription })")
+        for issue_code in ('SUBSCRIPTION_PROVIDER_ERROR', 'SUBSCRIPTION_RATE_LIMIT', 'SUBSCRIPTION_INCOMPLETE'):
+            ev("""code => {
+                const sub = { ...s.subscriptions[0], enabled: true, isLocal: false, needsSource: false, accessWithdrawn: false,
+                    meta: { ...s.subscriptions[0].meta, hasSourceUrl: true, nodeCount: 3, updatedAt: '2026-12-15T10:00:00Z',
+                        lastError: 'Temporary panel error', accessIssue: code, deviceLimitReached: false, hwidConsentNeeded: false } };
+                emitState({ subscriptions: [sub], subscription: sub.meta });
+            }""", issue_code)
+            loc('[data-testid="saved-servers"]').first.wait_for()
+        ev("p => emitState(p)", prev_subs)
+
+        # Verify modal dialog restores focus to its trigger button when dismissed with Escape
+        trigger_btn = loc('.provider-toolbar button.primary')
+        trigger_btn.focus()
+        trigger_btn.click()
+        loc('dialog[open]').wait_for()
+        page.keyboard.press('Escape')
+        loc('dialog[open]').wait_for(state='detached')
+        page.wait_for_function("() => document.activeElement === document.querySelector('.provider-toolbar button.primary')")
 
         # Verify strict CSP meta tag and non-error toast rendering (success/info/warning)
         csp = ev("() => document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]')?.getAttribute('content') || ''")
@@ -1239,6 +1760,13 @@ def run(pw):
         loc('[data-testid="compat-details"] summary').click()
         assert loc('[data-testid="compat-details"]').evaluate('el => el.open')
         assert 'TLS-фрагментация' in loc('[data-testid="compat-details"]').inner_text()
+        ev("() => {window.tuningFails=true}")
+        loc('[data-testid="compat-autotune-btn"]').click()
+        page.wait_for_function("() => calls.some(c=>c.action==='autoTuneNodeCompatibility')")
+        loc('[data-testid="compat-verdict"][data-ok=false]').wait_for()
+        assert not loc('[data-testid="compat-active-mode"]').count()
+        assert not ev("()=>s.servers.some(n=>n.compatibilityModeId)")
+        ev("() => {window.tuningFails=false}")
         loc('[data-testid="compat-autotune-btn"]').click()
         page.wait_for_function("() => document.querySelector('[data-testid=\"compat-verdict\"]')?.getAttribute('data-ok') === 'true'")
         loc('[data-testid="compat-active-mode"]').wait_for()

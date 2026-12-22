@@ -35,17 +35,18 @@ public sealed record PreparedAppUpdate(
     string? StagedAssetPath = null,
     int ParentPid = 0,
     bool RelaunchWithStartOnLaunch = false,
-    int? LocalProxyPort = null);
+    int? LocalProxyPort = null,
+    string? StagedSha256 = null);
 
 /// <summary>
-/// On-demand (user-initiated) self-updater backed by GitHub Releases.
-/// Never checks, downloads, or installs updates automatically in the background.
+/// Signed GitHub Releases transport. The caller coordinates manual and scheduled
+/// checks, preparation and consent for one specific verified package.
 /// Enforces trusted HTTPS GitHub-only domains with zero HTTP downgrade, SHA-256 verification,
 /// and a TOCTOU-free elevation boundary (re-verifying releases inside an Admins/SYSTEM-only staging dir).
 /// </summary>
 public sealed partial class AppUpdateService : IDisposable
 {
-    private static void DeleteStagingDirectory(string path)
+    internal static void DeleteStagingDirectory(string path)
     {
         try { Directory.Delete(path, recursive: true); }
         catch (DirectoryNotFoundException) { }
@@ -91,6 +92,7 @@ public sealed partial class AppUpdateService : IDisposable
     private readonly ReleaseTrustStore _trustStore;
     private readonly Func<DateTimeOffset> _utcNowProvider;
 
+    internal Func<bool, string> CreateStage { get; init; } = CreateUpdateStagingDirectory;
     internal long MinPackageBytes { get; init; } = 1024 * 1024;
 
     public AppUpdateService() : this(CreateHttpHandler, ReleaseTrustStore.Default, null) { }
@@ -154,6 +156,22 @@ public sealed partial class AppUpdateService : IDisposable
         return candidate.CompareTo(current) > 0;
     }
 
+    internal static bool MatchesInstallLocation(string directory, string? location)
+    {
+        if (string.IsNullOrWhiteSpace(location)) return false;
+        string path = location.Trim();
+        if (!Path.IsPathFullyQualified(path)) return false;
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path))
+                .Equals(directory, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     public static string DetectInstallMode(string appBaseDir)
     {
         if (string.IsNullOrWhiteSpace(appBaseDir)) return "portable";
@@ -163,7 +181,7 @@ public sealed partial class AppUpdateService : IDisposable
 
         const string key = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F3D4B7A-9C21-4E56-A81E-3B9D74C52E10}_is1";
         if (Microsoft.Win32.Registry.GetValue(key, "InstallLocation", null) is string location &&
-            Path.TrimEndingDirectorySeparator(location).Equals(dir, StringComparison.OrdinalIgnoreCase))
+            MatchesInstallLocation(dir, location))
             return "installer";
         // Since 2.1.4 both payloads include this file in the verified inventory.
         // Legacy copies still rely on Inno's numbered uninstaller heuristic.
@@ -372,7 +390,9 @@ public sealed partial class AppUpdateService : IDisposable
             ? tagEl.GetString() ?? string.Empty
             : string.Empty;
         string latestVersion = NormalizeVersionString(tagName);
-        if (string.IsNullOrWhiteSpace(latestVersion) || latestVersion == "0.0.0")
+        if (root.TryGetProperty("draft", out var draft) && draft.ValueKind != JsonValueKind.False ||
+            root.TryGetProperty("prerelease", out var prerelease) && prerelease.ValueKind != JsonValueKind.False ||
+            !Regex.IsMatch(tagName, @"\Av?[0-9]{1,9}(\.[0-9]{1,9}){2}\z") || latestVersion == "0.0.0")
         {
             throw new InvalidOperationException(AppLocalization.T("update.invalidVersion"));
         }
@@ -464,50 +484,32 @@ public sealed partial class AppUpdateService : IDisposable
 
     // Keep at most one verified release's connections warm between Check and Install.
     // Transfers take exclusive ownership. A port or version change always starts a fresh session.
-    private sealed class UpdateSession(string version, int? port, HttpClient[] clients) : IDisposable
+    private sealed class UpdateSession(string version, int? port, HttpClient client) : IDisposable
     {
         public string Version { get; } = version;
         public int? Port { get; } = port;
-        public HttpClient[] Clients { get; } = clients;
-
+        public HttpClient Client { get; } = client;
         public bool ApiLimited { get; set; }
 
-        public void Prefer(int index) => (Clients[0], Clients[index]) = (Clients[index], Clients[0]);
-
-        public IEnumerable<(int Index, long? Id)> AssetAttempts(long? id, int limit)
+        public IEnumerable<long?> AssetAttempts(long? id, int limit)
         {
-            // Prefer the existing API connection, then try the browser download URL.
-            // A shared exit may exhaust its API quota between discovery and the first asset.
-            for (int attempt = 0; attempt < limit;)
-            {
-                for (int i = 0; i < Clients.Length && attempt < limit; i++)
-                {
-                    if (id.HasValue && !ApiLimited)
-                    {
-                        attempt++;
-                        yield return (i, id);
-                    }
-                    if (attempt < limit)
-                    {
-                        attempt++;
-                        yield return (i, null);
-                    }
-                }
-            }
+            // Retry via the release URL if the API quota is exhausted. Both
+            // endpoints must use the same route as the discovery request.
+            for (int attempt = 0; attempt < limit; attempt++)
+                yield return !ApiLimited && attempt % 2 == 0 ? id : null;
         }
 
-        public void Dispose()
-        {
-            foreach (var client in Clients) client.Dispose();
-        }
+        public void Dispose() => Client.Dispose();
     }
 
     private UpdateSession? _pendingDownload;
 
     public void Dispose() => Interlocked.Exchange(ref _pendingDownload, null)?.Dispose();
 
-    private UpdateSession OpenSession(string version, int? port)
+    private UpdateSession OpenSession(string version, int? port, bool proxyOnly)
     {
+        if (port is < 1 or > 65535 || proxyOnly && port == null)
+            throw new InvalidOperationException(AppLocalization.T("update.checkFailed"));
         var pending = Interlocked.Exchange(ref _pendingDownload, null);
         if (pending is not null)
         {
@@ -515,32 +517,21 @@ public sealed partial class AppUpdateService : IDisposable
             pending.Dispose();
         }
 
-        if (port is not (> 0 and <= 65535))
-            return new UpdateSession(version, port, [CreateClient(null, version)]);
-
-        var primary = CreateClient(new WebProxy($"http://127.0.0.1:{port}"), version);
-        try
-        {
-            return new UpdateSession(version, port, [primary, CreateClient(null, version)]);
-        }
-        catch
-        {
-            primary.Dispose();
-            throw;
-        }
+        var proxy = port.HasValue ? new WebProxy($"http://127.0.0.1:{port}") : null;
+        return new UpdateSession(version, port, CreateClient(proxy, version));
     }
 
     public async Task<AppUpdateInfo> CheckForUpdatesAsync(
         string currentVersion,
         string appBaseDir,
         int? localProxyPort,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool proxyOnly = false)
     {
         // The desktop bridge waits 45 seconds. Discovery and both signed files share one deadline.
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(CheckTimeout);
         string mode = DetectInstallMode(appBaseDir);
-        UpdateSession? session = OpenSession(currentVersion, localProxyPort);
+        UpdateSession? session = OpenSession(currentVersion, localProxyPort, proxyOnly);
         try
         {
             var info = await FindReleaseAsync(session, currentVersion, mode, budget.Token).ConfigureAwait(false);
@@ -569,14 +560,13 @@ public sealed partial class AppUpdateService : IDisposable
         UpdateSession session, string currentVersion, string mode, CancellationToken ct)
     {
         Exception? lastError = null;
-        var clients = session.Clients;
+        var client = session.Client;
         foreach (bool useApi in new[] { true, false })
         {
             // One extra API attempt after transient transport failures. Quota errors go straight to Releases.
-            int attempts = clients.Length + (useApi ? 1 : 0);
+            int attempts = useApi ? 2 : 1;
             for (int attempt = 0; attempt < attempts; attempt++)
             {
-                int i = attempt % clients.Length;
                 ct.ThrowIfCancellationRequested();
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(useApi ? 7 : 12));
@@ -588,7 +578,7 @@ public sealed partial class AppUpdateService : IDisposable
                         using var request = new HttpRequestMessage(HttpMethod.Get, LatestReleaseApiUrl);
                         request.Headers.Accept.ParseAdd("application/vnd.github+json");
                         request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
-                        using var response = await clients[i].SendAsync(request, timeout.Token).ConfigureAwait(false);
+                        using var response = await client.SendAsync(request, timeout.Token).ConfigureAwait(false);
                         if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
                             break;
                         response.EnsureSuccessStatusCode();
@@ -597,10 +587,9 @@ public sealed partial class AppUpdateService : IDisposable
                     }
                     else
                     {
-                        info = await CheckReleasePageAsync(clients[i], currentVersion, mode, timeout.Token).ConfigureAwait(false);
+                        info = await CheckReleasePageAsync(client, currentVersion, mode, timeout.Token).ConfigureAwait(false);
                     }
 
-                    session.Prefer(i);
                     return info;
                 }
                 catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
@@ -814,7 +803,7 @@ public sealed partial class AppUpdateService : IDisposable
             throw new InvalidOperationException(AppLocalization.T("update.elevatedPathUntrusted"));
         }
 
-        string workDir = CreateUpdateStagingDirectory(isElevated);
+        string workDir = CreateStage(isElevated);
         try
         {
             string downloadedPath = Path.Combine(workDir, safeAssetName);
@@ -851,7 +840,8 @@ public sealed partial class AppUpdateService : IDisposable
                     StagedAssetPath: downloadedPath,
                     ParentPid: currentPid,
                     RelaunchWithStartOnLaunch: coreWasRunning,
-                    LocalProxyPort: localProxyPort);
+                    LocalProxyPort: localProxyPort,
+                    StagedSha256: expectedSha256);
             }
 
             string stagedManifestPath = Path.Combine(workDir, ReleaseManifestVerifier.ManifestFileName);
@@ -946,11 +936,12 @@ public sealed partial class AppUpdateService : IDisposable
     public Task<int> RunElevatedUpdateStagerAsync(
         int parentPid,
         string? candidateStagedFile,
+        string? selectedSha256,
         bool relaunchWithStartOnLaunch,
         int? localProxyPort,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrEmpty(candidateStagedFile) ||
+        if (selectedSha256 is not { Length: 64 } || string.IsNullOrEmpty(candidateStagedFile) ||
             !Path.GetFileName(candidateStagedFile).StartsWith("CarbonVPN-", StringComparison.OrdinalIgnoreCase))
             return Task.FromResult(25);
 
@@ -968,6 +959,7 @@ public sealed partial class AppUpdateService : IDisposable
             relaunchWithStartOnLaunch,
             localProxyPort,
             context,
+            selectedSha256,
             ct);
     }
 
@@ -977,6 +969,7 @@ public sealed partial class AppUpdateService : IDisposable
         bool relaunchWithStartOnLaunch,
         int? localProxyPort,
         ElevatedStagerContext context,
+        string? selectedSha256 = null,
         CancellationToken ct = default)
     {
         if (!context.IsElevated())
@@ -1002,12 +995,22 @@ public sealed partial class AppUpdateService : IDisposable
                 Path.GetFileName(candidateStagedFile).StartsWith("CarbonVPN-", StringComparison.OrdinalIgnoreCase)
                 ? ReadBundle(Path.GetDirectoryName(Path.GetFullPath(candidateStagedFile))!, currentVersion, installMode)
                 : await CheckForUpdatesAsync(currentVersion, installDir, localProxyPort, ct).ConfigureAwait(false);
+            // The signed file name binds the version. A fresh signature alone
+            // cannot authorize different bytes under that name during elevation.
             if (authoritative.Status == "ready" && Path.GetFileName(candidateStagedFile) != authoritative.AssetName)
+                return 25;
+            if ((candidateStagedFile is not null || selectedSha256 is not null) &&
+                (selectedSha256 is not { Length: 64 } ||
+                 !selectedSha256.Equals(authoritative.ExpectedSha256, StringComparison.OrdinalIgnoreCase)))
                 return 25;
         }
         catch (ReleaseVerificationException ex)
         {
             return MapVerificationErrorToExitCode(ex.ErrorCode);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+        {
+            return 25;
         }
 
         if (!authoritative.UpdateAvailable ||
@@ -1243,7 +1246,7 @@ public sealed partial class AppUpdateService : IDisposable
         }
 
         string extractDir = Path.Combine(workDir, "extracted");
-        ExtractZipSafely(verifiedAssetPath, extractDir);
+        ExtractZipSafely(verifiedAssetPath, extractDir, ct: ct);
         string payloadDir = ResolveExtractedPayloadDir(extractDir);
 
         foreach (string req in RequiredPortableFiles)
@@ -1270,37 +1273,55 @@ public sealed partial class AppUpdateService : IDisposable
         return helperPs1Path;
     }
 
-    internal static void ExtractZipSafely(string zipPath, string destinationDir)
+    internal static void ExtractZipSafely(string zipPath, string destinationDir,
+        long maxBytes = 1L << 30, CancellationToken ct = default)
     {
-        string destFull = Path.GetFullPath(destinationDir);
-        if (!destFull.EndsWith(Path.DirectorySeparatorChar))
+        var root = Directory.CreateDirectory(destinationDir);
+        if (root.Attributes.HasFlag(FileAttributes.ReparsePoint) || root.EnumerateFileSystemInfos().Any())
+            throw new InvalidDataException("A fresh extraction directory is required.");
+        using var archive = ZipFile.OpenRead(zipPath);
+        if (archive.Entries.Count is 0 or > 16384) throw new InvalidDataException("Invalid package file count.");
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var files = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in archive.Entries)
         {
-            destFull += Path.DirectorySeparatorChar;
+            ct.ThrowIfCancellationRequested();
+            string name = entry.FullName.Replace('/', '\\');
+            bool directory = name.EndsWith('\\');
+            if (directory) name = name[..^1];
+            if (name.Length > 512 || name.Split('\\').Any(part => part.Length == 0 || part.EndsWith('.') ||
+                    part.EndsWith(' ') || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                    System.Text.RegularExpressions.Regex.IsMatch(part, @"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)) ||
+                (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0 ||
+                ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000 ||
+                !paths.Add(name) || !directory && directories.Contains(name) || directory && entry.Length != 0)
+                throw new InvalidDataException("Invalid or conflicting package path.");
+            for (var parent = Path.GetDirectoryName(name); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
+            {
+                if (files.ContainsKey(parent)) throw new InvalidDataException("Conflicting package directory.");
+                directories.Add(parent);
+            }
+            if (directory) continue;
+            if (entry.Length < 0 || entry.Length > maxBytes) throw new InvalidDataException("Package is too large.");
+            maxBytes -= entry.Length;
+            files.Add(name, entry);
         }
-
-        Directory.CreateDirectory(destFull);
-        using ZipArchive archive = ZipFile.OpenRead(zipPath);
-        foreach (ZipArchiveEntry entry in archive.Entries)
+        byte[] buffer = new byte[81920];
+        foreach (var (name, entry) in files)
         {
-            string candidate = Path.GetFullPath(Path.Combine(destFull, entry.FullName));
-            if (!candidate.StartsWith(destFull, StringComparison.OrdinalIgnoreCase))
+            string target = Path.Combine(root.FullName, name);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            using var input = entry.Open();
+            using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            for (int n; (n = input.Read(buffer)) != 0;)
             {
-                throw new InvalidDataException($"Archive entry escapes destination directory: {entry.FullName}");
+                ct.ThrowIfCancellationRequested();
+                if (n > entry.Length - output.Position) throw new InvalidDataException("Unexpected file size.");
+                output.Write(buffer, 0, n);
             }
-
-            if (string.IsNullOrEmpty(entry.Name))
-            {
-                Directory.CreateDirectory(candidate);
-                continue;
-            }
-
-            string? parent = Path.GetDirectoryName(candidate);
-            if (!string.IsNullOrWhiteSpace(parent))
-            {
-                Directory.CreateDirectory(parent);
-            }
-
-            entry.ExtractToFile(candidate, overwrite: true);
+            if (output.Length != entry.Length) throw new InvalidDataException("Truncated package.");
         }
     }
 
@@ -1380,9 +1401,13 @@ public sealed partial class AppUpdateService : IDisposable
                 throw new InvalidOperationException(AppLocalization.T("update.elevatedPathUntrusted"));
             }
 
+            if (prepared.StagedSha256 == null || !ReleaseManifestVerifier.IsPackageIdentity(prepared.Version, prepared.StagedSha256))
+                throw new InvalidOperationException(AppLocalization.T("update.packageChanged"));
+
             List<string> argParts =
             [
                 "--apply-update",
+                "--staged-sha256", prepared.StagedSha256,
                 "--parent-pid",
                 prepared.ParentPid.ToString(System.Globalization.CultureInfo.InvariantCulture)
             ];
@@ -1448,7 +1473,8 @@ public sealed partial class AppUpdateService : IDisposable
         }
 
         string[] subDirs = Directory.GetDirectories(extractDir);
-        if (subDirs.Length == 1 && File.Exists(Path.Combine(subDirs[0], "CarbonVPN.exe")))
+        if (subDirs.Length == 1 && !Directory.EnumerateFiles(extractDir).Any() &&
+            File.Exists(Path.Combine(subDirs[0], "CarbonVPN.exe")))
         {
             return subDirs[0];
         }
@@ -1551,8 +1577,7 @@ public sealed partial class AppUpdateService : IDisposable
     {
         ValidateTrustedDownloadUrl(url);
         Exception? lastError = null;
-        int attempts = assetId.HasValue && !session.ApiLimited ? 2 * session.Clients.Length : 2;
-        foreach (var (index, id) in session.AssetAttempts(assetId, attempts))
+        foreach (var id in session.AssetAttempts(assetId, 2))
         {
             ct.ThrowIfCancellationRequested();
             try
@@ -1560,7 +1585,7 @@ public sealed partial class AppUpdateService : IDisposable
                 using var request = AssetRequest(url, id);
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 idle.CancelAfter(TimeSpan.FromSeconds(9));
-                using var response = await session.Clients[index].SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token)
+                using var response = await session.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token)
                     .ConfigureAwait(false);
 
                 if (id.HasValue && response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
@@ -1608,7 +1633,6 @@ public sealed partial class AppUpdateService : IDisposable
                     ms.Write(buffer, 0, read);
                 }
 
-                session.Prefer(index);
                 return ms.ToArray();
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
@@ -1623,12 +1647,12 @@ public sealed partial class AppUpdateService : IDisposable
 
     internal async Task DownloadFileWithFallbackAsync(
         string url, string destinationPath, string currentVersion, long expectedSize,
-        int? localProxyPort, Action<int, long, long>? onProgress, CancellationToken ct, long? assetId = null)
+        int? localProxyPort, Action<int, long, long>? onProgress, CancellationToken ct, long? assetId = null, bool proxyOnly = false)
     {
         // Strictly restrict initial download URL to trusted HTTPS GitHub domains before connecting.
         ValidateTrustedDownloadUrl(url);
 
-        using var session = OpenSession(currentVersion, localProxyPort);
+        using var session = OpenSession(currentVersion, localProxyPort, proxyOnly);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromMinutes(10));
         Exception? lastError = null;
@@ -1636,13 +1660,13 @@ public sealed partial class AppUpdateService : IDisposable
         long offset = 0;
         int attempt = 0;
         bool triedRanges = false;
-        foreach (var (index, id) in session.AssetAttempts(assetId, 4))
+        foreach (var id in session.AssetAttempts(assetId, 4))
         {
             try
             {
                 if (attempt > 0) await Task.Delay(400 * attempt, budget.Token).ConfigureAwait(false);
                 attempt++;
-                var client = session.Clients[index];
+                var client = session.Client;
                 using var request = AssetRequest(url, id);
                 if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
@@ -1651,6 +1675,8 @@ public sealed partial class AppUpdateService : IDisposable
                     .ConfigureAwait(false);
                 if (id.HasValue && response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
                     session.ApiLimited = true;
+                if (offset > 0 && response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                    offset = 0; // Retry from byte zero within the existing request budget.
                 response.EnsureSuccessStatusCode();
                 var headers = response.Content.Headers;
                 if (response.StatusCode == HttpStatusCode.PartialContent)
@@ -1959,7 +1985,11 @@ public sealed partial class AppUpdateService : IDisposable
         }
     }
 
-    private static string EscapePsSingleQuoted(string value) => value.Replace("'", "''", StringComparison.Ordinal);
+    // Windows PowerShell also recognizes smart single quotes as literal delimiters.
+    private static string EscapePsSingleQuoted(string value) => value
+        .Replace("'", "''", StringComparison.Ordinal)
+        .Replace("‘", "‘‘", StringComparison.Ordinal).Replace("’", "’’", StringComparison.Ordinal)
+        .Replace("‚", "‚‚", StringComparison.Ordinal).Replace("‛", "‛‛", StringComparison.Ordinal);
 
     private readonly record struct ParsedSemVer(int Major, int Minor, int Patch, int Revision, bool IsPreRelease, string PreRelease)
         : IComparable<ParsedSemVer>
@@ -1980,7 +2010,17 @@ public sealed partial class AppUpdateService : IDisposable
                 return IsPreRelease ? -1 : 1;
             }
 
-            return string.Compare(PreRelease, other.PreRelease, StringComparison.OrdinalIgnoreCase);
+            var left = PreRelease.Split('.');
+            var right = other.PreRelease.Split('.');
+            for (int i = 0; i < Math.Min(left.Length, right.Length); i++)
+            {
+                bool a = left[i].All(char.IsAsciiDigit), b = right[i].All(char.IsAsciiDigit);
+                if (a != b) return a ? -1 : 1;
+                if (a && left[i].Length != right[i].Length) return left[i].Length.CompareTo(right[i].Length);
+                c = string.CompareOrdinal(left[i], right[i]);
+                if (c != 0) return c;
+            }
+            return left.Length.CompareTo(right.Length);
         }
     }
 

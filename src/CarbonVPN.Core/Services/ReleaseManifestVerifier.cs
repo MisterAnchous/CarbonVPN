@@ -267,6 +267,9 @@ public static class ReleaseManifestVerifier
         @"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|\+00:00)\z",
         RegexOptions.Compiled);
 
+    public static bool IsPackageIdentity(string version, string sha256) =>
+        StrictVersionRegex.IsMatch(version) && Sha256LowerHexRegex.IsMatch(sha256);
+
     private static readonly HashSet<string> AllowedSignatureFields = new(StringComparer.Ordinal)
     {
         "schemaVersion",
@@ -317,7 +320,20 @@ public static class ReleaseManifestVerifier
         DateTimeOffset? nowUtc = null,
         string? currentVersion = null,
         string? expectedReleaseTag = null,
-        string? requiredInstallMode = null)
+        string? requiredInstallMode = null) =>
+        VerifySigned(manifestBytes, signatureBytes, trustStore, nowUtc, currentVersion, expectedReleaseTag,
+            requiredInstallMode, cleanupOnly: false);
+
+    // Cleanup may identify a previously signed package after expiry. Only
+    // return its canonical basename, never a release usable for installation.
+    internal static string SignedCacheName(ReadOnlySpan<byte> manifest, ReadOnlySpan<byte> signature,
+        ReleaseTrustStore store, DateTimeOffset now, string mode) =>
+        VerifySigned(manifest, signature, store, now, null, null, mode, cleanupOnly: true)
+            .GetFileByKind(mode)?.Name ?? throw new InvalidDataException();
+
+    private static VerifiedReleaseManifest VerifySigned(ReadOnlySpan<byte> manifestBytes,
+        ReadOnlySpan<byte> signatureBytes, ReleaseTrustStore? trustStore, DateTimeOffset? nowUtc,
+        string? currentVersion, string? expectedReleaseTag, string? requiredInstallMode, bool cleanupOnly)
     {
         ReleaseTrustStore store = trustStore ?? ReleaseTrustStore.Default;
         DateTimeOffset effectiveNow = (nowUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
@@ -403,6 +419,7 @@ public static class ReleaseManifestVerifier
             manifestBytes,
             trustedKey,
             effectiveNow,
+            cleanupOnly,
             currentVersion,
             expectedReleaseTag,
             requiredInstallMode);
@@ -567,6 +584,7 @@ public static class ReleaseManifestVerifier
         ReadOnlySpan<byte> manifestBytes,
         TrustedReleaseKey trustedKey,
         DateTimeOffset nowUtc,
+        bool cleanupOnly,
         string? currentVersion,
         string? expectedReleaseTag,
         string? requiredInstallMode)
@@ -673,7 +691,7 @@ public static class ReleaseManifestVerifier
                     AppLocalization.T("update.manifestInvalid"));
             }
 
-            if (nowUtc > expiresAtUtc)
+            if (nowUtc >= expiresAtUtc && !cleanupOnly)
             {
                 throw new ReleaseVerificationException(
                     ReleaseVerificationError.ExpiredManifest,

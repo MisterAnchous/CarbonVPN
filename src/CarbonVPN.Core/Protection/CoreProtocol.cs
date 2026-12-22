@@ -23,12 +23,14 @@ internal enum CoreCommand
     WriteConfig = 3,
     StopCore = 4,
     ZapretStatus = 5,
-    ZapretFile = 6,
+    // 6 was a partial file upload. Never reuse that opcode.
     ZapretStart = 7,
     ZapretStop = 8,
-    ZapretRemove = 9
+    ZapretRemove = 9,
+    ZapretInstall = 10
 }
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 internal sealed record CoreIpcRequest(
     int Version,
     CoreCommand Command,
@@ -37,7 +39,9 @@ internal sealed record CoreIpcRequest(
     string? ApiSecret = null,
     string? Language = null,
     int Component = 0,
-    byte[]? FileBytes = null,
+    // The generated base64 writer encodes a null byte[] as an empty string.
+    // Control commands must arrive with no attachment, even on a v2 service.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] byte[]? FileBytes = null,
     int ZapretMode = 0);
 
 internal sealed record CoreIpcResponse(
@@ -365,40 +369,24 @@ internal static class CorePipeSecurity
             return;
         }
 
-        // Defeat directory squatting: never trust a pre-created directory owned by or writable by
-        // unprivileged users, because SetAccessControl does not revoke rights on already-open handles.
-        // Move the squatted entry aside (fails closed if a handle blocks rename) and atomically create a fresh inode.
-        string quarantinePath = $"{path}.squatted.{Guid.NewGuid():N}";
-        try
-        {
-            Directory.Move(path, quarantinePath);
-        }
-        catch (Exception ex)
-        {
-            throw new UnauthorizedAccessException(
-                $"Protected directory appears squatted ({untrustedReason}) and could not be replaced: {path}",
-                ex);
-        }
-
-        try
+        ReplaceUntrustedDirectory(path, untrustedReason, () =>
         {
             FileSystemAclExtensions.CreateDirectory(sec, path);
             AssertDirectoryTrusted(path);
-        }
-        finally
+        });
+    }
+
+    internal static void ReplaceUntrustedDirectory(string path, string? reason, Action createProtected)
+    {
+        // Changing ACLs cannot revoke existing handles. Isolate the foreign
+        // directory without ever walking or deleting its user-owned tree as SYSTEM.
+        AssertNoReparsePointIfExists(path);
+        try { Directory.Move(path, $"{path}.squatted.{Guid.NewGuid():N}"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            try
-            {
-                if (Directory.Exists(quarantinePath))
-                {
-                    Directory.Delete(quarantinePath, recursive: true);
-                }
-            }
-            catch
-            {
-                // Best-effort cleanup of quarantined untrusted directory.
-            }
+            throw new UnauthorizedAccessException($"Could not isolate untrusted directory ({reason}).", ex);
         }
+        createProtected();
     }
 
     private static void AssertDirectoryTrusted(string path)

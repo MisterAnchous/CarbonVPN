@@ -7,21 +7,8 @@ param(
 
     [string]$SummaryPath = "",
 
-    [string[]]$ExecutedChecks = @(
-        "Go core build & unit tests (Build-CarbonCore.ps1)",
-        "Go core loopback & CRIT-1 security tests (scripts/Test-CarbonCore.py)",
-        "React UI 3-language i18n parity (ru/en/zh-CN), TypeScript & Vite build (npm run build)",
-        "Playwright UI critical feature suite (scripts/Test-UiFeatures.py)",
-        "Playwright UI motion, layout, contrast & mock-IPC suite (scripts/Test-UiMotion.py)",
-        ".NET Release x64 build with warnings as errors (CarbonVPN.sln)",
-        ".NET isolated tests: Core, Guard, App, tray, window lifecycle, IPC & 3-language localization",
-        "Updater stager & rollback isolation test (scripts/Test-UpdateIsolation.ps1)",
-        "Release signing, key rotation & portable rollback isolation test (scripts/Test-ReleaseSigningIsolation.ps1)",
-        "Disposable VM Guard simulation suite (scripts/Test-GuardVmIsolation.ps1)",
-        "Performance benchmark harness isolation test (scripts/Test-PerfBenchIsolation.ps1)",
-        "Shared-runtime Guard layout & installer packaging verification"
-    ),
-
+    [string[]]$ExecutedChecks = @(),
+    [switch]$RequireIsolatedSuite,
     [switch]$AllowUnexpectedDotnetSkips
 )
 
@@ -45,12 +32,26 @@ $total = [int]$counters.GetAttribute("total")
 $executed = [int]$counters.GetAttribute("executed")
 $passed = [int]$counters.GetAttribute("passed")
 $failed = [int]$counters.GetAttribute("failed")
-$notExecuted = [int]$counters.GetAttribute("notExecuted")
+$reportedSkips = [int]$counters.GetAttribute("notExecuted")
+$results = @($trx.SelectNodes("//t:Results/t:UnitTestResult", $ns))
+$passedRows = @($results | Where-Object { $_.GetAttribute("outcome") -ceq "Passed" })
 
 $skippedNodes = @($trx.SelectNodes("//t:Results/t:UnitTestResult[@outcome='NotExecuted']", $ns))
 $skippedNames = @($skippedNodes | ForEach-Object { $_.GetAttribute("testName") } | Sort-Object)
 
+# VSTest can report zero in Counters even when individual results are skipped.
+$notExecuted = [Math]::Max($reportedSkips, $skippedNodes.Count)
 $explicitSkips = @(
+    [pscustomobject]@{
+        Check = "Package upgrade from 2.1.2 and mixed 2.1.1/2.1.2"
+        Scope = "Offline package matrix"
+        Reason = "The withdrawn 2.1.2 release is unavailable online. Run Test-PackageUpgrade.ps1 with -Baselines separately."
+    }
+    [pscustomobject]@{
+        Check = "WireGuardLoopback, VpsLoopbackLab"
+        Scope = "Additional opt-in lab projects"
+        Reason = "Not part of the standard isolated test assembly. Record separate runs independently."
+    },
     [pscustomobject]@{
         Check  = ".NET LiveIsolatedMihomoIntegrationTests (filter: FullyQualifiedName!~LiveIsolated)"
         Scope  = "Live upstream network & real subscription E2E"
@@ -77,6 +78,7 @@ $lines.Add("- **.NET isolated summary:** total=$total, executed=$executed, passe
 $lines.Add("")
 $lines.Add("## Executed Automated Gates")
 $lines.Add("")
+if (!$ExecutedChecks.Count) { $lines.Add("No additional gates supplied. Only the TRX results above were evaluated.") }
 foreach ($item in $ExecutedChecks) {
     $lines.Add("- [x] $item")
 }
@@ -134,4 +136,15 @@ if (-not $AllowUnexpectedDotnetSkips -and ($notExecuted -gt 0 -or $skippedNames.
     throw "Isolated .NET suite reported $notExecuted unexpected skipped test(s): $($skippedNames -join ', ')"
 }
 
-Write-Host "PASS mandatory skipped-checks report verified ($passed/$total passed, 0 unexpected skips)."
+if ($results.Count -ne $total -or $passedRows.Count -ne $passed -or $passed -ne $executed -or
+    ($passed + $notExecuted) -ne $total -or $skippedNodes.Count -ne $notExecuted) {
+    throw "Inconsistent TRX results or unsupported outcomes. Refusing to report a successful run."
+}
+if ($RequireIsolatedSuite) {
+    foreach ($suite in 'GuardTests','CoreServiceTests','UpdatePayloadTests','RecoveryLifecycleTests','ZapretTests','StabilityAndAppTests','ReportContractTests') {
+        if (!($passedRows | Where-Object { $_.GetAttribute('testName') -like "*.$suite.*" } | Select-Object -First 1)) {
+            throw "Mandatory suite missing from TRX ($suite)."
+        }
+    }
+}
+Write-Host "PASS skipped-checks report verified ($passed/$total passed, $notExecuted skipped)."

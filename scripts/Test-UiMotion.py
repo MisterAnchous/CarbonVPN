@@ -2,6 +2,9 @@
 All requests resolve to the built UI in memory. No real WebView, VPN or profile.
 """
 
+if not __debug__:
+    raise SystemExit("CarbonVPN checks require Python assertions. Remove -O and PYTHONOPTIMIZE.")
+
 import json
 import subprocess
 from pathlib import Path
@@ -63,10 +66,19 @@ assert loc(".server-type").first.inner_text().replace("\n","")=="VLESSTCPREALITY
 assert "Активные маршруты" in loc(".power-actions").inner_text()
 assert "VPN включён" not in loc("body").inner_text()
 assert check.evaluate("el => el.nextElementSibling.title.includes('пинг')")
+assert not loc('[data-testid="hotspot-setting"]').count()
+nav("settings")
+loc('[data-settings-cat="5"]').click()
+loc('[data-testid="network-toggle"]').click()
+hotspot = loc('[data-testid="hotspot-setting"]')
+assert hotspot.evaluate("el => el.classList.contains('advanced-line') && el.querySelector('button').offsetLeft === el.nextElementSibling.querySelector('button').offsetLeft")
 page.get_by_role("switch", name="Раздача с телефона (LTE)").click()
-assert loc(".lte-active").count() == 2
-assert "Выберите Wi-Fi" not in loc(".lte-strip").inner_text()
-assert "Раздача с телефона" in loc(".lte-strip").inner_text()
+assert loc('[data-testid="hotspot-setting"] [role=switch][aria-checked=true]').count() == 1
+assert "Выберите Wi-Fi" not in loc('[data-testid="hotspot-setting"]').inner_text()
+assert "Раздача с телефона" in loc('[data-testid="hotspot-setting"]').inner_text()
+loc('[data-settings-cat="0"]').click()
+nav("dashboard")
+loc(".server-type").first.wait_for()
 for i in [3, 2]:
     loc("[data-slot] button[aria-pressed]").nth(i).click()
     wait(410)
@@ -86,9 +98,9 @@ ev("""window.settingsAnimations=[];
 document.addEventListener('animationstart', e=>{
     if(e.target.matches('.settings-group'))settingsAnimations.push(e.animationName)
 })""")
-assert loc(".categories button").count() == 7
-assert loc('[data-settings-cat="6"]').inner_text() == "zapret"
-for i in [1, 2, 3, 4, 5, 6, 0]:
+assert loc(".categories button").count() == 6
+assert not loc('[data-settings-cat="6"]').count()
+for i in [1, 2, 3, 4, 5, 0]:
     ev("settingsAnimations.length=0")
     loc(".categories button").nth(i).click()
     wait(430)
@@ -99,8 +111,34 @@ for i in [1, 2, 3, 4, 5, 6, 0]:
     nav("settings")
     wait(440)
     assert ev("settingsAnimations") == ["settings-in"], (i, ev("settingsAnimations"))
-print("All seven categories enter exactly once")
+print("All six categories enter exactly once")
 loc('[data-settings-cat="5"]').click()
+wait(400)
+for group in ('antidpi', 'zapret'):
+    heading = page.get_by_test_id(group + '-toggle')
+    heading.scroll_into_view_if_needed()
+    heading.evaluate('''h => {
+        const {x,y} = h.getBoundingClientRect();
+        window.foldShift=0;
+        function measure() {
+            const rect=h.getBoundingClientRect();
+            window.foldShift=Math.max(window.foldShift,Math.abs(rect.x-x),Math.abs(rect.y-y));
+            window.foldFrame=requestAnimationFrame(measure);
+        }
+        measure();
+    }''')
+    assert heading.get_attribute("aria-expanded") == "false"
+    heading.click()
+    wait(450)
+    assert heading.get_attribute("aria-expanded") == "true"
+    assert ev('window.foldShift') < 1, group
+    if group == 'zapret':
+        page.get_by_test_id('zapret-panel').wait_for()
+    heading.click()
+    wait(400)
+    ev('cancelAnimationFrame(window.foldFrame)')
+    assert ev('window.foldShift') < 1, group
+page.get_by_test_id('zapret-panel').wait_for(state="hidden")
 loc('[data-testid="network-toggle"]').click()
 chrome = page.get_by_role("switch", name="Совместимость с Chrome")
 assert chrome.get_attribute("aria-checked") == "true"
@@ -138,6 +176,15 @@ for button in loc(".settings-group button[aria-expanded]").all():
 loc(".categories button").nth(1).click()
 assert loc(".swatch").count()==8
 assert "Анимации интерфейса" not in loc("body").inner_text()
+accent_samples = {}
+
+
+def sample_accent(selector, prop, pseudo=None):
+    value = loc(selector).first.evaluate(
+        "(el, args) => getComputedStyle(el, args[1])[args[0]]", [prop, pseudo])
+    accent_samples.setdefault((selector, prop, pseudo), set()).add(value)
+
+
 for i in range(8):
     loc(".swatch").nth(i).click()
     wait(320)
@@ -174,7 +221,31 @@ for i in range(8):
           })
         }""")
         assert min(ratios)>=4.5, (i,mode,ratios)
+    loc('[data-settings-cat="4"]').click()
+    sample_accent('.update-card .titleicon', 'backgroundColor')
+    nav('vps')
+    sample_accent('.paste small', 'color')
+    sample_accent('.figure', 'backgroundImage')
+    sample_accent('.figure', 'backgroundImage', '::before')
+    for gradient in ('top', 'lip', 'face', 'lit', 'haze'):
+        sample_accent('#vps-' + gradient + ' stop', 'stopColor')
+    sample_accent('#vps-grid path', 'stroke')
+    sample_accent('.art .wave', 'stroke')
+    sample_accent('.art .t3 path', 'stroke')
+    nav('game')
+    sample_accent('.banner', 'backgroundImage')
+    sample_accent('.banner .icon', 'color')
+    sample_accent('.banner .icon', 'backgroundColor')
+    sample_accent('.node .titleicon', 'backgroundColor')
+    sample_accent('.node .titleicon', 'borderTopColor')
+    page.get_by_test_id('game-apply').click()
+    sample_accent('.path:not(.wait)', 'backgroundColor')
+    sample_accent('.path label', 'color')
+    nav('settings')
     loc('[data-settings-cat="1"]').click()
+fixed = [key for key, values in accent_samples.items() if len(values) != 8]
+assert not fixed, ('Accents did not follow all eight swatches', fixed)
+print("VPS illustration, game routes and update icon follow all eight accents")
 print("TUN and proxy contrast verified across all eight accents")
 ev("localStorage.setItem('carbon.motion','off')")
 page.reload()
@@ -182,7 +253,7 @@ nav("settings")
 loc(".categories button").nth(1).click()
 assert loc(".swatch").nth(7).get_attribute("aria-pressed")=="true"
 assert ev("document.documentElement.dataset.motion")== "on"
-for width,height in [(980,640),(1220,780),(860,600)]:
+for width,height in [(980,640),(1220,780),(800,600),(860,600)]:
     page.set_viewport_size({"width": width,"height": height})
     for tab in ["dashboard","tunnels","radar","settings"]:
         nav(tab)
@@ -205,24 +276,21 @@ wait(300)
 assert loc("[data-tunnel-card]").count()==1
 loc('[aria-label^="Действия"]').click()
 page.get_by_text("Редактировать",exact=True).click()
-loc(".drawer input[required]").fill("Проверка архива")
+loc(".drawer [data-rule-name]").fill("Проверка архива")
 loc(".drawer footer .primary").click()
 wait(490)
 loc(".field input").fill("editor.exe")
 wait(320)
 page.get_by_role("button", name="Действия · Проверка архива").click()
-page.get_by_text("В архив",exact=True).click()
-loc(".dialog .danger").click()
-wait(400)
-assert not loc("[data-tunnel-card]").count()
+assert not page.get_by_text("В архив",exact=True).count()
+page.keyboard.press("Escape")
 nav("settings")
 loc(".categories button").nth(3).click()
-page.get_by_text("Архив туннелей").click()
-page.get_by_text("Проверка архива",exact=True).locator("..").locator("..").get_by_text("Вернуть").click()
+assert not page.get_by_text("Архив туннелей").count()
 nav("tunnels")
 loc(".field input").fill("editor.exe")
 wait(300)
-assert page.get_by_role("switch", name="Проверка архива").get_attribute("aria-checked")=="false"
+assert page.get_by_role("switch", name="Проверка архива").is_visible()
 loc('[aria-label^="Действия"]').click()
 page.get_by_text("Удалить",exact=True).click()
 loc(".dialog .danger").click()
@@ -275,13 +343,20 @@ page.add_init_script(
      const send=(data,ok=true)=>handler({data:{type:'response',id,ok,data:structuredClone(data),error:'Simulated error'}});
      switch(action){
        case 'getUiPreferences': return send(options)
+       case 'getReports': return send({decided:true,clientId:null})
+       case 'getPendingDeepLink':return send({preview:null,error:null})
        case 'setAccent': options.accent=payload.accent;return send(options)
        case 'getPingRunStatus': return send(null)
+       case 'getRunningApps': return send([])
        case 'startPingRun': window.run=payload;return send(payload.runId)
        case 'cancelPingRun':window.stopId=payload.runId;return send({})
        case 'setSubscriptionUrl':return send(s)
        case 'canUndoBackup':return send(false)
        case 'forgetQr':return send(true)
+       case 'inspectSource':return payload.source.includes('fail.invalid')?send(null,false):
+         send({token:'demo-source',description:'https://example.invalid/••••',isLocal:false,scheme:'https'})
+       case 'reviewImport':return send({token:'demo-review',count:window.all.length,skipped:0})
+       case 'acceptImport':if(payload.token!=='demo-review')throw Error('invalid review');s.servers=window.all;return send(s)
        case 'manageSubscription':if(payload?.source?.includes('fail.invalid'))return send(null,false);s.servers=window.all;return send(s)
        case 'refreshSubscription':if(payload?.subscriptionUrl?.includes('fail.invalid'))return send(null,false);s.servers=window.all;return send(s)
        case 'getState':return send(s)
@@ -291,13 +366,18 @@ page.add_init_script(
        case 'stopCore':case 'startCore':case 'toggleMainVpn':
          waiting=ok=>{
            if(ok) {
-             if(action==='toggleMainVpn') s.mainVpnEnabled=payload.enabled
+             if(action==='toggleMainVpn') {
+               if(!payload.enabled && payload.expectedGuard!==false) throw Error('missing explicit direct confirmation')
+               s.mainVpnEnabled=payload.enabled
+             }
              else s.coreRunning=action==='startCore'
            }
            send(s,ok)
          }
          return;
-       default: throw Error('Unsupported mock '+action)
+       default:
+         console.error('Unsupported mock '+action)
+         return send(null,false)
      }
    }
  };
@@ -309,9 +389,19 @@ wait(450)
 assert loc("[data-slot]").count() == 80
 btn = loc("[data-power]")
 ev("""s.hotspotLteMode=true;s.configWarnings=["Режим LTE активен: выбранный узел test","Выбранный адаптер test отключён — используется автоопределение интерфейса.","Трафик заблокирован"];refreshState()""")
-loc(".lte-active").first.wait_for()
+assert not loc('[data-testid="hotspot-setting"]').count()
+loc(".warning").first.wait_for()
 assert loc(".warning").all_text_contents()==["Трафик заблокирован"]
 ev("s.hotspotLteMode=false;s.configWarnings=[];refreshState()")
+page.set_viewport_size({"width": 800, "height": 600})
+for language in ["en", "zh-CN", "ru"]:
+    page.evaluate("language=>present({language})",language)
+    page.wait_for_function("lang=>document.documentElement.lang===lang",arg=language)
+    for tab in ["tunnels", "dashboard"]:
+        nav(tab)
+        assert loc('main').evaluate("e => e.scrollWidth <= e.clientWidth")
+        assert ev("document.documentElement.dataset.motion") == "on"
+page.set_viewport_size({"width": 1220, "height": 780})
 
 
 def command(button, ok, mode):
@@ -328,7 +418,11 @@ def command(button, ok, mode):
     wait(80)
 
 
-command(btn, True, "mainOn")
+btn.click()
+loc("dialog[open]").wait_for()
+assert btn.get_attribute("aria-busy")=="false" and ev("s.mainVpnEnabled")
+assert "IP" in loc("dialog[open]").inner_text()
+command(loc(".dialog .danger"), True, "mainOn")
 assert btn.get_attribute("data-power") == "tunnelsOnly"
 wait(700)
 command(btn, False, "tunnelsOnly")
@@ -419,7 +513,7 @@ ev("reorder(0);scroller.scrollTop=0")
 wait(240)
 row = loc("[data-radar-row]").first
 assert row.get_by_text("Discord", exact=True).is_visible()
-for width, height in [(1220, 780), (980, 640), (860, 600)]:
+for width, height in [(1220, 780), (980, 640), (800, 600), (860, 600)]:
     page.set_viewport_size({"width": width, "height": height})
     assert row.evaluate("""row => {
       const grid=row.querySelector('.radar-grid');
@@ -438,15 +532,18 @@ row.locator("button").nth(1).click()
 page.set_viewport_size({"width": 1220, "height": 780})
 wait(330)
 row.locator("button").first.click()
-assert loc(".menu-surface").is_visible()
+row.locator("[data-scope]").wait_for()
 ev("reorder(50)")
 wait(100)
 assert row.get_by_title("Discord",exact=True).is_visible()
 ev("reorder(0)")
-page.keyboard.press("ArrowDown")
-assert loc(".menu-surface button").nth(1).evaluate("el=>el===document.activeElement")
+assert row.locator("[data-scope]").evaluate("el=>el===document.activeElement")
+page.keyboard.press("Tab")
+assert row.locator("[data-destination]").evaluate("el=>el===document.activeElement")
 page.keyboard.press("Escape")
-loc(".menu-surface").wait_for(state="detached")
+loc("[data-destination]").wait_for(state="detached")
+assert row.locator("button").first.evaluate("el=>el===document.activeElement")
+row.locator("button").nth(1).click()
 loc("[data-frozen]").click()
 ev("reorder(60)")
 wait(120)
@@ -529,6 +626,12 @@ loc(".intro [role=alert]").wait_for()
 assert loc(".intro input").get_attribute("type")=="password"
 loc(".intro input").fill("https://example.invalid/test")
 loc(".intro .primary").click()
+loc('[data-testid="import-preview"]').wait_for()
+assert not loc(".hero").is_visible()
+loc("dialog .primary").click()
+loc('[data-testid="import-result"]').wait_for()
+assert not loc(".hero").is_visible()
+loc("dialog .primary").click()
 wait(350)
 assert loc(".hero").is_visible()
 assert not errors,errors

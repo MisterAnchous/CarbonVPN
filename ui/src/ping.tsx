@@ -14,6 +14,8 @@ const isCatalogReloadReason = (reason?: string | null) =>
   !!reason && CATALOG_RELOAD_REASONS.has(reason);
 const listeners = new Map<string, Set<() => void>>();
 const rows = new Map<string, Row>();
+const measuredAt = new Map<string, string>();
+export const pingTime = (id: string) => measuredAt.get(id);
 const subscribers = new Set<() => void>();
 let current: PingProgress | null = null;
 let targets: string[] = [];
@@ -28,6 +30,7 @@ function notify(...keys: string[]) {
 function clear() {
   const old = [...rows.keys()];
   rows.clear();
+  measuredAt.clear();
   current = null;
   targets = [];
   notify(...old);
@@ -50,7 +53,10 @@ function accept(p: PingProgress, restore = false) {
       changed.add(name);
     }
   }
+  const received = restore ? '' : new Date().toISOString();
   for (const result of p.results) {
+    if (received && result.pingMs) measuredAt.set(result.name, received);
+    else measuredAt.delete(result.name);
     rows.set(result.name, result.pingMs ?? null);
     changed.add(result.name);
   }
@@ -106,6 +112,7 @@ export function usePingEvents(servers: ServerNodeDto[], updatedAt?: string | nul
 export function clearPing(name: string) {
   if (!busy(current)) {
     rows.delete(name);
+    measuredAt.delete(name);
     notify(name);
   }
 }
@@ -134,7 +141,30 @@ function useRun() {
     () => current,
   );
 }
-async function start(names: string[]) {
+// Open the game list immediately. If another list is in progress, share its
+// results and queue only the missing servers while the picker remains open.
+export function pingGameList(names: string[]) {
+  if (!busy(current)) {
+    void startPing(names);
+    return;
+  }
+  const inFlight = new Set(targets);
+  const missing = names.filter(name => !inFlight.has(name));
+  if (!missing.length) return;
+  let cancelled = false;
+  const resume = () => {
+    if (busy(current)) return;
+    subscribers.delete(resume);
+    const completed = current;
+    if (completed?.phase === 'finished') queueMicrotask(() => {
+      if (!cancelled && current === completed) void startPing(missing, true);
+    });
+  };
+  subscribers.add(resume);
+  return () => { cancelled = true; subscribers.delete(resume); };
+}
+
+export async function startPing(names: string[], append = false) {
   if (!names.length || busy(current)) return;
   const id = crypto.randomUUID();
   const initial: PingProgress = {
@@ -148,7 +178,9 @@ async function start(names: string[]) {
     results: [],
     targets: names,
   };
-  clear();
+  if (append) current = null;
+  else clear();
+  for (const name of names) measuredAt.delete(name);
   accept(initial, true);
   try {
     if (bridge.isNativeHost) {
@@ -246,7 +278,7 @@ export function PingButton({ names, filtered }: { names: string[]; filtered: boo
     p?.phase === 'finished' && p.answered < p.done ? names.filter((n) => rows.get(n) === null) : [];
   return (
     <div className="ping-actions">
-      <button className="soft" onClick={() => start(names)} disabled={!names.length}>
+      <button className="soft" onClick={() => startPing(names)} disabled={!names.length}>
         <Radar size={17} />
         {filtered ? t('ping.pingFiltered') : t('ping.pingAll')} · {names.length}
       </button>
@@ -255,7 +287,7 @@ export function PingButton({ names, filtered }: { names: string[]; filtered: boo
           className="soft"
           aria-label={t('ping.retryNoReplyAria')}
           title={t('ping.retryNoReplyTitle', { count: retry.length })}
-          onClick={() => start(retry)}
+          onClick={() => startPing(retry)}
         >
           <RotateCcw size={15} />
         </button>

@@ -139,7 +139,9 @@ public sealed class VpsTests : IDisposable
         var ready = await Inspect(app);
         Assert.All(host.Password!, b => Assert.Equal(0, b));
         Assert.Equal(["key", "inspect"], host.Calls);
-        var preview = await app.VpsAsync(Next("install", ready.Token));
+        bool testing = false;
+        var preview = await app.VpsAsync(Next("install", ready.Token), onTesting: () => testing = true);
+        Assert.True(testing);
         Assert.Empty(app.GetSnapshot().Servers);
         Assert.Equal(count == 0 ? "probe" : "preview", preview.State);
         Assert.Equal(count, preview.Count);
@@ -152,6 +154,7 @@ public sealed class VpsTests : IDisposable
 
         var saved = await app.VpsAsync(Next("save", preview.Token));
         Assert.Equal("saved", saved.State);
+        Assert.Contains(app.GetSnapshot().Servers, s => s.IsPersonalServer && s.Id == saved.ServerId);
         Assert.Equal("Commit", host.Calls.Last());
         Assert.Equal(count, app.GetSnapshot().Servers.Count);
         Assert.All(app.GetSnapshot().Servers, n => Assert.True(n.IsPersonalServer));

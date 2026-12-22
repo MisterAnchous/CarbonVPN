@@ -64,7 +64,7 @@ public sealed class DeepSleepTests
                     controller,
                     dispatcher,
                     bypass => controller.StartCoreAsync(bypass),
-                    () => Task.FromResult(controller.GetSnapshot()),
+                    _ => Task.FromResult(controller.GetSnapshot()),
                     preferencesDataDir: tempDir,
                     enableDeepSleep: true,
                     deepSleepDelay: TimeSpan.FromMilliseconds(120))
@@ -86,6 +86,22 @@ public sealed class DeepSleepTests
                 Assert.Equal(1, lifecycle.WindowCreateCount);
                 Assert.Equal(UiLifecycleState.Active, lifecycle.State);
                 Assert.True(controller.IsUiStreamingActive);
+
+                // Hide while the loading bar is still moving. A detached infinite
+                // clock must not continue scheduling frames with no window left.
+                await Task.Delay(150);
+                lifecycle.HideWindowToTray();
+                await WaitUntilAsync(() => lifecycle.State == UiLifecycleState.DeepSleep, TimeSpan.FromSeconds(5));
+                await Task.Delay(1000); // Last one-shot splash effect finishes at 770 ms.
+                int renders = 0;
+                void Posted(object? sender, DispatcherHookEventArgs e)
+                {
+                    if (e.Operation.Priority == DispatcherPriority.Render) Interlocked.Increment(ref renders);
+                }
+                dispatcher.Hooks.OperationPosted += Posted;
+                try { await Task.Delay(500); }
+                finally { dispatcher.Hooks.OperationPosted -= Posted; }
+                Assert.True(renders <= 5, $"Background rendering after deep sleep: {renders} frames in 500 ms.");
             });
         }
         finally
@@ -133,7 +149,7 @@ public sealed class DeepSleepTests
                     controller,
                     dispatcher,
                     bypass => controller.StartCoreAsync(bypass),
-                    () => Task.FromResult(controller.GetSnapshot()),
+                    _ => Task.FromResult(controller.GetSnapshot()),
                     preferencesDataDir: tempDir,
                     enableDeepSleep: true,
                     deepSleepDelay: TimeSpan.FromMilliseconds(120))
@@ -260,7 +276,7 @@ public sealed class DeepSleepTests
                     controller,
                     dispatcher,
                     bypass => controller.StartCoreAsync(bypass),
-                    () => Task.FromResult(controller.GetSnapshot()),
+                    _ => Task.FromResult(controller.GetSnapshot()),
                     preferencesDataDir: tempDir,
                     enableDeepSleep: true,
                     deepSleepDelay: TimeSpan.FromMilliseconds(100))
@@ -328,7 +344,7 @@ public sealed class DeepSleepTests
                     controller,
                     dispatcher,
                     bypass => controller.StartCoreAsync(bypass),
-                    () => Task.FromResult(controller.GetSnapshot()),
+                    _ => Task.FromResult(controller.GetSnapshot()),
                     preferencesDataDir: tempDir,
                     enableDeepSleep: true,
                     deepSleepDelay: TimeSpan.FromMilliseconds(80))
@@ -381,25 +397,39 @@ public sealed class DeepSleepTests
     [Fact]
     public void UiSessionState_ClampPlacement_AndUiPreferencesStore_HandleOffscreenAndInvalidValuesSafely()
     {
+        System.Windows.Size defaultSize = new(1220, 780);
         Rect virtualScreen = new(0, 0, 1920, 1080);
         Rect workArea = new(0, 0, 1920, 1040);
 
         // Valid on-screen placement stays unchanged.
         var normal = new WindowPlacementPreferences(120, 80, 1220, 780, Maximized: false);
-        Assert.Equal(normal, UiSessionState.ClampPlacement(normal, virtualScreen, workArea, 980, 640));
+        Assert.Equal(normal, UiSessionState.ClampPlacement(normal, virtualScreen, workArea, 980, 640, defaultSize));
 
         // Unplugged secondary monitor (completely off-screen) recenters into primary work area.
         var offscreen = new WindowPlacementPreferences(3200, 120, 1220, 780, Maximized: true);
-        var clampedOffscreen = UiSessionState.ClampPlacement(offscreen, virtualScreen, workArea, 980, 640);
+        var clampedOffscreen = UiSessionState.ClampPlacement(offscreen, virtualScreen, workArea, 980, 640, defaultSize);
         Assert.True(clampedOffscreen.Maximized);
         Assert.InRange(clampedOffscreen.Left, 0, 1920 - 1220);
         Assert.InRange(clampedOffscreen.Top, 0, 1040 - 780);
 
-        // Oversized window shrinks to primary work area.
+        // Windows can briefly report the maximized frame as a normal rectangle during restore.
         var oversized = new WindowPlacementPreferences(10, 10, 4000, 3000, Maximized: false);
-        var clampedOversized = UiSessionState.ClampPlacement(oversized, virtualScreen, workArea, 980, 640);
-        Assert.Equal(1920, clampedOversized.Width);
-        Assert.Equal(1040, clampedOversized.Height);
+        var clampedOversized = UiSessionState.ClampPlacement(oversized, virtualScreen, workArea, 980, 640, defaultSize);
+        Assert.Equal(new WindowPlacementPreferences(350, 130, 1220, 780), clampedOversized);
+        var desktop = new Rect(0, 0, 1920, 1032);
+        foreach (var bad in new[] { new WindowPlacementPreferences(-109, 6, 1934, 1094),
+                                   new WindowPlacementPreferences(-18, 25, 1920, 1032) })
+        {
+            var restored = UiSessionState.ClampPlacement(bad, virtualScreen, desktop, 980, 640, defaultSize);
+            Assert.Equal(new WindowPlacementPreferences(350, 126, 1220, 780), restored);
+            Assert.True(UiSessionState.ClampPlacement(bad with { Maximized = true },
+                virtualScreen, desktop, 980, 640, defaultSize).Maximized);
+        }
+        var tall = new WindowPlacementPreferences(60, 0, 1250, 1032);
+        Assert.Equal(tall, UiSessionState.ClampPlacement(tall, virtualScreen, desktop, 980, 640, defaultSize));
+        var small = new Rect(0, 0, 900, 600);
+        Assert.Equal(new WindowPlacementPreferences(0, 0, 900, 600),
+            UiSessionState.ClampPlacement(oversized, small, small, 980, 640, defaultSize));
 
         // UiPreferencesStore persists window placement alongside accent and drops corrupt placement safely.
         string tempDir = CreateTempDir("prefs-window");
@@ -421,6 +451,104 @@ public sealed class DeepSleepTests
         finally
         {
             CleanupDir(tempDir);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FirstLinkInNativeWindowRequiresTwoConfirmationsAndSurvivesSleep(bool cold)
+    {
+        using IDisposable langScope = AppLocalization.BeginIsolatedDefaultScope(AppLanguages.Ru);
+        string directory = CreateTempDir("window-first-link");
+        string? previous = Environment.GetEnvironmentVariable("CARBONVPN_DATA_DIR");
+        Environment.SetEnvironmentVariable("CARBONVPN_DATA_DIR", directory);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(55));
+            var ct = timeout.Token;
+            using LoopbackExit.TaggedFakeSocks5Proxy first = new("A") { Fail = true }, second = new("B");
+            first.Start();
+            second.Start();
+            byte[] yaml = Encoding.UTF8.GetBytes($$"""
+                proxies:
+                  - {name: "Germany A", type: socks5, server: 127.0.0.2, port: {{first.Port}}, udp: true}
+                  - {name: "Germany B", type: socks5, server: 127.0.0.2, port: {{second.Port}}, udp: true}
+                """);
+            int requests = 0;
+            using var panel = new LocalHttpServer((_, _) =>
+            {
+                Interlocked.Increment(ref requests);
+                return (200, "OK", [], yaml);
+            });
+            var store = new ConfigStore(directory);
+            var cfg = store.Load();
+            cfg.MixedPort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
+            cfg.ApiPort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
+            cfg.ProbePort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
+            store.Save(cfg);
+            await RunOnStaDispatcherAsync(async dispatcher =>
+            {
+                using var app = new VpnController(directory, TestPaths.ResolveRuntimeDir())
+                {
+                    IsSelfTestMode = true, UplinkForTests = () => true, ForeignVpnForTests = new()
+                };
+                app.RecoveryProbeForTests = async (target, token) =>
+                {
+                    using var api = new MihomoApiClient(app.ActiveApiPort!.Value, app.ActiveApiSecret!);
+                    return await api.CheckRouteAsync(target,
+                        ["http://127.0.0.1:1/first", "http://127.0.0.1:1/second"], token);
+                };
+                await app.InitializeAsync(ct);
+                using var lifecycle = new WindowLifecycleManager(app, dispatcher,
+                    bypass => app.StartCoreAsync(bypass, ct), _ => Task.FromResult(app.GetSnapshot()),
+                    preferencesDataDir: directory, enableDeepSleep: true, deepSleepDelay: TimeSpan.FromMilliseconds(300))
+                    { OffscreenForTests = true };
+                try
+                {
+                    var clock = Stopwatch.StartNew();
+                    if (!cold) await lifecycle.ShowWindow()!.WaitForUiReadyAsync(TimeSpan.FromSeconds(30), ct);
+                    string link = "carbonvpn://install-config?url=" + Uri.EscapeDataString(panel.Origin + "/private-test-marker");
+                    lifecycle.HandleIncomingDeepLink(link);
+                    var window = Assert.IsType<MainWindow>(lifecycle.CurrentWindow);
+                    await window.WaitForSelfTestReadyAsync(TimeSpan.FromSeconds(30));
+                    async Task WaitFor(string selector)
+                    {
+                        var script = $"!!document.querySelector({JsonSerializer.Serialize(selector)})?.getClientRects().length";
+                        while (await window.WebView.CoreWebView2.ExecuteScriptAsync(script).WaitAsync(ct) != "true")
+                            await Task.Delay(25, ct);
+                    }
+                    await WaitFor("[data-testid=import-preview]");
+                    Assert.Equal("false", await window.WebView.CoreWebView2
+                        .ExecuteScriptAsync("document.body.innerText.includes('private-test-marker')").WaitAsync(ct));
+                    Assert.Equal(0, Volatile.Read(ref requests));
+                    const string approve = "dialog button.primary[type=submit]";
+                    await window.NavigateForCaptureAsync(approve, "[data-testid=import-result]");
+                    Assert.Equal(1, Volatile.Read(ref requests));
+                    Assert.Empty(app.GetSnapshot().Subscriptions);
+                    Assert.False(app.GetSnapshot().CoreRunning);
+                    await window.NavigateForCaptureAsync(approve, "[data-testid=simple-home]");
+                    await WaitFor(".simple-emblem[data-connected=true]");
+                    Assert.True(clock.Elapsed < TimeSpan.FromSeconds(60));
+                    Assert.Equal(1, Volatile.Read(ref requests));
+                    var connected = app.GetSnapshot();
+                    Assert.True(connected.MainConfirmed && app.GetTrayState().MainConfirmed);
+                    Assert.True(Assert.Single(connected.Subscriptions).AutoUpdate);
+                    Assert.True(first.Accepted > 0 && second.Accepted > 0);
+                    using var work = await LoopbackExit.OpenHttpConnectTunnelAsync(connected.MixedPort, "work.invalid", 443);
+                    Assert.Equal("B:PING", await LoopbackExit.TaggedEchoAsync(work));
+                    lifecycle.HideWindowToTray();
+                    await WaitUntilAsync(() => lifecycle.State == UiLifecycleState.DeepSleep, TimeSpan.FromSeconds(6));
+                    Assert.True(app.GetTrayState().MainConfirmed);
+                    Assert.Equal("B:PING", await LoopbackExit.TaggedEchoAsync(work));
+                }
+                finally { await app.StopCoreAsync(); }
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("CARBONVPN_DATA_DIR", previous);
+            CleanupDir(directory);
         }
     }
 
@@ -448,7 +576,7 @@ public sealed class DeepSleepTests
                     controller,
                     dispatcher,
                     bypass => controller.StartCoreAsync(bypass),
-                    () => Task.FromResult(controller.GetSnapshot()),
+                    _ => Task.FromResult(controller.GetSnapshot()),
                     preferencesDataDir: tempDir,
                     enableDeepSleep: true,
                     deepSleepDelay: TimeSpan.FromMilliseconds(400))
@@ -464,6 +592,14 @@ public sealed class DeepSleepTests
                 MainWindow? win1 = lifecycle.ShowWindow();
                 Assert.NotNull(win1);
                 await win1!.WaitForUiReadyAsync(TimeSpan.FromSeconds(30));
+                // The native browser must not cover the WPF frame used for dragging the edges.
+                var border = System.Windows.Shell.WindowChrome.GetWindowChrome(win1).ResizeBorderThickness;
+                var browser = Assert.IsAssignableFrom<FrameworkElement>(win1.FindName("WebView"));
+                win1.UpdateLayout();
+                var origin = browser.TranslatePoint(new System.Windows.Point(0, 0), win1);
+                Assert.True(origin.X >= border.Left && origin.Y >= border.Top);
+                Assert.True(origin.X + browser.ActualWidth <= win1.ActualWidth - border.Right + 1);
+                Assert.True(origin.Y + browser.ActualHeight <= win1.ActualHeight - border.Bottom + 1);
                 int browserPid1 = win1.BrowserProcessId;
                 Assert.True(browserPid1 > 0, "Expected real WebView2 BrowserProcessId > 0.");
 
@@ -483,6 +619,7 @@ public sealed class DeepSleepTests
                 Assert.NotNull(win2);
                 await win2!.WaitForUiReadyAsync(TimeSpan.FromSeconds(30));
                 reopenSw.Stop();
+                Assert.True(reopenSw.Elapsed < TimeSpan.FromSeconds(30), $"DeepSleep reopen took too long: {reopenSw.Elapsed}");
 
                 int browserPid2 = win2.BrowserProcessId;
                 Assert.True(browserPid2 > 0);

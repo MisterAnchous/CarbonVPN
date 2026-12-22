@@ -1,9 +1,10 @@
 import { ROUTE_MODES, TunnelServerList } from './TunnelServerList';
-import { RecoveryNotice } from './RouteRecovery';
-import { serverId, targetLabel } from '../utils/servers';
+import { RecoveryNotice, recoveryForServer } from './RouteRecovery';
+import { requiresHop, serverId, targetLabel, usesDirect } from '../utils/servers';
 import type { TunnelDraftState } from '../bridge';
 import { menuKeys, Confirm } from './Controls';
 import { SwitchThumb, PingResult, Disclosure, usePresentationState } from '../motion';
+import { clearPing, usePingRow } from '../ping';
 import { AnimatePresence, motion } from 'motion/react';
 import { Favorite, useMovingRows } from '../rows';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -11,7 +12,6 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
-  EyeOff,
   MoreHorizontal,
   ArrowUp,
   ArrowDown,
@@ -45,33 +45,81 @@ import { CountryFlag } from './CountryFlag';
 import { TunnelIcon } from './TunnelIcon';
 import { ChainDialog } from './ChainDialog';
 import { PriorityEditor } from './PriorityEditor';
+import { UndoRoute } from './RouteTools';
 import { TunnelModal } from './TunnelModal';
 
 interface TunnelsViewProps {
   state: AppStateSnapshot;
   initialDraft?: TunnelDraftState | null;
   onDraftChange?: (draft: TunnelDraftState | null) => void;
-  onSaveTunnel: (rule: TunnelRule) => Promise<boolean>;
+  onUndo: () => Promise<boolean>;
+  onSaveTunnel: (rule: TunnelRule, confirmDirect?: boolean) => Promise<boolean>;
   onToggleFavorite: (rule: TunnelRule) => Promise<void> | void;
-  onToggleHidden: (rule: TunnelRule) => Promise<void> | void;
   onCreateChain: (first: string, exit: string) => Promise<boolean>;
   onDeleteChain: (id: string) => Promise<boolean>;
   onApplyPriority: (ids: string[]) => Promise<boolean>;
   onReorderTunnels: (tunnelIds: string[]) => Promise<void> | void;
   onDeleteTunnel: (id: string) => Promise<void> | void;
   onLoadRunningApps: () => Promise<RunningAppInfo[]>;
-  onPingTunnelTarget?: (rule: TunnelRule) => Promise<void> | void;
+  onPingServer: (name: string) => Promise<number | null>;
+}
+
+function pingTarget(rule: TunnelRule, state: AppStateSnapshot, servers: Map<string, ServerNodeDto>) {
+  if (rule.routeMode === 'Direct' || rule.routeMode === 'Block') return '';
+  const active = rule.enabled && state.tunnelStatuses[rule.id]?.effectiveTarget;
+  if (active && servers.has(active)) return active;
+  if (rule.routeMode === 'PinnedServer') return rule.targetKey;
+  if (rule.routeMode === 'MoscowAuto') return state.hasMoscowServers ? 'MOSCOW-AUTO' : '';
+  if (rule.routeMode === 'MainVpn') {
+    if (state.activeMainNode && servers.has(state.activeMainNode)) return state.activeMainNode;
+    if (state.mainSelectionMode === 'PinnedServer') return state.mainPinnedServer;
+  }
+  const country = (rule.routeMode === 'CountryAuto' && rule.targetKey) || state.mainCountryCode;
+  return country && `COUNTRY_${country.toUpperCase()}`;
+}
+
+function TunnelPing({ target, ping, onPing }: {
+  target: string;
+  ping?: number | null;
+  onPing: TunnelsViewProps['onPingServer'];
+}) {
+  const { t, language } = useI18n();
+  const row = usePingRow(target);
+  const [busy, setBusy] = useState(false);
+  const [sample, setSample] = useState<number | null>();
+  const pending = busy || row === 'active' || row === 'queued';
+  // An automatic group's aggregate can lag behind a manual measurement.
+  // A subsequent published measurement replaces the temporary result.
+  useEffect(() => {
+    if (ping != null || typeof row === 'number' || row === null) setSample(undefined);
+  }, [ping, row]);
+  const value = typeof row === 'number' || row === null ? row : sample !== undefined ? sample : ping ?? undefined;
+  async function measure() {
+    setBusy(true);
+    clearPing(target);
+    try { setSample(await onPing(target)); }
+    finally { setBusy(false); }
+  }
+  return (
+    <button type="button" onClick={() => void measure()} disabled={pending} aria-busy={pending}
+      title={t('ping.measureTunnelTitle')}
+      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border tabular-nums transition-colors cursor-pointer ${getPingTone(value)}`}>
+      <PingResult>{pending ? '...' : value === null ? t('common.noReply') :
+        value ? formatPing(value, language) : t('common.ping')}</PingResult>
+    </button>
+  );
 }
 
 interface InlineServerPickerProps {
   value: string;
   servers: ServerNodeDto[];
-  onChange: (serverName: string) => void;
+  onChange: (serverName: string) => Promise<void>;
 }
 
 const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers, onChange }) => {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [above, setAbove] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
 
@@ -96,6 +144,8 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
         type="button"
         ref={trigger}
         aria-expanded={open}
+        disabled={saving}
+        aria-busy={saving}
         onClick={(e) => {
           setAbove(e.currentTarget.getBoundingClientRect().bottom > innerHeight * 0.56);
           setOpen(!open);
@@ -138,9 +188,13 @@ const InlineServerPicker: React.FC<InlineServerPickerProps> = ({ value, servers,
                 servers={servers}
                 search={search}
                 value={value}
-                onChange={(id) => {
-                  onChange(id);
+                onChange={async (id) => {
                   setOpen(false);
+                  setSearch('');
+                  if (id === value || saving) return;
+                  setSaving(true);
+                  try { await onChange(id); }
+                  finally { setSaving(false); }
                 }}
               />
             </div>
@@ -156,22 +210,22 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
   initialDraft = null,
   onDraftChange,
   onSaveTunnel,
+  onUndo,
   onToggleFavorite,
-  onToggleHidden,
   onReorderTunnels,
   onCreateChain,
   onDeleteChain,
   onApplyPriority,
   onDeleteTunnel,
   onLoadRunningApps,
-  onPingTunnelTarget,
+  onPingServer,
 }) => {
   const { t, language, getCountryName } = useI18n();
   const [modalRule, setModalRule] = useState<TunnelRule | null | undefined>(() =>
     initialDraft ? (initialDraft.mode === 'edit' ? initialDraft.initialRule : null) : undefined,
   );
   const [activeDraft, setActiveDraft] = useState<TunnelDraftState | null>(() => initialDraft);
-  const [pingingTunnelIds, setPingingTunnelIds] = useState<Record<string, boolean>>({});
+  const serversByKey = useMemo(() => new Map(state.servers.map(node => [serverId(node), node])), [state.servers]);
   const [draggingTunnelId, setDraggingTunnelId] = useState<string | null>(null);
   const [dragTunnelOrder, setDragTunnelOrder] = useState<string[] | null>(null);
   const tunnelRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -182,7 +236,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ id: string; above: boolean } | null>(null);
-  const [confirm, setConfirm] = useState<{ rule: TunnelRule; remove: boolean } | null>(null);
+  const [confirm, setConfirm] = useState<TunnelRule | null>(null);
   const { enabled: animate } = usePresentationState();
   // Visual-only ordering: hidden tunnels are excluded; favorites stay grouped at the top without mutating routing rule priority.
   const orderedTunnels = useMemo(() => {
@@ -197,7 +251,6 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
     const favorites: TunnelRule[] = [];
     const regular: TunnelRule[] = [];
     for (const rule of sourceRules) {
-      if (rule.isHidden) continue;
       if (rule.isFavorite) {
         favorites.push(rule);
       } else {
@@ -225,10 +278,26 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
     if (other && !!other.isFavorite === !!rule.isFavorite) {
       const j = ids.indexOf(other.id);
       ids.splice(j, 0, ...ids.splice(i, 1));
-      void onReorderTunnels([...ids, ...state.tunnels.filter((t) => t.isHidden).map((t) => t.id)]);
+      void onReorderTunnels(ids);
     }
   };
   const saveQuick = async (rule: TunnelRule) => {
+    const before = state.tunnels.find(t => t.id === rule.id);
+    const mandatoryChain = rule.routeMode === 'PinnedServer' && requiresHop(state.servers, rule.targetKey);
+    if (!before) return;
+    if (rule.routeMode === 'PinnedServer' && rule.targetKey !== before.targetKey) {
+      const selected = serversByKey.get(rule.targetKey);
+      if (!selected) return;
+      const recovery = recoveryForServer(rule.recovery, selected.providerId);
+      rule = { ...rule, recovery: mandatoryChain && !recovery.restricted ? { ...recovery, enabled: false } : recovery,
+        alwaysOn: mandatoryChain || rule.alwaysOn, killSwitch: mandatoryChain || rule.killSwitch };
+    }
+    if (rule.enabled && (usesDirect(rule, state.mainVpnEnabled, mandatoryChain) ||
+      rule.routeMode !== before.routeMode || (rule.routeMode !== 'PinnedServer' && rule.targetKey !== before.targetKey))) {
+      setActiveDraft(null);
+      setModalRule(rule);
+      return;
+    }
     if (await onSaveTunnel(rule)) setConfirmed({ id: rule.id });
   };
 
@@ -256,10 +325,9 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
       const otherVisibleIds = orderedTunnels
         .filter((t) => Boolean(t.isFavorite) !== isFavGroup)
         .map((t) => t.id);
-      const hiddenIds = state.tunnels.filter((t) => t.isHidden).map((t) => t.id);
       return isFavGroup
-        ? [...groupIds, ...otherVisibleIds, ...hiddenIds]
-        : [...otherVisibleIds, ...groupIds, ...hiddenIds];
+        ? [...groupIds, ...otherVisibleIds]
+        : [...otherVisibleIds, ...groupIds];
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -326,20 +394,6 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
     window.addEventListener('pointercancel', onUp);
   };
 
-  const handlePingCard = async (rule: TunnelRule) => {
-    if (!onPingTunnelTarget || pingingTunnelIds[rule.id]) return;
-    setPingingTunnelIds((prev) => ({ ...prev, [rule.id]: true }));
-    try {
-      await onPingTunnelTarget(rule);
-    } finally {
-      setPingingTunnelIds((prev) => {
-        const next = { ...prev };
-        delete next[rule.id];
-        return next;
-      });
-    }
-  };
-
   const [confirmed, setConfirmed] = useState<{ id?: string } | null>(null);
   useEffect(() => {
     if (!confirmed) return;
@@ -353,27 +407,9 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
   };
 
   const handleRouteModeChange = (rule: TunnelRule, nextMode: TunnelRouteMode) => {
-    let nextTarget = rule.targetKey;
-    if (nextMode === 'CountryAuto') {
-      const exists = state.countries.some(
-        (c) => c.countryCode.toUpperCase() === nextTarget.toUpperCase(),
-      );
-      if (!exists) nextTarget = state.countries[0]?.countryCode ?? 'DE';
-    } else if (nextMode === 'PinnedServer') {
-      const exists = state.servers.some((s) => serverId(s) === nextTarget);
-      if (!exists) {
-        const moscow = state.servers.find((s) => s.countryCode === 'RU');
-        nextTarget = moscow ? serverId(moscow) : state.servers.length ? serverId(state.servers[0]) : '';
-      }
-    } else {
-      nextTarget = '';
-    }
-
-    void saveQuick({
-      ...rule,
-      routeMode: nextMode,
-      targetKey: nextTarget,
-    });
+    if (rule.routeMode === nextMode) return;
+    setActiveDraft(null);
+    setModalRule({ ...rule, routeMode: nextMode, targetKey: '' });
   };
 
   return (
@@ -397,6 +433,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
         </button>
       </div>
 
+      <UndoRoute state={state} undo={onUndo} />
       {chains && <ChainDialog state={state} create={onCreateChain} remove={onDeleteChain} close={() => setChains(false)} />}
       {priority && <PriorityEditor state={state} apply={onApplyPriority} close={() => setPriority(false)}
         key={JSON.stringify([state.tunnelPriority, state.tunnels])} />}
@@ -416,17 +453,10 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
       {query && filtered.length === 0 && <p className="muted">{t('tunnels.emptySearch')}</p>}
       {confirm && (
         <Confirm
-          title={confirm.remove ? t('tunnels.confirmDeleteTitle') : t('tunnels.confirmArchiveTitle')}
-          body={
-            confirm.remove
-              ? t('tunnels.confirmDeleteBody', { name: confirm.rule.name })
-              : t('tunnels.confirmArchiveBody', { name: confirm.rule.name })
-          }
-          action={confirm.remove ? t('common.delete') : t('tunnels.archiveAction')}
-          accept={() => {
-            if (confirm.remove) void onDeleteTunnel(confirm.rule.id);
-            else void onToggleHidden(confirm.rule);
-          }}
+          title={t('tunnels.confirmDeleteTitle')}
+          body={t('tunnels.confirmDeleteBody', { name: confirm.name })}
+          action={t('common.delete')}
+          accept={() => void onDeleteTunnel(confirm.id)}
           close={() => setConfirm(null)}
         />
       )}
@@ -444,6 +474,10 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
             const group = index === 0 || !!filtered[index - 1].isFavorite !== !!rule.isFavorite;
 
             const runtime = state.tunnelStatuses[rule.id];
+            const target = pingTarget(rule, state, serversByKey);
+            const ping = target && serversByKey.has(target)
+              ? serversByKey.get(target)?.pingMs : rule.enabled ? runtime?.pingMs : undefined;
+            const mandatoryChain = rule.routeMode === 'PinnedServer' && requiresHop(state.servers, rule.targetKey);
             const needsServer =
               rule.enabled && rule.routeMode === 'MoscowAuto' && !state.hasMoscowServers;
             const isDragging = draggingTunnelId === rule.id;
@@ -503,25 +537,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
                         </span>
                       )}
 
-                      {!needsServer && rule.routeMode !== 'Direct' && rule.routeMode !== 'Block' && (
-                        <button
-                          type="button"
-                          onClick={() => void handlePingCard(rule)}
-                          disabled={Boolean(pingingTunnelIds[rule.id])}
-                          title={t('ping.measureTunnelTitle')}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border tabular-nums transition-colors cursor-pointer ${getPingTone(
-                            runtime?.pingMs,
-                          )}`}
-                        >
-                          <PingResult>
-                            {pingingTunnelIds[rule.id]
-                              ? '...'
-                              : runtime?.pingMs
-                                ? formatPing(runtime.pingMs, language)
-                                : t('common.ping')}
-                          </PingResult>
-                        </button>
-                      )}
+                      {target && <TunnelPing key={target} target={target} ping={ping} onPing={onPingServer} />}
 
                       <button
                         type="button"
@@ -604,13 +620,10 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
                                 <ArrowDown />
                                 {t('tunnels.actionMoveDown')}
                               </button>
-                              <button onClick={() => setConfirm({ rule, remove: false })}>
-                                <EyeOff />
-                                {t('tunnels.actionArchive')}
-                              </button>
+
                               <button
                                 className="danger"
-                                onClick={() => setConfirm({ rule, remove: true })}
+                                onClick={() => setConfirm(rule)}
                               >
                                 <Trash2 />
                                 {t('common.delete')}
@@ -658,12 +671,12 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
                             : stripFlagEmojis(targetLabel(state.servers, runtime?.effectiveTarget)).replace(/^⭐\s*/, '') ||
                               getRouteModeLabel(rule.routeMode, language)}
                     </span>
-                    {rule.alwaysOn && rule.enabled && (
+                    {(rule.alwaysOn || mandatoryChain) && rule.enabled && (
                       <small>
                         <Lock size={12} /> {t('tunnels.alwaysOnBadge')}
                       </small>
                     )}
-                    {rule.killSwitch && (
+                    {(rule.killSwitch || mandatoryChain) && (
                       <small>
                         <ShieldAlert size={13} /> Kill-Switch
                       </small>
@@ -708,7 +721,7 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
                       <InlineServerPicker
                         value={rule.targetKey}
                         servers={state.servers}
-                        onChange={(srvName) => void saveQuick({ ...rule, targetKey: srvName })}
+                        onChange={(srvName) => saveQuick({ ...rule, targetKey: srvName })}
                       />
                     )}
 
@@ -741,11 +754,11 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
                       {/* Matte Platinum / Graphite Pill Toggles */}
                       <button
                         type="button"
-                        disabled={rule.routeMode === 'PinnedServer' && rule.targetKey.includes('-chain-')}
-                        title={t('tunnels.killSwitchTitle')}
+                        disabled={mandatoryChain}
+                        title={t(mandatoryChain ? 'recovery.chain' : 'tunnels.killSwitchTitle')}
                         onClick={() => void saveQuick({ ...rule, killSwitch: !rule.killSwitch })}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
-                          rule.killSwitch
+                          mandatoryChain || rule.killSwitch
                             ? 'bg-zinc-200 text-zinc-950 border-zinc-200'
                             : 'bg-[#16161a] text-zinc-400 border-[#27272e] hover:text-zinc-200 hover:border-[#363640]'
                         }`}
@@ -756,11 +769,11 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
 
                       <button
                         type="button"
-                        disabled={rule.routeMode === 'PinnedServer' && rule.targetKey.includes('-chain-')}
-                        title={t('tunnels.alwaysOnTitle')}
+                        disabled={mandatoryChain}
+                        title={t(mandatoryChain ? 'recovery.chain' : 'tunnels.alwaysOnTitle')}
                         onClick={() => void saveQuick({ ...rule, alwaysOn: !rule.alwaysOn })}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
-                          rule.alwaysOn
+                          mandatoryChain || rule.alwaysOn
                             ? 'bg-zinc-200 text-zinc-950 border-zinc-200'
                             : 'bg-[#16161a] text-zinc-400 border-[#27272e] hover:text-zinc-200 hover:border-[#363640]'
                         }`}
@@ -825,8 +838,8 @@ export const TunnelsView: React.FC<TunnelsViewProps> = React.memo(({
             servers={state.servers}
             countries={state.countries}
             onLoadRunningApps={onLoadRunningApps}
-            onSave={async (rule) => {
-              const success = await onSaveTunnel(rule);
+            onSave={async (rule, confirmDirect) => {
+              const success = await onSaveTunnel(rule, confirmDirect);
               if (success) {
                 setConfirmed({ id: rule.id });
                 setQuery('');

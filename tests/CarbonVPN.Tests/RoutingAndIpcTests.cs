@@ -168,7 +168,7 @@ public sealed class RoutingAndIpcTests : IDisposable
         // Second tunnel must NOT emit a more-specific subdomain policy that shadows First tunnel's parent rule.
         Assert.False(policy.Children.ContainsKey(new YamlScalarNode("+.sub.parent.example.org")));
         // Second tunnel must NOT override a domain claimed by an earlier Block tunnel.
-        Assert.False(policy.Children.ContainsKey(new YamlScalarNode("+.blocked.example.com")));
+        Assert.Equal("rcode://refused", Assert.Single(((YamlSequenceNode)policy["+.blocked.example.com"]).Children).ToString());
         // Non-overlapping domain of second tunnel still gets its DNS policy.
         Assert.All(((YamlSequenceNode)policy["+.only-second.example.net"]).Children,
             c => Assert.Contains("#TUNNEL_second", c.ToString(), StringComparison.Ordinal));
@@ -631,7 +631,8 @@ public sealed class RoutingAndIpcTests : IDisposable
             "https://8.8.8.8/dns-query#DIRECT"
         ];
         Assert.Equal(expectedGuardDirectDns, directNs);
-        Assert.Equal(expectedGuardDirectDns, defaultNs);
+        Assert.Equal(["rcode://refused"], defaultNs);
+        Assert.Equal("rcode://refused", policy["+.faceit.com"][0].ToString());
         Assert.Equal(expectedGuardDirectDns, directTunnelNs);
 
         string workDir = Path.Combine(_root, "direct-dns");

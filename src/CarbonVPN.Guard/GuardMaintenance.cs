@@ -70,16 +70,14 @@ internal sealed class GuardMaintenance(IGuardMaintenanceOps ops)
             // Never undo a pre-existing, deliberately enabled protection.
             if (!originalWfp)
             {
-                ops.StopServiceAndVerifyExited();
-                RemoveBaseline(registered: true);
-                if (created)
+                ops.DisableFailureRecovery();
+                RunWithRecoveryDisabled(() =>
                 {
-                    ops.DeleteServiceIfPresent();
-                }
-                else
-                {
-                    ops.StartServiceAndVerifyRunning();
-                }
+                    ops.StopServiceAndVerifyExited();
+                    RemoveBaseline(registered: true);
+                    if (created) ops.DeleteServiceIfPresent();
+                });
+                if (!created) ResumeService();
             }
             throw;
         }

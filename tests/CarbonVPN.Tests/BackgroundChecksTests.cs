@@ -30,7 +30,8 @@ public sealed class BackgroundChecksTests
     public async Task AutomatedPingRetriesBusyPeriodAndMeasuresFilteredCatalog()
     {
         var nodes = Enumerable.Range(0, 663).Select(i => new ServerNode { Name = $"Node {i}" }).ToList();
-        var targets = PingOrchestrator.SelectAutoPingTargets(nodes, ["Node 111"], "Node 220", "Node 450");
+        // Keep the 43-target concurrency stress case independent of the standby budget.
+        ServerNode[] targets = [nodes[111], nodes[220], nodes[450], .. nodes.Take(40)];
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         int ticks = 0, calls = 0, inflight = 0, peak = 0;
         int?[]? results = null;

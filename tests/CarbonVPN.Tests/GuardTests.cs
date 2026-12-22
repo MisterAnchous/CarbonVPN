@@ -69,7 +69,59 @@ public sealed class GuardTests
                     if (r.Scope == Scope.Neighbor)
                     {
                         Assert.True(r.V6 && r.Protocol == 58 && r.Local is >= 133 and <= 136);
-                        Assert.Equal(2u, f->numFilterConditions);
+                        Assert.Equal(6u, f->numFilterConditions);
+                        Assert.Equal(W.FWPM_CONDITION_IP_REMOTE_PORT, f->filterCondition[2].fieldKey);
+                        Assert.Equal(0, f->filterCondition[2].conditionValue.uint16);
+                    }
+                    if (r.Scope == Scope.Dhcp)
+                    {
+                        if (r.Lifetime == Lifetime.Persistent)
+                        {
+                            Assert.Equal(W.FWPM_CONDITION_ALE_USER_ID, f->filterCondition[0].fieldKey);
+                            var descriptor = f->filterCondition[0].conditionValue.sd;
+                            var acl = new RawSecurityDescriptor(new ReadOnlySpan<byte>(descriptor->data,
+                                (int)descriptor->size).ToArray(), 0).DiscretionaryAcl!;
+                            Assert.Equal(["S-1-5-18", "S-1-5-19"],
+                                acl.Cast<CommonAce>().Select(ace => ace.SecurityIdentifier.Value).Order().ToArray());
+                        }
+                        else
+                        {
+                            // Boot-time filters must not attach ALE_USER_ID (FWP_E_INCOMPATIBLE_LAYER / no user token at boot).
+                            for (int i = 0; i < f->numFilterConditions; i++)
+                                Assert.NotEqual(W.FWPM_CONDITION_ALE_USER_ID, f->filterCondition[i].fieldKey);
+                        }
+                    }
+                    if (r.V6 && r.Scope is Scope.Neighbor or Scope.Dhcp)
+                    {
+                        var c0 = f->filterCondition[f->numFilterConditions - 3];
+                        var c1 = f->filterCondition[f->numFilterConditions - 2];
+                        var c2 = f->filterCondition[f->numFilterConditions - 1];
+                        Assert.Equal(W.FWPM_CONDITION_IP_REMOTE_ADDRESS, c0.fieldKey);
+                        Assert.Equal(W.FWPM_CONDITION_IP_REMOTE_ADDRESS, c1.fieldKey);
+                        Assert.Equal(W.FWPM_CONDITION_IP_REMOTE_ADDRESS, c2.fieldKey);
+                        Assert.Equal(FWP_DATA_TYPE.FWP_V6_ADDR_MASK, c0.conditionValue.type);
+                        Assert.Equal(IPAddress.Parse("fe80::"),
+                            new IPAddress(c0.conditionValue.v6AddrMask->addr.AsSpan()));
+                        Assert.Equal(10, c0.conditionValue.v6AddrMask->prefixLength);
+                        if (r.Scope == Scope.Dhcp)
+                        {
+                            Assert.Equal(FWP_DATA_TYPE.FWP_BYTE_ARRAY16_TYPE, c1.conditionValue.type);
+                            Assert.Equal(IPAddress.Parse("ff02::1:2"),
+                                new IPAddress(new ReadOnlySpan<byte>(c1.conditionValue.byteArray16, 16)));
+                            Assert.Equal(FWP_DATA_TYPE.FWP_BYTE_ARRAY16_TYPE, c2.conditionValue.type);
+                            Assert.Equal(IPAddress.Parse("ff05::1:3"),
+                                new IPAddress(new ReadOnlySpan<byte>(c2.conditionValue.byteArray16, 16)));
+                        }
+                        else
+                        {
+                            Assert.Equal(FWP_DATA_TYPE.FWP_V6_ADDR_MASK, c1.conditionValue.type);
+                            Assert.Equal(IPAddress.Parse("ff02::"),
+                                new IPAddress(c1.conditionValue.v6AddrMask->addr.AsSpan()));
+                            Assert.Equal(16, c1.conditionValue.v6AddrMask->prefixLength);
+                            Assert.Equal(FWP_DATA_TYPE.FWP_BYTE_ARRAY16_TYPE, c2.conditionValue.type);
+                            Assert.Equal(IPAddress.IPv6None,
+                                new IPAddress(new ReadOnlySpan<byte>(c2.conditionValue.byteArray16, 16)));
+                        }
                     }
                 }
             }));
@@ -163,9 +215,31 @@ public sealed class GuardTests
         Assert.Throws<InvalidDataException>(() => ServiceFrame(Probe with { Protocol = 1 }));
         Assert.Throws<InvalidDataException>(() => ServiceFrame(Probe with { Mode = (GuardMode)222 }));
         Assert.Throws<InvalidDataException>(() => G.GuardRequest.Decode(new byte[5]));
+        Assert.Throws<InvalidDataException>(() => ServiceFrame(Probe with { Addresses = [IPAddress.Parse("169.254.1.1")] }));
+        foreach (var index in new[] { 17, 18, GuardProtocol.FrameSize - 1 })
+        {
+            var bad = GuardRequest.Locked.Encode();
+            bad[index] = 2;
+            Assert.Throws<InvalidDataException>(() => G.GuardRequest.Decode(bad));
+        }
         var packet = Probe.Encode();
         packet[21] = 200;
         Assert.Throws<InvalidDataException>(() => G.GuardRequest.Decode(packet));
+    }
+
+    [Fact]
+    public void RenewalFitsTheLeaseAndTransportNormalizationMatchesImports()
+    {
+        Assert.True(GuardMonitor.RenewDelayMs + GuardMonitor.CheckBudgetMs <= GuardProtocol.LeaseMs - 500);
+        foreach (var value in new object[] { "TRUE", true, System.Text.Json.JsonSerializer.SerializeToElement(true) })
+            Assert.Equal(17, GuardClient.ResolveTransportProtocol(new ServerNode
+                { Protocol = "trusttunnel", RawProxy = new() { ["quic"] = value } }));
+        foreach (var value in new object[] { "h3", "h2,H3", new[] { "h3" },
+            System.Text.Json.JsonSerializer.SerializeToElement(new[] { "h3" }) })
+            Assert.Equal(0, GuardClient.ResolveTransportProtocol(new ServerNode
+                { Protocol = "vless", RawProxy = new() { ["network"] = "xhttp", ["alpn"] = value } }));
+        Assert.Equal(6, GuardClient.ResolveTransportProtocol(new ServerNode
+            { Protocol = "vless", RawProxy = new() { ["network"] = "xhttp", ["alpn"] = "h2" } }));
     }
 
     [Fact]

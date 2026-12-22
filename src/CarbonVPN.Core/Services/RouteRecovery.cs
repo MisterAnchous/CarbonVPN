@@ -26,6 +26,14 @@ internal sealed class RouteRecovery(RecoveryRoute route)
         Route = next;
     }
 
+    // A worker advances its own cursor. Only the scheduler publishes results,
+    // after comparing the policy, node instances and network generation.
+    internal RouteRecovery BeginAttempt() => (RouteRecovery)MemberwiseClone();
+
+    internal int WaitMilliseconds(long now, int maximum) =>
+        Route.Initial == null || !Pending && State == "verified" ? maximum :
+            (int)Math.Clamp(NextAttempt - now, 0, maximum);
+
     internal bool Due(long now, bool force) => Route.Initial != null &&
         (force || (now >= NextAttempt && (Pending || State != "verified")));
 
@@ -39,6 +47,8 @@ internal sealed class RouteRecovery(RecoveryRoute route)
 
     internal void Request()
     {
+        if (Route.Initial == null) return;
+        State = "checking";
         Pending = true;
         NextAttempt = 0;
     }
@@ -56,13 +66,17 @@ internal sealed class RouteRecovery(RecoveryRoute route)
         return [.. batch];
     }
 
+    internal Task<string?> FindAsync(string current, Func<string, CancellationToken, Task<bool>> probe,
+        CancellationToken ct) => FindAsync(current, probe, ct, static (stop, ms) => stop.CancelAfter(ms));
+
+    // Keep the production timer and allow tests to deliver its expiration without racing the OS scheduler.
     internal async Task<string?> FindAsync(string current, Func<string, CancellationToken, Task<bool>> probe,
-        CancellationToken ct)
+        CancellationToken ct, Action<CancellationTokenSource, int> schedule)
     {
         var batch = Batch(current);
         // Never contact a foreign standby while an in-country replacement
         // works. The entire attempt, including both tiers, is still bounded.
-        int split = Route.Policy.Restricted ? batch.Length : Array.FindIndex(batch, name =>
+        int split = Array.FindIndex(batch, name =>
             !Route.Eligible.First(n => n.Name == name).CountryCode.Equals(Route.Country, StringComparison.OrdinalIgnoreCase));
         if (split <= 0) return await ProbeBatchAsync(batch).ConfigureAwait(false);
         return await ProbeBatchAsync(batch[..split]).ConfigureAwait(false) ??
@@ -80,13 +94,16 @@ internal sealed class RouteRecovery(RecoveryRoute route)
                 try
                 {
                     if (!await probe(name, batchStop.Token).ConfigureAwait(false)) return;
+                    // A completed HTTP response can resume here after the window
+                    // has expired, even when the transport accepted cancellation.
+                    if (batchStop.IsCancellationRequested) return;
                     passed[index] = true;
                     // Prefer earlier candidates on a near-tie, using the same
                     // tolerance as automatic country selection. The first
                     // candidate can win outright without waiting.
                     if (index == 0) await batchStop.CancelAsync().ConfigureAwait(false);
                     else if (Interlocked.Exchange(ref settling, 1) == 0)
-                        batchStop.CancelAfter(MihomoConfigGenerator.SelectionToleranceMs);
+                        schedule(batchStop, MihomoConfigGenerator.SelectionToleranceMs);
                 }
                 catch (OperationCanceledException) when (batchStop.IsCancellationRequested) { }
             }

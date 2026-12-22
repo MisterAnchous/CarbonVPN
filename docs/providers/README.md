@@ -4,7 +4,7 @@
 
 # CarbonVPN Provider & Bot Integration Kit
 
-CarbonVPN natively supports **Remnawave**, **Marzban**, and **3x-ui** subscriptions without third-party online converters or central subscription redirectors.
+Start with the [synthetic examples](examples/) and the [pilot checklist in Russian](pilot.ru.md). CarbonVPN reads common Remnawave, Marzban and 3x-ui responses. Compatibility depends on panel version, settings and response contents.
 
 ## Quick links
 
@@ -38,7 +38,7 @@ Match **case-insensitive substring `CarbonVPN`** in `User-Agent` and return **Cl
 
 ### Controlled legacy fallback
 
-If a legacy panel rejects the primary `CarbonVPN/...` User-Agent with `400`, `403`, `406`, `415`, an HTML page, or an empty/unparseable body, CarbonVPN retries in strict order:
+An access refusal ends the request. For 406 or 415, the explicit message `unsupported client` with 400 or 403, HTML, or an empty response with no refusal, CarbonVPN can try the following formats in order.
 
 1. `clash-verge/v2.2.3`
 2. `FlClashX/v0.5.10 core/1.19.34 Platform/windows`
@@ -74,8 +74,8 @@ When fallback is triggered, CarbonVPN records it in the subscription card's coll
 | `Subscription-Userinfo` | `upload=...; download=...; total=...; expire=...` traffic and expiry quota |
 | `Profile-Title` | Subscription name (plain UTF-8 or `base64:<utf8>`) |
 | `Profile-Update-Interval` | Suggested refresh interval in hours |
-| `Profile-Web-Page-Url` | Renewal / account portal URL (`https://` or `tg://` / `https://t.me/...`) |
-| `Support-Url` | Support link (`https://` or Telegram) |
+| `Profile-Web-Page-Url` | Account portal. Prefer HTTPS. HTTP and HTTPS are accepted. The feed address is excluded. |
+| `Support-Url` | HTTPS, HTTP or `tg://` support link. The client asks the user to confirm the destination before opening. |
 | `Announce` | Provider notice shown in a collapsible disclosure (`plain` or `base64:<utf8>`) |
 | `Refill-Date` | Optional traffic reset timestamp |
 | `x-hwid-active` | Indicates HWID device tracking is enabled on the panel (`true`) |
@@ -97,7 +97,7 @@ For all newly added subscriptions, CarbonVPN operates in **private mode by defau
 1. The first request **does not send** `x-hwid`, `x-device-os`, `x-ver-os`, or `x-device-model`.
 2. If your panel explicitly requires HWID (for example, Remnawave returning `x-hwid-not-supported: true` with `403` or an empty `200` response), CarbonVPN prompts the user **once** for that exact origin (`scheme://host[:port]`).
 3. After approval, CarbonVPN sends a deterministic **per-provider local pseudonym** (`HMAC-SHA256` derived from a DPAPI-protected local seed, 32 lowercase hex characters matching Remnawave's `10..64` ASCII constraint) with generic metadata (`x-device-os: Windows`, `x-ver-os: x64`, `x-device-model: CarbonVPN Desktop`).
-4. Different providers receive **different, unlinkable** `x-hwid` values. Neither the Windows `MachineGuid` nor the PC hostname is sent.
+4. Profiles on the same origin share a pseudonym. Older profiles may retain the legacy device identity for compatibility. [Details](../../PRIVACY.md).
 5. Users can revoke HWID sharing at any time in the subscription menu, or block HWID globally in **Settings → Advanced**. Background auto-updates never pop consent dialogs.
 
 ---

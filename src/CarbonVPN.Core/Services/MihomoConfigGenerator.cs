@@ -25,8 +25,10 @@ public sealed record GeneratedMihomoConfig(
     bool AdBlockApplied = false,
     bool RuDirectApplied = false)
 {
+    internal Dictionary<string, string> GoogleSelectors { get; init; } = [];
     internal RoutePlan Plan { get; init; } = new();
     internal RecoveryRoute[] RecoveryRoutes { get; init; } = [];
+    internal string[] AutoTestGroups { get; init; } = [];
 
     private string? ResolveRawTunnelTarget(string tunnelId)
     {
@@ -64,6 +66,7 @@ public sealed record GeneratedMihomoConfig(
             ["MAIN-VPN"] = ActiveMainNode,
             [MihomoConfigGenerator.ChromeUdpGroup] = ChromeUdpTarget
         };
+        foreach (var (group, target) in GoogleSelectors) targets[group] = target;
         if (!string.IsNullOrWhiteSpace(ActiveSmartGoogleAiNode))
         {
             targets[MihomoConfigGenerator.SmartGoogleAiGroupName] = ActiveSmartGoogleAiNode;
@@ -164,13 +167,14 @@ public static partial class MihomoConfigGenerator
         ];
     }
 
-    public static string[] BuildFaceitMoscowWhitelistRules(string moscowTarget, string farTarget, FaceitPreset? preset = null)
+    public static string[] BuildFaceitMoscowWhitelistRules(string moscowTarget, string farTarget, FaceitPreset? preset = null, bool guard = false)
     {
         FaceitPreset faceit = preset ?? PresetCatalog.Faceit;
+        string local = guard ? "REJECT" : "DIRECT";
         List<string> list = new(faceit.MoscowDirectCidrs.Count + faceit.DirectDomains.Count + 4);
         foreach (string cidr in faceit.MoscowDirectCidrs)
         {
-            list.Add($"AND,((PROCESS-NAME,{faceit.ServiceProcessName}),(NETWORK,UDP),(DST-PORT,{faceit.UdpProbePort}),(IP-CIDR,{cidr},no-resolve)),DIRECT");
+            list.Add($"AND,((PROCESS-NAME,{faceit.ServiceProcessName}),(NETWORK,UDP),(DST-PORT,{faceit.UdpProbePort}),(IP-CIDR,{cidr},no-resolve)),{local}");
         }
 
         list.Add($"AND,((PROCESS-NAME,{faceit.ServiceProcessName}),(NETWORK,UDP),(DST-PORT,{faceit.UdpProbePort})),{farTarget}");
@@ -180,7 +184,7 @@ public static partial class MihomoConfigGenerator
         list.Add($"DOMAIN-SUFFIX,{faceit.SiteDomain},{moscowTarget}");
         foreach (string directDomain in faceit.DirectDomains)
         {
-            list.Add($"DOMAIN-SUFFIX,{directDomain},DIRECT");
+            list.Add($"DOMAIN-SUFFIX,{directDomain},{local}");
         }
 
         return [.. list];
@@ -197,11 +201,9 @@ public static partial class MihomoConfigGenerator
         (string.Equals(groupName, ProbeSelectGroupName, StringComparison.Ordinal) ||
          groupName.StartsWith(ProbeSelectGroupName + "-", StringComparison.Ordinal));
 
+    // Do not redirect the whole Google network or unrelated IDEs through the web calibration.
     public static readonly string[] SmartGoogleAiProcesses =
     [
-        "Antigravity.exe",
-        "language_server.exe",
-        "language_server_windows_x64.exe",
         "Gemini.exe",
         "GeminiAppLauncher.exe",
         "GeminiConnector.exe"
@@ -210,28 +212,8 @@ public static partial class MihomoConfigGenerator
     public static readonly string[] SmartGoogleAiDomains =
     [
         "gemini.google.com",
-        "aistudio.google.com",
-        "notebooklm.google.com",
-        "labs.google",
-        "google.com",
-        "google.ru",
-        "ogs.google.com",
-        "accounts.google.com",
         "generativelanguage.googleapis.com",
-        "proactivebackend-pa.googleapis.com",
-        "alkalimining-pa.googleapis.com",
-        "robinfrontend-pa.googleapis.com",
-        "aisandbox-pa.googleapis.com",
-        "geller-pa.googleapis.com",
-        "gemini.gstatic.com",
-        "antigravity.google",
-        "antigravity-pa.googleapis.com",
-        "cloudcode-pa.googleapis.com",
-        "daily-cloudcode-pa.googleapis.com",
-        "autopush-cloudcode-pa.googleapis.com",
-        "oauth2.googleapis.com",
-        "gstatic.com",
-        "googleapis.com"
+        "gemini.gstatic.com"
     ];
 
     private static readonly ISerializer YamlSerializer = new SerializerBuilder()
@@ -402,7 +384,7 @@ public static partial class MihomoConfigGenerator
         List<string> bootstrapDns = [];
         HashSet<string> bootstrapSeen = new(StringComparer.OrdinalIgnoreCase);
         IEnumerable<string> bootstrapCandidates = wfpGuardActive
-            ? profileBootstrap.Concat(dnsCatalog.DefaultBootstrap)
+            ? GuardProtocol.Resolvers.Select(ip => $"https://{ip}/dns-query")
             : regionalDns.BootstrapServers.Concat(profileBootstrap).Concat(dnsCatalog.DefaultBootstrap);
         foreach (string ip in bootstrapCandidates)
         {
@@ -672,6 +654,9 @@ public static partial class MihomoConfigGenerator
 
     public static string NormalizeProcessName(string raw) =>
         CoreConfigSchema.NormalizeProcessName(raw);
+
+    public static string NormalizeProcessPath(string raw) =>
+        CoreConfigSchema.NormalizeProcessPath(raw);
 
     public static string NormalizeDomain(string raw) =>
         CoreConfigSchema.NormalizeDomain(raw);

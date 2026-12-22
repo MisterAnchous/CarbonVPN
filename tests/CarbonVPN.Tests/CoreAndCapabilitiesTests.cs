@@ -11,6 +11,7 @@ using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Xunit;
+using YamlDotNet.RepresentationModel;
 
 namespace CarbonVPN.Tests;
 
@@ -52,9 +53,55 @@ public sealed class CoreAndCapabilitiesTests
         Assert.Contains(version, buildMd, StringComparison.Ordinal);
         Assert.Contains(commit, buildMd, StringComparison.Ordinal);
 
-        string ciYml = File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"));
-        Assert.Contains(goVersion, ciYml, StringComparison.Ordinal);
-        Assert.Contains("Test-CarbonForkUpdate.ps1", ciYml, StringComparison.Ordinal);
+        foreach (var (file, job) in new[] { ("ci.yml", "build-and-test"), ("release.yml", "build-and-attest") })
+        {
+            string workflow = File.ReadAllText(Path.Combine(root, ".github", "workflows", file));
+            Assert.True(RunsPinnedGoTests(workflow, job, goVersion), file);
+        }
+    }
+
+    private static bool RunsPinnedGoTests(string workflow, string job, string goVersion)
+    {
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(workflow));
+        var steps = (YamlSequenceNode)yaml.Documents.Single().RootNode["jobs"][job]["steps"];
+        bool pinned = false;
+        foreach (var step in steps.Children.Cast<YamlMappingNode>())
+        {
+            bool required = !step.Children.ContainsKey("if") && !step.Children.ContainsKey("continue-on-error");
+            if (step.Children.TryGetValue("uses", out var uses) &&
+                uses.ToString().StartsWith("actions/setup-go@", StringComparison.Ordinal))
+            {
+                pinned = required && step.Children.TryGetValue("with", out var options) &&
+                    options is YamlMappingNode map && map.Children.TryGetValue("go-version", out var version) &&
+                    version.ToString() == goVersion;
+            }
+            if (pinned && required && step.Children.TryGetValue("run", out var run) &&
+                run.ToString().Trim() == @".\scripts\Test-CarbonForkUpdate.ps1")
+                return true;
+        }
+        return false;
+    }
+
+    [Fact]
+    public void GoWorkflowCheckRejectsCommentsWrongToolchainAndOptionalSteps()
+    {
+        const string workflow = """
+            jobs:
+              check:
+                steps:
+                  - uses: actions/setup-go@pinned
+                    with: { go-version: '1.2.3' }
+                  - name: test
+                    run: |
+                      .\scripts\Test-CarbonForkUpdate.ps1
+            """;
+        static bool Valid(string input) => RunsPinnedGoTests(input, "check", "1.2.3");
+        Assert.True(Valid(workflow));
+        Assert.False(Valid(workflow.Replace(@".\scripts", @"# .\scripts")));
+        Assert.False(Valid(workflow.Replace("1.2.3", "1.2.4") + "\n# 1.2.3"));
+        Assert.False(Valid(workflow.Replace("name: test", "if: false")));
+        Assert.False(Valid(workflow.Replace("name: test", "continue-on-error: true")));
     }
 
     public static IEnumerable<object?[]> CapabilityMatrixCases()

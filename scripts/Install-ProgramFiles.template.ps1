@@ -16,7 +16,6 @@ $script:taskBackupXml = $null
 $script:shortcutBackups = @()
 $script:previousProfile = $null
 $script:serviceWasInstalled = $false
-$script:serviceInstalledByUpdate = $false
 
 function Log([string]$m) {
     $line = '{0:HH:mm:ss} {1}' -f (Get-Date), $m
@@ -35,6 +34,8 @@ foreach ($line in ($selfText -split "`r?`n")) {
 }
 
 $writeMask = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, DeleteSubdirectoriesAndFiles, Delete, ChangePermissions, TakeOwnership'
+$writeMask = [int]$writeMask -bor 0x50000000 # GENERIC_WRITE and GENERIC_ALL
+$installerSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 $adminSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
 $systemSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-18')
 $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -60,16 +61,25 @@ function Test-TreeHashes([string]$dir, [string]$label) {
     Log "$label`: $($manifest.Count) файлов совпадают с манифестом SHA-256."
 }
 
+function Get-StartupArguments($action) {
+    if ($action.Arguments -notin '--start-on-launch', '--start-on-launch --minimized') {
+        throw 'Неожиданные аргументы задачи CarbonVPN.'
+    }
+    return $action.Arguments
+}
+
 function Test-InstallAcl {
     $items = @(Get-Item -LiteralPath $installDir -Force) + @(Get-ChildItem -LiteralPath $installDir -Recurse -Force)
     foreach ($item in $items) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Ссылка в каталоге установки.' }
         $acl = Get-Acl -LiteralPath $item.FullName
-        $owner = Get-Sid (New-Object Security.Principal.NTAccount($acl.Owner))
-        if ($owner -ne $adminSid -and $owner -ne $systemSid) { throw "Неверный владелец $($acl.Owner): $($item.FullName)" }
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+        if ($owner -notin $adminSid,$systemSid,$installerSid) { throw "Неверный владелец $($acl.Owner): $($item.FullName)" }
         foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
             if ($ace.AccessControlType -ne 'Allow') { continue }
-            if (($ace.FileSystemRights -band $writeMask) -eq 0) { continue }
-            if ($ace.IdentityReference -ne $adminSid -and $ace.IdentityReference -ne $systemSid) {
+            if ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+            if (([int]$ace.FileSystemRights -band $writeMask) -eq 0) { continue }
+            if ($ace.IdentityReference -notin $adminSid,$systemSid,$installerSid) {
                 throw "Право записи у $($ace.IdentityReference): $($item.FullName)"
             }
         }
@@ -178,48 +188,102 @@ function Test-ProfileFiles([switch]$Capture, [switch]$Compare) {
 
 # Keep a rollback copy only in this process, never in the installation,
 # temporary folder or log. A successful migration removes the two old files.
+function Get-ProfileFileNames {
+    foreach ($root in @($dataDir, (Join-Path $dataDir 'profiles'))) {
+        if ((Test-Path -LiteralPath $root) -and ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'В папке данных обнаружена ссылка.'
+        }
+    }
+    'subscription.dat', 'subscription_cache.yaml', 'config.json.bak', 'config.json.sha256',
+        'hwid_seed.dat', 'hwid_seed.dat.bak', 'hwid_seed.dat.renewed'
+    $profiles = Join-Path $dataDir 'profiles'
+    if (Test-Path -LiteralPath $profiles -PathType Container) {
+        Get-ChildItem -LiteralPath $profiles -File -Force -Filter '*.dat*' |
+            Where-Object { $_.Name -match '^[0-9a-f]{32}\.dat(\.bak)?$' } | ForEach-Object { 'profiles\' + $_.Name }
+    }
+    'config.json'
+}
+
 function Save-ProfileForRollback {
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
-    Test-ProfileFiles -Capture
-    $snapshot = [ordered]@{}
-    $profiles = Join-Path $dataDir 'profiles'
-    $files = @('subscription.dat', 'subscription_cache.yaml', 'config.json.bak', 'config.json.sha256',
-        'hwid_seed.dat', 'hwid_seed.dat.bak', 'hwid_seed.dat.renewed')
-    if (Test-Path -LiteralPath $profiles -PathType Container) {
-        $files += @(Get-ChildItem -LiteralPath $profiles -File -Filter '*.dat*' |
-            Where-Object { $_.Name -match '^[0-9a-f]{32}\.dat(\.bak)?$' } | ForEach-Object { 'profiles\' + $_.Name })
-    }
-    foreach ($rel in ($files + 'config.json')) {
-        $path = Join-Path $dataDir $rel
-        if ([IO.File]::Exists($path)) { $snapshot[$rel] = [IO.File]::ReadAllBytes($path) }
-    }
-    if (-not $snapshot.Contains('config.json')) { throw 'Не удалось сохранить параметры для отката.' }
-    $script:previousProfile = $snapshot
+    $lease = [IO.File]::Open((Join-Path $dataDir 'config.json.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        $snapshot = [ordered]@{}
+        foreach ($rel in Get-ProfileFileNames) {
+            $path = Join-Path $dataDir $rel
+            if (![IO.File]::Exists($path)) { continue }
+            if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Недопустимая ссылка в данных.' }
+            $snapshot[$rel] = [IO.File]::ReadAllBytes($path)
+        }
+        if (-not $snapshot.Contains('config.json')) { throw 'Не удалось сохранить параметры для отката.' }
+        Test-ProfileFiles -Capture
+        $script:previousProfile = $snapshot
+    } finally { $lease.Dispose() }
 }
 
 function Restore-PreviousProfile {
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
     if (-not $script:previousProfile) { return }
-    foreach ($rel in $script:previousProfile.Keys) {
-        if ($rel -notmatch '^(config\.json(\.bak|\.sha256)?|subscription\.dat|subscription_cache\.yaml|hwid_seed\.dat(\.bak|\.renewed)?|profiles\\[0-9a-f]{32}\.dat(\.bak)?)$') {
-            throw 'Недопустимое имя файла при восстановлении.'
+    $lease = [IO.File]::Open((Join-Path $dataDir 'config.json.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    $changes = [Collections.Generic.List[object]]::new()
+    $committed = $false
+    try {
+        # Preflight every destination and stage all bytes before changing the first one.
+        $names = @($script:previousProfile.Keys) + @(Get-ProfileFileNames)
+        foreach ($rel in @($names | Where-Object { $_ -ne 'config.json' } | Sort-Object -Unique) + 'config.json') {
+            if ($rel -notmatch '^(config\.json(\.bak|\.sha256)?|subscription\.dat|subscription_cache\.yaml|hwid_seed\.dat(\.bak|\.renewed)?|profiles\\[0-9a-f]{32}\.dat(\.bak)?)$') {
+                throw 'Недопустимое имя файла при восстановлении.'
+            }
+            $path = Join-Path $dataDir $rel
+            $present = [IO.File]::Exists($path)
+            $wanted = $script:previousProfile.Contains($rel)
+            if (!$present -and !$wanted) { continue }
+            if ($present -and ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Недопустимая ссылка в данных.'
+            }
+            $parent = Split-Path -Parent $path
+            [void][IO.Directory]::CreateDirectory($parent)
+            $tmp = Join-Path $parent ('cvpn-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+            $row = [pscustomobject]@{ Path=$path; Rel=$rel; Tmp=$tmp; Undo="$tmp.undo"; Handle=$null; Moved=$false; Replaced=$false }
+            $changes.Add($row)
+            if ($present) { $row.Handle = [IO.File]::Open($path, 'Open', 'ReadWrite', 'Delete') }
+            if ($wanted) {
+                $out = [IO.File]::Open($tmp, 'CreateNew', 'Write', 'None')
+                try {
+                    $bytes = $script:previousProfile[$rel]
+                    $out.Write($bytes, 0, $bytes.Length)
+                    $out.Flush($true)
+                } finally { $out.Dispose() }
+            }
         }
-        $path = Join-Path $dataDir $rel
-        $parent = Split-Path -Parent $path
-        [void][IO.Directory]::CreateDirectory($parent)
-        if ((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw 'Недопустимый каталог восстановления.'
+        foreach ($row in $changes) {
+            if ($row.Handle) { [IO.File]::Move($row.Path, $row.Undo); $row.Moved = $true }
+            if ($script:previousProfile.Contains($row.Rel)) {
+                [IO.File]::Move($row.Tmp, $row.Path)
+                $row.Replaced = $true
+                if (![Collections.StructuralComparisons]::StructuralEqualityComparer.Equals(
+                    [IO.File]::ReadAllBytes($row.Path), $script:previousProfile[$row.Rel])) {
+                    throw 'Не совпадает содержимое восстановленного файла.'
+                }
+            }
         }
-        $tmp = Join-Path $parent ('cvpn-' + [Guid]::NewGuid().ToString('N') + '.tmp')
-        try {
-            [IO.File]::WriteAllBytes($tmp, $script:previousProfile[$rel])
-            if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [NullString]::Value) }
-            else { [IO.File]::Move($tmp, $path) }
+        Test-ProfileFiles -Compare
+        $committed = $true
+    } finally {
+        $cleanupFailed = $false
+        $changes.Reverse()
+        foreach ($row in $changes) {
+            try {
+                if ($row.Handle) { $row.Handle.Dispose() }
+                if (!$committed) {
+                    if ($row.Replaced) { [IO.File]::Delete($row.Path) }
+                    if ($row.Moved) { [IO.File]::Move($row.Undo, $row.Path) }
+                } elseif ($row.Moved) { [IO.File]::Delete($row.Undo) }
+                if ([IO.File]::Exists($row.Tmp)) { [IO.File]::Delete($row.Tmp) }
+            } catch { $cleanupFailed = $true }
         }
-        finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
-    }
-    foreach ($rel in 'config.json.bak', 'config.json.sha256') {
-        if (-not $script:previousProfile.Contains($rel)) { [IO.File]::Delete((Join-Path $dataDir $rel)) }
+        $lease.Dispose()
+        if ($cleanupFailed) { throw 'Не удалось завершить восстановление файлов профиля.' }
     }
     Log 'Настройки и подписки прежней версии восстановлены.'
 }
@@ -457,8 +521,8 @@ try {
         }
         $action = $task.Actions[0]
         Log "Задача сейчас: $($action.Execute) $($action.Arguments) (RunLevel=$($task.Principal.RunLevel))"
-        if ($action.Arguments -ne '--start-on-launch --minimized') { throw "Неожиданные аргументы задачи: '$($action.Arguments)'" }
-        $previousExe = $action.Execute
+        $startupArgs = Get-StartupArguments $action
+        $previousExe = $action.Execute.Trim('"')
         if ($previousExe -ine $newExe -and $previousExe -ine $distExe) { throw 'Неизвестный путь задачи CarbonVPN.' }
         if ($task.State -eq 'Disabled') { throw 'Задача CarbonVPN отключена.' }
     } elseif ($runValue) {
@@ -527,7 +591,6 @@ try {
     [IO.Directory]::Move($stageDir, $installDir)
     $installedNew = $true
     Invoke-ServiceMaintenance '--install-service'
-    $script:serviceInstalledByUpdate = -not $script:serviceWasInstalled
 
     Step '6. Проверка автозапуска и ярлыков'
     if ($task -and ($previousExe -ine $newExe -or $task.Principal.RunLevel -ne 'Limited')) {
@@ -539,11 +602,11 @@ try {
         $task.Principal.RunLevel = 'Limited'
         Set-ScheduledTask -InputObject $task | Out-Null
         $check = Get-ScheduledTask -TaskPath '\' -TaskName $taskName
-        if ($check.Actions[0].Execute -ne $newExe -or $check.Actions[0].Arguments -ne '--start-on-launch --minimized' -or $check.Actions[0].WorkingDirectory -ne $installDir) {
+        if ($check.Actions[0].Execute -ne $newExe -or $check.Actions[0].Arguments -ne $startupArgs -or $check.Actions[0].WorkingDirectory -ne $installDir) {
             throw 'Задача после изменения не совпадает с ожидаемой.'
         }
         if ($check.Principal.RunLevel -ne 'Limited') { throw 'Не удалось перевести задачу автозапуска в непривилегированный режим (Limited).' }
-        Log "Задача: $newExe --start-on-launch --minimized (RunLevel=$($check.Principal.RunLevel))."
+        Log "Задача: $newExe $startupArgs (RunLevel=$($check.Principal.RunLevel))."
     }
     if ($previousExe -ine $newExe) {
         $shell = New-Object -ComObject WScript.Shell
@@ -584,15 +647,20 @@ catch {
         try {
             if ($installedNew) {
                 Stop-CarbonClient $newExe
-                if ($script:serviceInstalledByUpdate) { Invoke-ServiceMaintenance '--uninstall' }
-                elseif ($script:serviceWasInstalled) { Invoke-ServiceMaintenance '--prepare-update' }
+                Suspend-CarbonServiceForRollback $installDir $script:serviceWasInstalled
                 Wait-InstallFilesUnlocked
                 [IO.Directory]::Move($installDir, $stageDir)
             }
             if ($savedOld) { [IO.Directory]::Move($backupDir, $installDir) }
-            if ($installedNew) { Restore-PreviousProfile }
-            if ($script:serviceWasInstalled) { Invoke-ServiceMaintenance '--resume' }
+            $recoveryErrors = @()
+            if ($script:serviceWasInstalled) {
+                try { Invoke-ServiceMaintenance '--install-service' } catch { $recoveryErrors += $_.Exception.Message }
+            }
+            if ($installedNew) {
+                try { Restore-PreviousProfile } catch { $recoveryErrors += $_.Exception.Message }
+            }
             if ($script:taskBackupXml -or $script:shortcutBackups.Count) { Restore-Switch }
+            if ($recoveryErrors.Count) { throw ($recoveryErrors -join ' / ') }
             if (Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue) {
                 Start-ScheduledTask -TaskPath '\' -TaskName $taskName
             } elseif (Test-Path -LiteralPath $previousExe -PathType Leaf) {

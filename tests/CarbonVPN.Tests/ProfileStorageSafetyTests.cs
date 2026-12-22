@@ -114,6 +114,49 @@ public class ProfileStorageSafetyTests
         finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AReadableCopyFromAnotherProfileOrGenerationCannotReplaceTheActualSource(bool sameProfile)
+    {
+        var dir = Directory.CreateTempSubdirectory("profile-copy-");
+        try
+        {
+            var catalog = new SubscriptionCatalog(dir.FullName);
+            CatalogEntry Write(SubscriptionProfile profile, int port)
+            {
+                string body = $"proxies:\n  - {{name: Voice, type: http, server: 127.0.0.2, port: {port}}}";
+                return catalog.Stage(SubscriptionCatalog.Create(profile, new SourcePayload("", body),
+                    SubscriptionPipeline.Default.Parse(body).Nodes, new()));
+            }
+            var owner = Write(new(), 11201);
+            var other = Write(sameProfile ? owner.Profile : new(), 11202);
+            string FileName(CatalogEntry entry) => Path.Combine(dir.FullName, "profiles", entry.Profile.Revision + ".dat");
+            string original = FileName(owner);
+            byte[] expected = File.ReadAllBytes(original);
+            byte[] different = File.ReadAllBytes(FileName(other));
+
+            // A healthy primary must repair even a readable, valid but unrelated backup.
+            File.WriteAllBytes(original + ".bak", different);
+            Assert.Equal(11201, Assert.Single(catalog.Load(owner.Profile).Nodes).Port);
+            Assert.Equal(expected, File.ReadAllBytes(original + ".bak"));
+            // If the primary was swapped, recover the original from its own copy.
+            File.WriteAllBytes(original, different);
+            Assert.Equal(11201, Assert.Single(catalog.Load(owner.Profile).Nodes).Port);
+            Assert.Equal(expected, File.ReadAllBytes(original));
+            // Never boot two copies of a previous revision under the current identity.
+            File.WriteAllBytes(original, different);
+            File.WriteAllBytes(original + ".bak", different);
+            var blocked = catalog.Load(owner.Profile);
+            Assert.Empty(blocked.Nodes);
+            Assert.Null(blocked.Source);
+            Assert.Equal("invalid", blocked.StorageStatus);
+            Assert.Equal(11202, Assert.Single(catalog.Load(other.Profile).Nodes).Port);
+            Assert.Null(catalog.Load(owner.Profile with { Id = Guid.NewGuid().ToString("N") }).Source);
+        }
+        finally { dir.Delete(true); }
+    }
+
     [Fact]
     public void MissingRecordedRevision_IsNotAnUnlinkedProfile()
     {
@@ -121,5 +164,12 @@ public class ProfileStorageSafetyTests
         var profile = new SubscriptionProfile { Revision = Guid.NewGuid().ToString("N") };
         var entry = new SubscriptionCatalog(dir).Load(profile);
         Assert.False(entry.View.NeedsSource);
+        Assert.Equal("missing", entry.StorageStatus);
+        Assert.Null(entry.Source);
+        Assert.Empty(entry.Nodes);
+        Assert.Equal(0, entry.Profile.Meta.NodeCount);
+        Assert.False(string.IsNullOrWhiteSpace(entry.Profile.Meta.LastError));
+        Assert.Equal(profile.Revision, entry.Profile.Revision);
+        Assert.False(Directory.Exists(dir));
     }
 }

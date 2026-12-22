@@ -6,10 +6,11 @@ namespace CarbonVPN.Core.Services;
 // releases it on process exit. Do not remove the lock file between writers.
 internal static class DataFileLock
 {
-    internal static FileStream Acquire(string path)
+    internal static FileStream Acquire(string path, int maxWaitMs = 1500)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-        for (int attempt = 0; ; attempt++)
+        long deadline = Environment.TickCount64 + maxWaitMs;
+        for (int delay = 10; ; delay = Math.Min(100, 2 * delay))
         {
             try
             {
@@ -17,8 +18,9 @@ internal static class DataFileLock
             }
             catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33)
             {
-                if (attempt == 4) throw new IOException(AppLocalization.T("config.busy"), ex);
-                Thread.Sleep(10 << attempt);
+                long remaining = deadline - Environment.TickCount64;
+                if (remaining <= 0) throw new IOException(AppLocalization.T("config.busy"), ex);
+                Thread.Sleep((int)Math.Min(delay, remaining));
             }
         }
     }

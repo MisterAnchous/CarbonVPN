@@ -1,228 +1,237 @@
-import { useEffect, useRef, useState } from 'react';
-import { Check, Signal, Server, Gamepad2, Mic, Activity } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, ArrowDownToLine, Check, ChevronDown, ChevronRight, Crosshair, Gamepad2,
+  Globe, Info, LockKeyhole, Monitor, MousePointer2, RefreshCw, Search, WandSparkles } from 'lucide-react';
 import { bridge } from '../bridge';
-import { regions, type GameRequest, type GameResult, type GameStatus } from '../game';
+import type { GameRequest, GameStatus } from '../game';
 import { useI18n, type TranslationKey } from '../i18n';
 import { useDeepSleepBlocker } from '../motion';
-import type { AppStateSnapshot } from '../types';
-import { formatBytes } from '../utils/formatters';
-import { GameJournal, GameCosts, RegionPicker } from './GameJournal';
-import { VpsWizard } from './VpsWizard';
+import { pingGameList, pingTime, startPing, usePingRow } from '../ping';
+import type { AppStateSnapshot, ServerNodeDto } from '../types';
+import { formatBytes, formatPing, formatUpdatedTime, getPingTone, stripFlagEmojis } from '../utils/formatters';
+import { serverId } from '../utils/servers';
+import { CountryFlag } from './CountryFlag';
+import { Dialog } from './Controls';
 
-type Props = { state: AppStateSnapshot; openProfiles: () => void };
-const statusKey = (key: string) => ('game.' + key) as TranslationKey;
+const background = ['steam.exe', 'EpicGamesLauncher.exe', 'Battle.net.exe', 'EADesktop.exe', 'UbisoftConnect.exe',
+  'qbittorrent.exe', 'OneDrive.exe', 'Dropbox.exe', 'chrome.exe', 'msedge.exe', 'firefox.exe'];
+const key = (name: string) => ('game.' + name) as TranslationKey;
+const appName = (name: string) => name.replace(/\.exe$/i, '').replace(/^./, c => c.toUpperCase());
+const label = (n: ServerNodeDto) => stripFlagEmojis(n.name);
+const detail = (n: ServerNodeDto) => [n.providerTitle, n.protocol.toUpperCase()].filter(Boolean).join(' · ');
 
-export function GameView({ state, openProfiles }: Props) {
+function Ping({ node, showTime = false }: { node: ServerNodeDto; showTime?: boolean }) {
+  const { t, language } = useI18n();
+  const result = usePingRow(serverId(node));
+  const stamp = showTime ? pingTime(serverId(node)) : undefined;
+  if (typeof result === 'string') return <span className="testing" aria-busy />;
+  const ms = result === undefined ? node.pingMs : result;
+  return <><b className={'ping ' + getPingTone(ms)}>{formatPing(ms, language)}</b>
+    {showTime && stamp && !!ms && <span className="push">{t('game.updated', { time: formatUpdatedTime(stamp, language) })}</span>}</>;
+}
+
+export function GameView({ state, openProfiles }: { state: AppStateSnapshot; openProfiles: () => void }) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<'before' | 'history' | 'price'>('before');
   const [status, setStatus] = useState<GameStatus>();
-  const [region, setRegion] = useState<string>(regions[0]);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [source, setSource] = useState('all');
-  const [result, setResult] = useState<GameResult>();
-  const [message, setMessage] = useState('');
   const [busy, setBusy] = useState('');
-  const [vps, setVps] = useState(false);
+  const [message, setMessage] = useState('');
+  const [manual, setManual] = useState(!!state.gameServer && !state.gameRegion);
+  const [picker, setPicker] = useState(false);
+  const [region, setRegion] = useState(state.gameRegion || '');
+  const [choice, setChoice] = useState(state.gameServer || '');
+  const [query, setQuery] = useState('');
+  const [limit, setLimit] = useState(false);
   const [process, setProcess] = useState(state.gamePriority?.process ?? 'steam.exe');
   const [down, setDown] = useState(String(state.gamePriority?.download ?? 10));
-  const [up, setUp] = useState(String(state.gamePriority?.upload ?? 2));
-  const [expand, setExpand] = useState(false);
-  const [cancel, setCancel] = useState(false);
+  const [up, setUp] = useState(String(state.gamePriority?.upload ?? 0));
+  const [demo, setDemo] = useState<string | null>(null);
+  const preview = !bridge.isNativeHost || state.isPreviewMode || state.isSelfTestMode;
   const pending = useRef(false);
   const polling = useRef<Promise<void> | null>(null);
   const mounted = useRef(true);
   useDeepSleepBlocker(!!busy);
-  const game = state.gameServer;
-  const preview = !bridge.isNativeHost || state.isPreviewMode;
-  const eligible = state.servers.filter(n => n.id && (preview ? n.carriesUdp : status?.eligible.includes(n.id)));
-  const options = eligible.filter(n => source === 'all' || (source === 'vps' ? n.isPersonalServer : !n.isPersonalServer));
-  const names = new Map(state.servers.map(n => [n.id, n.name]));
-  const name = (id: string) => names.get(id) ?? (id === 'DIRECT' || id === 'REJECT' ? id : t('game.missing'));
-  const current = game || status?.primary;
+  const game = preview ? demo : state.gameServer;
+  const locked = !!status?.playing;
+  const issue = preview ? '' : status?.issue;
+  const available = useMemo(() => {
+    const ids = new Set(status?.eligible);
+    return state.servers.filter(n => preview ? n.carriesUdp !== false : ids.has(serverId(n)));
+  }, [state.servers, preview, status]);
+  const names = available.map(serverId);
+  const regions = [...new Set(available.map(n => status?.areas?.[serverId(n)] || 'eu'))];
+  const area = region || (regions.includes('eu') ? 'eu' : regions[0]) || 'eu';
+  const selected = available.find(n => serverId(n) === choice) ?? available[0];
+  const observed = status?.route;
+  const current = state.servers.find(n => serverId(n) === (observed || game));
+  const connected = locked && !!observed && !!current && !status?.stalled;
+  const results = available.filter(n => [n.name, n.providerTitle, n.protocol, n.countryNameRu, n.countryCode]
+    .some(s => s?.toLowerCase().includes(query.trim().toLowerCase())));
+  const disabled = !!busy || locked;
+  const priority = state.gamePriority;
 
   useEffect(() => {
     mounted.current = true;
-    if (preview || tab !== 'before') return;
+    if (preview) return;
     let valid = true;
-    const fetch = () => {
+    function poll() {
       if (pending.current || polling.current || document.hidden) return;
       polling.current = bridge.game('status').then(r => {
-        if (valid && r.status) setStatus(r.status);
-        if (valid && r.state === 'failed') { setStatus(undefined); setMessage('failed'); }
+        if (valid) setStatus(r.status);
+        if (valid && r.state === 'failed') setMessage('failed');
       }).catch(() => { if (valid) setMessage('failed'); }).finally(() => { polling.current = null; });
-    };
-    fetch();
-    const timer = window.setInterval(fetch, 3000);
+    }
+    poll();
+    const timer = window.setInterval(poll, 3000);
     return () => { valid = false; clearInterval(timer); };
-  }, [tab, preview, state.coreRunning, game]);
-
+  }, [preview, state.coreRunning, game]);
   useEffect(() => () => {
     mounted.current = false;
     if (pending.current) void bridge.game('cancel').catch(() => undefined);
   }, []);
-
+  const pingScope = names.join('\0');
   useEffect(() => {
-    if (!status || !eligible.length) return;
-    setSelected(old => {
-      const retained = old.filter(id => status.eligible.includes(id));
-      return retained.length ? retained : current && status.eligible.includes(current) ? [current] : [];
-    });
-  }, [status?.eligible.join('/'), current]);
+    if (picker && pingScope && !locked && !state.isPreviewMode && !state.isSelfTestMode)
+      return pingGameList(pingScope.split('\0'));
+  }, [picker, locked, pingScope, state.isPreviewMode, state.isSelfTestMode]);
 
   async function run(action: string, options: GameRequest = {}) {
     if (pending.current) return;
+    if (preview) {
+      if (action === 'priority') { setMessage('preview'); return; }
+      setDemo(action === 'reset' ? null : options.server || names[0] || null);
+      setPicker(false);
+      return;
+    }
     pending.current = true;
     setBusy(action);
-    setCancel(false);
     setMessage('');
-    if (action === 'measure') setResult(undefined);
     try {
       await polling.current;
       if (!mounted.current) return;
       const response = await bridge.game(action, options);
       if (response.status) setStatus(response.status);
-      if (response.scores) setResult(response);
-      else {
-        setMessage(response.state);
-        if (['applied', 'reset', 'expired'].includes(response.state)) setResult(undefined);
-      }
+      if (response.state === 'applied' || response.state === 'reset') {
+        setPicker(false);
+        if (response.state === 'applied') {
+          const snapshot = await bridge.getState();
+          const id = snapshot.gameServer;
+          setChoice(id || '');
+          if (id && !snapshot.servers.find(n => serverId(n) === id)?.pingMs) void startPing([id]);
+        }
+      } else if (response.state === 'priority') setLimit(false);
+      else setMessage(response.state);
     } catch { setMessage('failed'); }
     finally { pending.current = false; setBusy(''); }
   }
 
-  const issue = preview ? 'preview' : status?.issue;
-  const ms = (value: number) => t('common.ms', { value });
-  return <div className="game-view space-y-4 pb-8" data-testid="game-view">
-    <div className="flex items-center justify-between gap-3 flex-wrap">
-      <h1 className="text-lg font-bold">{t('game.title')} · CS2</h1>
-      <div className="segmented">
-        {(['before', 'history', 'price'] as const).map(item =>
-          <button key={item} disabled={!!busy} aria-pressed={tab === item} data-game-tab={item}
-            onClick={() => setTab(item)}>{t(statusKey(item))}</button>)}
-      </div>
-    </div>
-    {tab === 'before' && <>
-      <section className="material tool-panel">
-        <div className="game-presence">
-          <div><Gamepad2 size={18} /><strong>CS2</strong>
-            <span className={status?.cs2 || status?.playing ? 'tool-ok' : 'muted'}>
-              {t(status?.playing ? 'game.traffic' : status?.cs2 ? 'game.found' : 'game.idle')}</span>
-            {status?.playing && <span>{formatBytes(status.gameBytes)}</span>}
-          </div>
-          <div><Mic size={16} /><strong>Discord</strong>
-            <span className={status?.discord || status?.voice ? 'tool-ok' : 'muted'}>
-              {t(status?.voice ? 'game.traffic' : status?.discord ? 'game.found' : 'game.idle')}</span>
-            {status?.voice && <span>{formatBytes(status.voiceBytes)}</span>}
-          </div>
+  function showManual() {
+    setManual(true);
+    setPicker(true);
+    setQuery('');
+    setMessage('');
+    setChoice(game || status?.primary || '');
+  }
+  const action = () => manual ? selected && run('manual', { server: serverId(selected) }) : run('auto', { region: area });
+  const changing = !!game && (!manual && state.gameRegion !== area || manual && picker);
+  const primary = status?.primary || state.activeMainNode;
+  const primaryNode = state.servers.find(n => serverId(n) === primary);
+  const primaryLabel = primaryNode ? label(primaryNode) : t('game.normal');
+  return <div className="studio game-view" data-testid="game-view">
+    <div className="row top"><h1>{t('game.title')}</h1>
+      {locked && <span className="sm row push"><LockKeyhole size={15}/>{t('game.during')}</span>}</div>
+    <div className="stack">
+      <section className="card">
+        <div className="row banner gap16"><div className="icon"><Crosshair size={26}/></div>
+          <div><h2>Counter-Strike 2</h2><small>{t(status?.cs2 || locked ? 'game.live' : 'game.closed')}</small></div>
+          <div className="row push"><b>{t('game.separate')}</b>
+            <button className={'toggle' + (game ? ' on' : '')} role="switch" aria-checked={!!game} aria-label={t('game.separate')}
+              disabled={disabled || (!game && (!!issue || !selected || (!manual && !regions.includes(area))))}
+              onClick={() => game ? void run('reset') : void action()}/></div>
         </div>
-        <div className="game-route">
-          <div>
-            <p className="muted">{t('game.selected')}</p>
-            <strong>{game ? name(game) : t('game.normal')}</strong>
-            {status?.route && <p className="tool-ok">{t('game.observed', { server: name(status.route) })}</p>}
-          </div>
-          {!!game && <button className="soft" disabled={!!busy || status?.playing}
-            onClick={() => void run('reset')}>{t('game.restore')}</button>}
+        <div className="selection">
+          <div><span className="caption">{t('game.mode')}</span>
+            <div className="seg">
+              <button disabled={disabled} aria-pressed={!manual} onClick={() => {setManual(false);setPicker(false);setMessage('');}}>
+                <WandSparkles size={16}/>{t('game.auto')}</button>
+              <button disabled={disabled} aria-pressed={manual} data-testid="game-manual" onClick={showManual}>
+                <MousePointer2 size={16}/>{t('game.manual')}</button>
+            </div></div>
+          <div><span className="caption">{t(manual ? 'game.exit' : 'game.area')}</span>
+            {manual ? <button disabled={disabled} className="field" onClick={() => picker ? setPicker(false) : showManual()}>
+              {selected && <CountryFlag code={selected.countryCode}/>}<span className="truncate">{selected ? label(selected) : t('game.pick')}</span>
+              <ChevronDown size={16} className={picker ? 'rotate-180' : ''}/></button> :
+              <label className="field"><Globe size={17}/><select aria-label={t('game.area')} disabled={disabled} value={area}
+                onChange={e => setRegion(e.target.value)}>
+                {[...new Set([area,...regions])].map(a => <option key={a} value={a}>{t(key(a))}</option>)}
+              </select><ChevronDown size={16}/></label>}</div>
+          {locked ? <span className="btn"><LockKeyhole size={15}/>{t('game.locked')}</span> :
+            <button data-testid="game-apply" className={'btn ' + (!game || changing ? 'primary' : '')}
+              disabled={disabled || !!issue || !selected || (!manual && !regions.includes(area))}
+              onClick={() => manual && game && !picker ? showManual() : void action()}>
+              {!!game && !manual && !changing && <RefreshCw size={15}/>}
+              {t(busy ? 'game.searching' : changing ? 'common.apply' : !game ? 'game.enable' : manual ? 'game.pick' : 'game.try')}</button>}
         </div>
-        <p className="muted">{t('game.rulePriority')}</p>
-        {status?.stalled && <p className="error-box">{t('game.stalled')}</p>}
-        {game && status && !status.eligible.includes(game) && <p className="error-box">{t('game.blocked')}</p>}
-        {issue && <p role="status" className="muted">{t(statusKey(issue))}</p>}
-        {(!state.servers.length || !eligible.length) && <div className="flex flex-wrap gap-2">
-          <button className="soft" onClick={openProfiles}>{t('game.add')}</button>
-          <button className="soft" onClick={() => setVps(true)}><Server size={15} />{t('vps.title')}</button>
-        </div>}
       </section>
-      {!!state.servers.length && !status?.playing && <section className="material tool-panel">
-        <div className="game-route">
-          <h2>{t('game.compare')}</h2>
-          <RegionPicker region={region} change={r => { setRegion(r); setResult(undefined); }} disabled={!!busy} />
+      {busy && busy !== 'priority' && <button className="soft" onClick={() => void bridge.game('cancel')}>{t('common.cancel')}</button>}
+      {((issue && !locked) || message) && <div role="status" className="row sm">
+        <Info size={15}/>{t(key(message || issue!))}
+        {!state.servers.length && <button className="btn push" onClick={openProfiles}>{t('game.add')}</button>}</div>}
+      {status?.stalled && <p className="error-box">{t('game.stalled')}</p>}
+      {game && !preview && status && !names.includes(game) && <p className="error-box">{t('game.blocked')}</p>}
+      {picker && !locked ? <>
+        <section className="card picker"><div className="row">
+          <label className="field stretch"><Search size={16}/><input value={query} type="search"
+            placeholder={t('game.search')} onChange={e=>setQuery(e.target.value)}/></label>
+          <button className="btn" disabled={disabled || !!state.isPreviewMode || !!state.isSelfTestMode}
+            onClick={() => void startPing(names)}><RefreshCw size={15}/>{t('game.refresh')}</button>
         </div>
-        <p className="muted">{t('game.scope')}</p>
-        <div className="game-route">
-          <div className="segmented">
-            {['all', 'subscription', 'vps'].map(mode =>
-              <button key={mode} disabled={!!busy} aria-pressed={source === mode}
-                onClick={() => { setSource(mode); setExpand(false); }}>{t(statusKey(mode))}</button>)}
+        {!results.length && <p className="sm">{t(query ? 'dashboard.serversEmptySearch' : 'game.none')}</p>}
+        {results.map(n => <button key={serverId(n)} className="server" disabled={disabled} aria-pressed={n===selected}
+          onClick={() => setChoice(serverId(n))}>
+          <CountryFlag code={n.countryCode}/><b className="truncate">{label(n)}</b>
+          <span className="sm truncate">{n.providerTitle}</span><span className="sm truncate">{n.protocol.toUpperCase()}</span>
+          <Ping node={n}/><span className="a">{n===selected && <Check size={18}/>}</span></button>)}</section>
+        <p className="sm row"><Info size={15}/>{t('game.manualHint')}</p>
+      </> : <>
+        <section className="card"><div className="inner">
+          <div className="row"><h3>{t(game || locked ? 'game.selected' : 'game.routeAfter')}</h3>
+            <span className={'push state '+(connected ? 'green' : 'dim')}>
+            {game || locked ? <><i className="point"/><span className="truncate">{connected ? t('game.active') : observed && !current ? observed :
+              game && !current ? t('game.missing') : t('game.picked')}</span></> :
+              <>{primaryNode && <CountryFlag code={primaryNode.countryCode}/>}
+                <span className="truncate" title={primaryLabel}>{t('game.now')} · {primaryLabel}</span></>}</span></div>
+          <div className="flow">
+            <div className="node"><div className="icon"><Monitor size={22}/></div><div><b>{t('game.pc')}</b><small>Windows</small></div></div>
+            <div className={'path '+(!current?'wait':'')}>{current && <label>{t(key(status?.areas?.[serverId(current)] || area))}</label>}</div>
+            <div className="node"><div className="icon titleicon">{current ? <CountryFlag code={current.countryCode}/> : <Globe size={22}/>}</div>
+              <div><b>{current ? label(current) : observed || (game ? t('game.missing') : manual && selected ? label(selected) : t(key(area)))}</b>
+                <small>{current ? detail(current) : t(manual ? 'game.manual' : 'game.auto')}</small></div></div>
+            <div className={'path '+(!connected?'wait':'')}/>
+            <div className="node"><div className="icon"><Gamepad2 size={23}/></div><div><b>CS2</b>
+              <small>{t(connected ? 'game.connected' : 'game.wait')}</small></div></div>
           </div>
-          <span className="muted">{t('game.chosen', { n: selected.length })}</span>
+          {!game && !locked && !manual && <p className="sm">{t('game.beforeHint')}</p>}
         </div>
-        <div className="game-servers">
-          {options.slice(0, expand ? options.length : 6).map(n => {
-            const id = n.id!;
-            const checked = selected.includes(id);
-            return <label key={id} title={n.providerTitle ?? ''}>
-              <input type="checkbox" checked={checked} disabled={!!busy || !checked && selected.length >= 4}
-                onChange={() => { setSelected(checked ? selected.filter(x => x !== id) : [...selected, id]); setResult(undefined); }} />
-              <span>{n.name}</span>
-              <small>{current === id ? t('game.current') : n.isPersonalServer ? 'VPS' : n.protocol}</small>
-            </label>;
-          })}
-          {!options.length && <span className="muted">{t('game.none')}</span>}
-        </div>
-        {options.length > 6 && !expand && <div><button className="soft" onClick={() => setExpand(true)}>
-          {t('game.more', { n: options.length - 6 })}</button></div>}
-        {source === 'vps' && <div><button className="soft" onClick={() => setVps(true)}><Server size={15} />{t('vps.title')}</button></div>}
-        {source !== 'all' && selected.some(id => !options.some(n => n.id === id)) &&
-          <p className="muted">{t('game.also')} · {selected.filter(id => !options.some(n => n.id === id)).map(name).join(', ')}</p>}
-        <div className="flex flex-wrap gap-2">
-          <button className="primary" data-testid="measure-game" disabled={!!busy || !!issue || !selected.length}
-            onClick={() => void run('measure', { region, servers: selected })}><Signal size={16} />
-            {t(busy === 'measure' ? 'game.testing' : 'game.test')}</button>
-          {busy === 'measure' && <button className="soft" disabled={cancel}
-            onClick={() => { setCancel(true); void bridge.game('cancel').catch(() => setMessage('failed')); }}>
-            {t('common.cancel')}</button>}
-        </div>
-        {result?.scores && <>
-          <div className="game-results" data-testid="game-results">
-            {result.scores.map(r => <div key={r.server} className="game-route">
-              <div>
-                <strong>{name(r.server)}</strong>
-                {r.suggested && <span className="tool-ok"> · {t('game.suggest')}</span>}
-                <p className="muted">{t('game.replies', { n: r.replies })}{!!r.replies && ' · ' +
-                  t('game.stats', { median: ms(r.typicalMs), peak: ms(r.worstMs), jitter: ms(r.jitterMs), spikes: r.spikes })}</p>
-              </div>
-              {r.server === game ? <Check size={18} /> :
-                <button className="soft" disabled={!!busy || !!issue || r.replies < 5}
-                  onClick={() => void run('apply', { token: result.token, server: r.server })}>{t('game.choose')}</button>}
-            </div>)}
-          </div>
-          {!result.scores.some(r => r.suggested) && <p className="muted">{t('game.keep')}</p>}
-          <p>{t('game.lock')}</p>
-        </>}
-      </section>}
-      {message && <p className={['priority','applied','reset','cancelled'].includes(message) ? 'tool-ok' : 'error-box'}
-        role="status">{t(statusKey(message))}</p>}
-      <section className="material tool-panel">
-        <div className="game-route">
-          <h2 className="flex gap-2 items-center"><Activity size={16} />{t('game.priorityTitle')}</h2>
-          {!!state.gamePriority && <span className="tool-ok">{t(status?.priority ? 'game.limiting' : 'game.armed')}</span>}
-        </div>
-        <p className="muted">{t('game.priorityHelp')}</p>
-        <div className="tool-fields">
-          <label>{t('game.background')}<select value={process}
-            onChange={e => setProcess(e.target.value)}>
-            {['steam.exe', 'EpicGamesLauncher.exe', 'Battle.net.exe', 'EADesktop.exe', 'UbisoftConnect.exe',
-              'qbittorrent.exe', 'OneDrive.exe', 'Dropbox.exe', 'chrome.exe', 'msedge.exe', 'firefox.exe']
-              .map(p => <option key={p}>{p}</option>)}
-          </select></label>
-          <label>↓ {t('limits.unit')}<input type="number" min={0} max={10000} value={down}
-            onChange={e => setDown(e.target.value)} /></label>
-          <label>↑ {t('limits.unit')}<input type="number" min={0} max={10000} value={up}
-            onChange={e => setUp(e.target.value)} /></label>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button className="soft" disabled={!!busy || preview || !process.trim() || !(Number(down) || Number(up))}
-            onClick={() => void run('priority', { priority: { process: process.trim(), download: Number(down), upload: Number(up) } })}>
-            {t('common.apply')}</button>
-          {state.gamePriority && <button className="soft" disabled={!!busy}
-            onClick={() => void run('priority')}>{t('game.stopPriority')}</button>}
-        </div>
+        {current && <div className="hint row"><Activity size={16}/>{t('game.latency')}<Ping key={serverId(current)} node={current} showTime={!locked}/>
+          {locked && <span className="push">{t('game.bytes')}　{formatBytes(status!.gameBytes)}</span>}</div>}
+        </section>
+        <button className="card inner row game-background" onClick={()=>setLimit(true)}><ArrowDownToLine size={18}/>
+          <div><b>{t('game.downloads')}</b><small>{t('game.while')}</small></div>
+          <span className="sm push">{priority ? appName(priority.process)+' · '+(priority.download||priority.upload)+' '+t('limits.unit') : t('limits.none')}</span>
+          <ChevronRight size={16}/></button>
         {status?.priorityFault && <p className="error-box">{t('game.priorityFault')}</p>}
-      </section>
-    </>}
-    {tab === 'history' && <GameJournal state={state} startRegion={region} />}
-    {tab === 'price' && <GameCosts />}
-    {vps && <VpsWizard state={state} close={() => setVps(false)} />}
+      </>}
+    </div>
+    {limit && <Dialog title={t('game.downloads')} close={()=>setLimit(false)}>
+      <div className="tool-panel"><label>{t('game.background')}<select value={process} onChange={e=>setProcess(e.target.value)}>
+        {background.map(p=><option value={p} key={p}>{appName(p)}</option>)}</select></label>
+        <div className="tool-fields">{[down,up].map((v,i)=><label key={i}>{t(i?'limits.upload':'limits.download')} · {t('limits.unit')}
+          <input type="number" value={v} placeholder={t('limits.none')} min={0} max={10000} onChange={e=>(i?setUp:setDown)(e.target.value)}/></label>)}</div>
+        <p className="muted">{t('game.priorityHelp')}</p>
+        {message && <p role="status">{t(key(message))}</p>}
+        <div className="row">{priority && <button disabled={!!busy} className="soft" onClick={()=>void run('priority')}>{t('game.stopPriority')}</button>}
+          <button className="primary push" disabled={!!busy || ![+down,+up].every(n=>Number.isInteger(n)&&n>=0&&n<=10000) || !(+down||+up)}
+            onClick={()=>void run('priority',{priority:{process,download:+down,upload:+up}})}>{t('common.save')}</button></div>
+      </div>
+    </Dialog>}
   </div>;
 }

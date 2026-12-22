@@ -17,23 +17,21 @@ namespace CarbonVPN.Guard;
 internal sealed unsafe class FilteringEngine : IPermitSession
 {
     // FWP_ACTRL_MATCH_FILTER = 0x00000001; self-relative SD granting match only to NT AUTHORITY\SYSTEM (S-1-5-18).
-    private static readonly byte[] SystemUserSecurityDescriptor = BuildSystemUserSecurityDescriptor();
+    private static readonly byte[] SystemUserSecurityDescriptor = PermitAccounts(WellKnownSidType.LocalSystemSid);
+    private static readonly byte[] DhcpSecurityDescriptor = PermitAccounts(WellKnownSidType.LocalServiceSid,
+        WellKnownSidType.LocalSystemSid);
 
     private FWPM_ENGINE_HANDLE _handle;
     private Rule[] _active = [];
     private readonly bool _dynamic;
 
-    private static byte[] BuildSystemUserSecurityDescriptor()
+    private static byte[] PermitAccounts(params WellKnownSidType[] accounts)
     {
         var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-        var dacl = new RawAcl(revision: 2, capacity: 1);
-        dacl.InsertAce(0, new CommonAce(
-            AceFlags.None,
-            AceQualifier.AccessAllowed,
-            accessMask: 1, // FWP_ACTRL_MATCH_FILTER
-            systemSid,
-            isCallback: false,
-            opaque: null));
+        var dacl = new RawAcl(revision: 2, capacity: accounts.Length);
+        foreach (var account in accounts)
+            dacl.InsertAce(dacl.Count, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+                1, new SecurityIdentifier(account, null), isCallback: false, opaque: null));
         var sd = new RawSecurityDescriptor(
             ControlFlags.DiscretionaryAclPresent | ControlFlags.SelfRelative,
             owner: systemSid,
@@ -203,7 +201,7 @@ internal sealed unsafe class FilteringEngine : IPermitSession
 
     internal static void Compile(Rule rule, FWP_BYTE_BLOB* appId, Sink consume)
     {
-        FWPM_FILTER_CONDITION0* conditions = stackalloc FWPM_FILTER_CONDITION0[6];
+        FWPM_FILTER_CONDITION0* conditions = stackalloc FWPM_FILTER_CONDITION0[8];
         int n = 0;
         Guid provider = Policy.Provider;
         ulong luid = rule.Interface;
@@ -215,11 +213,14 @@ internal sealed unsafe class FilteringEngine : IPermitSession
             (false, true) => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
             (true, true) => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6
         };
-        fixed (byte* systemSdPtr = SystemUserSecurityDescriptor)
+        FWP_V6_ADDR_AND_MASK linkLocalV6 = default, multicastV6 = default;
+        FWP_BYTE_ARRAY16 extraV6A = default, extraV6B = default;
+        var descriptor = rule.Scope == Scope.Dhcp ? DhcpSecurityDescriptor : SystemUserSecurityDescriptor;
+        fixed (byte* systemSdPtr = descriptor)
         {
             FWP_BYTE_BLOB systemSdBlob = new()
             {
-                size = (uint)SystemUserSecurityDescriptor.Length,
+                size = (uint)descriptor.Length,
                 data = systemSdPtr
             };
             if (rule.Scope == Scope.Loopback)
@@ -247,8 +248,12 @@ internal sealed unsafe class FilteringEngine : IPermitSession
                     fieldKey = FWPM_CONDITION_ALE_APP_ID, matchType = FWP_MATCH_EQUAL,
                     conditionValue = new() { type = FWP_BYTE_BLOB_TYPE, Anonymous = new() { byteBlob = appId } }
                 };
-                // Restrict Core/Endpoint permits to NT AUTHORITY\SYSTEM so an unprivileged
-                // user launching Program Files\CarbonVPN\runtime\mihomo.exe cannot bypass WFP.
+            }
+            if (rule.Scope is Scope.Core or Scope.Endpoint || rule.Scope == Scope.Dhcp && rule.Lifetime != Lifetime.Boot)
+            {
+                // Relays require SYSTEM. Runtime persistent DHCP allows only the
+                // Windows DHCP client / SYSTEM (never a user process reusing 67/68).
+                // Boot-time filters run before user-mode token context exists.
                 conditions[n++] = new()
                 {
                     fieldKey = FWPM_CONDITION_ALE_USER_ID, matchType = FWP_MATCH_EQUAL,
@@ -264,7 +269,57 @@ internal sealed unsafe class FilteringEngine : IPermitSession
                 };
             }
             if (rule.Local > 0) conditions[n++] = Port(FWPM_CONDITION_IP_LOCAL_PORT, rule.Local);
-            if (rule.Remote > 0) conditions[n++] = Port(FWPM_CONDITION_IP_REMOTE_PORT, rule.Remote);
+            if (rule.Remote > 0 || rule.Scope == Scope.Neighbor)
+                conditions[n++] = Port(FWPM_CONDITION_IP_REMOTE_PORT, rule.Remote);
+            if (rule.V6 && rule.Scope is Scope.Neighbor or Scope.Dhcp)
+            {
+                // Same-fieldKey conditions in one FWPM_FILTER0 are OR-ed by WFP.
+                // Keeping one filter per direction preserves legacy rollback filter IDs
+                // without admitting fec0::/10, ff00::/16, ff01::/16 or blocking DAD (::).
+                linkLocalV6.addr[0] = 0xfe;
+                linkLocalV6.addr[1] = 0x80;
+                linkLocalV6.prefixLength = 10;
+                conditions[n++] = new()
+                {
+                    fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS, matchType = FWP_MATCH_EQUAL,
+                    conditionValue = new() { type = FWP_V6_ADDR_MASK, Anonymous = new() { v6AddrMask = &linkLocalV6 } }
+                };
+                if (rule.Scope == Scope.Dhcp)
+                {
+                    // All_DHCP_Relay_Agents_and_Servers (ff02::1:2) and All_DHCP_Servers (ff05::1:3).
+                    var relaySpan = new Span<byte>(&extraV6A, 16);
+                    relaySpan[0] = 0xff; relaySpan[1] = 0x02; relaySpan[13] = 0x01; relaySpan[15] = 0x02;
+                    var serversSpan = new Span<byte>(&extraV6B, 16);
+                    serversSpan[0] = 0xff; serversSpan[1] = 0x05; serversSpan[13] = 0x01; serversSpan[15] = 0x03;
+                    conditions[n++] = new()
+                    {
+                        fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS, matchType = FWP_MATCH_EQUAL,
+                        conditionValue = new() { type = FWP_BYTE_ARRAY16_TYPE, Anonymous = new() { byteArray16 = &extraV6A } }
+                    };
+                    conditions[n++] = new()
+                    {
+                        fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS, matchType = FWP_MATCH_EQUAL,
+                        conditionValue = new() { type = FWP_BYTE_ARRAY16_TYPE, Anonymous = new() { byteArray16 = &extraV6B } }
+                    };
+                }
+                else
+                {
+                    // Link-local multicast (ff02::/16) and unspecified :: for RFC 4862 DAD NS.
+                    multicastV6.addr[0] = 0xff;
+                    multicastV6.addr[1] = 0x02;
+                    multicastV6.prefixLength = 16;
+                    conditions[n++] = new()
+                    {
+                        fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS, matchType = FWP_MATCH_EQUAL,
+                        conditionValue = new() { type = FWP_V6_ADDR_MASK, Anonymous = new() { v6AddrMask = &multicastV6 } }
+                    };
+                    conditions[n++] = new()
+                    {
+                        fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS, matchType = FWP_MATCH_EQUAL,
+                        conditionValue = new() { type = FWP_BYTE_ARRAY16_TYPE, Anonymous = new() { byteArray16 = &extraV6A } }
+                    };
+                }
+            }
             if (rule.Address != null)
             {
                 var bytes = rule.Address.GetAddressBytes();

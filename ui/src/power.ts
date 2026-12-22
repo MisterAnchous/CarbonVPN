@@ -2,11 +2,16 @@ import { useLayoutEffect, useRef } from 'react';
 import { translate } from './i18n';
 import type { AppStateSnapshot } from './types';
 
+export function nextSignIn(state: AppStateSnapshot, main = state.mainVpnEnabled) {
+  return translate(!state.autostartEnabled ? 'simple.nextOff' : main ? 'simple.nextOn' :
+    state.guardEnabled ? 'power.nextLocked' : 'dashboard.nextTunnels');
+}
+
 export function connection(state: AppStateSnapshot) {
-  if (state.waitingForNetwork && !state.coreRunning)
+  if ((state.waitingForNetwork || state.starting) && !state.coreRunning)
     return {
       mode: 'pending',
-      label: translate('recovery.offline'),
+      label: translate(state.waitingForNetwork ? 'recovery.offline' : 'recovery.checking'),
       action: translate('recovery.cancelStart'),
     };
   if (state.guardEnabled && state.guardState !== 'connected') {
@@ -14,7 +19,7 @@ export function connection(state: AppStateSnapshot) {
       return {
         mode: 'pending',
         label: translate('power.checkingVpn'),
-        action: translate('power.checkingConnection'),
+        action: translate(state.mainVpnEnabled ? 'recovery.cancelStart' : 'power.enableVpn'),
       };
     return {
       mode: 'blocked',
@@ -36,6 +41,12 @@ export function connection(state: AppStateSnapshot) {
         ? translate('power.enableVpn')
         : translate('power.startTunnelsOnly'),
     };
+  if ((state.activeConnectionMode ?? state.connectionMode) === 'SystemProxy' && !state.systemProxyActive)
+    return {
+      mode: 'proxyInactive',
+      label: translate('power.proxyInactive'),
+      action: translate('dashboard.stopCore'),
+    };
   if (state.mainBlocked)
     return {
       mode: 'blocked',
@@ -55,20 +66,30 @@ export function connection(state: AppStateSnapshot) {
       action: translate('power.enableMainVpn'),
     };
   const health = state.routeHealth?.find(h => h.group === 'MAIN-VPN');
-  if (health && health.state !== 'verified')
+  if (health?.state === 'empty')
     return {
-      mode: 'pending', label: translate(health.state === 'empty' ? 'recovery.blocked' : `recovery.${health.state}`),
-      action: translate('simple.stop'),
+      mode: 'blocked',
+      label: translate(health.restricted ? 'recovery.empty' : 'recovery.blocked'),
+      action: translate('power.chooseServer'),
     };
+  if (health && health.state !== 'verified') {
+    const retry = health.state !== 'checking';
+    return {
+      mode: 'pending', label: translate(`recovery.${health.state}`), retry,
+      action: translate(retry ? 'recovery.retry' : 'recovery.cancelStart'),
+    };
+  }
   if (state.mainConfirmed === false)
     return {
       mode: 'pending',
       label: translate('power.verifyingExit'),
-      action: translate('power.switchToTunnelsOnly'),
+      action: translate('recovery.cancelStart'),
     };
+  const partial = state.routeHealth?.some(h => h.group !== 'MAIN-VPN' &&
+    ['empty', 'retrying', 'failed', 'offline'].includes(h.state));
   return {
-    mode: 'mainOn',
-    label: translate('power.vpnOn'),
+    mode: partial ? 'partial' : 'mainOn',
+    label: translate(partial ? 'power.partial' : 'power.vpnOn'),
     action: state.guardEnabled
       ? translate('power.disableVpnBlockInternet')
       : translate('power.switchToTunnelsOnly'),

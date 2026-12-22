@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -41,6 +42,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
     private Task? _remoteMonitorTask;
     private int _remoteStatusPollCount;
     private volatile bool _intentionalStop;
+    private volatile bool _stoppingRemote;
     private volatile bool _startupCompleted;
     private bool _disposed;
 
@@ -119,7 +121,8 @@ public sealed class MihomoProcessSupervisor : IDisposable
 
         Directory.CreateDirectory(workDir);
         string configPath = Path.Combine(workDir, "config.yaml");
-        WriteConfigAtomic(configPath, yaml);
+        CleanupLocalConfigFiles(workDir);
+        using var runtimeConfig = OpenRuntimeConfig(configPath, yaml);
 
         IntPtr job = CreateKillOnCloseJob();
         Process? proc = null;
@@ -147,6 +150,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
             };
 
             _intentionalStop = false;
+            _stoppingRemote = false;
             _startupCompleted = false;
 
             proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -275,6 +279,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
         try
         {
             _intentionalStop = false;
+            _stoppingRemote = false;
             _startupCompleted = false;
 
             CoreIpcResponse startResp = await CoreServiceClient
@@ -349,6 +354,8 @@ public sealed class MihomoProcessSupervisor : IDisposable
         {
             remotePipe = _remotePipeName;
             remoteVerifier = _remoteVerifier;
+            if (remotePipe != null) _stoppingRemote = true;
+            else _intentionalStop = true;
         }
         // Keep ownership, monitoring and the API until the service confirms a stop.
         if (remotePipe != null)
@@ -362,6 +369,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                lock (_gate) _stoppingRemote = false;
                 if (!_disposed && IsRunning)
                     throw new InvalidOperationException(AppLocalization.T("controller.stopFailed"), ex);
             }
@@ -370,6 +378,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
         lock (_gate)
         {
             _intentionalStop = true;
+            _stoppingRemote = false;
             _startupCompleted = false;
             proc = _process;
             api = _apiClient;
@@ -515,7 +524,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
             throw new InvalidOperationException("Mihomo core is not running.");
         }
 
-        WriteConfigAtomic(configPath, yaml);
+        using var runtimeConfig = OpenRuntimeConfig(configPath, yaml);
         await api.PutConfigsAsync(configPath, force: force, ct).ConfigureAwait(false);
     }
 
@@ -532,13 +541,15 @@ public sealed class MihomoProcessSupervisor : IDisposable
     internal static async Task<bool> IsApiReadyAsync(MihomoApiClient api, CancellationToken ct)
     {
         string? version;
-        try { version = await api.GetVersionAsync(ct).ConfigureAwait(false); }
+        bool? listenersReady;
+        try { (version, listenersReady) = await api.ReadStartupAsync(ct).ConfigureAwait(false); }
         catch (Exception ex) when (!ct.IsCancellationRequested &&
             ex is HttpRequestException or OperationCanceledException or IOException) { return false; }
         if (string.IsNullOrWhiteSpace(version)) return false;
         if (version != RequiredVersion)
             throw new InvalidDataException(AppLocalization.T("core.versionMismatch"));
-        return true;
+        if (listenersReady == false) throw new SocketException((int)SocketError.AddressAlreadyInUse);
+        return listenersReady == true;
     }
 
     private async Task WaitForApiReadyAsync(Process proc, MihomoApiClient api, CancellationToken ct)
@@ -742,6 +753,11 @@ public sealed class MihomoProcessSupervisor : IDisposable
                     {
                         return;
                     }
+                    if (_stoppingRemote)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(100), token).ConfigureAwait(false);
+                        continue;
+                    }
 
                     try
                     {
@@ -853,7 +869,7 @@ public sealed class MihomoProcessSupervisor : IDisposable
         PortableCoreHelperSession? helper;
         lock (_gate)
         {
-            if (!_remoteRunning || _remotePipeName != pipeName || _remoteCorePid != expectedCorePid)
+            if (_intentionalStop || !_remoteRunning || _remotePipeName != pipeName || _remoteCorePid != expectedCorePid)
             {
                 return;
             }
@@ -985,19 +1001,33 @@ public sealed class MihomoProcessSupervisor : IDisposable
         }
     }
 
-    private static void WriteConfigAtomic(string configPath, string yaml)
+    // The local core reads this file only on startup and authenticated reload.
+    // Windows removes it even when the owner dies before the API can reply.
+    internal static FileStream OpenRuntimeConfig(string configPath, string yaml)
     {
-        string dir = Path.GetDirectoryName(configPath)!;
-        Directory.CreateDirectory(dir);
-        string tempPath = Path.Combine(dir, $"config.yaml.tmp.{Guid.NewGuid():N}");
+        FileStream? file = null;
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                file = new FileStream(configPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read | FileShare.Delete,
+                    4096, FileOptions.DeleteOnClose);
+                break;
+            }
+            catch (Exception ex) when (attempt < 5 && (ex is IOException or UnauthorizedAccessException))
+            {
+                Thread.Sleep(25);
+            }
+        }
         try
         {
-            File.WriteAllText(tempPath, yaml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            File.Move(tempPath, configPath, overwrite: true);
+            using var writer = new StreamWriter(file, new UTF8Encoding(false), leaveOpen: true);
+            writer.Write(yaml);
+            return file;
         }
         catch
         {
-            TryDeleteFile(tempPath);
+            file.Dispose();
             throw;
         }
     }
@@ -1025,6 +1055,28 @@ public sealed class MihomoProcessSupervisor : IDisposable
         catch
         {
             // Best-effort cleanup of temp runtime configs.
+        }
+
+        try
+        {
+            foreach (string dir in Directory.GetDirectories(workDir, "test-exit-*"))
+            {
+                try
+                {
+                    if (!File.Exists(Path.Combine(dir, "config.yaml")))
+                    {
+                        Directory.Delete(dir, recursive: true);
+                    }
+                }
+                catch
+                {
+                    // Active isolated check or transient lock; skip safely.
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of orphaned test-exit directories.
         }
     }
 

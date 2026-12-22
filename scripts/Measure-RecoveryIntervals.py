@@ -2,6 +2,8 @@
 Two schedulers see the same synthetic outage and use a strict 204 response.
 The observer measures another connection under load, not Internet quality.
 """
+if not __debug__:
+    raise SystemExit("CarbonVPN checks require Python assertions. Remove -O and PYTHONOPTIMIZE.")
 import asyncio
 import json
 import statistics

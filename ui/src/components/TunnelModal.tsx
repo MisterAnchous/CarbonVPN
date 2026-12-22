@@ -1,7 +1,7 @@
 import { ROUTE_MODES, TunnelServerList } from './TunnelServerList';
-import { disabledRecovery, excludedTarget, missingCountries, noRecovery, RecoveryEdit } from './RouteRecovery';
-import { requiresHop, serverId, targetLabel } from '../utils/servers';
-import type { TunnelDraftState } from '../bridge';
+import { disabledRecovery, excludedTarget, missingCountries, needsSource, noRecovery, recoveryForServer, RecoveryEdit } from './RouteRecovery';
+import { requiresHop, serverId, targetLabel, usesDirect } from '../utils/servers';
+import { bridge, type TunnelDraftState } from '../bridge';
 import { RefreshGlyph } from '../motion';
 import { Dialog, useBackdropClick } from './Controls';
 import { createPortal } from 'react-dom';
@@ -28,7 +28,7 @@ import type {
 } from '../types';
 import { useI18n } from '../i18n';
 import { cleanDomainInput, formatPing, getRouteModeLabel, stripFlagEmojis } from '../utils/formatters';
-import { RoutePreview, useReport } from './RouteTools';
+import { DirectConsent, Report, useReport } from './RouteTools';
 import type { AppStateSnapshot } from '../types';
 import { TUNNEL_ICON_OPTIONS, TunnelIcon } from './TunnelIcon';
 
@@ -41,7 +41,7 @@ interface TunnelModalProps {
   countries: CountrySummary[];
   state: AppStateSnapshot;
   onLoadRunningApps: () => Promise<RunningAppInfo[]>;
-  onSave: (rule: TunnelRule) => Promise<boolean>;
+  onSave: (rule: TunnelRule, confirmDirect: boolean) => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -59,10 +59,10 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
 }) => {
   const { t, language, getCountryName } = useI18n();
   const isEditing = Boolean(initialRule?.id);
-  const defaultRouteMode: TunnelRouteMode = initialRule?.routeMode ?? (hasMoscowServers ? 'MoscowAuto' : 'MainVpn');
+  const defaultRouteMode: TunnelRouteMode = initialRule?.routeMode ?? 'MainVpn';
 
   const [name, setName] = useState(initialDraft?.name ?? initialRule?.name ?? '');
-  const [icon, setIcon] = useState(initialDraft?.icon ?? initialRule?.icon ?? 'gamepad');
+  const [icon, setIcon] = useState(initialDraft?.icon ?? initialRule?.icon ?? '');
   const [enabled, setEnabled] = useState(initialDraft?.enabled ?? initialRule?.enabled ?? true);
   const [alwaysOn, setAlwaysOn] = useState(initialDraft?.alwaysOn ?? initialRule?.alwaysOn ?? true);
   const [killSwitch, setKillSwitch] = useState(initialDraft?.killSwitch ?? initialRule?.killSwitch ?? false);
@@ -72,7 +72,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   const originalApps = [...(initialRule?.processes ?? []), ...(initialRule?.processPaths ?? [])];
   const [processes, setProcesses] = useState<string[]>(initialDraft?.processes ?? originalApps);
   const [byPath, setByPath] = useState(initialDraft?.byPath ?? !!initialRule?.processPaths?.length);
-  const [preview, setPreview] = useState(false);
+  const [exactDomains, setExactDomains] = useState(initialDraft?.exactDomains ?? initialRule?.exactDomains ?? !initialRule);
+  const [consent, setConsent] = useState('');
+  const [chooseError, setChooseError] = useState(false);
   const isPath = (value: string) => /[\\/:]/.test(value);
   const [domains, setDomains] = useState<string[]>(initialDraft?.domains ?? initialRule?.domains ?? []);
 
@@ -116,13 +118,14 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
     recovery,
     processes,
     domains,
+    exactDomains,
     domainInput,
     manualExe,
   });
   const original = React.useRef(
     JSON.stringify({
       name: initialRule?.name ?? '',
-      icon: initialRule?.icon ?? 'gamepad',
+      icon: initialRule?.icon ?? '',
       routeMode: defaultRouteMode,
       targetKey: initialRule?.targetKey ?? '',
       enabled: initialRule?.enabled ?? true,
@@ -131,6 +134,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
       recovery: initialRule?.recovery ?? noRecovery,
       processes: originalApps,
       domains: initialRule?.domains ?? [],
+      exactDomains: initialRule?.exactDomains ?? !initialRule,
       domainInput: '',
       manualExe: '',
     }),
@@ -151,6 +155,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
       targetKey,
       processes,
       domains,
+      exactDomains,
       targetTab,
       byPath,
       manualExe,
@@ -172,6 +177,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
     targetKey,
     processes,
     domains,
+    exactDomains,
     targetTab,
     byPath,
     manualExe,
@@ -181,10 +187,20 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   ]);
   const panel = React.useRef<HTMLDialogElement>(null);
   const form = React.useRef<HTMLFormElement>(null);
-  useEffect(() => {
+  const targetPanel = React.useRef<HTMLDivElement>(null);
+  const showTargets = (tab: 'apps' | 'domains') => {
+    setTargetTab(tab);
+    // Keep the tab and its inputs together above the fixed actions on short windows.
+    targetPanel.current?.scrollIntoView({ block: 'start' });
+  };
+  React.useLayoutEffect(() => {
     const dialog = panel.current!;
+    const opener = document.activeElement;
     dialog.showModal();
-    return () => dialog.close();
+    return () => {
+      dialog.close();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
   }, []);
   const requestClose = () => {
     if (isSaving) return;
@@ -204,7 +220,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
   const mandatoryChain = routeMode === 'PinnedServer' && requiresHop(servers, targetKey);
   const separate = !mandatoryChain && ['PinnedServer', 'CountryAuto', 'MoscowAuto'].includes(routeMode);
   const preserveCountries = mandatoryChain && recovery.enabled && recovery.restricted;
-  const invalidRecovery = (separate || preserveCountries) && recovery.enabled && missingCountries(recovery);
+  const pin = routeMode === 'PinnedServer' ? targetKey : null;
+  const invalidRecovery = (separate || preserveCountries) && (recovery.enabled && missingCountries(recovery) ||
+    (recovery.enabled || !pin) && needsSource(recovery, state, pin));
   const country = routeMode === 'CountryAuto' ? targetKey : routeMode === 'MoscowAuto' ? 'RU' :
     routeMode === 'PinnedServer' ? servers.find(s => serverId(s) === targetKey)?.countryCode : undefined;
   const warning = enabled && excludedTarget(recovery, country, mandatoryChain || routeMode === 'MoscowAuto');
@@ -223,20 +241,6 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
               : t('tunnelModal.descSelectedRoute', { route: route || t('tunnelModal.serverFallback') })) +
           (mandatoryChain || alwaysOn ? t('tunnelModal.descAlwaysOn') : t('tunnelModal.descOnlyWithMain')) +
           ((mandatoryChain || killSwitch) && routeMode !== 'Block' ? t('tunnelModal.descKillSwitch') : '');
-
-  useEffect(() => {
-    if (routeMode === 'CountryAuto') {
-      const exists = countries.some((c) => c.countryCode.toUpperCase() === targetKey.toUpperCase());
-      if (!exists && !targetKey) {
-        setTargetKey(countries[0]?.countryCode ?? 'DE');
-      }
-    } else if (routeMode === 'PinnedServer') {
-      const exists = servers.some((s) => serverId(s) === targetKey);
-      if (!exists && !targetKey && servers.length > 0) {
-        setTargetKey(serverId(servers[0]));
-      }
-    }
-  }, [routeMode, countries, servers, targetKey]);
 
   // Preserve exact subscription order
   const filteredApps = useMemo(() => {
@@ -304,8 +308,11 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
         ? [...entries, value]
         : entries;
     const apps = include(processes, exe);
+    const app = apps[0]?.split(/[\\/]/).pop()?.replace(/\.exe$/i, '') || '';
+    const suggestion = app || domains[0] || site || initialRule?.ipCidrs[0] || '';
+    const recommended = /^(discord|telegram|signal|slack|teams)/i.test(app) ? 'message' : app ? 'shield' : 'globe';
     return {
-      id, name: name.trim(), icon, enabled, alwaysOn: mandatoryChain || alwaysOn, killSwitch: mandatoryChain || killSwitch, routeMode,
+      id, name: name.trim() || suggestion, icon: icon || recommended, enabled, exactDomains, alwaysOn: mandatoryChain || alwaysOn, killSwitch: mandatoryChain || killSwitch, routeMode,
       recovery: (separate && recovery.enabled) || preserveCountries ? recovery :
         disabledRecovery(recovery, initialRule?.recovery),
       targetKey: routeMode === 'PinnedServer' || routeMode === 'CountryAuto' ? targetKey : '',
@@ -319,20 +326,31 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
     };
   };
   const rule = buildRule();
-  const diagnostics = useReport({ tunnel: rule }, state, !!state.geminiCalibration?.enabled && !preview);
+  const subject = rule.processPaths?.[0] || rule.processes[0] || rule.domains[0] || rule.ipCidrs[0]?.split('/')[0];
+  const query = rule.processPaths?.length ? { processPath: subject } :
+    rule.processes.length ? { processName: subject } : { host: subject };
+  const missingTarget = (routeMode === 'CountryAuto' || routeMode === 'PinnedServer') && !targetKey;
+  const diagnostics = useReport({ tunnel: rule, query }, state, !!subject && !badPath && !invalidRecovery && !missingTarget && bridge.isNativeHost);
+  const direct = enabled && usesDirect(rule, state.mainVpnEnabled, mandatoryChain);
+  useEffect(() => setConsent(''), [state.mainVpnEnabled, state.guardEnabled, mandatoryChain, direct]);
+  const confirmed = consent === changes;
+  const unavailable = enabled && diagnostics?.overridden &&
+    rule.processes.length + (rule.processPaths?.length ?? 0) + rule.domains.length + rule.ipCidrs.length === 1;
+  const cannotSave = isSaving || badPath || invalidRecovery || !rule.name || !subject || missingTarget ||
+    (direct && !confirmed) || (enabled && bridge.isNativeHost && (!diagnostics?.prediction || unavailable));
   const hasGoogleAiOverlap = diagnostics?.conflicts.some(c => c.loser === id && c.source === 'Gemini');
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || badPath || invalidRecovery) return;
+    if (cannotSave) return;
     const site = cleanDomainInput(domainInput);
     if (domainInput.trim() && !site.includes('.')) {
-      setTargetTab('domains');
+      showTargets('domains');
       setInvalidDomain(true);
       return;
     }
     setIsSaving(true);
     try {
-      if (await onSave(rule)) onClose();
+      if (await onSave(rule, direct && confirmed)) onClose();
     } finally {
       setIsSaving(false);
     }
@@ -368,7 +386,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
           <div className="px-6 py-4 border-b border-[#232329] flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="w-9 h-9 rounded-xl bg-[#1a1a1f] border border-[#2d2d36] flex items-center justify-center text-zinc-200">
-                <TunnelIcon icon={icon} className="w-4 h-4" />
+                <TunnelIcon icon={rule.icon} className="w-4 h-4" />
               </div>
               <div>
                 <h3 className="text-base font-bold text-zinc-100">
@@ -414,11 +432,12 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                 </label>
                 <input
                   type="text"
-                  required
+                  required={!rule.name || !!name}
+                  data-rule-name=""
                   aria-label={t('tunnelModal.nameLabel')}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder={t('tunnelModal.namePlaceholder')}
+                  placeholder={rule.name || t('tunnelModal.namePlaceholder')}
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#0a0a0d] border border-[#2a2a32] focus:border-zinc-500 focus:outline-none text-sm text-zinc-100 placeholder:text-zinc-500"
                 />
               </div>
@@ -433,10 +452,11 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                       key={opt.key}
                       type="button"
                       title={t(opt.labelKey)}
+                      aria-pressed={rule.icon === opt.key}
                       onClick={() => setIcon(opt.key)}
                       className={`h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
-                        icon === opt.key
-                          ? 'bg-zinc-200 text-zinc-950 border border-zinc-200'
+                        rule.icon === opt.key
+                          ? 'bg-[var(--wash)] text-[var(--accent)] border border-[var(--rim)]'
                           : 'text-zinc-400 hover:text-zinc-200 hover:bg-[#18181d]'
                       }`}
                     >
@@ -448,7 +468,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
             </div>
 
             {/* Route Mode & Target */}
-            <div className="p-4 rounded-xl bg-[#0c0c0f] border border-[#24242a] space-y-3">
+            <div className="tunnel-route-options p-4 rounded-xl bg-[#0c0c0f] border border-[#24242a] space-y-3">
               <div className="grid grid-cols-1 gap-3">
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-zinc-300">
@@ -482,6 +502,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                       onChange={(e) => setTargetKey(e.target.value)}
                       className="w-full px-3 py-2.5 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs font-medium text-zinc-100 cursor-pointer"
                     >
+                      <option value="" disabled>{t('route.chooseExit')}</option>
                       {countries.map((c) => (
                         <option key={c.countryCode} value={c.countryCode}>
                           {getCountryName(c.countryCode, c.countryNameRu)} ({c.countryCode})
@@ -517,16 +538,26 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     {t('tunnelModal.serverListLabel', { count: servers.length })}
                   </label>
                   <div className="max-h-40 overflow-y-auto rounded-xl bg-[#121215] border border-[#24242a] p-1 space-y-0.5">
-                    <TunnelServerList servers={servers} search={serverSearch} value={targetKey} onChange={setTargetKey} />
+                    <TunnelServerList servers={servers} search={serverSearch} value={targetKey} onChange={id => {
+                      setTargetKey(id);
+                      const source = servers.find(s => serverId(s) === id)?.providerId;
+                      setRecovery(recoveryForServer(recovery, source));
+                    }} />
                   </div>
                 </div>
               )}
 
-              {separate && <RecoveryEdit value={recovery} countries={countries} change={setRecovery} />}
+              {separate && <RecoveryEdit state={state} pin={pin} value={recovery} countries={countries} change={setRecovery} />}
               {routeMode === 'MoscowAuto' && recovery.enabled && <p className="muted">{t('recovery.moscow')}</p>}
               {mandatoryChain && <p className="muted">{t('recovery.chain')}</p>}
-              {preserveCountries && <RecoveryEdit hideCheck value={recovery} countries={countries} change={setRecovery} />}
+              {preserveCountries && <RecoveryEdit state={state} pin={pin} hideCheck value={recovery} countries={countries} change={setRecovery} />}
               {routeMode === 'MainVpn' && <p className="muted">{t('recovery.inherits')}</p>}
+              {enabled && <div className="muted text-xs leading-relaxed">
+                {routeMode !== 'Direct' && routeMode !== 'Block' && <p>{t('recovery.onLoss')}</p>}
+                {!state.guardEnabled && routeMode !== 'Direct' && <p>{t(routeMode === 'Block' || mandatoryChain ||
+                  (alwaysOn && routeMode !== 'MainVpn') ? 'recovery.ruleOn' : 'recovery.ruleOff')}</p>}
+                <p>{t(state.guardEnabled ? 'recovery.guardStop' : 'recovery.stopped')}</p>
+              </div>}
               <details>
                 <summary>{t('tunnelModal.extraParams')}</summary>
                 <div className="flex flex-wrap gap-2 pt-1">
@@ -574,12 +605,13 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
             </div>
 
             {/* Target Selection Tabs: Running Apps / Domains */}
-            <div className="space-y-3">
+            <div ref={targetPanel} className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="inline-flex p-1 rounded-xl bg-[#0a0a0d] border border-[#24242a]">
                   <button
                     type="button"
-                    onClick={() => setTargetTab('apps')}
+                    aria-pressed={targetTab === 'apps'}
+                    onClick={() => showTargets('apps')}
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                       targetTab === 'apps'
                         ? 'bg-[#1c1c22] text-zinc-100'
@@ -591,7 +623,9 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setTargetTab('domains')}
+                    aria-pressed={targetTab === 'domains'}
+                    data-domain-tab=""
+                    onClick={() => showTargets('domains')}
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                       targetTab === 'domains'
                         ? 'bg-[#1c1c22] text-zinc-100'
@@ -610,7 +644,18 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                     <input type="checkbox" checked={byPath} onChange={e => setByPath(e.target.checked)} />
                     {t('route.bind')}
                   </label>
-                  {badPath && <p role="alert" className="text-amber-300 text-xs">{t('route.rejectPath')}</p>}
+                  <p className="muted">{t(byPath ? 'route.pathHint' : 'route.nameHint')}</p>
+                  {bridge.isNativeHost && <button type="button" className="soft" data-choose-exe="" onClick={async () => {
+                    setChooseError(false);
+                    try {
+                      const file = await bridge.chooseExecutable();
+                      if (file) {
+                        setByPath(true);
+                        setProcesses(current => current.some(p => p.toLowerCase() === file.toLowerCase()) ? current : [...current, file]);
+                      }
+                    } catch { setChooseError(true); }
+                  }}>{t('route.file')}</button>}
+                  {(badPath || chooseError) && <p role="alert" className="text-amber-300 text-xs">{t('route.rejectPath')}</p>}
                   {processes.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
                       {processes.map((proc) => (
@@ -750,13 +795,14 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                           addDomain();
                         }
                       }}
+                      aria-label={t('tunnelModal.domainPlaceholder')}
                       placeholder={t('tunnelModal.domainPlaceholder')}
                       className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs text-zinc-100 placeholder:text-zinc-500"
                     />
                     <button
                       type="button"
                       onClick={() => addDomain()}
-                      className="px-4 py-2 rounded-xl bg-zinc-200 hover:bg-white text-xs font-semibold text-zinc-950 cursor-pointer"
+                      className="primary"
                     >
                       {t('common.add')}
                     </button>
@@ -767,8 +813,12 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                         {t('tunnelModal.invalidDomain')}{' '}
                       </span>
                     )}
-                    {t('tunnelModal.domainHint')}
+                    {t('route.siteHint')}
                   </p>
+                  <label className="flex items-center gap-2 text-xs">
+                    <input type="checkbox" checked={exactDomains} onChange={e => setExactDomains(e.target.checked)} />
+                    {t('route.onlyExact')}
+                  </label>
 
                   {domains.length > 0 ? (
                     <div className="flex flex-wrap gap-1.5 pt-1">
@@ -796,14 +846,21 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                 </div>
               )}
             </div>
-            <button type="button" className="soft" aria-expanded={preview}
-              onClick={() => setPreview(!preview)}>{t('route.preview')}</button>
-            {preview && <RoutePreview state={state} request={{ tunnel: rule }} />}
+            {subject && !badPath && !missingTarget && !invalidRecovery && bridge.isNativeHost &&
+              <section className="route-tools" data-rule-preview="">
+                <h2>{t('route.preview')}</h2>
+                <p className="muted break-all">{t('route.example', { name: subject })}</p>
+                <Report state={state} report={diagnostics} preview overridden={enabled && diagnostics?.overridden} />
+                {separate && <p className="muted">{t('route.groupHint')}</p>}
+              </section>}
           </form>
           <footer>
             <p className={warning ? 'text-amber-300' : 'muted'} aria-live="polite">
-              {warning ? t(warning) : description}
+              {warning ? t(warning) : !subject ? t('route.addTarget') : missingTarget ? t('route.chooseExit') :
+                direct && routeMode !== 'Direct' ? <span data-main-off-direct="">{t('tunnelModal.mainOffDirect')}</span> : description}
             </p>
+            {direct && state.guardEnabled && <p>{t('route.directGuard')}</p>}
+            {direct && <DirectConsent checked={confirmed} change={checked => setConsent(checked ? changes : '')} />}
             <div className="flex items-center justify-end gap-3 mt-4">
               <button type="button" className="soft" onClick={requestClose}>
                 {t('common.cancel')}
@@ -812,7 +869,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                 className="primary"
                 type="submit"
                 form="tunnel-edit"
-                disabled={isSaving || badPath || invalidRecovery || !name.trim()}
+                disabled={cannotSave}
               >
                 <SaveLabel busy={isSaving}>
                   {isSaving
@@ -835,7 +892,7 @@ export const TunnelModal: React.FC<TunnelModalProps> = ({
                 </button>
                 <button
                   className="primary"
-                  disabled={!name.trim()}
+                  disabled={cannotSave}
                   onClick={() => {
                     setLeaving(false);
                     form.current?.requestSubmit();

@@ -14,9 +14,10 @@ export function useConnection(
   const [powerError, setPowerError] = useState(0);
   const [isBusyCore, setIsBusyCore] = useState(false);
   const coreOpInFlightRef = useRef(false);
+  const cancelInFlight = useRef(false);
 
   const runExclusive = useCallback(async (operation: () => Promise<void>) => {
-    if (coreOpInFlightRef.current) return;
+    if (coreOpInFlightRef.current || cancelInFlight.current) return;
     coreOpInFlightRef.current = true;
     setIsBusyCore(true);
     try {
@@ -67,6 +68,16 @@ export function useConnection(
   }, [isNative, pushToast, runExclusive, runPower, stateRef]);
 
   const handleStopCore = useCallback(async () => {
+    const current = stateRef.current;
+    // A native start can still be waiting for Windows or a provider. Stopping
+    // must reach the controller while that command is in flight.
+    if (isNative && !current.coreRunning && (current.starting || current.waitingForNetwork)) {
+      if (cancelInFlight.current) return;
+      cancelInFlight.current = true;
+      try { await runPower(() => bridge.stopCore()); }
+      finally { cancelInFlight.current = false; }
+      return;
+    }
     await runExclusive(async () => {
       if (isNative) {
         await runPower(() => bridge.stopCore());
@@ -75,6 +86,7 @@ export function useConnection(
           ...prev,
           coreRunning: false,
           waitingForNetwork: false,
+          starting: false,
           guardState: prev.guardEnabled ? 'locked' : 'off',
           connectedSinceUtc: null,
         }));
@@ -100,10 +112,11 @@ export function useConnection(
     }
   }, [isNative, pushToast, runAction]);
 
-  const handleToggleMainVpn = useCallback(async (enabled: boolean) => {
+  const handleToggleMainVpn = useCallback(async (...args: [true] | [false, boolean]) => {
+    const [enabled] = args;
     if (isNative) {
       await runExclusive(async () => {
-        await runPower(() => bridge.toggleMainVpn(enabled));
+        await runPower(() => bridge.toggleMainVpn(...args));
       });
     } else {
       const guardEnabled = stateRef.current.guardEnabled;
@@ -220,8 +233,7 @@ export function useConnection(
         });
       }
     };
-    if (needsBusy) await runExclusive(applyMode);
-    else await applyMode();
+    await runExclusive(applyMode);
   }, [isNative, pushToast, runAction, runExclusive, runPower, stateRef]);
 
   return {

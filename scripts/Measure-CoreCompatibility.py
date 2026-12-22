@@ -1,9 +1,12 @@
-"""Isolated loopback benchmark for CarbonVPN core (mihomo v1.19.34-carbon.8).
+"""Isolated loopback benchmark for the CarbonVPN core pinned in core/upstream.json.
 Measures connection success rate, setup latency (p50/p95), bulk throughput (MiB/s),
 and stability across TCP, UDP, and dialer-proxy chains.
 Uses loopback sockets only — no TUN adapter, no Guard modification, no external traffic."""
 
 from __future__ import annotations
+
+if not __debug__:
+    raise SystemExit("CarbonVPN checks require Python assertions. Remove -O and PYTHONOPTIMIZE.")
 
 import argparse
 import json

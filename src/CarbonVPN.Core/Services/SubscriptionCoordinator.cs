@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using CarbonVPN.Core.Localization;
@@ -12,6 +13,8 @@ internal sealed class SubscriptionCoordinatorHost
     public required Func<bool> IsDisposed { get; init; }
     public required Func<bool> IsCoreRunning { get; init; }
     public required Func<int?> GetRunningMixedPort { get; init; }
+    public Func<bool>? GameInProgress { get; init; }
+    public Func<bool>? AllowScheduled { get; init; }
     public required Func<string> GetMihomoExePath { get; init; }
     public required Func<AppConfig> GetConfig { get; init; }
     public required Action<AppConfig> SetConfig { get; init; }
@@ -19,7 +22,7 @@ internal sealed class SubscriptionCoordinatorHost
     public required Func<CancellationToken, Task> AcquireOpLockAsync { get; init; }
     public required Action ReleaseOpLock { get; init; }
     public required Func<CancellationToken, Task> OnBeforeReloadAsync { get; init; }
-    public required Func<AppConfig, AppConfig, IReadOnlyList<ServerNode>, CancellationToken, Task> OnReloadCommittedAsync { get; init; }
+    public required Func<AppConfig, AppConfig, IReadOnlyList<ServerNode>, IReadOnlySet<string>, CancellationToken, Task> OnReloadCommittedAsync { get; init; }
     public required Func<Task> OnRollbackReloadAsync { get; init; }
     public required Func<string?> GetLastError { get; init; }
     public required Action<string?> SetLastError { get; init; }
@@ -50,6 +53,54 @@ internal sealed class SubscriptionCoordinator : IDisposable
     private readonly bool _hasSeed;
     private readonly SemaphoreSlim _profileLock = new(1, 1);
     private readonly object _autoSubUpdateLoopLock = new();
+    private readonly object _fetchLock = new();
+    private readonly Dictionary<CancellationTokenSource, (string Id, bool Scheduled)> _requests = [];
+    private readonly HashSet<FetchPause> _pauses = [];
+    private readonly ConcurrentDictionary<string, (int Failures, DateTimeOffset NextRetryAt)> _scheduledFailureBackoff = new(StringComparer.Ordinal);
+
+    // A profile edit normally waits for the current batch to finish. A revoked
+    // permission must stop redirects and retries before waiting for that lock.
+    private sealed class FetchPause(SubscriptionCoordinator owner, string id, bool scheduledOnly) : IDisposable
+    {
+        public bool Matches(string profile, bool scheduled) => id == profile && (!scheduledOnly || scheduled);
+        public void Dispose() { lock (owner._fetchLock) owner._pauses.Remove(this); }
+    }
+
+    private IDisposable? PauseForEdit(SubscriptionChange change)
+    {
+        if (change.Id is not { } id) return null;
+        bool revoke = change.Action is "remove" or "replace" || change.Action == "refresh" && change.HwidConsent == false ||
+            change.Action == "edit" && (change.Enabled == false || change.HwidMode != null);
+        if (!revoke && !(change.Action == "edit" && change.AutoUpdate == false)) return null;
+        var pause = new FetchPause(this, id, !revoke);
+        CancellationTokenSource[] active;
+        lock (_fetchLock)
+        {
+            _pauses.Add(pause);
+            active = [.. _requests.Where(kv => pause.Matches(kv.Value.Id, kv.Value.Scheduled)).Select(kv => kv.Key)];
+        }
+        foreach (var request in active) BackgroundChecks.Cancel(request);
+        return pause;
+    }
+
+    internal void CancelPendingFetches()
+    {
+        CancellationTokenSource[] active;
+        lock (_fetchLock) active = [.. _requests.Keys];
+        foreach (var request in active) BackgroundChecks.Cancel(request);
+    }
+
+    private CancellationTokenSource BeginFetch(string id, bool scheduled, CancellationToken ct)
+    {
+        lock (_fetchLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var request = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            if (_pauses.Any(p => p.Matches(id, scheduled))) request.Cancel();
+            else _requests.Add(request, (id, scheduled));
+            return request;
+        }
+    }
 
     private volatile SubscriptionCheck? _lastCheck;
     internal SubscriptionCheck? LastCheck => _lastCheck;
@@ -78,7 +129,29 @@ internal sealed class SubscriptionCoordinator : IDisposable
     public List<CountrySummary> Countries => _countries;
     public TimeSpan? AutoUpdateCheckIntervalOverride { get; set; }
     public bool HasEnabledProfilesWithUrl => _profiles.Any(e => e.Profile.Enabled && e.Source?.Url.Length > 0);
-    public bool HasEnabledProfilesWithNodes => _profiles.Any(e => e.Profile.Enabled && e.Nodes.Count > 0);
+    internal bool AwaitingRenewal => _nodes.Count == 0 &&
+        _profiles.Any(e => e.Profile.Enabled && e.Profile.AccessWithdrawn && e.Source?.Url.Length > 0);
+    // When the main exit disappears, the first available subscription can
+    // belong to an entirely different provider. Keep help and renewal on
+    // the configured source only when it can be identified unambiguously.
+    private string? MainSourceId()
+    {
+        var config = _host.GetConfig();
+        var pin = config.MainSelectionMode == "PinnedServer" ? config.MainPinnedServer : null;
+        if ((UserChains.IsLeaf(pin) || UserChains.IsChain(pin)) &&
+            (!config.MainRecovery.Enabled || config.MainRecovery.ProfileIds == null))
+            return pin![5..37];
+        return config.MainRecovery.ProfileIds switch
+        {
+            [var id] => id,
+            null when _profiles.Length == 1 => _profiles[0].Profile.Id,
+            _ => null
+        };
+    }
+
+    internal bool MainAccessWithdrawn => MainSourceId() is { } id &&
+        _profiles.Any(e => e.Profile.Id == id && e.Profile.Enabled && e.Profile.AccessWithdrawn);
+    public bool HasEnabledProfilesWithNodes => _profiles.Any(e => e.CanRoute && e.Nodes.Count > 0);
     public bool HasScheduledProfiles => _profiles.Any(e => e.Scheduled);
 
     internal TimeSpan EffectiveAutoUpdateCheckInterval =>
@@ -111,6 +184,22 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 TimeSpan.FromHours(entry.Profile.IntervalHours),
                 checkInterval,
                 first);
+            if (entry.Profile.Meta.RetryAfter is { } retry && retry > now && retry - now <= TimeSpan.FromDays(1))
+            {
+                TimeSpan retryWait = retry - now;
+                if (retryWait > delay)
+                {
+                    delay = retryWait;
+                }
+            }
+            if (_scheduledFailureBackoff.TryGetValue(entry.Profile.Id, out var backoff) && backoff.NextRetryAt > now)
+            {
+                TimeSpan backoffWait = backoff.NextRetryAt - now;
+                if (backoffWait > delay)
+                {
+                    delay = backoffWait;
+                }
+            }
             if (delay < minDelay)
             {
                 minDelay = delay;
@@ -120,9 +209,14 @@ internal sealed class SubscriptionCoordinator : IDisposable
         return minDelay == TimeSpan.MaxValue ? null : minDelay;
     }
 
+    private bool IsScheduledEntryDue(CatalogEntry entry, DateTimeOffset now) =>
+        entry.IsDue(now) &&
+        !(_scheduledFailureBackoff.TryGetValue(entry.Profile.Id, out var backoff) && backoff.NextRetryAt > now);
+
     public async Task<bool> RunScheduledAutoUpdateIfDueAsync(CancellationToken ct)
     {
-        if (_disposed || _host.IsDisposed() || _host.IsPreviewMode() || !_profiles.Any(e => e.IsDue(DateTimeOffset.UtcNow)))
+        var now = DateTimeOffset.UtcNow;
+        if (_disposed || _host.IsDisposed() || _host.IsPreviewMode() || !_profiles.Any(e => IsScheduledEntryDue(e, now)))
         {
             return false;
         }
@@ -130,12 +224,18 @@ internal sealed class SubscriptionCoordinator : IDisposable
         return await ManageSubscriptionCoreAsync(new("scheduled"), emitFullSnapshot: false, ct).ConfigureAwait(false);
     }
 
-    public async Task RefreshFromTrayAsync(CancellationToken ct = default)
+    public async Task<TrayRefreshUpdate> RefreshFromTrayAsync(CancellationToken ct = default)
     {
-        await ManageSubscriptionCoreAsync(new("refresh"), emitFullSnapshot: false, ct).ConfigureAwait(false);
+        TrayRefreshUpdate? outcome = null;
+        await ManageSubscriptionCoreAsync(new("refresh"), emitFullSnapshot: false, ct, result => outcome = result)
+            .ConfigureAwait(false);
+        return outcome ?? new TrayRefreshUpdate(
+            TrayRefreshOutcomeKind.Succeeded,
+            AppLocalization.T("app.tray.refreshDone"),
+            OpenProfiles: false);
     }
 
-    public void LoadCatalog(ConfigStore configStore)
+    public void LoadCatalog(ConfigStore configStore, bool saveMigrations = true)
     {
         AppConfig config = _host.GetConfig();
         if (config.Profiles is not null)
@@ -152,6 +252,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 _nodes = legacy.Nodes;
                 _countries = NodeCatalog.BuildCountries(_nodes);
                 config.CachedMeta = legacy.Meta;
+                // An empty catalog cannot carry a blanket approval to the next import.
+                if (legacy.Nodes.Count == 0) config.ProviderRuleApprovals = [];
                 return;
             }
 
@@ -163,24 +265,34 @@ internal sealed class SubscriptionCoordinator : IDisposable
             };
             var body = File.Exists(_subscriptionService.CachePath)
                 ? File.ReadAllText(_subscriptionService.CachePath, Encoding.UTF8) : "";
-            var entry = _catalog.Stage(SubscriptionCatalog.Create(profile, new(config.SubscriptionUrl, body),
-                legacy.Nodes, legacy.Meta));
-            if (_catalog.Load(entry.Profile).Source == null)
-                throw new InvalidDataException(AppLocalization.T("sub.migrationCheckFailed"));
-
-            SubscriptionCatalog.BindReferences(config, name => SubscriptionCatalog.Key(profile.Id, name));
-            _profiles = [entry];
-            BindCatalog(config, _profiles);
-            configStore.Save(config);
-            // Do not remove the old files until the new revision can be decrypted
-            // and its manifest has committed. No seed files are ever removed.
-            foreach (var path in new[] { configStore.SubscriptionDataPath, _subscriptionService.CachePath })
+            var source = SubscriptionCatalog.Create(profile, new(config.SubscriptionUrl, body), legacy.Nodes, legacy.Meta);
+            var proposed = CopyConfig(config);
+            SubscriptionCatalog.BindReferences(proposed, name => SubscriptionCatalog.Key(profile.Id, name));
+            var entry = saveMigrations ? _catalog.Stage(source) : source;
+            try
             {
-                try { File.Delete(path); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                BindCatalog(proposed, [entry]);
+                if (saveMigrations) configStore.Save(proposed);
+            }
+            catch
+            {
+                if (saveMigrations) _catalog.Retire([entry], []);
+                throw;
+            }
+            _profiles = [entry];
+            _host.SetConfig(config = proposed);
+            if (saveMigrations)
+            {
+                // Only retire legacy files once the replacement index has committed.
+                foreach (var path in new[] { configStore.SubscriptionDataPath, _subscriptionService.CachePath })
+                {
+                    try { File.Delete(path); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
             }
         }
 
+        config.ProviderRuleApprovals ??= [];
         BindCatalog(config, _profiles);
         _nodes = ActiveNodes(_profiles);
         UserChains.Expand(_nodes, config.UserChains);
@@ -235,20 +347,48 @@ internal sealed class SubscriptionCoordinator : IDisposable
         return servers;
     }
 
-    public List<SubscriptionView> BuildSubscriptionViews(Dictionary<string, string> providers) =>
-        [.. _profiles.Select(e => e.View with { Title = providers[e.Profile.Id] })];
+    internal ProviderRuleRow[] PreviewRules(string fingerprint, int offset)
+    {
+        var plan = _profiles.Where(e => e.CanRoute).Select(e => e.Nodes.FirstOrDefault()?.Routing)
+            .FirstOrDefault(p => p?.Offer?.Fingerprint == fingerprint);
+        if (plan?.Offer == null || offset < 0 || offset >= plan.Offer.TotalRules)
+            throw new InvalidOperationException(AppLocalization.T("smart.reviewChanged"));
+        return plan.Preview(offset);
+    }
+
+    internal string[] AvailableRuleFingerprints() =>
+        [.. _profiles.Where(e => e.CanRoute).Select(e => e.Nodes.FirstOrDefault()?.Routing?.Offer?.Fingerprint).OfType<string>()];
+
+    public List<SubscriptionView> BuildSubscriptionViews(Dictionary<string, string> providers)
+    {
+        var config = _host.GetConfig();
+        return [.. _profiles.Select(e =>
+        {
+            var routing = e.Nodes.FirstOrDefault()?.Routing;
+            return e.View with
+            {
+                Title = providers[e.Profile.Id],
+                AccessWithdrawn = e.Profile.AccessWithdrawn,
+                ClashRules = e.CanRoute && routing?.Offer is { } offer
+                    ? offer with { Approved = config.ProviderRulesEnabled && routing.Approved(config) } : null
+            };
+        })];
+    }
 
     public SubscriptionMeta CurrentSubscription(string? activeMainNode, Dictionary<string, string> providers)
     {
         AppConfig config = _host.GetConfig();
-        if (_profiles.Length == 0) return config.CachedMeta ?? new SubscriptionMeta { NodeCount = _nodes.Count };
-        var id = _nodes.FirstOrDefault(n => n.Name == activeMainNode)?.ProviderId;
-        var entry = _profiles.FirstOrDefault(e => e.Profile.Id == id && e.Profile.Enabled)
-            ?? _profiles.FirstOrDefault(e => e.Profile.Enabled && e.Source != null) ?? _profiles[0];
-        if (entry.StorageStatus != null && entry.Source == null) return entry.Profile.Meta;
-        if (!entry.Profile.Enabled || entry.Source == null)
-            return new SubscriptionMeta { Title = entry.Source == null ? AppLocalization.T("sub.linkRequired") : AppLocalization.T("sub.disabledTitle") };
-        return entry.Profile.Meta with { Title = providers[entry.Profile.Id] };
+        if (_profiles.Length == 0) return ProviderLinks.ForView(config.CachedMeta ?? new SubscriptionMeta { NodeCount = _nodes.Count }, config.SubscriptionUrl);
+        var id = _nodes.FirstOrDefault(n => n.Name == activeMainNode)?.ProviderId ?? MainSourceId();
+        // Never present an unrelated account, expiry date or renewal link
+        // just because an allowed source is now disabled or gone.
+        var entry = _profiles.FirstOrDefault(e => e.Profile.Id == id);
+        if (entry == null || !entry.Profile.Enabled)
+            return new SubscriptionMeta { Title = AppLocalization.T(id == null ? "sub.chooseSource" : "sub.sourceUnavailable") };
+        if (entry.StorageStatus != null && entry.Source == null) return entry.Profile.Meta with { ProviderWebPageUrl = null, SupportUrl = null };
+        if (entry.Source == null)
+            return new SubscriptionMeta { Title = AppLocalization.T("sub.linkRequired") };
+        return entry.View.Meta with { Title = providers[entry.Profile.Id] };
     }
 
     // Older commands may pass a display label. Resolve only unambiguous
@@ -276,17 +416,21 @@ internal sealed class SubscriptionCoordinator : IDisposable
         if (_profiles.Any(e => e.Profile.Enabled && e.StorageStatus == "locked"))
         {
             var reopened = await ReopenLocalAsync(_profiles, null, ct).ConfigureAwait(false);
-            if (reopened.Any(e => e.Profile.Enabled && e.Nodes.Count > 0))
+            if (reopened.Any(e => e.CanRoute && e.Nodes.Count > 0))
             {
                 await CommitCatalogAsync(reopened, true, ct).ConfigureAwait(false);
                 return;
             }
         }
 
+        // Preserve the same blocked routing plan as an in-session withdrawal.
+        // Renewal is a manual or scheduled profile check, never a request per retry.
+        if (AwaitingRenewal && _host.GetConfig().MainVpnEnabled) return;
         if (HasEnabledProfilesWithUrl)
         {
-            var (fresh, reload) = await RefreshEntriesAsync(_profiles, null, false, hwidConsent: null, ct).ConfigureAwait(false);
+            var (fresh, reload, _) = await RefreshEntriesAsync(_profiles, null, false, hwidConsent: null, ct).ConfigureAwait(false);
             await CommitCatalogAsync(fresh, reload, ct).ConfigureAwait(false);
+            if (AwaitingRenewal && _host.GetConfig().MainVpnEnabled) return;
             if (_nodes.Count == 0) throw new InvalidOperationException(AppLocalization.T("sub.loadFailed"));
         }
 
@@ -294,6 +438,19 @@ internal sealed class SubscriptionCoordinator : IDisposable
         {
             throw new InvalidOperationException(AppLocalization.T("sub.emptyListHint"));
         }
+    }
+
+    // Catalog writers always acquire the profile lock before the operation
+    // lock. Startup can reopen a locked profile or stage a fresh revision.
+    private sealed class ProfileLease(SemaphoreSlim semaphore) : IDisposable
+    {
+        public void Dispose() => semaphore.Release();
+    }
+
+    internal async Task<IDisposable> LockProfilesAsync(CancellationToken ct)
+    {
+        await _profileLock.WaitAsync(ct).ConfigureAwait(false);
+        return new ProfileLease(_profileLock);
     }
 
     public async Task<T> ExecuteWithProfileLockAsync<T>(Func<Task<T>> action, CancellationToken ct)
@@ -321,10 +478,27 @@ internal sealed class SubscriptionCoordinator : IDisposable
         proposed.GuardEnabled = oldConfig.GuardEnabled;
         proposed.SmartLists = oldConfig.SmartLists;
         var next = candidates.ToArray();
+        CatalogIdentity.Rebind(proposed, before, next);
+        if (proposed.ProviderRuleApprovals is { Length: > 0 } approvals)
+        {
+            var available = next.Select(e => e.Nodes.FirstOrDefault()?.Routing?.Offer?.Fingerprint).ToHashSet(StringComparer.Ordinal);
+            proposed.ProviderRuleApprovals = [.. approvals.Where(available.Contains)];
+        }
         var nodes = ActiveNodes(next);
         UserChains.Expand(nodes, proposed.UserChains);
-        if (_host.IsCoreRunning() && nodes.Count == 0)
+        var withdrawn = next.Where(e => e.Profile.AccessWithdrawn &&
+            before.Any(old => old.Profile.Id == e.Profile.Id && !old.Profile.AccessWithdrawn)).ToArray();
+        if (_host.IsCoreRunning() && nodes.Count == 0 && !next.Any(e => e.Profile.Enabled && e.Profile.AccessWithdrawn))
             throw new InvalidOperationException(AppLocalization.T("sub.cannotDisableLastRunning"));
+        foreach (var e in withdrawn)
+        {
+            if (e.Profile.Revision is not { } revision) continue;
+            try { _catalog.Withdraw(revision); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Still apply the block. The ordinary index commit below is an independent durable record.
+            }
+        }
         bool applied = false;
         List<CatalogEntry> staged = [];
         try
@@ -333,7 +507,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             {
                 var candidate = next[i];
                 if (candidate.Source?.PendingBody != null &&
-                    !before.Any(old => old.Profile.Id == candidate.Profile.Id && old.Source == candidate.Source))
+                    !before.Any(old => old.Profile.Id == candidate.Profile.Id && old.Source == candidate.Source && !old.Profile.AccessWithdrawn))
                 {
                     next[i] = _catalog.Stage(candidate);
                     staged.Add(next[i]);
@@ -344,6 +518,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 e.Profile.Revision == p.Revision || e.Profile.Id == p.Id && e.Profile.Revision != null) ||
                 before.Any(e => e.Profile.Id == p.Id) && next.All(e => e.Profile.Id != p.Id));
             if (proposed.RecoveryCandidates is { Count: 0 }) proposed.RecoveryCandidates = null;
+            if (next.Length > 0) proposed.InitialSetupPending = false;
             BindCatalog(proposed, next);
             if (before.Length == 0 && oldNodes.Count == 0 && nodes.Count > 0 && restored is null &&
                 string.Equals(proposed.MainSelectionMode, "CountryAuto", StringComparison.OrdinalIgnoreCase) &&
@@ -387,7 +562,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
             if (reload)
             {
                 applied = true;
-                await _host.OnReloadCommittedAsync(oldConfig, proposed, nodes, ct).ConfigureAwait(false);
+                HashSet<string> modifiedNodes = CatalogIdentity.ChangedNodeNames(oldNodes, nodes);
+                await _host.OnReloadCommittedAsync(oldConfig, proposed, nodes, modifiedNodes, ct).ConfigureAwait(false);
             }
             _host.SaveConfig(proposed);
             _host.SetLastError(null);
@@ -397,6 +573,13 @@ internal sealed class SubscriptionCoordinator : IDisposable
             Action rollbackState = () =>
             {
                 _profiles = before;
+                if (withdrawn.Length > 0)
+                {
+                    _profiles = [.. before.Select(old => withdrawn.FirstOrDefault(e => e.Profile.Id == old.Profile.Id) ?? old)];
+                    BindCatalog(oldConfig, _profiles);
+                    oldNodes = ActiveNodes(_profiles);
+                    UserChains.Expand(oldNodes, oldConfig.UserChains);
+                }
                 _host.SetConfig(oldConfig);
                 _nodes = oldNodes;
                 _countries = NodeCatalog.BuildCountries(oldNodes);
@@ -410,10 +593,10 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 rollbackState();
             }
             _catalog.Retire(staged, before);
-            if (applied)
-            {
+            if (applied || withdrawn.Length > 0)
                 await _host.OnRollbackReloadAsync().ConfigureAwait(false);
-            }
+            if (withdrawn.Length > 0)
+                throw new InvalidOperationException(AppLocalization.T("sub.withdrawalSaveFailed"), failure);
             if (failure is ConfigConflictException or SettingsRollbackException or OperationCanceledException) throw;
             throw new InvalidOperationException(_host.GetLastError() ?? AppLocalization.T("sub.applyFailedKeptPrevious"), failure);
         }
@@ -456,17 +639,26 @@ internal sealed class SubscriptionCoordinator : IDisposable
 
     // Retain the validated response only for the lifetime of the review. Confirmation
     // must not fetch a different response or overwrite an intervening catalog change.
-    internal Task<ReviewedImport> ReviewAsync(SubscriptionChange change, CancellationToken ct) =>
-        ExecuteWithProfileLockAsync(async () =>
+    internal async Task<ReviewedImport> ReviewAsync(SubscriptionChange change, CancellationToken ct)
+    {
+        using (PauseForEdit(change))
+            await _profileLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
+            if (change.Action is not ("add" or "replace") ||
+                (change.Action == "add") != (change.Id == null))
+                throw new InvalidOperationException(AppLocalization.T("sub.unknownAction"));
             var before = _profiles;
-            var entries = await ChangeEntriesAsync(before, new("add", Source: change.Source,
-                Title: change.Title, HwidConsent: change.HwidConsent, PartialMode: change.PartialMode, RenewHwid: change.RenewHwid), ct)
-                .ConfigureAwait(false);
-            return new ReviewedImport(before, entries);
-        }, ct);
+            var entries = await ChangeEntriesAsync(before, new(change.Action, change.Id, change.Source,
+                change.Title, change.Enabled, HwidConsent: change.HwidConsent, PartialMode: change.PartialMode,
+                RenewHwid: change.RenewHwid), ct).ConfigureAwait(false);
+            return new ReviewedImport(before, entries, change.Id);
+        }
+        finally { _profileLock.Release(); }
+    }
 
-    internal Task<AppStateSnapshot> AcceptAsync(ReviewedImport review, CancellationToken ct) =>
+    internal Task<AppStateSnapshot> AcceptAsync(ReviewedImport review, CancellationToken ct,
+        FirstConnectionOptions? setup = null, bool? autoUpdate = null) =>
         ExecuteWithProfileLockAsync(async () =>
         {
             await _host.AcquireOpLockAsync(ct).ConfigureAwait(false);
@@ -474,7 +666,20 @@ internal sealed class SubscriptionCoordinator : IDisposable
             {
                 if (!ReferenceEquals(review.Before, _profiles) || review.Expired)
                     throw new InvalidOperationException(AppLocalization.T("sub.listChangedRetry"));
-                await CommitCatalogAsync(review.Entries, true, ct).ConfigureAwait(false);
+                if (setup != null)
+                {
+                    if (review.Before.Length != 0 || review.Entries.Length != 1 || _host.IsCoreRunning())
+                        throw new InvalidOperationException(AppLocalization.T("sub.listChangedRetry"));
+                    var draft = CopyConfig(_host.GetConfig());
+                    draft.GuardEnabled = _host.GetConfig().GuardEnabled;
+                    var entry = VpnController.PrepareFirstConnection(draft, review.Entries[0], setup);
+                    await CommitCatalogAsync([entry], true, ct, draft).ConfigureAwait(false);
+                }
+                else
+                {
+                    var entries = autoUpdate is bool enabled ? review.ForNewLink(enabled) : review.Entries;
+                    await CommitCatalogAsync(entries, true, ct).ConfigureAwait(false);
+                }
                 if (!_host.IsPreviewMode()) StartAutoUpdateLoop();
             }
             finally { _host.ReleaseOpLock(); }
@@ -491,12 +696,16 @@ internal sealed class SubscriptionCoordinator : IDisposable
     private async Task<bool> ManageSubscriptionCoreAsync(
         SubscriptionChange change,
         bool emitFullSnapshot,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<TrayRefreshUpdate>? onTrayRefreshOutcome = null)
     {
         bool automatic = change.Action == "scheduled";
-        await _profileLock.WaitAsync(ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        using (PauseForEdit(change))
+            await _profileLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (automatic && (_host.AllowScheduled?.Invoke() == false || _host.GameInProgress?.Invoke() == true)) return false;
             var current = _profiles;
             if (change.Action is "recoverLocal" or "dismissRecovery")
             {
@@ -527,10 +736,17 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 await _host.AcquireOpLockAsync(ct).ConfigureAwait(false);
                 try
                 {
+                    if (!ReferenceEquals(current, _profiles))
+                        throw new InvalidOperationException(AppLocalization.T("sub.listChangedRetry"));
                     var config = CopyConfig(_host.GetConfig());
                     var prefix = "cvpn-" + slot.Profile.Id + "-";
                     SubscriptionCatalog.BindReferences(config, key => key.StartsWith(prefix, StringComparison.Ordinal)
                         ? "cvpn-" + target.Profile.Id + "-" + key[prefix.Length..] : key);
+                    RecoveryPolicy Link(RecoveryPolicy policy) => policy.ProfileIds is { } ids
+                        ? policy with { ProfileIds = [.. ids.Select(id => id == slot.Profile.Id ? target.Profile.Id : id).Distinct()] }
+                        : policy;
+                    config.MainRecovery = Link(config.MainRecovery);
+                    foreach (var tunnel in config.Tunnels) tunnel.Recovery = Link(tunnel.Recovery);
                     await CommitCatalogAsync([.. current.Where(e => e != slot)], true, ct, config).ConfigureAwait(false);
                     if (!emitFullSnapshot)
                     {
@@ -542,6 +758,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             }
             CatalogEntry[] candidates;
             bool reload;
+            int[]? refreshedIndices = null;
             if (change.Action == "retryLocal")
             {
                 candidates = await ReopenLocalAsync(current, change.Id, ct).ConfigureAwait(false);
@@ -549,8 +766,13 @@ internal sealed class SubscriptionCoordinator : IDisposable
             }
             else if (change.Action is "refresh" or "scheduled")
             {
-                (candidates, reload) = await RefreshEntriesAsync(current, change.Id, automatic, change.HwidConsent, ct, change.RenewHwid).ConfigureAwait(false);
-                if (ReferenceEquals(candidates, current)) return false;
+                (candidates, reload, refreshedIndices) = await RefreshEntriesAsync(current, change.Id, automatic, change.HwidConsent, ct, change.RenewHwid).ConfigureAwait(false);
+                if (ReferenceEquals(candidates, current))
+                {
+                    if (onTrayRefreshOutcome != null && refreshedIndices != null)
+                        onTrayRefreshOutcome(SummarizeRefreshOutcome(candidates, refreshedIndices));
+                    return false;
+                }
             }
             else
             {
@@ -566,11 +788,27 @@ internal sealed class SubscriptionCoordinator : IDisposable
             {
                 if (!ReferenceEquals(current, _profiles))
                     throw new InvalidOperationException(AppLocalization.T("sub.listChangedRetry"));
+                // The game can start during the fetch. Keep running bindings until
+                // the next scheduled check, but never ignore confirmed withdrawal.
+                if (automatic && reload && _host.GameInProgress?.Invoke() == true)
+                {
+                    bool withdrawn = false;
+                    for (int i = 0; i < candidates.Length; i++)
+                    {
+                        if (current[i].CanRoute && candidates[i].Profile.AccessWithdrawn) withdrawn = true;
+                        else candidates[i] = current[i];
+                    }
+                    if (!withdrawn) return false;
+                }
                 await CommitCatalogAsync(candidates, reload, ct).ConfigureAwait(false);
                 if (!automatic && !_host.IsPreviewMode() && change.Action != "refresh") StartAutoUpdateLoop();
                 if (!emitFullSnapshot)
                 {
                     (_host.NotifyStateChanged ?? (() => _host.EmitState()))();
+                }
+                if (onTrayRefreshOutcome != null && refreshedIndices != null)
+                {
+                    onTrayRefreshOutcome(SummarizeRefreshOutcome(candidates, refreshedIndices));
                 }
                 return true;
             }
@@ -706,7 +944,18 @@ internal sealed class SubscriptionCoordinator : IDisposable
     {
         var copy = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.SerializeToUtf8Bytes(original))
             ?? throw new InvalidDataException(AppLocalization.T("sub.readParamsFailed"));
+        // The serialized clone deliberately omits private links, just like WebView snapshots.
+        static void CopyLinks(SubscriptionMeta? from, SubscriptionMeta? to)
+        {
+            if (from is null || to is null) return;
+            to.ProviderWebPageUrl = from.ProviderWebPageUrl;
+            to.SupportUrl = from.SupportUrl;
+        }
+        CopyLinks(original.CachedMeta, copy.CachedMeta);
+        if (original.Profiles != null && copy.Profiles != null)
+            for (int i = 0; i < original.Profiles.Count; i++) CopyLinks(original.Profiles[i].Meta, copy.Profiles[i].Meta);
         copy.Generation = original.Generation;
+        copy.Google = original.Google;
         copy.MainRecovery = original.MainRecovery.Copy();
         copy.RunningZapret = original.RunningZapret;
         for (int i = 0; i < copy.Tunnels.Count; ++i)
@@ -752,6 +1001,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
         }
 
         _disposed = true;
+        CancelPendingFetches();
         StopAutoUpdateLoop();
         _profileLock.Dispose();
     }
@@ -763,11 +1013,16 @@ internal sealed class SubscriptionCoordinator : IDisposable
     }
 
     private static List<ServerNode> ActiveNodes(CatalogEntry[] entries) =>
-        [.. entries.Where(e => e.Profile.Enabled).SelectMany(e => e.Nodes)];
+        [.. entries.Where(e => e.CanRoute).SelectMany(e => e.Nodes)];
 
     private static void BindCatalog(AppConfig cfg, CatalogEntry[] entries)
     {
         cfg.Profiles = [.. entries.Select(e => e.Profile)];
+        // Freeze implicit trust before another source can be added, removed or disabled.
+        if (cfg.MainSelectionMode == "CountryAuto")
+            cfg.MainRecovery = cfg.MainRecovery.BindCountry(cfg.Profiles);
+        foreach (var t in cfg.Tunnels.Where(t => t.RouteMode is TunnelRouteMode.CountryAuto or TunnelRouteMode.MoscowAuto))
+            t.Recovery = t.Recovery.BindCountry(cfg.Profiles);
         var enabled = entries.Where(e => e.Profile.Enabled && e.Source != null).ToList();
         var primary = enabled.FirstOrDefault(e => e.Source!.Url.Length > 0) ?? enabled.FirstOrDefault();
         cfg.SubscriptionUrl = primary?.Source?.Url ?? "";
@@ -828,17 +1083,30 @@ internal sealed class SubscriptionCoordinator : IDisposable
 
     private async Task<CatalogEntry> FetchProfileAsync(
         SubscriptionProfile profile, string source, bool changing, bool? hwidConsent, CancellationToken ct,
-        bool includePartial, bool interactiveConfirmPartial, bool renewHwid)
+        bool includePartial, bool interactiveConfirmPartial, bool renewHwid, bool scheduled = false,
+        CatalogEntry? current = null)
     {
+        using var request = BeginFetch(profile.Id, scheduled, ct);
+        ct = request.Token;
         SubscriptionRequestTrace trace = new();
         var result = SubscriptionCheckResult.Failed;
         SubscriptionIssue? issue = null;
         bool requested = hwidConsent == true && !renewHwid;
         try
         {
+            ct.ThrowIfCancellationRequested();
             var entry = await ReadProfileAsync(profile, source, changing, hwidConsent, ct, trace,
                 includePartial, interactiveConfirmPartial, renewHwid).ConfigureAwait(false);
-            await ValidateProfileAsync(entry, ct).ConfigureAwait(false);
+            // The response and access headers have already been checked. If
+            // the URL, payload and routing header match, retain the accepted
+            // nodes (including their pings) and commit just fresh metadata.
+            if (current is { Profile.AccessWithdrawn: false, Source: not null, Nodes.Count: > 0 } &&
+                entry.Source == current.Source && entry.Nodes.Count == current.Nodes.Count &&
+                entry.Profile.AllowPartialNodes == current.Profile.AllowPartialNodes)
+                entry = current with { Profile = entry.Profile };
+            else
+                await ValidateProfileAsync(entry, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             result = SubscriptionCheckResult.Validated;
             return entry;
         }
@@ -869,6 +1137,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
         }
         finally
         {
+            lock (_fetchLock) _requests.Remove(request);
             _lastCheck = new SubscriptionCheck(result, issue, trace.StatusCode, requested, trace.IdentitySent, trace.CrossOrigin);
         }
     }
@@ -928,6 +1197,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
         }
 
         AppConfig config = _host.GetConfig();
+        if (config.SubscriptionRequestsPaused)
+            throw new SubscriptionAccessException(SubscriptionIssue.SUBSCRIPTION_PAUSED);
         if (hwidConsent == true && config.HideDeviceHwid)
         {
             throw new SubscriptionAccessException(SubscriptionIssue.HWID_BLOCKED);
@@ -950,8 +1221,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             fetcher: null,
             identityHeaders: identityHeaders,
             regionalDnsPreset: config.RegionalDnsPreset,
-            ct: ct,
-            includePartial: includePartial, trace: trace).ConfigureAwait(false);
+            ct: ct, includePartial: includePartial, trace: trace).ConfigureAwait(false);
 
         if (interactiveConfirmPartial && !includePartial && sub.Meta.ImportReport is { PartialNodes: > 0 } remoteReport)
         {
@@ -968,16 +1238,22 @@ internal sealed class SubscriptionCoordinator : IDisposable
             }
             throw new InvalidDataException();
         }
+        // An expiry alone never revokes a working subscription. An older
+        // cached response also cannot reverse an explicit panel withdrawal.
+        if (!changing && profile.AccessWithdrawn && sub.Meta.ExpireUnix > 0 &&
+            sub.Meta.ExpireUnix <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+            throw new SubscriptionAccessException(SubscriptionIssue.SUBSCRIPTION_INACTIVE);
         sub.Meta.HwidConsentNeeded = false;
         SubscriptionProfile effectiveProfile = profile with
         {
+            AccessWithdrawn = false,
             IntervalHours = changing && sub.Meta.SuggestedUpdateIntervalHours is { } suggestedHours
                 ? NormalizeAutoUpdateIntervalHours(suggestedHours)
                 : profile.IntervalHours,
             HwidMode = effectiveHwidMode,
             HwidOrigin = effectiveHwidOrigin,
             HwidBinding = binding,
-            AllowPartialNodes = includePartial && (sub.Meta.ImportReport?.PartialNodes ?? 0) > 0
+            AllowPartialNodes = includePartial && (!changing || (sub.Meta.ImportReport?.PartialNodes ?? 0) > 0)
         };
         return SubscriptionCatalog.Create(
             effectiveProfile,
@@ -995,6 +1271,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
         {
             ApiSecret = Guid.NewGuid().ToString("N"),
             ProviderRulesEnabled = config.ProviderRulesEnabled,
+            ProviderRuleApprovals = config.ProviderRuleApprovals ?? [],
             TlsFragmentEnabled = config.TlsFragmentEnabled,
             TlsFragmentPreset = config.TlsFragmentPreset,
             TlsFragmentLength = config.TlsFragmentLength,
@@ -1073,7 +1350,70 @@ internal sealed class SubscriptionCoordinator : IDisposable
             return result;
         }, ct);
 
-    private async Task<(CatalogEntry[] Entries, bool Reload)> RefreshEntriesAsync(
+    private static bool HasSavedList(CatalogEntry entry)
+    {
+        if (!entry.Profile.Enabled || entry.Source is not { Url.Length: > 0 } || entry.Profile.AccessWithdrawn)
+            return false;
+        if (entry.StorageStatus is not (null or "recovered"))
+            return false;
+        SubscriptionMeta meta = entry.Profile.Meta;
+        return !string.IsNullOrWhiteSpace(meta.LastError) &&
+            meta.NodeCount > 0 &&
+            meta.UpdatedAt is not null &&
+            !meta.DeviceLimitReached &&
+            !meta.HwidConsentNeeded &&
+            meta.AccessIssue is "SUBSCRIPTION_TIMEOUT" or "SUBSCRIPTION_NETWORK"
+                or "SUBSCRIPTION_RATE_LIMIT" or "SUBSCRIPTION_PROVIDER_ERROR"
+                or "SUBSCRIPTION_INCOMPLETE";
+    }
+
+    private static TrayRefreshUpdate SummarizeRefreshOutcome(CatalogEntry[] entries, int[] selectedIndices)
+    {
+        List<CatalogEntry> failed = [];
+        foreach (int i in selectedIndices)
+        {
+            if (i < 0 || i >= entries.Length) continue;
+            CatalogEntry entry = entries[i];
+            if (entry.Source == null || !string.IsNullOrWhiteSpace(entry.Profile.Meta.LastError))
+            {
+                failed.Add(entry);
+            }
+        }
+
+        if (failed.Count == 0)
+        {
+            return new TrayRefreshUpdate(
+                TrayRefreshOutcomeKind.Succeeded,
+                AppLocalization.T("app.tray.refreshDone"),
+                OpenProfiles: false);
+        }
+
+        if (failed.All(HasSavedList))
+        {
+            return new TrayRefreshUpdate(
+                TrayRefreshOutcomeKind.SavedServers,
+                AppLocalization.T("app.tray.refreshSavedServers"),
+                OpenProfiles: true);
+        }
+
+        string details = string.Join(" · ", failed
+            .Where(e => !HasSavedList(e))
+            .Select(e =>
+            {
+                string err = MihomoConfigGenerator.SanitizeUiError(
+                    !string.IsNullOrWhiteSpace(e.Profile.Meta.LastError)
+                        ? e.Profile.Meta.LastError
+                        : AppLocalization.T("sub.storage.invalid"));
+                return string.IsNullOrWhiteSpace(e.Profile.Title) ? err : $"{e.Profile.Title} — {err}";
+            }));
+
+        return new TrayRefreshUpdate(
+            TrayRefreshOutcomeKind.Failed,
+            string.IsNullOrWhiteSpace(details) ? AppLocalization.T("sub.fetchOrVerifyFailed") : details,
+            OpenProfiles: true);
+    }
+
+    private async Task<(CatalogEntry[] Entries, bool Reload, int[] Selected)> RefreshEntriesAsync(
         CatalogEntry[] original, string? id, bool dueOnly, bool? hwidConsent, CancellationToken ct,
         bool renewHwid = false)
     {
@@ -1084,11 +1424,11 @@ internal sealed class SubscriptionCoordinator : IDisposable
             var entry = original[i];
             bool retryLocal = !dueOnly && entry.Source == null && entry.Profile.Revision != null;
             return (retryLocal || entry.Source?.Url.Length > 0) && (id == null ? entry.Profile.Enabled : entry.Profile.Id == id)
-                && (!dueOnly || entry.IsDue(now));
+                && (!dueOnly || IsScheduledEntryDue(entry, now));
         }).ToArray();
         if (selected.Length == 0)
         {
-            if (dueOnly) return (original, false);
+            if (dueOnly) return (original, false, []);
             throw new InvalidOperationException(AppLocalization.T("sub.noneToRefresh"));
         }
 
@@ -1113,7 +1453,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
                     }
                 }
             };
-            return (result, false);
+            return (result, false, selected);
         }
 
         AppConfig config = _host.GetConfig();
@@ -1138,10 +1478,19 @@ internal sealed class SubscriptionCoordinator : IDisposable
                         token,
                         includePartial: old.Profile.AllowPartialNodes,
                         interactiveConfirmPartial: false,
-                        renewHwid: interactiveSingle && renewHwid).ConfigureAwait(false);
-                    result[index] = updated.Source == old.Source ? old with { Profile = updated.Profile } : updated;
+                        renewHwid: interactiveSingle && renewHwid, scheduled: dueOnly, current: old).ConfigureAwait(false);
+                    if (LooksIncomplete(old, updated))
+                        throw new SubscriptionAccessException(SubscriptionIssue.SUBSCRIPTION_INCOMPLETE);
+                    _scheduledFailureBackoff.TryRemove(old.Profile.Id, out _);
+                    result[index] = updated;
                 }
-                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    // Revoked for this request. Leave the prior profile untouched.
+                    // Transport timeouts have already become SUBSCRIPTION_TIMEOUT.
+                    result[index] = old;
+                }
+                catch (OperationCanceledException) { throw; }
                 catch (SubscriptionHwidConsentRequiredException hwidEx)
                 {
                     bool alreadyDenied = string.Equals(old.Profile.HwidMode, SubscriptionHwidModes.Denied, StringComparison.OrdinalIgnoreCase);
@@ -1171,7 +1520,8 @@ internal sealed class SubscriptionCoordinator : IDisposable
                         RenewLabel = hwidEx.PartialMeta.RenewLabel ?? old.Profile.Meta.RenewLabel,
                         LastError = SubscriptionAccessException.Describe(issue)
                     };
-                    result[index] = old with { Profile = old.Profile with { Meta = merged } };
+                    RecordScheduledBackoff(old.Profile.Id, dueOnly, retryAfter: null);
+                    result[index] = KeepReferenceIfFailureUnchanged(old, old with { Profile = old.Profile with { Meta = merged } });
                 }
                 catch (SubscriptionDeviceLimitException devEx)
                 {
@@ -1187,29 +1537,121 @@ internal sealed class SubscriptionCoordinator : IDisposable
                         RenewLabel = devEx.PartialMeta.RenewLabel ?? old.Profile.Meta.RenewLabel,
                         LastError = devEx.Message
                     };
-                    result[index] = old with { Profile = old.Profile with { Meta = merged } };
+                    RecordScheduledBackoff(old.Profile.Id, dueOnly, retryAfter: null);
+                    result[index] = KeepReferenceIfFailureUnchanged(old, old with { Profile = old.Profile with { Meta = merged } });
                 }
                 catch (Exception ex)
                 {
                     // Never propagate an exception containing a raw URL or YAML.
+                    var retryAfter = (ex as SubscriptionAccessException)?.RetryAfter;
                     SubscriptionMeta failed = old.Profile.Meta with
                     {
                         AccessIssue = (ex as SubscriptionAccessException)?.Issue.ToString(),
+                        RetryAfter = retryAfter,
                         HwidConsentNeeded = false,
                         DeviceLimitReached = false,
                         LastError = ProfileError(ex)
                     };
-                    result[index] = old with { Profile = old.Profile with { Meta = failed } };
+                    bool withdrawn = old.Profile.AccessWithdrawn ||
+                        ex is SubscriptionAccessException { Issue: SubscriptionIssue.SUBSCRIPTION_INACTIVE };
+                    RecordScheduledBackoff(old.Profile.Id, dueOnly, retryAfter);
+                    result[index] = KeepReferenceIfFailureUnchanged(old,
+                        old with { Profile = old.Profile with { Meta = failed, AccessWithdrawn = withdrawn } });
+                }
+                if (result[index].Profile is { AccessWithdrawn: true } denied)
+                {
+                    // Preserve the actual access decision across transient
+                    // errors. LastCheck still describes the latest request.
+                    var issue = SubscriptionIssue.SUBSCRIPTION_INACTIVE;
+                    var normalized = result[index] with { Profile = denied with { Meta = denied.Meta with
+                    {
+                        AccessIssue = issue.ToString(), LastError = SubscriptionAccessException.Describe(issue)
+                    } } };
+                    result[index] = KeepReferenceIfFailureUnchanged(old, normalized);
                 }
             }).ConfigureAwait(false);
-        return (result, selected.Any(i => original[i].Profile.Enabled && result[i].Source != original[i].Source));
+        if (selected.All(i => ReferenceEquals(result[i], original[i]))) return (original, false, selected);
+        return (result, selected.Any(i => original[i].Profile.Enabled &&
+            (result[i].Nodes != original[i].Nodes || original[i].CanRoute != result[i].CanRoute)), selected);
+    }
+
+    private void RecordScheduledBackoff(string profileId, bool dueOnly, DateTimeOffset? retryAfter)
+    {
+        if (!dueOnly) return;
+        var now = DateTimeOffset.UtcNow;
+        TimeSpan baseInterval = EffectiveAutoUpdateCheckInterval;
+        TimeSpan maxBackoff = baseInterval > TimeSpan.FromHours(4) ? baseInterval : TimeSpan.FromHours(4);
+        _scheduledFailureBackoff.AddOrUpdate(
+            profileId,
+            _ =>
+            {
+                DateTimeOffset next = now.Add(baseInterval);
+                if (retryAfter is { } r && r > next && r - now <= TimeSpan.FromDays(1)) next = r;
+                return (1, next);
+            },
+            (_, prev) =>
+            {
+                int failures = Math.Min(prev.Failures + 1, 8);
+                int factor = 1 << Math.Min(failures - 1, 4);
+                TimeSpan wait = TimeSpan.FromTicks(Math.Min(baseInterval.Ticks * factor, maxBackoff.Ticks));
+                DateTimeOffset next = now.Add(wait);
+                if (retryAfter is { } r && r > next && r - now <= TimeSpan.FromDays(1)) next = r;
+                return (failures, next);
+            });
+    }
+
+    private static CatalogEntry KeepReferenceIfFailureUnchanged(CatalogEntry old, CatalogEntry candidate)
+    {
+        if (!ReferenceEquals(old.Nodes, candidate.Nodes) ||
+            !ReferenceEquals(old.Source, candidate.Source) ||
+            old.StorageStatus != candidate.StorageStatus ||
+            old.Profile.AccessWithdrawn != candidate.Profile.AccessWithdrawn)
+        {
+            return candidate;
+        }
+        var a = old.Profile.Meta;
+        var b = candidate.Profile.Meta;
+        bool sameMeta =
+            string.Equals(a.AccessIssue, b.AccessIssue, StringComparison.Ordinal) &&
+            a.RetryAfter == b.RetryAfter &&
+            a.HwidConsentNeeded == b.HwidConsentNeeded &&
+            a.DeviceLimitReached == b.DeviceLimitReached &&
+            a.HwidActive == b.HwidActive &&
+            a.DeviceLimit == b.DeviceLimit &&
+            a.ActiveDevices == b.ActiveDevices &&
+            string.Equals(a.ProviderWebPageUrl, b.ProviderWebPageUrl, StringComparison.Ordinal) &&
+            string.Equals(a.SupportUrl, b.SupportUrl, StringComparison.Ordinal) &&
+            string.Equals(a.RenewLabel, b.RenewLabel, StringComparison.Ordinal) &&
+            string.Equals(a.LastError, b.LastError, StringComparison.Ordinal);
+        return sameMeta ? old : candidate;
+    }
+
+    private static bool LooksIncomplete(CatalogEntry old, CatalogEntry updated)
+    {
+        if (old.Source == updated.Source || old.Profile.AccessWithdrawn ||
+            updated.Profile.Meta.ImportReport is not { } report) return false;
+        var previous = old.Profile.Meta.ImportReport;
+        // A shorter, otherwise valid catalog can be intentional. Require evidence of
+        // truncation, lost functionality, or a parser failure alongside the loss.
+        if (report.TruncatedNodes > 0) return true;
+        if (previous != null && previous.Format != report.Format &&
+            (previous.ProviderRulesCount > 0 && report.ProviderRulesCount == 0 ||
+             old.Nodes.Any(UserChains.RequiresHop) && !updated.Nodes.Any(UserChains.RequiresHop))) return true;
+        return updated.Nodes.Count < old.Nodes.Count &&
+            (report.SkippedNodes > (previous?.SkippedNodes ?? 0) || report.BrokenChains > (previous?.BrokenChains ?? 0));
     }
 
     private async Task<CatalogEntry[]> ChangeEntriesAsync(CatalogEntry[] existing, SubscriptionChange change, CancellationToken ct)
     {
+        if (change.Action == "add" && change.Id != null)
+            throw new InvalidOperationException(AppLocalization.T("sub.unknownAction"));
         var entry = existing.FirstOrDefault(e => e.Profile.Id == change.Id);
         if (change.Action != "add" && entry == null) throw new InvalidOperationException(AppLocalization.T("sub.notFound"));
-        if (change.Action == "remove") return [.. existing.Where(e => e != entry)];
+        if (change.Action == "remove")
+        {
+            _scheduledFailureBackoff.TryRemove(entry!.Profile.Id, out _);
+            return [.. existing.Where(e => e != entry)];
+        }
 
         var profile = entry?.Profile ?? new SubscriptionProfile { HwidMode = SubscriptionHwidModes.Private };
         profile = profile with
@@ -1246,6 +1688,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
                 HwidOrigin = null,
                 HwidBinding = null,
                 ApprovedRoutingFingerprint = null,
+                AccessWithdrawn = false,
                 AllowPartialNodes = includePartial
             };
 
@@ -1344,6 +1787,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
         }
         else throw new ArgumentException(AppLocalization.T("sub.unknownAction"));
 
+        if (entry != null) _scheduledFailureBackoff.TryRemove(entry.Profile.Id, out _);
         return entry == null ? [.. existing, updated] : [.. existing.Select(e => e == entry ? updated : e)];
     }
 }

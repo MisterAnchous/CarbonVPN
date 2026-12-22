@@ -950,7 +950,12 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
             }
 
             List<string> allowedIps = GetStringList(p, "allowedIPs");
-            if (allowedIps.Count == 0) allowedIps = ["0.0.0.0/0", "::/0"];
+            if (!TryGetProp(p, "allowedIPs", out var allowed)) allowedIps = ["0.0.0.0/0", "::/0"];
+            else if (allowedIps.Count == 0 || allowed.ValueKind == JsonValueKind.Array && allowed.GetArrayLength() != allowedIps.Count)
+            {
+                errorCode = "invalid_wireguard_allowed_ips";
+                return false;
+            }
 
             firstServer ??= host;
             if (firstPort == 0) firstPort = port;
@@ -988,9 +993,15 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
         if (ipv6 is not null) map["ipv6"] = ipv6;
         if (firstPsk is not null) map["pre-shared-key"] = firstPsk;
         if (peerList.Count > 1) map["peers"] = peerList;
-        if (GetInt(settings, "mtu") is > 0 and <= 9000 and int mtu) map["mtu"] = mtu;
+        else map["allowed-ips"] = ((Dictionary<string, object?>)peerList[0]!)["allowed-ips"];
+        if (GetInt(settings, "mtu") is int mtu && mtu != 0)
+        {
+            if (mtu is < 576 or > 65535) { errorCode = "invalid_endpoint"; return false; }
+            map["mtu"] = mtu;
+        }
         if (GetInt(settings, "workers") is > 0 and <= 64 and int workers) map["workers"] = workers;
-        if (keepAlive is > 0 and <= 3600) map["persistent-keepalive"] = keepAlive.Value;
+        if (keepAlive is < 0 or > 65535) { errorCode = "invalid_endpoint"; return false; }
+        if (keepAlive is > 0) map["persistent-keepalive"] = keepAlive.Value;
 
         if (TryGetProp(settings, "reserved", out JsonElement resElem) && resElem.ValueKind is JsonValueKind.Array or JsonValueKind.String)
         {

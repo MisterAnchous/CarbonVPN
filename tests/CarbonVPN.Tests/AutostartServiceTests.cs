@@ -223,4 +223,25 @@ public sealed class AutostartServiceTests
         int rc = AutostartService.ApplyElevatedTaskFromTrustedSelf(startMinimized: true);
         Assert.True(rc is 740 or 5, $"Expected 740 or 5 for untrusted/unprivileged self-apply, got {rc}");
     }
+
+    [Fact]
+    public void SchtasksQueryClassificationDistinguishesNotFoundFromAccessDeniedAndDecodesConsoleBytes()
+    {
+        Assert.Equal(AutostartService.TaskQueryStatus.Found,
+            AutostartService.ClassifyTaskQuery(0, xml: true, "<Task></Task>", ""));
+        Assert.Equal(AutostartService.TaskQueryStatus.Failed,
+            AutostartService.ClassifyTaskQuery(0, xml: true, "not xml", ""));
+        Assert.Equal(AutostartService.TaskQueryStatus.NotFound,
+            AutostartService.ClassifyTaskQuery(1, xml: false, "", "ERROR: The system cannot find the file specified."));
+        Assert.Equal(AutostartService.TaskQueryStatus.Failed,
+            AutostartService.ClassifyTaskQuery(1, xml: false, "", "ERROR: Access is denied."));
+        Assert.Equal(AutostartService.TaskQueryStatus.Failed,
+            AutostartService.ClassifyTaskQuery(1, xml: false, "", "ERROR: Task Scheduler service is not available."));
+
+        // UTF-8 BOM, UTF-16 LE BOM, and raw UTF-8 decode cleanly without replacement chars.
+        byte[] utf16 = [0xFF, 0xFE, .. System.Text.Encoding.Unicode.GetBytes("<Task>Тест</Task>")];
+        Assert.Equal("<Task>Тест</Task>", AutostartService.DecodeConsoleBytes(utf16));
+        byte[] utf8 = System.Text.Encoding.UTF8.GetBytes("Ошибка доступа");
+        Assert.Equal("Ошибка доступа", AutostartService.DecodeConsoleBytes(utf8));
+    }
 }

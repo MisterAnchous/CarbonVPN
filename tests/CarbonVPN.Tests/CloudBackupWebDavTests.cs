@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using CarbonVPN.Core.Localization;
@@ -105,6 +106,44 @@ public sealed class CloudBackupWebDavTests
 
     // DPAPI Secret Store (WebDavSecretStore)
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LegacySyncDetailsNeverReachTheUiOrTheNextSave(bool succeeded)
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var store = new WebDavSecretStore(tempDir);
+            const string marker = "legacy-status-canary";
+            var legacy = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                version = 1, provider = CloudBackupProviders.Yandex, serverUrl = "https://cloud.example.org",
+                remotePath = "backup", username = "fixture", password = "test", encryptionPassword = "test-backup",
+                lastSyncAction = "upload", lastSyncOk = succeeded, lastSyncAt = DateTimeOffset.UtcNow,
+                lastSyncMessage = @"C:\fixture\" + marker
+            });
+            var entropy = Encoding.UTF8.GetBytes("CarbonVPN.WebDav.v1");
+            File.WriteAllBytes(store.FilePath, ProtectedData.Protect(legacy, entropy, DataProtectionScope.CurrentUser));
+
+            var (loaded, error) = store.Load(out string? revision);
+            Assert.Null(error);
+            Assert.NotNull(loaded);
+            var view = WebDavSecretStore.ToPublicStatus(loaded, error);
+            Assert.True(view.Configured);
+            Assert.Equal(succeeded, view.LastSyncOk);
+            Assert.Equal("upload", view.LastSyncAction);
+            Assert.DoesNotContain(marker, JsonSerializer.Serialize(view));
+            Assert.Equal(AppLocalization.T(succeeded ? "webdav.uploaded" : "webdav.operationFailed"), view.LastSyncMessage);
+
+            Assert.True(store.SaveIfUnchanged(loaded, revision));
+            byte[] updated = ProtectedData.Unprotect(File.ReadAllBytes(store.FilePath), entropy, DataProtectionScope.CurrentUser);
+            Assert.DoesNotContain(marker, Encoding.UTF8.GetString(updated));
+            Assert.Equal(loaded, store.Load().Config);
+        }
+        finally { CleanupTempDir(tempDir); }
+    }
+
     [Fact]
     public void WebDavSecretStore_UsesWindowsDpapi_HidesPlaintextOnDisk_AndHandlesCorruptFileGracefully()
     {
@@ -158,6 +197,11 @@ public sealed class CloudBackupWebDavTests
             Assert.NotNull(corruptError);
             Assert.True(File.Exists(store.FilePath));
 
+            File.WriteAllBytes(store.FilePath, []);
+            var (empty, error) = store.Load();
+            Assert.Null(empty);
+            Assert.Equal(AppLocalization.T("webdav.storeCorrupted"), error);
+
             // Explicit delete cleans up
             store.Delete();
             Assert.False(File.Exists(store.FilePath));
@@ -198,7 +242,8 @@ public sealed class CloudBackupWebDavTests
         Assert.Equal("https://webdav.yandex.ru/carbonvpn-backup.enc", rootOnly.BackupFileUri.AbsoluteUri);
 
         // Loopback HTTP allowed for isolated tests
-        WebDavEndpoint loopback = WebDavClient.ValidateEndpoint("http://127.0.0.1:45123/dav", "CarbonVPN");
+        Assert.Throws<InvalidDataException>(() => WebDavClient.ValidateEndpoint("http://127.0.0.1:45123/dav", "CarbonVPN"));
+        WebDavEndpoint loopback = WebDavClient.ValidateEndpoint("http://127.0.0.1:45123/dav", "CarbonVPN", allowTestLoopback: true);
         Assert.Equal("http://127.0.0.1:45123/dav/CarbonVPN/carbonvpn-backup.enc", loopback.BackupFileUri.AbsoluteUri);
 
         // Reject insecure remote HTTP
@@ -207,6 +252,7 @@ public sealed class CloudBackupWebDavTests
         Assert.Throws<InvalidDataException>(() => WebDavClient.ValidateEndpoint("https://user:pass@webdav.yandex.ru", "CarbonVPN"));
         // Reject query/fragment
         Assert.Throws<InvalidDataException>(() => WebDavClient.ValidateEndpoint("https://webdav.yandex.ru?token=1", "CarbonVPN"));
+        Assert.Throws<InvalidDataException>(() => WebDavClient.ValidateEndpoint("https://dav.example.invalid/dav%0Apath", "CarbonVPN"));
         // Reject path traversal & backslash
         Assert.Throws<InvalidDataException>(() => WebDavClient.ValidateEndpoint("https://webdav.yandex.ru", "../etc"));
         Assert.Throws<InvalidDataException>(() => WebDavClient.ValidateEndpoint("https://webdav.yandex.ru", @"CarbonVPN\sub"));
@@ -563,11 +609,108 @@ public sealed class CloudBackupWebDavTests
         }
     }
 
+    private sealed class FailedConnection : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            throw new HttpRequestException("sensitive path must stay internal");
+    }
+
+    [Fact]
+    public async Task ActiveProxyIsTheOnlyWebDavRouteEvenWhenItFails()
+    {
+        List<int?> routes = [];
+        var client = new WebDavClient(port => { routes.Add(port); return new FailedConnection(); });
+        var endpoint = WebDavClient.ValidateEndpoint("https://backup.example.invalid", "CarbonVPN");
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.DownloadAsync(endpoint, new("u", "p"), 45678, default));
+        Assert.Equal(AppLocalization.T("webdav.connectFailed"), failure.Message);
+        Assert.Equal([45678], routes);
+    }
+
+    [Theory]
+    [InlineData("/backup?changed=1")]
+    [InlineData("/backup#target")]
+    [InlineData("/backup%0Afile")]
+    [InlineData("user")]
+    public async Task WebDavRedirectCannotExtendTheApprovedEndpoint(string target)
+    {
+        await using var server = new LocalWebDavTestServer("u", "p");
+        var endpoint = WebDavClient.ValidateEndpoint(server.BaseUrl, "CarbonVPN", allowTestLoopback: true);
+        string redirect = target == "user" ? $"http://u@127.0.0.1:{server.Port}/backup" : target;
+        server.NextOverride = _ => server.RequestCount == 1
+            ? (307, "Temporary Redirect", new() { ["Location"] = redirect }, [])
+            : (200, "OK", [], [1]);
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new WebDavClient().DownloadAsync(endpoint, new("u", "p"), null, default));
+        Assert.Equal(1, server.RequestCount);
+        Assert.Equal(AppLocalization.T("webdav.invalidRedirect"), failure.Message);
+    }
+
+    [Fact]
+    public async Task OnlyTheReviewedRemoteRevisionCanBeOverwritten()
+    {
+        await using var server = new LocalWebDavTestServer("u", "p");
+        var endpoint = WebDavClient.ValidateEndpoint(server.BaseUrl, "CarbonVPN", allowTestLoopback: true);
+        var client = new WebDavClient();
+        var credentials = new WebDavCredentials("u", "p");
+        Task<string?> Put(int data, string? tag = null) =>
+            client.UploadAsync(endpoint, credentials, [(byte)data], null, default, tag);
+        string? revision = await Put(1);
+        Assert.NotNull(revision);
+        var first = await client.DownloadAsync(endpoint, credentials, null, default);
+        Assert.Equal(revision, first.ETag);
+        Assert.NotEqual(revision, await Put(2, revision));
+        foreach (var tag in new[] { null, revision, "*" })
+        {
+            var conflict = await Assert.ThrowsAsync<InvalidOperationException>(() => Put(3, tag));
+            Assert.Equal(AppLocalization.T("webdav.conflict"), conflict.Message);
+        }
+        Assert.Equal(new byte[] { 2 }, Assert.Single(server.Files).Value);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CompletingCloudRestoreCannotReviveOrOverwriteAChangedAccount(bool delete)
+    {
+        await using var server = new LocalWebDavTestServer("u", "p");
+        var dir = CreateTempDir();
+        try
+        {
+            using var ctrl = new VpnController(baseDataDir: dir) { IsSelfTestMode = true };
+            await ctrl.InitializeAsync();
+            await ctrl.SaveCloudBackupConfigAsync(new(CloudBackupProviders.Yandex, server.BaseUrl, "CarbonVPN",
+                "u", "p", "local-test-passphrase"));
+            await ctrl.UploadCloudBackupAsync();
+            var other = new WebDavSecretStore(dir);
+            var (initial, _) = other.Load(out var revision);
+            Assert.NotNull(initial);
+            Assert.NotNull(initial.RemoteETag);
+            var path = Path.Combine(dir, "config.json");
+            Assert.True(File.Exists(path));
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(2));
+            var (backup, summary) = await ctrl.InspectCloudBackupAsync();
+            Assert.True(summary.Older);
+            if (delete) other.Delete();
+            else other.Save(initial with { Username = "new", LastSyncAction = null });
+            Assert.False(other.SaveIfUnchanged(initial, revision));
+            await ctrl.RestoreCloudBackupAsync(backup);
+            var (latest, _) = other.Load();
+            if (delete) Assert.Null(latest);
+            else
+            {
+                Assert.Equal("new", latest?.Username);
+                Assert.Null(latest?.LastSyncAction);
+            }
+        }
+        finally { CleanupTempDir(dir); }
+    }
+
     [Fact]
     public async Task WebDavClient_HandlesTimeoutAndOversizedResponseCleanly()
     {
         await using var server = new LocalWebDavTestServer("u", "p");
-        WebDavEndpoint endpoint = WebDavClient.ValidateEndpoint(server.BaseUrl, "CarbonVPN");
+        WebDavEndpoint endpoint = WebDavClient.ValidateEndpoint(server.BaseUrl, "CarbonVPN", allowTestLoopback: true);
         WebDavCredentials creds = new("u", "p");
 
         // Timeout
@@ -785,15 +928,19 @@ public sealed class CloudBackupWebDavTests
                         return (409, "Conflict", [], []);
                     }
 
-                    bool existed = Files.ContainsKey(normalized);
+                    bool existed = Files.TryGetValue(normalized, out var before);
+                    if (existed ? req.Headers.GetValueOrDefault("If-Match") != Tag(before!) :
+                        req.Headers.GetValueOrDefault("If-None-Match") != "*")
+                        return (412, "Precondition Failed", [], []);
                     Files[normalized] = req.Body;
-                    return existed ? (204, "No Content", [], []) : (201, "Created", [], []);
+                    return (existed ? 204 : 201, existed ? "No Content" : "Created",
+                        new() { ["ETag"] = Tag(req.Body) }, []);
 
                 case "GET":
                 case "HEAD":
                     if (Files.TryGetValue(normalized, out byte[]? data))
                     {
-                        return (200, "OK", new() { ["Content-Type"] = "application/octet-stream" }, data);
+                        return (200, "OK", new() { ["Content-Type"] = "application/octet-stream", ["ETag"] = Tag(data) }, data);
                     }
 
                     return (404, "Not Found", [], []);
@@ -802,6 +949,9 @@ public sealed class CloudBackupWebDavTests
                     return (405, "Method Not Allowed", [], []);
             }
         }
+
+        private static string Tag(byte[] data) =>
+            $"\"{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data))}\"";
 
         private static string GetParent(string normalizedPath)
         {
@@ -905,5 +1055,44 @@ public sealed class CloudBackupWebDavTests
             try { await _loopTask.ConfigureAwait(false); } catch { }
             _cts.Dispose();
         }
+    }
+
+    [Fact]
+    public async Task LockedWebDavFileReportsBusyWithoutFalseDpapiOrSyncConflict()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var store = new WebDavSecretStore(dir);
+            string file = Path.Combine(dir, "webdav.dat");
+            File.WriteAllBytes(file, [1, 2, 3, 4]);
+
+            // Hold exclusive lock on webdav.dat.lock (simulating another process) -> must report config.busy, not DPAPI.
+            using (DataFileLock.Acquire(file))
+            {
+                var (loaded, err) = store.Load(out string? rev);
+                Assert.Null(loaded);
+                Assert.Null(rev);
+                Assert.Equal(AppLocalization.T("config.busy"), err);
+            }
+
+            // Hold sharing lock on webdav.dat itself -> SaveConfigAsync must throw config.busy, NOT webdav.syncInProgress.
+            using var app = new VpnController(dir, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
+            await app.InitializeAsync();
+            using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    app.SaveCloudBackupConfigAsync(new CloudBackupSaveRequest(
+                        Provider: CloudBackupProviders.Nextcloud,
+                        ServerUrl: "https://dav.example.invalid/dav",
+                        RemotePath: "CarbonVPN",
+                        Username: "user",
+                        Password: "password123",
+                        EncryptionPassword: "backup-password-123")));
+                Assert.Equal(AppLocalization.T("config.busy"), ex.Message);
+                Assert.NotEqual(AppLocalization.T("webdav.syncInProgress"), ex.Message);
+            }
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
     }
 }

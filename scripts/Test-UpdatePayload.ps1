@@ -58,11 +58,42 @@ try {
     }
     'Reproducible timestamps and both legacy copy modes passed.'
 
+    # Only import the copy and non-elevated launch functions. Never execute the update entry point.
+    & {
+        $tokens = $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot 'Apply-ReleaseToDist.ps1'), [ref]$tokens, [ref]$errors)
+        if ($errors.Count) { throw $errors[0] }
+        foreach ($name in 'Copy-CarbonDist','Start-CarbonDist') {
+            $method = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+            if (!$method) { throw "Missing $name." }
+            . ([ScriptBlock]::Create($method.Extent.Text))
+        }
+        function Write-UpdateLog {}
+        function New-Object { throw 'No shell' }
+        function Start-Process { throw 'Unexpected elevated launch' }
+        $releaseDir = $staged
+        $distDir = [IO.Directory]::CreateDirectory((Join-Path $root 'copy')).FullName
+        $distExe = Join-Path $distDir 'CarbonVPN.exe'
+        [IO.File]::WriteAllText((Join-Path $distDir 'personal.txt'), 'saved')
+        [IO.File]::WriteAllText((Join-Path $distDir 'config.json'), 'saved')
+        [IO.File]::WriteAllText((Join-Path $staged 'config.json'), 'unwanted')
+        Copy-CarbonDist
+        $global:LASTEXITCODE = 0
+        if ([IO.File]::ReadAllText($distExe) -ne 'new') { throw 'Dist binary not replaced.' }
+        foreach ($personal in 'config.json','personal.txt') {
+            if ([IO.File]::ReadAllText((Join-Path $distDir $personal)) -ne 'saved') { throw 'Changed user file.' }
+        }
+        $message = $null
+        try { Start-CarbonDist } catch { $message = $_.Exception.Message }
+        if ($message -ne 'No shell') { throw "Unexpected launch: $message" }
+    }
+
     . "$PSScriptRoot/Update-Payload.ps1"
     foreach ($rel in 'config.json.bak', 'profiles\test.dat', 'updates\prior\cached.zip', 'hwid_seed.dat', 'hwid_seed.dat.bak',
         'hwid_seed.dat.renewed', 'webdav.dat', 'ui-preferences.json', 'update-profiles.check') {
         $rejected = $false
-        try { [void](Resolve-CarbonFile $source $rel) } catch { $rejected = $true }
+        try { [void](Resolve-CarbonFile $source $rel) } catch { if ($_.Exception.Message -ne 'Invalid package entry.') { throw }; $rejected = $true }
         if (!$rejected) { throw "Payload allowed user data ($rel)." }
     }
     foreach ($name in 'CarbonVPN.dll','CarbonVPN.Core.dll','CarbonVPN.Guard.dll','guard\CarbonVPN.Guard.exe',
@@ -76,6 +107,7 @@ try {
     }
     $html = '<script src="./assets/index-A.js"></script><link href="./assets/index-B.css"><link rel="modulepreload" href="./assets/motion-C.js">'
     [IO.File]::WriteAllText((Join-Path $source 'wwwroot\index.html'), $html)
+    [IO.File]::WriteAllText((Join-Path $source 'wwwroot\assets\index-A.js'), 'const i18n={"from":"a","import":"b"};import "./motion-C.js"')
     [IO.File]::WriteAllText((Join-Path $source 'CarbonVPN.deps.json'),
         '{"runtimeTarget":{"name":"win"},"targets":{"win":{"app":{"runtime":{"lib/net10.0/Shared.dll":{}}}}}}')
     [IO.File]::WriteAllText((Join-Path $source 'CarbonVPN.Guard.deps.json'),
@@ -102,15 +134,31 @@ try {
     }
     foreach ($name in 'wwwroot\assets\index-A.js','wwwroot\assets\index-B.css','wwwroot\assets\motion-C.js','Shared.dll','Native.dll') {
         $path = Join-Path $source $name
+        $before = [IO.File]::ReadAllBytes($path)
         [IO.File]::Delete($path)
         $rejected = $false
         try { & $writer -Root $source }
         catch { $rejected = $_.Exception.Message.Contains([IO.Path]::GetFileName($name)) }
         if (!$rejected) { throw "Packaging accepted a broken dependency ($name)." }
-        [IO.File]::WriteAllText($path, 'payload')
+        [IO.File]::WriteAllBytes($path, $before)
     }
     & $writer -Root $source
     if ($rows -cne [IO.File]::ReadAllText($inventory)) { throw 'Inventory is not reproducible.' }
+    foreach ($case in @(
+        @{ Name='index.html'; Text=($html + '<img src="./logo.png">'); Missing='wwwroot\logo.png' },
+        @{ Name='assets\index-A.js'; Text='import("./lazy.js")'; Missing='wwwroot\assets\lazy.js' },
+        @{ Name='assets\index-A.js'; Text='import{v}from"./static.js"'; Missing='wwwroot\assets\static.js' },
+        @{ Name='assets\index-B.css'; Text='a{background:url("../icons/blank.svg?#v")}'; Missing='wwwroot\icons\blank.svg' }
+    )) {
+        $where = Join-Path (Join-Path $source 'wwwroot') $case.Name
+        $original = [IO.File]::ReadAllBytes($where)
+        [IO.File]::WriteAllText($where, $case.Text)
+        $message = $null
+        try { & $writer -Root $source } catch { $message = $_.Exception.Message }
+        if ($message -ne ('Missing UI resource: ' + $case.Missing)) { throw "Broken reference was not detected: $message" }
+        [IO.File]::WriteAllBytes($where, $original)
+    }
+    & $writer -Root $source
     'Complete inventory, UI references, runtime dependencies and legacy file list passed.'
 } finally {
     $resolved = [IO.Path]::GetFullPath($root)

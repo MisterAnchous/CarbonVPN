@@ -7,7 +7,7 @@ public sealed record RouteQuery(string ProcessName = "", string ProcessPath = ""
     string DestinationIp = "", string Network = "", string DestinationPort = "")
 {
     internal static RouteQuery From(MihomoConnectionMetadata m) =>
-        new(m.Process, m.ProcessPath, m.Host, m.DestinationIP, m.Network, m.DestinationPort);
+        new(m.Process, m.ProcessPath, string.IsNullOrEmpty(m.Host) ? m.SniffHost : m.Host, m.DestinationIP, m.Network, m.DestinationPort);
 }
 
 public sealed record RoutePrediction(int Priority, string Source, string Kind, string Value,
@@ -16,7 +16,7 @@ public sealed record RouteConflict(int Earlier, int Later, string Reason, string
     string Source, string? Winner, string? Loser);
 public sealed record RouteImpact(string Process, string Host, string From, string To);
 public sealed record RouteReport(RoutePrediction? Prediction, List<RouteConflict> Conflicts,
-    List<RouteImpact> Affected, bool Unavailable);
+    List<RouteImpact> Affected, bool Unavailable, RoutePrediction? Before = null, bool Overridden = false);
 
 /// <summary>Pure analysis of the exact rules surviving size/Guard filtering. Never
 /// resolve hosts, inspect files, probe servers or switch selectors for a simulation.</summary>
@@ -37,6 +37,15 @@ internal sealed class RouteAnalyzer(RoutePlan plan)
         }
         return true;
     }
+
+    internal bool HasDomainPolicy(string host) => plan.Rules.Any(rule => rule.Kind switch
+    {
+        "DOMAIN" => Same(host, rule.Value),
+        "DOMAIN-SUFFIX" => Suffix(host, rule.Value),
+        "DOMAIN-KEYWORD" => host.Contains(rule.Value, StringComparison.OrdinalIgnoreCase),
+        "RULE-SET" => SmartMatch(rule.Value, host),
+        _ => false
+    });
 
     private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     private static bool Suffix(string host, string domain) =>
@@ -76,12 +85,11 @@ internal sealed class RouteAnalyzer(RoutePlan plan)
             if (rule.Kind == "AND")
             {
                 hit = true;
-                foreach (var part in rule.Value[2..^2].Split("),("))
+                foreach (var (kind, value) in rule.Conditions())
                 {
-                    var fields = part.Split(',');
-                    bool? match = Test(fields[0], fields[1]);
+                    bool? match = Test(kind, value);
                     if (match == false) { hit = false; break; }
-                    if (match is null) { unknown ??= fields[0]; hit = null; }
+                    if (match is null) { unknown ??= kind; hit = null; }
                 }
             }
             else hit = Test(rule.Kind, rule.Value);
@@ -127,9 +135,48 @@ internal sealed class RouteAnalyzer(RoutePlan plan)
             }
             if (resolvers is List<string> list) dns = (rule with { Dns = list }).DnsMode;
         }
+        // Carbon's core rejects unsupported UDP instead of trying the next rule.
+        // Leave mixed groups unresolved until a particular exit is known.
+        bool udpBlocked = Same(query.Network, "udp") && plan.TcpOnly.Contains(rule.Target);
         return new(rule.Priority, rule.SourceName, rule.Kind, rule.Value, rule.TunnelId,
-            rule.Target, rule.Fallback, dns, missing, rule.Reason);
+            udpBlocked ? "REJECT" : rule.Target, udpBlocked ? "REJECT" : rule.Fallback, dns, missing,
+            udpBlocked ? "udpUnsupported" : rule.Reason);
     }
+
+    private bool Prohibits(PlannedRoute rule, MihomoConnectionItem socket)
+    {
+        // Mihomo appends selectors to the outbound name, from inner to outer.
+        // Another occurrence of a permitted name cannot authorize the actual exit.
+        string? exit = socket.Chains.FirstOrDefault();
+        if (exit == "REJECT") return false;
+        // A service already on a reserve does not contain MAIN-VPN in its
+        // chain. Enforce revocation even when the gate name has not changed.
+        if (GoogleService.All.Any(s => socket.Chains.Contains(s.Gate) && socket.Chains.Contains(s.Reserve)) &&
+            (exit == null || plan.GoogleExits?.Contains(exit) != true)) return true;
+        // Any removed or overridden DIRECT exception (regional, Clash/Happ, or Zapret)
+        // no longer permits an existing DIRECT socket.
+        if (exit == "DIRECT" && rule.Target != "DIRECT" &&
+            (socket.RulePayload == "carbon-ru" || !string.IsNullOrEmpty(socket.Rule) || rule.EnforceExit))
+            return true;
+        // A socket tied to a provider group (cvpn-group-*) must not survive once the
+        // destination no longer resolves to that group.
+        if (socket.Chains.Any(c => c.StartsWith("cvpn-group-", StringComparison.Ordinal)) &&
+            !socket.Chains.Contains(rule.Group)) return true;
+        bool followsMain = socket.Chains.Contains("MAIN-VPN") && GoogleService.All.Any(s => s.Gate == rule.Group);
+        string target = followsMain ? plan.MainTarget : rule.Target;
+        bool required = rule.EnforceExit || plan.StrictGroups.Contains(rule.Group) ||
+            plan.EnforceMainExit && (followsMain || rule.Group == "MAIN-VPN" && socket.Chains.Contains("MAIN-VPN"));
+        // An automatic group can keep its name while the permitted provider or
+        // actual members change. Check the exit of matching sockets, including UDP.
+        if (plan.AutoGroupMembers.TryGetValue(target, out var allowed) &&
+            (required || socket.Chains.Contains(rule.Group)))
+            return exit == null || !allowed.Contains(exit);
+        return required && exit != target;
+    }
+
+    public string[] Prohibited(IEnumerable<MihomoConnectionItem> sockets) =>
+        [.. sockets.Where(c => !string.IsNullOrEmpty(c.Id) && !c.Chains.Any(MihomoConfigGenerator.IsProbeSelectGroup) &&
+            Prohibits(Match(RouteQuery.From(c.Metadata), true).Rule, c)).Select(c => c.Id).Distinct()];
 
     public IEnumerable<(string Id, RouteImpact Impact)> Changes(RouteAnalyzer next, IEnumerable<MihomoConnectionItem> sockets)
     {
@@ -141,8 +188,14 @@ internal sealed class RouteAnalyzer(RoutePlan plan)
             var after = next.Match(query, true).Rule;
             // Stale observations, unrelated routes and moves between equivalent exits
             // cannot justify closing a socket. Only consider IDs sampled before reload.
-            if (prior.Target == after.Target || !c.Chains.Contains(prior.Group) ||
-                c.Chains.Contains(after.Target) || !prior.Editable && !after.Editable) continue;
+            // The game rule uses a bare exit, with no group identifying its
+            // owner. Preview only flows attributed to the old pin. A fresh
+            // post-reload snapshot independently enforces every active block.
+            if (prior.Feature == RouteChange.Game && after.Feature == RouteChange.Game &&
+                !c.Chains.Contains(prior.Target)) continue;
+            bool prohibited = next.Prohibits(after, c);
+            if (!prohibited && (prior.Target == after.Target || !c.Chains.Contains(prior.Group) ||
+                c.Chains.Contains(after.Target) || !prior.Editable && !after.Editable)) continue;
             yield return (c.Id, new(query.ProcessName, query.Host.Length > 0 ? query.Host : query.DestinationIp,
                 prior.Target, after.Target));
         }

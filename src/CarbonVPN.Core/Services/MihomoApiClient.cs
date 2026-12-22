@@ -164,7 +164,8 @@ public sealed class MihomoApiClient : IDisposable
         await response.Content.LoadIntoBufferAsync(256 * 1024, limit.Token).ConfigureAwait(false);
         var hints = await response.Content.ReadFromJsonAsync<string[]>(limit.Token).ConfigureAwait(false);
         if (hints is not { Length: <= 256 } || hints.Any(s => s is not
-            ("MAIN-VPN" or MihomoConfigGenerator.SmartGoogleAiGroupName or MihomoConfigGenerator.ChromeUdpGroup) &&
+            ("MAIN-VPN" or MihomoConfigGenerator.SmartGoogleAiGroupName or MihomoConfigGenerator.ChromeUdpGroup or
+                Protection.GoogleServiceRules.WebGate or Protection.GoogleServiceRules.CodeGate) &&
             (s == null || !s.StartsWith("TUNNEL_", StringComparison.Ordinal) || !Protection.CoreConfigSchema.IsValidTunnelId(s[7..]))))
             throw new InvalidDataException();
         return hints;
@@ -263,13 +264,20 @@ public sealed class MihomoApiClient : IDisposable
         return rules;
     }
 
-    public async Task<string?> GetVersionAsync(CancellationToken ct = default)
+    public async Task<string?> GetVersionAsync(CancellationToken ct = default) =>
+        (await ReadStartupAsync(ct).ConfigureAwait(false)).Version;
+
+    internal async Task<(string? Version, bool? ListenersReady)> ReadStartupAsync(CancellationToken ct)
     {
         using HttpResponseMessage resp = await _http.GetAsync("/version", ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using JsonDocument doc = JsonDocument.Parse(json);
-        return doc.RootElement.TryGetProperty("version", out JsonElement v) ? v.GetString() : null;
+        var root = doc.RootElement;
+        string? version = root.TryGetProperty("version", out var v) ? v.GetString() : null;
+        bool? ready = root.TryGetProperty("listenersReady", out var bound) && bound.ValueKind != JsonValueKind.Null
+            ? bound.GetBoolean() : null;
+        return (version, ready);
     }
 
     internal async Task<JsonDocument> GetConfigsAsync(CancellationToken ct = default)

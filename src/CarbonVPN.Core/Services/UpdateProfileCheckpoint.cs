@@ -12,33 +12,38 @@ internal sealed class UpdateProfileCheckpoint(string dataDir)
 {
     internal const string FileName = "update-profiles.check";
     private readonly string _path = Path.Combine(dataDir, FileName);
-    private sealed record Receipt(int ParentPid, string Version, DateTimeOffset Created, string Digest);
+    private sealed record Receipt(int ParentPid, string Version, DateTimeOffset Created, string Digest,
+        string? PolicyDigest = null, bool ReturnToTray = false);
 
     internal static InvalidDataException Mismatch() => new(AppLocalization.T("update.profilesChanged"));
 
-    internal void Capture(int parentPid, string version, AppConfig config, CatalogEntry[] entries)
+    internal void Capture(int parentPid, string version, AppConfig config, CatalogEntry[] entries,
+        bool returnToTray = false)
     {
         if (parentPid <= 0 || string.IsNullOrWhiteSpace(version)) throw Mismatch();
         var value = new Receipt(parentPid, AppUpdateService.NormalizeVersionString(version),
-            DateTimeOffset.UtcNow, Fingerprint(config, entries, recheckFiles: true));
+            DateTimeOffset.UtcNow, Fingerprint(config, entries, recheckFiles: true), PolicyFingerprint(config, entries),
+            returnToTray);
         PendingFile.Write(_path, ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(value),
             null, DataProtectionScope.CurrentUser));
         if (Read() != value) throw Mismatch();
     }
 
-    internal void Verify(int parentPid, string version, AppConfig config, CatalogEntry[] entries)
+    internal bool Verify(int parentPid, string version, AppConfig config, CatalogEntry[] entries)
     {
         // Old helpers only pass --after-update. They can still reject unreadable
         // profiles and pending recovery, but cannot supply a pre-update digest.
         EnsureReadable(config, entries);
-        if (parentPid == 0) return;
+        if (parentPid == 0) return false;
         Receipt value = Read();
         TimeSpan age = DateTimeOffset.UtcNow - value.Created;
         if (value.ParentPid != parentPid || value.Version != AppUpdateService.NormalizeVersionString(version) ||
             age < TimeSpan.FromMinutes(-1) || age > TimeSpan.FromMinutes(30) ||
-            value.Digest != Fingerprint(config, entries, recheckFiles: false))
+            value.Digest != Fingerprint(config, entries, recheckFiles: false) ||
+            value.PolicyDigest is not null && value.PolicyDigest != PolicyFingerprint(config, entries))
             throw Mismatch();
         Discard(parentPid);
+        return value.ReturnToTray;
     }
 
     internal void Discard(int parentPid)
@@ -76,6 +81,42 @@ internal sealed class UpdateProfileCheckpoint(string dataDir)
             throw Mismatch();
     }
 
+    // Keep the 2.1.6 profile digest intact. New writers also bind user choices,
+    // including the order of rules and sources. Omit runtime selectors, ping
+    // history, leases and other results that can legitimately change at logon.
+    private static string PolicyFingerprint(AppConfig c, CatalogEntry[] entries)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Format = 1,
+            c.GuardEnabled, c.ConnectionMode, c.MainVpnEnabled, c.MainSelectionMode,
+            c.MainCountryCode, c.MainPinnedServer, c.MainRecovery, c.Tunnels, c.UserChains,
+            c.SpeedLimits, c.GameServer, c.GameRegion, c.GamePriority, c.HotspotLteMode, c.PreferredHotspotInterface,
+            c.ProviderRulesEnabled, c.ProviderRuleApprovals, c.RuDirectEnabled, c.AdBlockEnabled,
+            c.DnsPreset, c.CustomDnsServers, c.RegionalDnsPreset, c.DnsFakeIpEnabled, c.Ipv6Enabled,
+            c.AllowLanEnabled, c.ChromeCompatibilityEnabled, c.GeminiCalibrationEnabled,
+            c.FaceitMoscowWhitelistEnabled, c.FaceitMoscowServer, c.FaceitFarServer, c.ZapretPreference, c.ZapretPendingAction, c.ZapretCatalog,
+            c.TlsFragmentEnabled, c.TlsFragmentPreset, c.TlsFragmentLength, c.TlsFragmentInterval,
+            c.EchEnabled, c.EchQueryServerName, c.EchConfig, c.SmuxEnabled, c.SmuxProtocol,
+            c.SmuxMaxConnections, c.SmuxPadding, c.SmuxOnlyTcp,
+            c.SimpleMode, c.Language, c.AutostartEnabled, c.StartMinimizedToTray,
+            c.AutoPingEnabled, c.AppMaintenance, c.OfferAppMaintenance, c.InitialSetupPending,
+            c.AutoUpdateSubscriptionEnabled, c.AutoUpdateSubscriptionIntervalHours,
+            c.SubscriptionRequestsPaused, c.ExpiryReminders,
+            c.FavoriteServers,
+            Overrides = c.NodeCompatibilityOverrides.OrderBy(x => x.Key, StringComparer.Ordinal),
+            Bindings = entries.Where(e => e.BackupKeys != null)
+                .SelectMany(e => e.BackupKeys!).OrderBy(p => p.Key, StringComparer.Ordinal),
+            Profiles = c.Profiles?.Select(p => new
+            {
+                p.Id, p.Alias, p.AutoUpdate, p.IntervalHours, p.AccessWithdrawn, p.HwidOrigin,
+                p.AllowPartialNodes, p.ApprovedRoutingFingerprint, p.VerifiedVpsDigest
+            })
+        });
+        try { return Convert.ToHexStringLower(SHA256.HashData(json)); }
+        finally { CryptographicOperations.ZeroMemory(json); }
+    }
+
     private string Fingerprint(AppConfig config, CatalogEntry[] entries, bool recheckFiles)
     {
         EnsureReadable(config, entries);
@@ -85,7 +126,7 @@ internal sealed class UpdateProfileCheckpoint(string dataDir)
             foreach (var entry in entries)
             {
                 var disk = catalog.Load(entry.Profile);
-                if (disk.Source != entry.Source || disk.Nodes.Count != entry.Nodes.Count) throw Mismatch();
+                if (!disk.SamePayload(entry)) throw Mismatch();
             }
         }
 

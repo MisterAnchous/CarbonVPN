@@ -9,6 +9,8 @@ public sealed record SubscriptionProfile
     public string Alias { get; init; } = "";
     public bool Enabled { get; init; } = true;
     public bool AutoUpdate { get; init; }
+    // A confirmed withdrawal outlives later network errors. Only a new valid response clears it.
+    public bool AccessWithdrawn { get; init; }
     public int IntervalHours { get; init; } = 12;
     // Per-profile HWID consent state: "private" | "pseudonym" | "denied" | "legacy" (null in legacy profiles).
     public string? HwidMode { get; init; }
@@ -28,7 +30,8 @@ public sealed record SubscriptionProfile
 
 public sealed record SubscriptionView(string Id, string Title, bool Enabled, bool AutoUpdate,
     int IntervalHours, bool NeedsSource, bool IsLocal, SubscriptionMeta Meta,
-    string HwidMode = "private", string? HwidOrigin = null, bool AllowPartialNodes = false, string? StorageStatus = null);
+    string HwidMode = "private", string? HwidOrigin = null, bool AllowPartialNodes = false, string? StorageStatus = null,
+    ProviderRoutingOffer? ClashRules = null, bool AccessWithdrawn = false);
 
 public sealed record SubscriptionChange(string Action, string? Id = null, string? Source = null,
     string? Title = null, bool? Enabled = null, bool? AutoUpdate = null, int? IntervalHours = null,

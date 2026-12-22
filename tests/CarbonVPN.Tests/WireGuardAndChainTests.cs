@@ -34,6 +34,16 @@ public sealed class WireGuardAndChainTests : IDisposable
         PersistentKeepalive = 25
         """;
 
+    [Fact]
+    public void Base64WireGuardProfilePreservesTheSinglePeer()
+    {
+        var parsed = SubscriptionPipeline.Default.Parse(Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Conf(Key()))));
+        Assert.True(parsed.Format.WasBase64Encoded);
+        var node = Assert.Single(parsed.Nodes);
+        Assert.Equal("wireguard", node.Protocol);
+        Assert.Equal(2408, node.Port);
+    }
+
     private static string Masque(string network)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -219,7 +229,8 @@ public sealed class WireGuardAndChainTests : IDisposable
                 Assert.Equal(expected, rule.Target);
                 Assert.Equal("REJECT", rule.Fallback);
                 Assert.NotEmpty(rule.Dns!);
-                Assert.All(rule.Dns!, d => Assert.EndsWith("#TUNNEL_app", d));
+                if (expected == "REJECT") Assert.Equal(["rcode://refused"], rule.Dns!);
+                else Assert.All(rule.Dns!, d => Assert.EndsWith("#TUNNEL_app", d));
             }
         }
     }
@@ -255,14 +266,11 @@ public sealed class WireGuardAndChainTests : IDisposable
         Assert.True((await restored.StartCoreAsync(bypassForeignCheck: true)).CoreRunning);
         using var api = new MihomoApiClient(restored.ActiveApiPort!.Value, restored.ActiveApiSecret!);
         Assert.Equal(chain.Id, (await api.GetProxiesAsync())["MAIN-VPN"].Now);
-        bool carbon = (await api.GetVersionAsync())!.Contains("-carbon.", StringComparison.Ordinal);
-        if (carbon)
-        {
-            var route = await api.ReadMainAsync(true, default);
-            Assert.Equal(chain.Id, route.Id);
-            Assert.Equal(chain.FirstId, route.FirstHop);
-            Assert.Equal("127.0.0.2", Assert.Single(route.Addresses));
-        }
+        Assert.Equal(MihomoProcessSupervisor.RequiredVersion, await api.GetVersionAsync());
+        var route = await api.ReadMainAsync(true, default);
+        Assert.Equal(chain.Id, route.Id);
+        Assert.Equal(chain.FirstId, route.FirstHop);
+        Assert.Equal("127.0.0.2", Assert.Single(route.Addresses));
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var ct = timeout.Token;
@@ -297,12 +305,9 @@ public sealed class WireGuardAndChainTests : IDisposable
             await input.ReadExactlyAsync(data, ct);
             Assert.Equal("hello", Encoding.ASCII.GetString(data));
             Assert.Contains(await restored.GetRadarAsync(ct), item => item.CurrentChain.Contains("Berlin → Tokyo"));
-            if (carbon)
-            {
-                var traffic = await api.ReadTrafficAsync(ct);
-                Assert.Contains(traffic.Rows, r => r.Provider == chain.ExitId[5..37] && r.Upload >= 5 && r.Download >= 5);
-                Assert.DoesNotContain(traffic.Rows, r => r.Provider == chain.FirstId[5..37]);
-            }
+            var traffic = await api.ReadTrafficAsync(ct);
+            Assert.Contains(traffic.Rows, r => r.Provider == chain.ExitId[5..37] && r.Upload >= 5 && r.Download >= 5);
+            Assert.DoesNotContain(traffic.Rows, r => r.Provider == chain.FirstId[5..37]);
             break;
         }
         hop.Stop();

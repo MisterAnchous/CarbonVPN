@@ -10,7 +10,7 @@
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
-    <Version>2.1.6</Version>
+    <Version>2.2.0</Version>
     <Company>MisterAnchous</Company>
     <Product>CarbonVPN Guard</Product>
     <ApplicationIcon>../CarbonVPN.App/Assets/CarbonVPN.ico</ApplicationIcon>
@@ -19,11 +19,12 @@
     <Compile Include="../CarbonVPN.Core/Protection/GuardProtocol.cs" Link="GuardProtocol.cs" />
     <Compile Include="../CarbonVPN.Core/Protection/CoreProtocol.cs" Link="CoreProtocol.cs" />
     <Compile Include="../CarbonVPN.Core/Protection/ZapretBundle.cs" Link="ZapretBundle.cs" />
+    <Compile Include="../CarbonVPN.Core/Protection/GoogleServiceRules.cs" Link="GoogleServiceRules.cs" />
     <Compile Include="../CarbonVPN.Core/Protection/CoreConfigSchema.cs" Link="CoreConfigSchema.cs" />
     <Compile Include="../CarbonVPN.Core/Localization/*.cs" Link="Localization/%(Filename)%(Extension)" />
     <PackageReference Include="Microsoft.Windows.CsWin32" Version="0.3.371" PrivateAssets="all" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.16" />
-    <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
     <InternalsVisibleTo Include="CarbonVPN.Tests" />
   </ItemGroup>
 </Project>

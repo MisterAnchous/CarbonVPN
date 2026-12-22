@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Xunit;
@@ -69,7 +70,7 @@ public sealed class RecoveryAndTimeoutTests
         var fetch = new SubscriptionFetcher(requestTimeout: deadline);
         Task request = service switch
         {
-            "webdav" => dav.DownloadAsync(WebDavClient.ValidateEndpoint(origin, ""), new("test", "test"), null, watchdog.Token),
+            "webdav" => dav.DownloadAsync(WebDavClient.ValidateEndpoint(origin, "", allowTestLoopback: true), new("test", "test"), null, watchdog.Token),
             "core" => api.GetSelectorTargetsAsync(watchdog.Token),
             _ => fetch.FetchAsync(origin, null, null, null, watchdog.Token)
         };
@@ -79,7 +80,12 @@ public sealed class RecoveryAndTimeoutTests
         while (await reader.ReadLineAsync(watchdog.Token) is { Length: > 0 }) { }
         await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(
             $"HTTP/1.1 {status} Test\r\nContent-Length: 500\r\nConnection: close\r\n\r\n["), watchdog.Token);
-        await Assert.ThrowsAnyAsync<Exception>(() => request);
+        if (service == "webdav")
+        {
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => request);
+            Assert.Equal(AppLocalization.T("webdav.timeout"), failure.Message);
+        }
+        else await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
         Assert.False(watchdog.IsCancellationRequested, "Only external cancellation interrupted the response.");
     }
 }

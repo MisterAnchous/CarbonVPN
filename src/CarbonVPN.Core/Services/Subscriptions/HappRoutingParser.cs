@@ -96,7 +96,7 @@ internal static class HappRoutingParser
             return null;
         }
 
-        string trimmed = raw.Trim();
+        string trimmed = raw.Trim().TrimStart('\uFEFF').TrimStart();
         if (trimmed.Length > MaxPayloadBytes * 2 || trimmed.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t')))
         {
             return null;
@@ -145,7 +145,7 @@ internal static class HappRoutingParser
         else
         {
             // Also accept bare Base64 JSON if a panel omits the happ://routing/add/ prefix.
-            if (!TryDecodeRoutingBase64(trimmed, out jsonText) || !jsonText.TrimStart().StartsWith('{'))
+            if (!TryDecodeRoutingBase64(trimmed, out jsonText) || !jsonText.TrimStart().TrimStart('\uFEFF').TrimStart().StartsWith('{'))
             {
                 return null;
             }
@@ -153,7 +153,7 @@ internal static class HappRoutingParser
 
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(jsonText, new JsonDocumentOptions { MaxDepth = MaxJsonDepth });
+            using JsonDocument doc = JsonDocument.Parse(jsonText.TrimStart().TrimStart('\uFEFF'), new JsonDocumentOptions { MaxDepth = MaxJsonDepth });
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
             {
                 return null;
@@ -173,7 +173,13 @@ internal static class HappRoutingParser
 
             void AddRule(ProviderRoutingRule rule)
             {
+                // Only offer the exact rules the service can apply after consent.
                 string expr = rule.ToMihomoExpression();
+                if (!CoreConfigSchema.ValidateRule(expr, null, null, out _))
+                {
+                    ignoredCount++;
+                    return;
+                }
                 if (!seen.Add(expr))
                 {
                     return;
@@ -366,6 +372,12 @@ internal static class HappRoutingParser
             }
 
             string cidrText = raw;
+            if (!cidrText.Contains(':') && (!IPAddress.TryParse(cidrText.Split('/')[0], out var ipv4) ||
+                ipv4.ToString() != cidrText.Split('/')[0]))
+            {
+                ignoredCount++;
+                continue;
+            }
             if (!cidrText.Contains('/', StringComparison.Ordinal))
             {
                 if (!IPAddress.TryParse(cidrText, out IPAddress? singleIp))

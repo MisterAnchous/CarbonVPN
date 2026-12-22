@@ -87,27 +87,59 @@ public sealed class ReportTests
             store.SaveChoice(Client);
             store.Append(Client, new { kind = "test" });
             var failed = new ReportSession(store, Client, () => new AppStateSnapshot(), () => 1234,
-                _ => new ReplyHandler(false));
+                (_, _, _) => Task.FromResult(true), _ => new ReplyHandler(false));
             await Assert.ThrowsAsync<HttpRequestException>(() => failed.SendBatchAsync(1234, CancellationToken.None));
             await failed.StopAsync();
             Assert.Single(store.Pending());
             store.SaveChoice("off");
             var denied = new ReportSession(store, Client, () => new AppStateSnapshot(), () => 1234,
-                _ => new ReplyHandler(true));
+                (_, _, _) => Task.FromResult(true), _ => new ReplyHandler(true));
             Assert.False(await denied.SendBatchAsync(1234, CancellationToken.None));
             await denied.StopAsync();
             Assert.Single(store.Pending());
             store.SaveChoice(Client);
             var unconfirmed = new ReportSession(store, Client, () => new AppStateSnapshot(), () => 1234,
-                _ => new ReplyHandler(true, false));
+                (_, _, _) => Task.FromResult(true), _ => new ReplyHandler(true, false));
             await Assert.ThrowsAsync<HttpRequestException>(() => unconfirmed.SendBatchAsync(1234, CancellationToken.None));
             await unconfirmed.StopAsync();
             Assert.Single(store.Pending());
             var restarted = new ReportSession(new ReportStore(root.FullName), Client, () => new AppStateSnapshot(), () => 1234,
-                _ => new ReplyHandler(true));
+                (_, _, _) => Task.FromResult(true), _ => new ReplyHandler(true));
             Assert.True(await restarted.SendBatchAsync(1234, CancellationToken.None));
             await restarted.StopAsync();
             Assert.Empty(store.Pending());
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task DeniedRouteOrConsentOrPortChangeDuringVerificationKeepsBatchLocal(bool revoke, bool reconnect)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var store = new ReportStore(root.FullName);
+            store.SaveChoice(Client);
+            store.Append(Client, new { kind = "test" });
+            int activePort = 1234;
+            int verified = 0;
+            var session = new ReportSession(store, Client, () => new AppStateSnapshot(), () => activePort,
+                (destination, port, _) =>
+                {
+                    Assert.Equal(ReportStore.Endpoint, destination.AbsoluteUri);
+                    Assert.Equal(1234, port);
+                    verified++;
+                    if (revoke) store.SaveChoice("off");
+                    if (reconnect) activePort++;
+                    return Task.FromResult(revoke || reconnect);
+                }, _ => throw new InvalidOperationException("Request reached the transport."));
+            try { Assert.False(await session.SendBatchAsync(activePort, default)); }
+            finally { await session.StopAsync(); }
+            Assert.Equal(1, verified);
+            Assert.Single(store.Pending());
         }
         finally { root.Delete(true); }
     }
@@ -129,12 +161,45 @@ public sealed class ReportTests
         Assert.DoesNotContain("secret", doc.RootElement.GetRawText());
     }
 
-    private sealed class ReplyHandler(bool acknowledge, bool validAck = true) : HttpMessageHandler
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConsentOrRouteLossDuringPostInvalidatesItsAcknowledgement(bool revoke)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var store = new ReportStore(root.FullName);
+            store.SaveChoice(Client);
+            store.Append(Client, new { kind = "test" });
+            int sent = 0, port = 1234;
+            var session = new ReportSession(store, Client, () => new(), () => port, (_, _, _) => Task.FromResult(true),
+                _ => new ReplyHandler(true, beforeAck: () =>
+                {
+                    sent++;
+                    if (revoke) store.SaveChoice("off");
+                    else port++;
+                }));
+            try
+            {
+                Assert.False(await session.SendBatchAsync(1234, default));
+                Assert.Equal(1, sent);
+                Assert.Single(store.Pending());
+                Assert.False(await session.SendBatchAsync(1234, default));
+                Assert.Equal(1, sent);
+            }
+            finally { await session.StopAsync(); }
+        }
+        finally { root.Delete(true); }
+    }
+
+    private sealed class ReplyHandler(bool acknowledge, bool validAck = true, Action? beforeAck = null) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (!acknowledge) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            beforeAck?.Invoke();
             var response = new HttpResponseMessage(HttpStatusCode.NoContent);
             response.Headers.Add("x-carbon-batch", validAck ? doc.RootElement.GetProperty("batch").GetString() : "wrong");
             return response;

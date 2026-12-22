@@ -31,7 +31,7 @@ public sealed class VpsChange
 
 public sealed record VpsResult(string State, string? Token = null, string? Fingerprint = null, bool Existing = false,
     int MemoryMb = 0, int FreeMb = 0, int ServiceMb = 0, bool? Tcp = null, bool? TcpUdp = null,
-    bool? Quic = null, bool? QuicUdp = null, int Count = 0, bool? ClientRestored = null, bool? ServerRestored = null);
+    bool? Quic = null, bool? QuicUdp = null, int Count = 0, bool? ClientRestored = null, bool? ServerRestored = null, string? ServerId = null);
 
 public sealed partial class VpnController
 {
@@ -59,7 +59,7 @@ public sealed partial class VpnController
     internal Func<IVpsHost>? TestVps { get; init; }
     internal Func<ServerNode, CancellationToken, Task<ExitResult>>? TestVpsProbe { get; init; }
 
-    public async Task<VpsResult> VpsAsync(VpsChange input, CancellationToken ct = default)
+    public async Task<VpsResult> VpsAsync(VpsChange input, CancellationToken ct = default, Action? onTesting = null)
     {
         if (IsPreviewMode || IsSelfTestMode && (TestVps == null || TestVpsProbe == null)) return new("unavailable");
         if (input.Action == "cancel")
@@ -109,7 +109,7 @@ public sealed partial class VpnController
                         break;
                     case ("install", "ready") when !session.View.Existing:
                     case ("update", "ready") when session.View.Existing:
-                        await DeployVpsAsync(session, limit.Token).ConfigureAwait(false);
+                        await DeployVpsAsync(session, limit.Token, onTesting).ConfigureAwait(false);
                         break;
                     case ("remove", "ready") when session.View.Existing:
                         if (UsesVps(session.Endpoint)) throw new VpsException("inUse");
@@ -191,7 +191,7 @@ public sealed partial class VpnController
         finally { _vpsGate.Release(); }
     }
 
-    private async Task DeployVpsAsync(VpsSession session, CancellationToken ct)
+    private async Task DeployVpsAsync(VpsSession session, CancellationToken ct, Action? onTesting)
     {
         var host = session.Endpoint;
         if (session.View.MemoryMb < 128 || session.View.FreeMb < 256) throw new VpsException("resources");
@@ -216,6 +216,7 @@ public sealed partial class VpnController
 
         session.Staged = true; // Includes loss of the acknowledgement after changing the VPS.
         int memory = await session.Host.DeployAsync(package?.ServerConfig, ct).ConfigureAwait(false);
+        onTesting?.Invoke();
         var config = _config.CopyForSettings();
         var results = await Task.WhenAll(candidates.Select(async node =>
             (node.Protocol, Result: await (IsSelfTestMode ? TestVpsProbe!(node, ct) :
@@ -228,6 +229,8 @@ public sealed partial class VpnController
         session.View = session.View with { State = "preview", Tcp = tcp?.Https, TcpUdp = tcp?.Udp,
             Quic = quic?.Https, QuicUdp = quic?.Udp, Count = count, ServiceMb = memory };
         if (count == 0 || package == null && count != candidates.Count) throw new VpsException("probe");
+        if (session.View.Existing)
+            session.View = session.View with { ServerId = candidates.First().Name };
         if (package != null)
         {
             session.Review = await ReviewVpsAsync(package.ClientYaml(saveTcp, saveQuic, tcp?.Udp == true), ct)
@@ -269,6 +272,7 @@ public sealed partial class VpnController
                 var slot = review.Entries[^1];
                 var hash = slot.Source?.BodyHash ?? throw new VpsException("profile");
                 foreach (var node in slot.Nodes) node.IsPersonalServer = true;
+                session.View = session.View with { ServerId = slot.Nodes.First().Name };
                 review.Entries[^1] = slot with { Profile = slot.Profile with { VerifiedVpsDigest = hash } };
                 var old = SubscriptionCoordinator.CopyConfig(_config);
                 try { await _subscriptions.CommitCatalogAsync(review.Entries, true, ct).ConfigureAwait(false); }

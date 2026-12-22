@@ -44,7 +44,7 @@ internal sealed record SubscriptionFetchResult(
 /// </summary>
 internal sealed class SubscriptionFetcher
 {
-    private const int ErrorSnippetMaxBytes = 4096;
+    private const int ErrorSnippetMaxBytes = 64 * 1024;
     public const string MihomoCoreVersion = "1.19.34";
 
     public static string AppVersion { get; } = ResolveAppVersion();
@@ -59,16 +59,14 @@ internal sealed class SubscriptionFetcher
         new("v2rayn", "v2rayN/7.12")
     ];
 
-    internal sealed record FetchStrategy(string? LocalBindIp, int? ProxyPort);
-
     private readonly SubscriptionPipeline _pipeline;
     private readonly SubscriptionImportLimits _limits;
     private readonly IReadOnlyList<UserAgentProfile> _userAgents;
     private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolveAddressesAsync;
-    private readonly Func<string?, CancellationToken, Task<List<AdapterCandidate>>> _probeAdaptersAsync;
     private readonly TimeSpan _requestTimeout;
     private readonly TimeSpan _perAddressConnectTimeout;
     private readonly Action<IPAddress>? _onConnectAttempt;
+    private readonly Func<Socket, IPAddress, int, CancellationToken, ValueTask> _connectAsync;
 
     public static SubscriptionFetcher Default { get; } = new();
 
@@ -77,10 +75,10 @@ internal sealed class SubscriptionFetcher
         SubscriptionImportLimits? limits = null,
         IReadOnlyList<string>? userAgents = null,
         Func<string, CancellationToken, Task<IPAddress[]>>? resolveAddressesAsync = null,
-        Func<string?, CancellationToken, Task<List<AdapterCandidate>>>? probeAdaptersAsync = null,
         TimeSpan? requestTimeout = null,
         TimeSpan? perAddressConnectTimeout = null,
-        Action<IPAddress>? onConnectAttempt = null)
+        Action<IPAddress>? onConnectAttempt = null,
+        Func<Socket, IPAddress, int, CancellationToken, ValueTask>? connectAsync = null)
     {
         _pipeline = pipeline ?? SubscriptionPipeline.Default;
         _limits = limits ?? SubscriptionImportLimits.Default;
@@ -88,10 +86,10 @@ internal sealed class SubscriptionFetcher
             ? [.. userAgents.Select((ua, idx) => new UserAgentProfile(idx == 0 ? "primary" : $"fallback-{idx}", ua))]
             : DefaultUserAgentProfiles;
         _resolveAddressesAsync = resolveAddressesAsync ?? DefaultResolveAddressesAsync;
-        _probeAdaptersAsync = probeAdaptersAsync ?? HotspotNetworkAdvisor.ProbeAdaptersAsync;
         _requestTimeout = requestTimeout ?? TimeSpan.FromSeconds(15);
         _perAddressConnectTimeout = perAddressConnectTimeout ?? TimeSpan.FromSeconds(5);
         _onConnectAttempt = onConnectAttempt;
+        _connectAsync = connectAsync ?? ((socket, address, port, token) => socket.ConnectAsync(address, port, token));
     }
 
     public Task<SubscriptionFetchResult> FetchAsync(
@@ -126,152 +124,110 @@ internal sealed class SubscriptionFetcher
             ?? $"{initialUri.Scheme.ToLowerInvariant()}://{initialUri.Authority.ToLowerInvariant()}";
         bool sentDeviceIdentity = identityHeaders?.ContainsKey("x-hwid") == true;
 
-        List<FetchStrategy> attempts = [];
-        bool loopback = initialUri.IsLoopback;
+        if (ForbiddenTarget(initialUri) && !initialUri.IsLoopback ||
+            localProxyPort is < 1 or > 65535)
+            throw new InvalidDataException(AppLocalization.T("sub.invalidLinkSingle"));
 
-        // Strategy 1: Bind directly to physical uplink IPv4(s) to bypass any foreign VPN TUN that strict CDNs/WAFs may drop.
-        try
-        {
-            List<AdapterCandidate> adapters = loopback ? [] : await _probeAdaptersAsync(regionalDnsPreset, ct).ConfigureAwait(false);
-            foreach (AdapterCandidate ad in adapters.Where(a => a.IsUp && a.HasDefaultGateway && !string.IsNullOrWhiteSpace(a.IpAddress)))
-            {
-                attempts.Add(new FetchStrategy(ad.IpAddress, null));
-            }
-        }
-        catch
-        {
-            // Continue with standard direct / proxy strategies.
-        }
-
-        // Strategy 2: Standard direct connection without proxy (multi-IP + IPv4/IPv6 resilient).
-        attempts.Add(new FetchStrategy(null, null));
-
-        // Strategy 3: Local proxy fallback (own CarbonVPN mixedPort when core is running).
-        if (!loopback && localProxyPort is > 0 and <= 65535)
-        {
-            attempts.Add(new FetchStrategy(null, localProxyPort));
-        }
-
+        // An active mixed listener is authoritative. Never retry through a
+        // physical NIC or probe WAN addresses after a panel request fails.
+        using var handler = CreateHandler(initialUri.IsLoopback ? null : localProxyPort);
+        using var client = new HttpClient(handler) { Timeout = _requestTimeout };
+        string? primaryFallbackReason = null;
         Exception? lastException = null;
         bool receivedAnyHttp200 = false;
         bool receivedHtmlOnly = false;
-
-        foreach (FetchStrategy strategy in attempts.Distinct())
+        for (int uaIndex = 0; uaIndex < _userAgents.Count; uaIndex++)
         {
-            using SocketsHttpHandler handler = CreateHandlerForStrategy(strategy);
-            using HttpClient client = new(handler)
+            UserAgentProfile uaProfile = _userAgents[uaIndex];
+            HttpResponseMessage response;
+            Uri finalUri;
+            bool redirectedCrossOrigin;
+            try
             {
-                Timeout = _requestTimeout
-            };
-
-            bool transportFailed = false;
-            string? primaryFallbackReason = null;
-
-            for (int uaIndex = 0; uaIndex < _userAgents.Count; uaIndex++)
+                (response, finalUri, redirectedCrossOrigin) =
+                    await SendWithManualRedirectsAsync(client, initialUri, uaProfile.UserAgent, identityHeaders, ct, trace).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex)
             {
-                UserAgentProfile uaProfile = _userAgents[uaIndex];
-                try
+                throw new InvalidOperationException(AppLocalization.T("sub.fetchOrVerifyFailed"), ex);
+            }
+            using (response)
+            {
+                if (!response.IsSuccessStatusCode)
                 {
-                    (HttpResponseMessage response, Uri finalUri, bool redirectedCrossOrigin) =
-                        await SendWithManualRedirectsAsync(client, initialUri, uaProfile.UserAgent, identityHeaders, ct, trace).ConfigureAwait(false);
-                    using (response)
+                    string? errSnippet = await TryReadErrorSnippetAsync(response, ct).ConfigureAwait(false);
+                    ThrowIfAccessDenied(response, errSnippet, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
+
+                    lastException = new HttpRequestException(
+                        $"HTTP {(int)response.StatusCode} ({response.ReasonPhrase})",
+                        null,
+                        response.StatusCode);
+
+                    // Only a format negotiation response permits another client format.
+                    // A refusal is terminal, even if a different client might receive HTTP 200.
+                    bool unsupported = errSnippet?.Trim().Equals("unsupported client", StringComparison.OrdinalIgnoreCase) == true;
+                    if (response.StatusCode is HttpStatusCode.NotAcceptable or HttpStatusCode.UnsupportedMediaType ||
+                        unsupported && response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Forbidden)
                     {
-                        if (!response.IsSuccessStatusCode)
-                        {
-                            string? errSnippet = await TryReadErrorSnippetAsync(response, ct).ConfigureAwait(false);
-                            ThrowIfAccessDenied(response, errSnippet, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
-
-                            lastException = new HttpRequestException(
-                                $"HTTP {(int)response.StatusCode} ({response.ReasonPhrase})",
-                                null,
-                                response.StatusCode);
-
-                            // Some legacy panels reject unknown User-Agents with 400/403/406/415; try controlled fallback UA.
-                            if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Forbidden or HttpStatusCode.NotAcceptable or HttpStatusCode.UnsupportedMediaType)
-                            {
-                                if (uaIndex == 0)
-                                {
-                                    primaryFallbackReason = $"http_{(int)response.StatusCode}";
-                                }
-                                continue;
-                            }
-
-                            transportFailed = true;
-                            break;
-                        }
-
-                        // An explicit refusal takes priority over any parseable placeholder.
-                        ThrowIfAccessDenied(response, null, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
-                        receivedAnyHttp200 = true;
-                        string body = await ReadResponseBodyBoundedAsync(response, ct).ConfigureAwait(false);
-                        NormalizedSubscription normalized = _pipeline.Parse(body, _limits, includePartial);
-                        if (normalized.Nodes.Count > 0 || normalized.EffectivePartialCandidates.Count > 0)
-                        {
-                            string? cdFileName = response.Content.Headers.ContentDisposition?.FileNameStar;
-                            if (string.IsNullOrWhiteSpace(cdFileName))
-                            {
-                                cdFileName = response.Content.Headers.ContentDisposition?.FileName;
-                            }
-
-                            IReadOnlyDictionary<string, IEnumerable<string>> copiedHeaders = CopyHeaders(response.Headers, response.Content.Headers);
-                            string? rawRouting = ExtractRawRoutingHeader(copiedHeaders) ?? normalized.DocumentMeta.InlineRoutingHeader;
-                            bool usedFallback = uaIndex > 0;
-
-                            return new SubscriptionFetchResult(
-                                body,
-                                normalized,
-                                copiedHeaders,
-                                cdFileName,
-                                finalUri,
-                                redirectedCrossOrigin,
-                                uaProfile.UserAgent,
-                                UsedFallbackUserAgent: usedFallback,
-                                FallbackUserAgentId: usedFallback ? uaProfile.Id : null,
-                                FallbackReason: usedFallback ? primaryFallbackReason : null,
-                                RawRoutingHeader: rawRouting);
-                        }
-
-                        ThrowIfAccessDenied(response, body, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
-
-                        bool isHtml = normalized.Format.Kind == SubscriptionFormatKind.Html || FormatDetector.LooksLikeHtml(body);
-                        if (isHtml)
-                        {
-                            receivedHtmlOnly = true;
-                        }
-
                         if (uaIndex == 0)
                         {
-                            primaryFallbackReason = isHtml ? "html_response" : "empty_or_unsupported";
+                            primaryFallbackReason = $"http_{(int)response.StatusCode}";
                         }
+                        continue;
                     }
-                }
-                catch (SubscriptionAccessException)
-                {
-                    throw;
-                }
-                catch (SubscriptionSizeLimitException)
-                {
-                    throw;
-                }
-                catch (SubscriptionRedirectException)
-                {
-                    throw;
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    lastException = ex;
-                    transportFailed = true;
-                    break;
-                }
-            }
 
-            if (receivedAnyHttp200 && !transportFailed)
-            {
-                break;
+                    if (SubscriptionAccess.FinalFailure(lastException) is { } refusal)
+                        throw new SubscriptionAccessException(refusal);
+                    // Another network interface cannot fix an HTTP refusal.
+                    throw new SubscriptionAccessException(SubscriptionIssue.SUBSCRIPTION_PROVIDER_ERROR);
+                }
+
+                // An explicit refusal takes priority over any parseable placeholder.
+                ThrowIfAccessDenied(response, null, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
+                string body = await ReadResponseBodyBoundedAsync(response, ct).ConfigureAwait(false);
+                receivedAnyHttp200 = true;
+                NormalizedSubscription normalized = _pipeline.Parse(body, _limits, includePartial);
+                if (SubscriptionAccess.StatusResponse(response.Headers, body, normalized, sentDeviceIdentity, redirectedCrossOrigin) is { } status)
+                    ThrowIfAccessDenied(response, null, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin, status);
+                if (normalized.Nodes.Count > 0 || normalized.EffectivePartialCandidates.Count > 0)
+                {
+                    string? cdFileName = response.Content.Headers.ContentDisposition?.FileNameStar;
+                    if (string.IsNullOrWhiteSpace(cdFileName))
+                    {
+                        cdFileName = response.Content.Headers.ContentDisposition?.FileName;
+                    }
+
+                    IReadOnlyDictionary<string, IEnumerable<string>> copiedHeaders = CopyHeaders(response.Headers, response.Content.Headers);
+                    string? rawRouting = ExtractRawRoutingHeader(copiedHeaders) ?? normalized.DocumentMeta.InlineRoutingHeader;
+                    bool usedFallback = uaIndex > 0;
+
+                    return new SubscriptionFetchResult(
+                        body,
+                        normalized,
+                        copiedHeaders,
+                        cdFileName,
+                        finalUri,
+                        redirectedCrossOrigin,
+                        uaProfile.UserAgent,
+                        UsedFallbackUserAgent: usedFallback,
+                        FallbackUserAgentId: usedFallback ? uaProfile.Id : null,
+                        FallbackReason: usedFallback ? primaryFallbackReason : null,
+                        RawRoutingHeader: rawRouting);
+                }
+
+                ThrowIfAccessDenied(response, body, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
+
+                bool isHtml = normalized.Format.Kind == SubscriptionFormatKind.Html || FormatDetector.LooksLikeHtml(body);
+                if (isHtml)
+                {
+                    receivedHtmlOnly = true;
+                }
+
+                // Only an explicit legacy format hint warrants another GET.
+                // Never replay a device ID on a captive portal or empty body.
+                if (sentDeviceIdentity || !isHtml || uaIndex != 0 ||
+                    !body.Contains("Clash Verge", StringComparison.OrdinalIgnoreCase)) break;
+                primaryFallbackReason = "html_response";
             }
         }
 
@@ -280,24 +236,29 @@ internal sealed class SubscriptionFetcher
             string hint = receivedHtmlOnly
                 ? "Subscription response did not contain any valid proxy nodes (server returned an HTML page)."
                 : "Subscription response did not contain any valid proxy nodes.";
-            throw new InvalidOperationException(hint);
+            throw new SubscriptionAccessException(SubscriptionIssue.SUBSCRIPTION_PROVIDER_ERROR, hint);
         }
 
         throw new InvalidOperationException(
-            $"Failed to fetch subscription: {lastException?.Message}",
+            AppLocalization.T("sub.fetchOrVerifyFailed"),
             lastException);
     }
 
     private static void ThrowIfAccessDenied(HttpResponseMessage response, string? errorText,
-        bool sentIdentity, bool crossOrigin, string origin)
+        bool sentIdentity, bool crossOrigin, string origin, SubscriptionIssue? status = null)
     {
-        var issue = SubscriptionAccess.Classify(response.Headers, response.StatusCode,
+        var issue = status ?? SubscriptionAccess.Classify(response.Headers, response.StatusCode,
             errorText, sentIdentity && !crossOrigin, crossOrigin);
         if (issue is null) return;
+        // An unauthenticated success page containing a plain-text phrase
+        // cannot revoke an existing subscription permanently.
+        if (issue == SubscriptionIssue.SUBSCRIPTION_INACTIVE && response.IsSuccessStatusCode &&
+            response.RequestMessage?.RequestUri?.Scheme != "https" && errorText?.TrimStart().StartsWith('{') != true)
+            throw new SubscriptionAccessException(SubscriptionIssue.SUBSCRIPTION_PROVIDER_ERROR);
         if (issue == SubscriptionIssue.DEVICE_LIMIT)
         {
             SubscriptionMeta partial = new() { DeviceLimitReached = true };
-            SubscriptionMetadataExtractor.ApplyHeadersToMeta(response.Headers, response.Content.Headers, partial);
+            if (!crossOrigin) SubscriptionMetadataExtractor.ApplyHeadersToMeta(response.Headers, response.Content.Headers, partial);
             partial.DeviceLimitReached = true;
             partial.HwidConsentNeeded = false;
             string limitMsg = partial.DeviceLimit is > 0
@@ -309,12 +270,20 @@ internal sealed class SubscriptionFetcher
         if (issue == SubscriptionIssue.HWID_CONSENT_REQUIRED)
         {
             SubscriptionMeta partial = new() { HwidActive = true, HwidConsentNeeded = true };
-            SubscriptionMetadataExtractor.ApplyHeadersToMeta(response.Headers, response.Content.Headers, partial);
+            if (!crossOrigin) SubscriptionMetadataExtractor.ApplyHeadersToMeta(response.Headers, response.Content.Headers, partial);
             partial.HwidActive = true;
             partial.DeviceLimitReached = false;
             partial.HwidConsentNeeded = true;
             string msg = AppLocalization.F("sub.hwidConsentRequired", origin);
             throw new SubscriptionHwidConsentRequiredException(msg, origin, profileId: null, partial);
+        }
+        if (issue == SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT && response.Headers.RetryAfter is { } retry)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var delay = retry.Delta ?? retry.Date - now;
+            if (delay is { } wait && wait > TimeSpan.Zero)
+                throw new SubscriptionAccessException(issue.Value)
+                    { RetryAfter = now.Add(wait > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : wait) };
         }
         throw new SubscriptionAccessException(issue.Value);
     }
@@ -417,7 +386,8 @@ internal sealed class SubscriptionFetcher
             nextUri.Scheme is not ("http" or "https") ||
             string.IsNullOrWhiteSpace(nextUri.Host) ||
             !string.IsNullOrEmpty(nextUri.UserInfo) ||
-            raw.Any(char.IsControl))
+            raw.Any(char.IsControl) ||
+            ForbiddenTarget(nextUri) && !(currentUri.IsLoopback && nextUri.IsLoopback))
         {
             throw new SubscriptionRedirectException(AppLocalization.T("sub.invalidRedirect"));
         }
@@ -430,16 +400,18 @@ internal sealed class SubscriptionFetcher
         }
     }
 
-    private async Task<string> ReadResponseBodyBoundedAsync(HttpResponseMessage response, CancellationToken ct)
+    private async Task<string> ReadResponseBodyBoundedAsync(HttpResponseMessage response, CancellationToken ct, bool error = false)
     {
+        int wireLimit = error ? Math.Min(_limits.MaxDownloadBytes, ErrorSnippetMaxBytes) : _limits.MaxDownloadBytes;
+        int decodedLimit = error ? Math.Min(_limits.MaxDecompressedBytes, ErrorSnippetMaxBytes) : _limits.MaxDecompressedBytes;
         if (response.Content.Headers.ContentLength is long declaredLength &&
-            declaredLength > _limits.MaxDownloadBytes)
+            declaredLength > wireLimit)
         {
             throw new SubscriptionSizeLimitException("download", AppLocalization.T("sub.payloadTooLarge"));
         }
 
         await using Stream rawStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        await using BoundedReadStream boundedWire = new(rawStream, _limits.MaxDownloadBytes, "download");
+        await using BoundedReadStream boundedWire = new(rawStream, wireLimit, "download");
 
         List<string> encodings = [.. response.Content.Headers.ContentEncoding
             .Where(e => !string.IsNullOrWhiteSpace(e))
@@ -474,7 +446,7 @@ internal sealed class SubscriptionFetcher
                 effectiveStream = decoder;
             }
 
-            await using BoundedReadStream boundedDecompressed = new(effectiveStream, _limits.MaxDecompressedBytes, "decompressed");
+            await using BoundedReadStream boundedDecompressed = new(effectiveStream, decodedLimit, "decompressed");
             using StreamReader reader = new(boundedDecompressed, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 16384, leaveOpen: true);
             return await reader.ReadToEndAsync(ct).ConfigureAwait(false);
         }
@@ -487,40 +459,18 @@ internal sealed class SubscriptionFetcher
         }
     }
 
-    private static async Task<string?> TryReadErrorSnippetAsync(HttpResponseMessage response, CancellationToken ct)
+    private async Task<string?> TryReadErrorSnippetAsync(HttpResponseMessage response, CancellationToken ct)
     {
-        try
-        {
-            await using Stream rawStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            byte[] buffer = new byte[ErrorSnippetMaxBytes];
-            int totalRead = 0;
-            while (totalRead < buffer.Length)
-            {
-                int read = await rawStream.ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), ct).ConfigureAwait(false);
-                if (read <= 0)
-                {
-                    break;
-                }
-
-                totalRead += read;
-            }
-
-            if (totalRead == 0)
-            {
-                return null;
-            }
-
-            string text = Encoding.UTF8.GetString(buffer, 0, totalRead);
-            return text.Length > 512 ? text[..512] : text;
-        }
+        try { return await ReadResponseBodyBoundedAsync(response, ct, error: true).ConfigureAwait(false); }
         catch (OperationCanceledException) { throw; }
-        catch
+        catch (Exception ex) when (ex is IOException or InvalidDataException or HttpRequestException or SubscriptionSizeLimitException)
         {
+            // Header decisions and status codes remain usable for unreadable bodies.
             return null;
         }
     }
 
-    private SocketsHttpHandler CreateHandlerForStrategy(FetchStrategy strategy)
+    private SocketsHttpHandler CreateHandler(int? proxyPort)
     {
         SocketsHttpHandler handler = new()
         {
@@ -528,36 +478,37 @@ internal sealed class SubscriptionFetcher
             AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.None,
             UseCookies = false,
-            UseProxy = strategy.ProxyPort.HasValue,
-            Proxy = strategy.ProxyPort.HasValue
-                ? new WebProxy($"http://127.0.0.1:{strategy.ProxyPort.Value}")
+            UseProxy = proxyPort.HasValue,
+            Proxy = proxyPort.HasValue
+                ? new WebProxy($"http://127.0.0.1:{proxyPort.Value}")
                 : null
         };
 
-        if (strategy.ProxyPort.HasValue)
-        {
-            return handler;
-        }
-
-        IPAddress? bindIp = null;
-        if (!string.IsNullOrWhiteSpace(strategy.LocalBindIp) &&
-            IPAddress.TryParse(strategy.LocalBindIp, out IPAddress? parsedBind) &&
-            parsedBind.AddressFamily == AddressFamily.InterNetwork)
-        {
-            bindIp = parsedBind;
-        }
-
         handler.ConnectCallback = async (context, token) =>
-            await ConnectWithFallbackAsync(context.DnsEndPoint.Host, context.DnsEndPoint.Port, bindIp, token).ConfigureAwait(false);
-
+        {
+            var destination = context.DnsEndPoint;
+            if (proxyPort.HasValue && (destination.Host != "127.0.0.1" || destination.Port != proxyPort))
+                throw new HttpRequestException(AppLocalization.T("sub.fetchOrVerifyFailed"));
+            return await ConnectWithFallbackAsync(destination.Host, destination.Port, token).ConfigureAwait(false);
+        };
         return handler;
     }
 
-    internal async Task<Stream> ConnectWithFallbackAsync(
-        string host,
-        int port,
-        IPAddress? localBindIpv4,
-        CancellationToken ct)
+    private static bool ForbiddenAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.IPv6Any) ||
+            address.IsIPv6LinkLocal || address.IsIPv6Multicast) return true;
+        if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+        var bytes = address.GetAddressBytes();
+        return bytes[0] is 0 or >= 224 || bytes[0] == 169 && bytes[1] == 254;
+    }
+
+    private static bool ForbiddenTarget(Uri uri) => uri.IsLoopback ||
+        uri.IdnHost.TrimEnd('.').EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
+        IPAddress.TryParse(uri.IdnHost, out var address) && ForbiddenAddress(address);
+
+    internal async Task<Stream> ConnectWithFallbackAsync(string host, int port, CancellationToken ct)
     {
         IPAddress[] resolved;
         if (IPAddress.TryParse(host.Trim('[', ']'), out IPAddress? literalIp))
@@ -569,56 +520,81 @@ internal sealed class SubscriptionFetcher
             resolved = await _resolveAddressesAsync(host, ct).ConfigureAwait(false);
         }
 
-        List<IPAddress> candidates = OrderCandidateAddresses(resolved, localBindIpv4);
+        bool local = literalIp != null ? IPAddress.IsLoopback(literalIp)
+            : host.TrimEnd('.').Equals("localhost", StringComparison.OrdinalIgnoreCase);
+        // Check the actual addresses used for this connection, not an earlier
+        // DNS lookup. A local panel may only resolve to loopback.
+        var candidates = OrderCandidateAddresses([.. resolved.Where(address =>
+            local ? IPAddress.IsLoopback(address) : !ForbiddenAddress(address))]);
         if (candidates.Count == 0)
         {
             throw new SocketException((int)SocketError.HostNotFound);
         }
 
-        Exception? lastError = null;
-        foreach (IPAddress address in candidates)
+        if (candidates.Count == 1) return await DialAsync(candidates[0], ct).ConfigureAwait(false);
+
+        // Stagger TCP attempts to the same host. Only the winning stream reaches
+        // HttpClient, so no subscription path or identity is sent to a runner-up.
+        using var race = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        List<Task<Stream>> pending = new(2);
+        int next = 0;
+        try
         {
-            ct.ThrowIfCancellationRequested();
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (next < candidates.Count)
+                    pending.Add(DialAsync(candidates[next++], race.Token));
+                if (pending.Count == 1 && next < candidates.Count && !pending[0].IsCompleted &&
+                    await Task.WhenAny(pending[0], Task.Delay(250, race.Token)).ConfigureAwait(false) != pending[0])
+                    continue;
+
+                var finished = await Task.WhenAny(pending).ConfigureAwait(false);
+                pending.Remove(finished);
+                try { return await finished.ConfigureAwait(false); }
+                catch (Exception) when (!ct.IsCancellationRequested && (pending.Count > 0 || next < candidates.Count))
+                {
+                    // Refill a failed slot immediately, without delaying a healthy address.
+                }
+            }
+        }
+        finally
+        {
+            race.Cancel();
+            foreach (var other in pending)
+            {
+                try { (await other.ConfigureAwait(false)).Dispose(); }
+                catch (Exception) when (other.IsCanceled || other.IsFaulted) { }
+            }
+        }
+
+        async Task<Stream> DialAsync(IPAddress address, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
             _onConnectAttempt?.Invoke(address);
             Socket socket = new(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
             try
             {
                 socket.NoDelay = true;
-                if (localBindIpv4 is not null && address.AddressFamily == AddressFamily.InterNetwork)
-                {
-                    socket.Bind(new IPEndPoint(localBindIpv4, 0));
-                }
 
-                using CancellationTokenSource attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                using CancellationTokenSource attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 attemptCts.CancelAfter(_perAddressConnectTimeout);
-                await socket.ConnectAsync(address, port, attemptCts.Token).ConfigureAwait(false);
+                await _connectAsync(socket, address, port, attemptCts.Token).ConfigureAwait(false);
                 return new NetworkStream(socket, ownsSocket: true);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch
             {
                 socket.Dispose();
                 throw;
             }
-            catch (Exception ex)
-            {
-                socket.Dispose();
-                lastError = ex;
-            }
         }
-
-        throw lastError ?? new SocketException((int)SocketError.HostUnreachable);
     }
 
-    private static List<IPAddress> OrderCandidateAddresses(IPAddress[] resolved, IPAddress? localBindIpv4)
+    private static List<IPAddress> OrderCandidateAddresses(IPAddress[] resolved)
     {
         if (resolved.Length == 0)
         {
             return [];
-        }
-
-        if (localBindIpv4 is not null)
-        {
-            return [.. resolved.Where(a => a.AddressFamily == AddressFamily.InterNetwork).Distinct()];
         }
 
         List<IPAddress> ipv4 = [];

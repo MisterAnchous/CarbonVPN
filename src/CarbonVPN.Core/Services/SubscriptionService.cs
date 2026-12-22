@@ -170,8 +170,14 @@ public sealed class SubscriptionService
             .FetchAsync(trimmedUrl, localProxyPort, identityHeaders, regionalDnsPreset, includePartial, ct, trace)
             .ConfigureAwait(false);
 
-        SubscriptionMeta meta = SubscriptionMetadataExtractor.CloneMeta(existingMeta, trimmedUrl);
+        // A successful response is an authoritative snapshot, not a patch.
+        // Never carry forward stale billing links, quotas, or account notices.
+        SubscriptionMeta meta = SubscriptionMetadataExtractor.CloneMeta(null, trimmedUrl);
+        if (!string.IsNullOrWhiteSpace(existingMeta?.Title)) meta.Title = existingMeta.Title;
         meta.UpdatedAt = DateTimeOffset.UtcNow;
+        // A successful download with no expiry is not evidence for the previous date.
+        meta.ExpireUnix = 0;
+        meta.ExpiryConfirmedAt = null;
         meta.NodeCount = fetched.Normalized.Nodes.Count;
         meta.LastError = null;
         meta.DeviceLimitReached = false;
@@ -191,6 +197,13 @@ public sealed class SubscriptionService
             fetched.Normalized.DocumentMeta.AnnounceText,
             fetched.ContentDispositionFileName,
             fetched.Normalized.DocumentMeta.ToPartialMeta());
+        if (fetched.RedirectedCrossOrigin)
+        {
+            meta.ProviderWebPageUrl = existingMeta?.ProviderWebPageUrl;
+            meta.SupportUrl = existingMeta?.SupportUrl;
+            meta.RenewLabel = existingMeta?.RenewLabel;
+        }
+        if (meta.ExpireUnix > 0) meta.ExpiryConfirmedAt = meta.UpdatedAt;
 
         return (fetched.RawBody, fetched.RawRoutingHeader, new SubscriptionLoadResult(fetched.Normalized.Nodes, meta));
     }
@@ -329,8 +342,6 @@ public sealed class SubscriptionService
     private void SaveCacheAtomic(string yaml)
     {
         Directory.CreateDirectory(_baseDataDir);
-        string tempPath = Path.Combine(_baseDataDir, $"subscription_cache.yaml.tmp.{Guid.NewGuid():N}");
-        File.WriteAllText(tempPath, yaml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tempPath, _cachePath, overwrite: true);
+        PendingFile.Write(_cachePath, Encoding.UTF8.GetBytes(yaml));
     }
 }

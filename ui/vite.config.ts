@@ -14,7 +14,7 @@ export default defineConfig({
         manualChunks: {
           motion: ['motion/react'],
           translations: ['./src/i18n/locales/ru.ts', './src/i18n/locales/en.ts', './src/i18n/locales/zh-CN.ts'],
-          renderer: ['react-dom/client'],
+          renderer: ['react-dom/client', 'lucide-react'],
         },
       },
     },

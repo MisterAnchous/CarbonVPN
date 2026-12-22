@@ -4,121 +4,224 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Open in CarbonVPN</title>
+  <meta name="robots" content="noindex,nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-LLQETjKOLw0zgjYi+YMwoaxtLnBI1HsVsmESrawmMAE='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+  <!-- Empty means the page's own HTTPS origin. Set this only if the panel uses another HTTPS origin. -->
+  <meta name="subscription-origin" content="">
+  <title>CarbonVPN · Windows</title>
   <style>
     :root {
-      color-scheme: dark;
-      --bg: #0b0d10;
-      --card: #13171d;
-      --line: rgba(255, 255, 255, 0.1);
-      --text: #edf2f7;
-      --muted: #9aa7b8;
-      --accent: #46dfab;
+      color-scheme: light dark;
+      --paper: #f3f5f8; --card: #fff; --edge: #d3dae0; --text: #15252f;
+      --muted: #465e68; --accent: #057252; --on: #fff; --tint: #e4f6ed;
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 20px;
-      background: var(--bg);
-      color: var(--text);
-      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    @media (prefers-color-scheme:dark) {
+      :root { --paper: #0c1114; --card: #151d21; --edge: #36454d; --text: #f4f9fa;
+        --muted: #b7c6cb; --accent: #69e5b6; --on: #0a251d; --tint: #16392f; }
     }
-    main {
-      width: 100%;
-      max-width: 440px;
-      padding: 26px;
-      border-radius: 18px;
-      background: var(--card);
-      border: 1px solid var(--line);
-    }
-    h1 { margin: 0 0 8px; font-size: 20px; }
-    p { margin: 0 0 18px; color: var(--muted); font-size: 14px; line-height: 1.5; }
-    .actions { display: grid; gap: 10px; }
-    a.btn, button.btn {
-      display: inline-flex;
-      justify-content: center;
-      align-items: center;
-      min-height: 44px;
-      padding: 0 16px;
-      border-radius: 12px;
-      font-size: 14px;
-      font-weight: 600;
-      text-decoration: none;
-      cursor: pointer;
-      border: 1px solid var(--line);
-      background: rgba(255, 255, 255, 0.05);
-      color: var(--text);
-    }
-    a.primary {
-      background: var(--accent);
-      color: #091115;
-      border-color: transparent;
-    }
-    .status { margin-top: 14px; font-size: 12.5px; color: var(--muted); }
-    .actions .hidden { display: none; }
+    * { box-sizing: border-box }
+    body { font: 1rem/1.5 system-ui, "Segoe UI", sans-serif; background: var(--paper); color: var(--text);
+      margin: 0; min-height: 100svh; display: grid; place-items: center; padding: 1rem }
+    main { background: var(--card); padding: clamp(1.1rem, 5vw, 2rem); width: min(100%, 30rem);
+      min-width: 0; border: 1px solid var(--edge); border-radius: 1.4rem; overflow-wrap: anywhere }
+    header { display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap }
+    strong { display: flex; align-items: center; gap: .6rem; font-size: 1.15rem; letter-spacing: -.025em }
+    svg { color: var(--accent) }
+    h1 { font-size: 1.5rem; line-height: 1.25; margin: 1.4rem 0 .4rem; letter-spacing: -.03em }
+    p { margin: .25rem 0 .85rem; color: var(--muted); font-size: .925rem }
+    #lead { font-weight: 600; color: var(--accent); margin: .5rem 0 1.1rem }
+    .btn, textarea, select { font: inherit; border: 1px solid var(--edge); background: transparent;
+      color: var(--text); border-radius: .75rem; min-height: 2.8rem; padding: .6rem .8rem }
+    select { background: var(--card); font-size: .9rem }
+    .btn, textarea { display: block; width: 100%; margin-top: .6rem; font-weight: 550; text-align: center }
+    .btn, select { cursor: pointer }
+    .btn { text-decoration: none }
+    .btn:hover { border-color: var(--accent); background: var(--tint) }
+    a.primary, a.primary:hover { color: var(--on); background: var(--accent); border: 1px solid transparent }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px }
+    #status { margin-top: .9rem }
+    .install { margin-top: 1.1rem; padding-top: 1rem; border-top: 1px solid var(--edge) }
+    .install p { font-size: .825rem; margin-block: .7rem 0 }
+    canvas { max-width: 100%; height: auto; margin: 1rem auto .3rem; display: block; image-rendering: pixelated }
+    [hidden] { display: none !important }
   </style>
 </head>
 <body>
   <main>
-    <h1>CarbonVPN</h1>
-    <p id="lead">Check the provider address before opening CarbonVPN.</p>
-    <div class="actions">
-      <a id="openBtn" class="btn primary hidden" href="#">Open in CarbonVPN</a>
-      <button id="copyBtn" class="btn hidden" type="button">Copy subscription link</button>
-      <a class="btn" href="https://github.com/MisterAnchous/CarbonVPN/releases/latest" rel="noopener noreferrer">
-        Download CarbonVPN for Windows
-      </a>
+    <header>
+      <strong><svg width="26" height="28" viewBox="0 0 24 26" fill="none" stroke="currentColor"
+        stroke-width="2.1" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 2 22 6v7q0 7-10 11Q2 20 2 13V6z"/><path d="m7.5 12 3 3 6-6"/></svg>CarbonVPN</strong>
+      <select id="lang" aria-label="Язык / Language / 语言">
+        <option value="ru">Русский</option><option value="en">English</option><option value="zh">中文</option>
+      </select>
+    </header>
+    <h1 data-i="title">Windows 10 / 11</h1>
+    <p id="lead" dir="ltr"></p>
+    <div id="actions" hidden>
+      <a id="openBtn" data-i="open" class="btn primary" rel="noreferrer"></a>
+      <button id="copyBtn" data-i="copy" class="btn" type="button"></button>
+      <textarea id="manual" readonly hidden rows="3" dir="ltr" spellcheck="false"></textarea>
+      <button id="qrBtn" class="btn" type="button" aria-controls="qr" aria-expanded="false"></button>
+      <div id="qr" hidden>
+        <canvas role="img" aria-label="QR"></canvas>
+        <p data-i="qrHelp"></p>
+      </div>
     </div>
-    <p id="status" class="status"></p>
+    <p id="status" role="status"></p>
+    <div class="install">
+      <a class="btn" data-i="download" id="download" target="_blank" rel="noopener noreferrer"
+        href="https://github.com/MisterAnchous/CarbonVPN/releases/download/v2.2.0/CarbonVPN-Setup-2.2.0-win-x64.exe">CarbonVPN Setup · Windows x64</a>
+      <p data-i="verify"></p>
+    </div>
+    <noscript>Для открытия ссылки включите JavaScript или скопируйте подписку из личного кабинета. You can also paste your provider’s HTTPS link into CarbonVPN.</noscript>
   </main>
   <script>
-    // Self-hosted static page: reads subscription URL strictly from the #fragment
-    // so tokens never transit server logs or any third-party redirector.
-    (function () {
-      const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
-      const params = new URLSearchParams(hash);
-      const rawUrl = (params.get('url') || '').trim();
-      const rawName = (params.get('name') || '').trim();
-      const lead = document.getElementById('lead');
-      const openBtn = document.getElementById('openBtn');
-      const copyBtn = document.getElementById('copyBtn');
-      const status = document.getElementById('status');
-
-      let validSub = null;
-      try {
-        const parsed = new URL(rawUrl);
-        if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
-          validSub = parsed.toString();
+    (() => {
+      'use strict';
+      const text = {
+        ru: {
+          title: 'Подключение на Windows', open: 'Открыть в CarbonVPN', copy: 'Скопировать ссылку',
+          missing: 'Нет подходящей ссылки. Получите новую в личном кабинете или у провайдера.',
+          check: 'Сверьте адрес провайдера. Если программа не открылась, скопируйте ссылку и вставьте её в CarbonVPN.',
+          copied: 'Вставьте ссылку в CarbonVPN. Никому её не отправляйте.',
+          manual: 'Браузер запретил копирование. Скопируйте выделенную ссылку вручную. Не пересылайте её.',
+          show: 'Показать QR для компьютера', hide: 'Скрыть QR',
+          qrHelp: 'В CarbonVPN на компьютере выберите QR и камеру. Код даёт доступ к подписке и исчезнет через минуту.',
+          failed: 'QR недоступен. Скопируйте ссылку на компьютере.',
+          download: 'Скачать для Windows x64 · 2.2.0',
+          verify: 'Windows 10 и 11. Установщик с GitHub, проект MisterAnchous/CarbonVPN. Если Windows блокирует его, остановитесь и проверьте источник. Не отключайте защиту.'
+        },
+        en: {
+          title: 'Connect on Windows', open: 'Open in CarbonVPN', copy: 'Copy subscription link',
+          missing: 'No matching link. Get a new one from your account or provider.',
+          check: 'Check the provider address. If the app does not open, copy the link and paste it into CarbonVPN.',
+          copied: 'Paste the link into CarbonVPN. Keep it private.',
+          manual: 'Your browser blocked copying. Copy the selected link manually. Do not share it.',
+          show: 'Show QR code for your PC', hide: 'Hide QR code',
+          qrHelp: 'In CarbonVPN on your PC, choose QR and Camera. This code grants access to your subscription and disappears in one minute.',
+          failed: 'QR code unavailable. Copy the link on your PC.',
+          download: 'Download for Windows x64 · 2.2.0',
+          verify: 'Windows 10 and 11. Setup from MisterAnchous/CarbonVPN on GitHub. If Windows blocks it, stop and check the source. Keep Windows protection on.'
+        },
+        zh: {
+          title: '在 Windows 上连接', open: '在 CarbonVPN 中打开', copy: '复制订阅链接',
+          missing: '链接无效。请在个人中心或向服务商获取新链接。',
+          check: '请核对服务商地址。如果应用未打开，请复制链接并粘贴到 CarbonVPN。',
+          copied: '请粘贴到 CarbonVPN。不要将链接分享给他人。',
+          manual: '浏览器不允许复制。请手动复制选中的链接，不要转发。',
+          show: '显示供电脑扫描的二维码', hide: '隐藏二维码',
+          qrHelp: '在电脑的 CarbonVPN 中选择二维码和摄像头。二维码包含订阅访问权限，将在一分钟后隐藏。',
+          failed: '二维码不可用。请在电脑上复制链接。',
+          download: '下载 Windows x64 版 · 2.2.0',
+          verify: '适用于 Windows 10 和 11。安装程序来自 GitHub 上的 MisterAnchous/CarbonVPN。若 Windows 阻止安装，请停下并核对来源。请勿关闭安全防护。'
         }
-      } catch (_) {}
-
-      if (!validSub) {
-        lead.textContent = 'Subscription link is missing or invalid. Request a fresh link from your VPN bot.';
-        return;
-      }
-
-      const deepParams = new URLSearchParams({ url: validSub });
-      if (rawName) deepParams.set('name', rawName);
-      const deepLink = 'carbonvpn://import?' + deepParams.toString();
-
-      openBtn.href = deepLink;
-      openBtn.classList.remove('hidden');
-      copyBtn.classList.remove('hidden');
-
-      copyBtn.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(validSub);
-          status.textContent = 'Subscription link copied. Paste it in CarbonVPN → Settings → Subscriptions.';
-        } catch (_) {
-          status.textContent = 'Copy blocked by browser. Open this page outside the in-app webview or copy from the bot.';
-        }
+      };
+      const $ = id => document.getElementById(id);
+      const params = new URLSearchParams(window.location.hash.slice(1));
+      try { history.replaceState(null, '', location.pathname); } catch { /* restricted webview */ }
+      // A second link in the same tab must never reuse the previous subscription.
+      window.addEventListener('hashchange', () => {
+        if (!window.location.hash) return;
+        $('actions').hidden = true;
+        $('openBtn').removeAttribute('href');
+        location.reload();
       });
-
-      lead.textContent = 'Subscription from ' + new URL(validSub).origin;
-      status.textContent = 'Open CarbonVPN to review the import, or copy the link if the app is not installed.';
+      let sub = null;
+      const raw = params.get('url') || '';
+      try {
+        const candidate = new URL(raw);
+        const configured = document.querySelector('meta[name=subscription-origin]').content;
+        const origin = configured || location.origin;
+        if (window.self === window.top && location.protocol === 'https:' &&
+            params.getAll('url').length === 1 && raw.length <= 4096 && /^https:\/\//i.test(raw) &&
+            !/[\s\\\x00-\x1f\x7f]/.test(raw) && !candidate.username && !candidate.password &&
+            candidate.origin === origin && candidate.protocol === 'https:') sub = candidate;
+      } catch { /* invalid link */ }
+      let message = sub ? 'check' : 'missing';
+      let timer;
+      const language = navigator.language.split('-')[0];
+      $('lang').value = Object.hasOwn(text, language) ? language : 'en';
+      function render() {
+        const lang = $('lang').value;
+        document.documentElement.lang = lang === 'zh' ? 'zh-CN' : lang;
+        const t = text[lang];
+        for (const el of document.querySelectorAll('[data-i]')) el.textContent = t[el.dataset.i];
+        $('status').textContent = t[message];
+        $('qrBtn').textContent = $('qr').hidden ? t.show : t.hide;
+        $('manual').setAttribute('aria-label', t.copy);
+      }
+      $('lang').onchange = render;
+      render();
+      if (!sub) return;
+      const deep = new URLSearchParams({url: sub.href});
+      const name = (params.get('name') || '').trim();
+      if (name.length <= 80 && name && !/[\x00-\x1f\u202a-\u202e\u2066-\u2069]|:\/\//i.test(name)) deep.set('name', name);
+      $('openBtn').href = 'carbonvpn://import?' + deep.toString();
+      $('lead').textContent = sub.origin;
+      $('actions').hidden = false;
+      function hideSecrets() {
+        clearTimeout(timer);
+        $('qr').hidden = $('manual').hidden = true;
+        $('manual').value = '';
+        document.querySelector('canvas').width = 0;
+        $('qrBtn').setAttribute('aria-expanded', 'false');
+        if (message === 'manual') message = 'check';
+        render();
+      }
+      document.addEventListener('visibilitychange', () => { if (document.hidden) hideSecrets(); });
+      window.addEventListener('pagehide', hideSecrets);
+      $('copyBtn').onclick = async () => {
+        hideSecrets();
+        try {
+          await navigator.clipboard.writeText(sub.href);
+          message = 'copied';
+        } catch {
+          message = 'manual';
+          const field = $('manual');
+          field.value = sub.href;
+          field.hidden = false;
+          field.select();
+          timer = setTimeout(hideSecrets, 60000);
+        }
+        render();
+      };
+      function draw() {
+        if (document.hidden) return;
+        try {
+          const code = window.qrcode(0, 'M');
+          code.addData(sub.href, 'Byte');
+          code.make();
+          const n = code.getModuleCount();
+          const canvas = document.querySelector('canvas');
+          const scale = 8;
+          canvas.width = canvas.height = (n + 8) * scale;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.fillStyle = '#000';
+          for (let y = 0; y < n; y++) for (let x = 0; x < n; x++)
+            if (code.isDark(y, x)) ctx.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale);
+          $('qr').hidden = false;
+          $('qrBtn').setAttribute('aria-expanded', 'true');
+          timer = setTimeout(hideSecrets, 60000);
+          message = 'check';
+        } catch { message = 'failed'; }
+        render();
+      }
+      $('qrBtn').onclick = () => {
+        const show = $('qr').hidden;
+        hideSecrets();
+        if (!show) return;
+        if (window.qrcode) return draw();
+        const script = document.createElement('script');
+        script.src = './qrcode.js';
+        script.integrity = 'sha384-YAZfaAVOxPq3CFo4ji+i/2uj6XLh7cIuhQFS+mHIqwkQaj7SBL9fypTN/0dkytfw';
+        $('qrBtn').disabled = true;
+        script.onload = () => { $('qrBtn').disabled = false; draw(); };
+        script.onerror = () => { $('qrBtn').disabled = false; message = 'failed'; render(); };
+        document.head.appendChild(script);
+      };
     })();
   </script>
 </body>

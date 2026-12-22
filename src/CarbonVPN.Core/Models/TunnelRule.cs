@@ -27,10 +27,27 @@ public sealed class TunnelRule
     public List<string> Processes { get; set; } = [];
     public List<string> ProcessPaths { get; set; } = [];
     public List<string> Domains { get; set; } = [];
+    // Existing rules cover a whole domain tree. New one-site fixes can be exact.
+    public bool ExactDomains { get; set; }
     public List<string> IpCidrs { get; set; } = [];
     public bool IsBuiltInPreset { get; set; }
     public bool IsFavorite { get; set; }
+    // Read legacy archives without reactivating a rule, even if its old Enabled flag was set.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsHidden { get; set; }
+
+    internal bool RestoreLegacyRule()
+    {
+        if (!IsHidden) return false;
+        IsHidden = false;
+        Enabled = false;
+        return true;
+    }
+
+    internal bool UsesDirect(bool mainVpnEnabled, bool mandatoryChain) =>
+        RouteMode == TunnelRouteMode.Direct ||
+        !mainVpnEnabled && (RouteMode == TunnelRouteMode.MainVpn ||
+            RouteMode != TunnelRouteMode.Block && !AlwaysOn && !mandatoryChain);
 
     public TunnelRule Clone() => new()
     {
@@ -46,6 +63,7 @@ public sealed class TunnelRule
         Processes = [.. Processes],
         ProcessPaths = [.. ProcessPaths],
         Domains = [.. Domains],
+        ExactDomains = ExactDomains,
         IpCidrs = [.. IpCidrs],
         IsBuiltInPreset = IsBuiltInPreset,
         IsFavorite = IsFavorite,

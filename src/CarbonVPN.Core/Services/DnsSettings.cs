@@ -372,7 +372,7 @@ public static class DnsSettings
         return true;
     }
 
-    private static bool IsAllowedRemoteIp(IPAddress ip)
+    internal static bool IsAllowedRemoteIp(IPAddress ip)
     {
         if (IPAddress.IsLoopback(ip) ||
             ip.Equals(IPAddress.Any) ||
@@ -380,6 +380,7 @@ public static class DnsSettings
             ip.Equals(IPAddress.Broadcast) ||
             ip.IsIPv6LinkLocal ||
             ip.IsIPv6Multicast ||
+            ip.IsIPv6UniqueLocal || ip.IsIPv6SiteLocal ||
             ip.IsIPv4MappedToIPv6)
         {
             return false;
@@ -393,7 +394,9 @@ public static class DnsSettings
                 return false;
             }
 
-            if (b[0] == 169 && b[1] == 254)
+            if (b[0] == 169 && b[1] == 254 || b[0] == 10 ||
+                b[0] == 100 && b[1] is >= 64 and <= 127 ||
+                b[0] == 172 && b[1] is >= 16 and <= 31 || b[0] == 192 && b[1] == 168)
             {
                 return false;
             }

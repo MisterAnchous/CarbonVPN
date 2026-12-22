@@ -49,7 +49,7 @@ internal sealed class WebDavClient
         _timeout = timeout ?? DefaultTimeout;
     }
 
-    public static WebDavEndpoint ValidateEndpoint(string? rawServerUrl, string? rawRemotePath)
+    public static WebDavEndpoint ValidateEndpoint(string? rawServerUrl, string? rawRemotePath, bool allowTestLoopback = false)
     {
         if (string.IsNullOrWhiteSpace(rawServerUrl))
         {
@@ -67,6 +67,9 @@ internal sealed class WebDavClient
             throw new InvalidDataException(AppLocalization.T("webdav.urlInvalidFormat"));
         }
 
+        if (Uri.UnescapeDataString(uri.AbsolutePath).Any(char.IsControl))
+            throw new InvalidDataException(AppLocalization.T("webdav.urlInvalidChars"));
+
         if (!string.IsNullOrEmpty(uri.UserInfo))
         {
             throw new InvalidDataException(AppLocalization.T("webdav.urlNoUserInfo"));
@@ -78,7 +81,7 @@ internal sealed class WebDavClient
         }
 
         bool isHttps = uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
-        bool isLoopbackHttp = uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) && uri.IsLoopback;
+        bool isLoopbackHttp = allowTestLoopback && uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) && uri.IsLoopback;
         if (!isHttps && !isLoopbackHttp)
         {
             throw new InvalidDataException(AppLocalization.T("webdav.httpsRequired"));
@@ -158,7 +161,7 @@ internal sealed class WebDavClient
         int? localProxyPort,
         CancellationToken ct)
     {
-        await ExecuteWithProxyFallbackAsync(endpoint, localProxyPort, async (client, token) =>
+        await ExecuteAsync(endpoint, localProxyPort, async (client, token) =>
         {
             using HttpResponseMessage rootResponse = await SendWithSameOriginRedirectsAsync(
                 client,
@@ -192,7 +195,7 @@ internal sealed class WebDavClient
             return true;
         }, ct).ConfigureAwait(false);
 
-        return await ExecuteWithProxyFallbackAsync(endpoint, localProxyPort, async (client, token) =>
+        return await ExecuteAsync(endpoint, localProxyPort, async (client, token) =>
         {
             using HttpResponseMessage fileResponse = await SendWithSameOriginRedirectsAsync(
                 client,
@@ -266,19 +269,23 @@ internal sealed class WebDavClient
         }, ct).ConfigureAwait(false);
     }
 
-    public Task UploadAsync(
+    private static string? StrongTag(HttpResponseMessage response) =>
+        response.Headers.ETag is { IsWeak: false, Tag: not "*" } etag && etag.Tag.Length <= 512 ? etag.Tag : null;
+
+    public Task<string?> UploadAsync(
         WebDavEndpoint endpoint,
         WebDavCredentials credentials,
         byte[] encryptedPayload,
         int? localProxyPort,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? expectedTag = null)
     {
         if (encryptedPayload.Length is <= 0 or > CloudBackupCrypto.MaxEncryptedBytes)
         {
             throw new InvalidDataException(AppLocalization.T("cloud.crypto.encryptedTooLarge"));
         }
 
-        return ExecuteWithProxyFallbackAsync(endpoint, localProxyPort, async (client, token) =>
+        return ExecuteAsync(endpoint, localProxyPort, async (client, token) =>
         {
             foreach (Uri folderUri in endpoint.FolderCollectionUris)
             {
@@ -330,27 +337,33 @@ internal sealed class WebDavClient
                     {
                         Content = new ByteArrayContent(encryptedPayload)
                     };
+                    if (expectedTag == null) req.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
+                    else if (EntityTagHeaderValue.TryParse(expectedTag, out var tag) && !tag.IsWeak && tag.Tag != "*")
+                        req.Headers.IfMatch.Add(tag);
+                    else throw new InvalidOperationException(AppLocalization.T("webdav.conflict"));
                     req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
                     return req;
                 },
                 token).ConfigureAwait(false);
 
+            if (putResponse.StatusCode == HttpStatusCode.PreconditionFailed)
+                throw new InvalidOperationException(AppLocalization.T("webdav.conflict"));
             if (putResponse.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Created or HttpStatusCode.NoContent))
             {
                 ThrowForHttpStatus(putResponse.StatusCode, isBaseCheck: false);
             }
 
-            return true;
+            return StrongTag(putResponse);
         }, ct);
     }
 
-    public Task<byte[]> DownloadAsync(
+    public Task<(byte[] Payload, string? ETag)> DownloadAsync(
         WebDavEndpoint endpoint,
         WebDavCredentials credentials,
         int? localProxyPort,
         CancellationToken ct)
     {
-        return ExecuteWithProxyFallbackAsync(endpoint, localProxyPort, async (client, token) =>
+        return ExecuteAsync(endpoint, localProxyPort, async (client, token) =>
         {
             using HttpResponseMessage response = await SendWithSameOriginRedirectsAsync(
                 client,
@@ -381,49 +394,34 @@ internal sealed class WebDavClient
                 throw new InvalidDataException(AppLocalization.T("webdav.backupEmpty"));
             }
 
-            return bytes;
+            return (bytes, StrongTag(response));
         }, ct);
     }
 
-    private async Task<T> ExecuteWithProxyFallbackAsync<T>(
+    private async Task<T> ExecuteAsync<T>(
         WebDavEndpoint endpoint,
         int? localProxyPort,
         Func<HttpClient, CancellationToken, Task<T>> action,
         CancellationToken ct)
     {
-        bool canUseProxyFallback = !endpoint.BaseCollectionUri.IsLoopback && localProxyPort is > 0 and <= 65535;
-        int?[] proxyAttempts = canUseProxyFallback ? [null, localProxyPort] : [null];
-        Exception? lastTransportError = null;
-
+        // A running core owns the route. Retrying directly would expose
+        // credentials or silently bypass a block (and could duplicate a PUT).
+        if (localProxyPort is < 1 or > 65535)
+            throw new InvalidOperationException(AppLocalization.T("webdav.connectFailed"));
+        bool loopback = endpoint.BaseCollectionUri.IsLoopback;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(_timeout);
-        foreach (int? proxyPort in proxyAttempts)
-        {
-            using HttpClient client = CreateHttpClient(proxyPort, endpoint.BaseCollectionUri.IsLoopback);
-            try
-            {
-                return await action(client, budget.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (OperationCanceledException) when (budget.IsCancellationRequested)
-            {
-                throw new InvalidOperationException(AppLocalization.T("webdav.timeout"));
-            }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
-            {
-                lastTransportError = ex;
-            }
-        }
-
-        if (lastTransportError is TaskCanceledException)
+        using var client = CreateHttpClient(loopback ? null : localProxyPort, loopback);
+        try { return await action(client, budget.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             throw new InvalidOperationException(AppLocalization.T("webdav.timeout"));
         }
-
-        throw new InvalidOperationException(AppLocalization.T("webdav.connectFailed"));
+        catch (HttpRequestException)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new InvalidOperationException(AppLocalization.T("webdav.connectFailed"));
+        }
     }
 
     private HttpClient CreateHttpClient(int? proxyPort, bool isLoopback)
@@ -483,7 +481,14 @@ internal sealed class WebDavClient
                 throw new InvalidOperationException(AppLocalization.T("webdav.invalidRedirect"));
             }
 
-            Uri nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+            if (!Uri.TryCreate(currentUri, location, out Uri? nextUri) ||
+                nextUri.UserInfo.Length != 0 || nextUri.Query.Length != 0 || nextUri.Fragment.Length != 0 ||
+                location.OriginalString.Any(char.IsControl) ||
+                Uri.UnescapeDataString(nextUri.AbsolutePath).Any(char.IsControl))
+            {
+                throw new InvalidOperationException(AppLocalization.T("webdav.invalidRedirect"));
+            }
+
             if (!string.Equals(GetOriginKey(nextUri), expectedOrigin, StringComparison.Ordinal) ||
                 !string.Equals(nextUri.Scheme, initialUri.Scheme, StringComparison.OrdinalIgnoreCase))
             {

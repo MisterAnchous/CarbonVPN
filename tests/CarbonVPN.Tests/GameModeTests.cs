@@ -46,6 +46,7 @@ public sealed class GameModeTests : IDisposable
             Metadata = new() { Process = "Discord.exe", Network = "udp" } };
         var stale = new MihomoConnectionItem { Id = "stale", Chains = [nodes[2].Name], Metadata = oldGame.Metadata };
         Assert.Equal("game", Assert.Single(before.Changes(missing, [oldGame, chat, stale])).Id);
+        Assert.Equal(["game", "stale"], missing.Prohibited([oldGame, chat, stale]));
         Assert.Empty(before.Changes(before, [oldGame, chat, stale]));
         config.Tunnels = [new() { Id = "custom", Processes = ["cs2.exe"], RouteMode = TunnelRouteMode.Block }];
         Assert.Empty(GameRoutes.Eligible(config, nodes));
@@ -157,7 +158,8 @@ public sealed class GameModeTests : IDisposable
         using var controller = new VpnController(_root.FullName, TestPaths.ResolveRuntimeDir())
         {
             IsSelfTestMode = true, TestProcess = name => game && name == "cs2",
-            TestRegion = (_, _, _) => Task.FromResult<int[][]>([[23, 23, 24, 25, 26, 22, 23, 23], [0,0,0,0,0,0,0,0]])
+            TestRegion = (_, selected, _) => Task.FromResult(selected.Select((_, i) => i == 0
+                ? new[] { 23, 23, 24, 25, 26, 22, 23, 23 } : new int[8]).ToArray())
         };
         await controller.InitializeAsync();
         var imported = await controller.ManageSubscriptionAsync(new("add", Source: Catalog));
@@ -196,6 +198,19 @@ public sealed class GameModeTests : IDisposable
             Assert.Contains(await api.GetRulesAsync(CancellationToken.None), rule => rule.Payload == "cs2.exe" && rule.Proxy == route);
             Assert.Equal("reset", (await controller.GameAsync(new("reset"))).State);
             Assert.DoesNotContain(await api.GetRulesAsync(CancellationToken.None), rule => rule.Payload == "cs2.exe");
+            Assert.Null(store.Load().GameServer);
+            Assert.Equal("eu", state.Status.Areas![route]);
+            Assert.Equal("input", (await controller.GameAsync(new("auto", "invalid"))).State);
+            Assert.Equal("input", (await controller.GameAsync(new("manual", Server: "DIRECT"))).State);
+            Assert.Equal("none", (await controller.GameAsync(new("auto", "oc"))).State);
+            Assert.Equal("applied", (await controller.GameAsync(new("auto", "eu"))).State);
+            Assert.Equal("eu", store.Load().GameRegion);
+            Assert.Contains(store.Load().GameServer, state.Status.Eligible);
+            Assert.Equal("applied", (await controller.GameAsync(new("manual", Server: other))).State);
+            Assert.Equal(other, store.Load().GameServer);
+            Assert.Null(store.Load().GameRegion);
+            Assert.Contains(await api.GetRulesAsync(CancellationToken.None), rule => rule.Payload == "cs2.exe" && rule.Proxy == other);
+            Assert.Equal("reset", (await controller.GameAsync(new("reset"))).State);
             Assert.Null(store.Load().GameServer);
         }
         finally { await controller.StopCoreAsync(); }

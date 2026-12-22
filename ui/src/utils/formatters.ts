@@ -14,26 +14,40 @@ export function stripFlagEmojis(text?: string | null): string {
     .trim();
 }
 
+const decimals = new Map<string, Intl.NumberFormat>();
+function decimal(value: number, digits: number, lang?: Language): string {
+  const locale = getIntlLocale(lang);
+  const key = locale + digits;
+  let format = decimals.get(key);
+  if (!format) {
+    format = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false,
+    });
+    decimals.set(key, format);
+  }
+  return format.format(value);
+}
+
 export function formatBytes(bytes?: number | null, lang?: Language): string {
   const b = Math.max(0, bytes ?? 0);
-  if (b < 1024) return `${b.toFixed(0)} ${translate('unit.b', undefined, lang)}`;
+  if (b < 1024) return `${decimal(b, 0, lang)} ${translate('unit.b', undefined, lang)}`;
   const kb = b / 1024;
-  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} ${translate('unit.kb', undefined, lang)}`;
+  if (kb < 1024) return `${decimal(kb, kb >= 100 ? 0 : 1, lang)} ${translate('unit.kb', undefined, lang)}`;
   const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(mb >= 100 ? 0 : 1)} ${translate('unit.mb', undefined, lang)}`;
+  if (mb < 1024) return `${decimal(mb, mb >= 100 ? 0 : 1, lang)} ${translate('unit.mb', undefined, lang)}`;
   const gb = mb / 1024;
-  if (gb < 1024) return `${gb.toFixed(gb >= 100 ? 1 : 2)} ${translate('unit.gb', undefined, lang)}`;
+  if (gb < 1024) return `${decimal(gb, gb >= 100 ? 1 : 2, lang)} ${translate('unit.gb', undefined, lang)}`;
   const tb = gb / 1024;
-  return `${tb.toFixed(2)} ${translate('unit.tb', undefined, lang)}`;
+  return `${decimal(tb, 2, lang)} ${translate('unit.tb', undefined, lang)}`;
 }
 
 export function formatSpeed(bps?: number | null, lang?: Language): string {
   const v = Math.max(0, bps ?? 0);
-  if (v < 1024) return `${v.toFixed(0)} ${translate('unit.bps', undefined, lang)}`;
+  if (v < 1024) return `${decimal(v, 0, lang)} ${translate('unit.bps', undefined, lang)}`;
   const kbps = v / 1024;
-  if (kbps < 1024) return `${kbps.toFixed(kbps >= 100 ? 0 : 1)} ${translate('unit.kbps', undefined, lang)}`;
+  if (kbps < 1024) return `${decimal(kbps, kbps >= 100 ? 0 : 1, lang)} ${translate('unit.kbps', undefined, lang)}`;
   const mbps = kbps / 1024;
-  return `${mbps.toFixed(mbps >= 100 ? 0 : 1)} ${translate('unit.mbps', undefined, lang)}`;
+  return `${decimal(mbps, mbps >= 100 ? 0 : 1, lang)} ${translate('unit.mbps', undefined, lang)}`;
 }
 
 export function formatDuration(totalSeconds: number): string {
@@ -70,10 +84,11 @@ export function formatExpireDate(unixSeconds?: number | null, lang?: Language): 
   return translate('date.until', { date: formatted }, lang);
 }
 
-export function formatUpdatedTime(iso?: string | null, lang?: Language): string {
+export function formatUpdatedTime(iso?: string | null, lang?: Language, withDate = false): string {
   if (!iso) return translate('date.neverUpdated', undefined, lang);
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return translate('date.recently', undefined, lang);
+  if (withDate) return date.toLocaleString(getIntlLocale(lang), { dateStyle: 'short', timeStyle: 'short' });
   return date.toLocaleTimeString(getIntlLocale(lang), {
     hour: '2-digit',
     minute: '2-digit',
@@ -84,18 +99,25 @@ export function formatUpdatedTime(iso?: string | null, lang?: Language): string 
  * Extracts a clean domain host from arbitrary user paste such as
  * "https://www.youtube.com/watch?v=123" -> "youtube.com".
  */
+// A one-site exception must keep the actual host, including www and IDN labels.
+// Discard credentials, port, path and query before crossing the UI bridge.
+export function siteHost(raw: string): string {
+  const value = raw.trim();
+  if (!value || /[\s\\]/.test(value)) return '';
+  try {
+    const input = /^[a-z]+:\/\//i.test(value) ? value : 'https://' + (value.includes('::') && !value.startsWith('[') ? '[' + value + ']' : value);
+    const url = new URL(input);
+    if (!/^(https?|wss?):$/.test(url.protocol) || url.username || url.password) return '';
+    const name = url.hostname.replace(/^\[|\]$|\.$/g, '');
+    if (name.includes(':')) return name;
+    return name.includes('.') && name.length <= 253 && name.split('.').every(part =>
+      /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(part)) ? name : '';
+  } catch { return ''; }
+}
+
 export function cleanDomainInput(raw: string): string {
-  let s = raw.trim().toLowerCase();
-  if (!s) return '';
-  s = s.replace(/^https?:\/\//, '');
-  s = s.replace(/^wss?:\/\//, '');
-  s = s.split('/')[0] ?? s;
-  s = s.split('?')[0] ?? s;
-  s = s.split('#')[0] ?? s;
-  s = s.split(':')[0] ?? s;
-  s = s.replace(/^www\./, '');
-  s = s.replace(/^\.+|\.+$/g, '');
-  return s;
+  const name = siteHost(raw);
+  return /^[0-9.]+$|:/.test(name) ? '' : name;
 }
 
 const ROUTE_MODE_KEYS: Record<TunnelRouteMode, TranslationKey> = {

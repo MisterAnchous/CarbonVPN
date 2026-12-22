@@ -43,7 +43,7 @@ public partial class MainWindow
             json = JsonSerializer.Serialize(
                 new IpcResponse(response.Id, false, Error: MihomoConfigGenerator.SanitizeUiError(ex.Message)), JsonOptions);
         }
-        PostJsonOnUiThread(json, isResponse: true);
+        PostJsonOnUiThread(json, reliable: true);
     }
 
     internal async Task<IpcResponse> HandleIpcMessageAsync(string rawJson)
@@ -80,7 +80,7 @@ public partial class MainWindow
         catch (SubscriptionAccessException ex)
         {
             Reports?.Record(ReportKind.IpcFault, ReportEvent.CommandArea(action), ex);
-            return new IpcResponse(id, false, Error: ex.Message, Code: ex.Issue.ToString());
+            return new IpcResponse(id, false, Error: MihomoConfigGenerator.SanitizeUiError(ex.Message), Code: ex.Issue.ToString());
         }
         catch (Exception ex)
         {
@@ -109,22 +109,24 @@ public partial class MainWindow
             "setLanguage" => await SetLanguageAsync(payload),
             "getState" => GetInitialState(),
             "uiReady" => UiReady(),
-            "uiFailed" => ShowUiFailure(),
+            "uiFailed" => ShowUiFailure("uiFailed"),
 
             "startCore" => await _startCoreHandler(GetOptionalBool(payload, "bypassForeignCheck") ?? false),
             "stopCore" => await _controller.StopCoreAsync(),
             "recheckForeignVpn" => await _controller.RecheckEnvironmentAsync(),
-            "toggleMainVpn" => await _controller.ToggleMainVpnAsync(GetRequiredBool(payload, "enabled")),
+            "toggleMainVpn" => await ToggleMainVpnAsync(payload),
             "selectMainCountry" => await SelectMainCountryAsync(payload),
             "setMainRecovery" => await _controller.SetMainRecoveryAsync(
                 payload.Deserialize<RecoveryPolicy>(JsonOptions) ?? throw new ArgumentException(AppLocalization.T("recovery.invalid"))),
             "retryRoutes" => _controller.RetryRoutes(),
             "personalServer" => await _controller.VpsAsync(
-                payload.Deserialize<VpsChange>(JsonOptions) ?? throw new ArgumentException()),
+                payload.Deserialize<VpsChange>(JsonOptions) ?? throw new ArgumentException(),
+                onTesting: () => PostIpcEvent("vpsTesting", true)),
             "game" => await _controller.GameAsync(
                 payload.Deserialize<GameChange>(JsonOptions) ?? throw new ArgumentException()),
             "zapret" => await _controller.ChangeZapretAsync(
                 payload.Deserialize<ZapretChange>(JsonOptions) ?? throw new ArgumentException()),
+            "setExpiryReminders" => await _controller.SetExpiryRemindersAsync(GetRequiredBool(payload, "enabled")),
             "setSimpleMode" => await _controller.SetSimpleModeAsync(
                 payload.Deserialize<SimpleModeSettings>(JsonOptions) ?? throw new ArgumentException()),
             "toggleHotspotLte" => await ToggleHotspotLteAsync(payload),
@@ -146,11 +148,12 @@ public partial class MainWindow
             "inspectSource" => _importSession.StageSource(GetRequiredString(payload, "source")),
             "reviewImport" => await ReviewImportAsync(payload),
             "acceptImport" => await AcceptImportAsync(payload),
+            "supportFile" => await ShowSupportFileAsync(GetRequiredBool(payload, "create")),
             "previewDiagnostics" => _diagnostics = SafeDiagnostics.Render(_controller.GetSnapshot()),
             "saveDiagnostics" => await SaveDiagnosticsAsync(),
             "scanQr" => await ScanQrAsync(payload),
             "importConfigFile" => await ImportConfigFileAsync(),
-            "forgetQr" => ForgetQr(),
+            "forgetQr" => ForgetQr(GetOptionalString(payload, "token")),
             "getPendingDeepLink" => ConsumePendingDeepLink(),
             "openSubscriptionUrl" => OpenSubscriptionExternalUrl(payload),
             "getProtocolRegistration" => GetProtocolRegistrationStatus(),
@@ -167,7 +170,6 @@ public partial class MainWindow
             "previewPriority" => await _controller.PreviewPriorityAsync(ReadPriority(payload)),
             "applyPriority" => await _controller.ApplyPriorityAsync(ReadPriority(payload)),
             "reorderTunnels" => await _controller.ReorderTunnelsAsync(ReadNames(payload, "tunnelIds")),
-            "setTunnelHidden" => await SetTunnelHiddenAsync(payload),
             "deleteTunnel" => await _controller.DeleteTunnelAsync(GetRequiredString(payload, "id")),
 
             "cancelPingRun" => CancelPingRun(payload),
@@ -178,6 +180,7 @@ public partial class MainWindow
                 await _controller.StartPingRunAsync(GetRequiredString(payload, "runId"), ReadNames(payload, "names").ToArray()),
             "pingServersBatch" => await _controller.PingServersBatchAsync(ReadNames(payload, "names")),
 
+            "chooseExecutable" => ChooseExecutable(),
             "getRunningApps" => await _controller.GetRunningAppsAsync(),
             "getRadar" => await _controller.GetRadarAsync(),
             "getTraffic" => await _controller.GetTrafficAsync(payload.TryGetProperty("year", out var year) && year.GetBoolean()),
@@ -194,13 +197,21 @@ public partial class MainWindow
             "setConnectionMode" => await SetConnectionModeAsync(payload),
             "setSpeedLimit" => await _controller.SetSpeedLimitAsync(GetRequiredString(payload, "process"),
                 payload.GetProperty("download").GetInt32(), payload.GetProperty("upload").GetInt32()),
+            "previewProviderRules" => await _controller.PreviewRulesAsync(GetRequiredString(payload, "fingerprint"), payload.GetProperty("offset").GetInt32()),
+            "previewRegionalList" => await _controller.PreviewRegionalListAsync(),
+            "reviewSmartRule" => await _controller.ReviewSmartRuleAsync(GetRequiredString(payload, "rule")),
+            "approveSmartRule" => await _controller.ApproveSmartRuleAsync(GetRequiredString(payload, "rule"),
+                Guid.ParseExact(GetRequiredString(payload, "token"), "D")),
             "setSmartRule" =>
                 await _controller.SetSmartRuleAsync(GetRequiredString(payload, "rule"), GetRequiredBool(payload, "enabled")),
-            "setProviderRules" => await _controller.SetProviderRulesAsync(GetRequiredBool(payload, "enabled")),
+            "setProviderRules" => await _controller.SetProviderRulesAsync(GetRequiredBool(payload, "enabled"),
+                reviewed: payload.TryGetProperty("reviewed", out var reviewed)
+                    ? reviewed.Deserialize<string[]>(JsonOptions) ?? throw new ArgumentException() : []),
             "setDnsSettings" => await SetDnsSettingsAsync(payload),
             "setDnsFakeIp" => await _controller.SetDnsFakeIpAsync(GetRequiredBool(payload, "enabled")),
             "setIpv6Enabled" => await _controller.SetIpv6EnabledAsync(GetRequiredBool(payload, "enabled")),
             "setAllowLan" => await _controller.SetAllowLanAsync(GetRequiredBool(payload, "enabled")),
+            "resumeSubscriptionRequests" => await _controller.ResumeSubscriptionRequestsAsync(),
             "setHideDeviceHwid" => await _controller.SetHideDeviceHwidAsync(GetRequiredBool(payload, "enabled")),
             "setAntiDpiSettings" => await SetAntiDpiSettingsAsync(payload),
 
@@ -217,12 +228,16 @@ public partial class MainWindow
             "setGeminiCalibrationSettings" =>
                 await _controller.SetGeminiCalibrationSettingsAsync(GetRequiredBool(payload, "enabled")),
             "runGeminiCalibration" => await _controller.RunGeminiCalibrationNowAsync(),
+            "switchGeminiServer" => await _controller.SwitchGeminiServerAsync(),
             "setSubscriptionUrl" => await _controller.SetSubscriptionUrlAsync(GetRequiredString(payload, "url")),
 
+            "scheduleUpdate" => await _controller.ScheduleUpdateAsync(GetRequiredBool(payload, "enabled"),
+                GetRequiredString(payload, "version"), GetRequiredString(payload, "sha256")),
+            "setAppMaintenance" => await _controller.SetAppMaintenanceAsync(GetRequiredString(payload, "mode")),
             "checkAppUpdate" => await _controller.CheckForUpdatesAsync(),
             "downloadAppUpdate" => await _controller.DownloadAppUpdateAsync(),
             "cancelAppUpdate" => _controller.CancelAppUpdate(),
-            "installAppUpdate" => await InstallAppUpdateAsync(),
+            "installAppUpdate" => await InstallAppUpdateAsync(payload),
             "openReleasePage" => OpenReleasePage(payload),
             "windowAction" => ApplyWindowAction(payload),
             _ => throw new NotSupportedException($"Unknown IPC action: {action}")
@@ -324,16 +339,27 @@ public partial class MainWindow
         return true;
     }
 
+    private CancellationTokenSource? _reviewCancellation;
+
     private async Task<ReviewedImport> ReviewImportAsync(JsonElement payload)
     {
         var change = ReadSubscriptionChange(payload);
         string token = GetRequiredString(payload, "importToken");
         string source = _importSession.ResolveImportToken(token);
-        var review = await _controller.ReviewImportAsync(change with { Source = source });
-        // A new QR or deep link may have replaced this source while the request was in flight.
-        _importSession.ResolveImportToken(token);
-        _review = (token, review);
-        return review;
+        using var request = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        _reviewCancellation?.Cancel();
+        _reviewCancellation = request;
+        _review = null;
+        try
+        {
+            var review = await _controller.ReviewImportAsync(change with { Source = source }, request.Token);
+            request.Token.ThrowIfCancellationRequested();
+            // A new QR or deep link may have replaced this source while the request was in flight.
+            _importSession.ResolveImportToken(token);
+            _review = (token, review);
+            return review;
+        }
+        finally { if (_reviewCancellation == request) _reviewCancellation = null; }
     }
 
     private Task<AppStateSnapshot> AcceptImportAsync(JsonElement payload)
@@ -342,14 +368,23 @@ public partial class MainWindow
             throw new InvalidOperationException(AppLocalization.T("qr.tokenExpired"));
         _review = null;
         _importSession.ResolveImportToken(pending.SourceToken);
-        return _controller.AcceptImportAsync(pending.Review);
+        bool? refresh = payload.TryGetProperty("autoUpdate", out _) ? GetRequiredBool(payload, "autoUpdate") : null;
+        if (payload.TryGetProperty("setup", out var setup))
+        {
+            if (refresh.HasValue) throw new ArgumentException(AppLocalization.T("app.invalidSubscriptionPayload"));
+            return _controller.AcceptFirstConnectionAsync(pending.Review,
+                new FirstConnectionOptions(GetRequiredBool(setup, "recovery"), GetRequiredBool(setup, "autoUpdate"),
+                    setup.TryGetProperty("allowMetered", out _) && GetRequiredBool(setup, "allowMetered")));
+        }
+        return _controller.AcceptImportAsync(pending.Review, autoUpdate: refresh);
     }
 
-    private bool ForgetQr()
+    private bool ForgetQr(string? token)
     {
-        _review = null;
         _cameraPermitUntil = default;
-        _importSession.ForgetQr();
+        if (!_importSession.ForgetQr(token)) return false;
+        _reviewCancellation?.Cancel();
+        _review = null;
         return true;
     }
 
@@ -358,7 +393,7 @@ public partial class MainWindow
         var change = ReadSubscriptionChange(payload);
         if (change.ImportToken != null) change = change with { Source = _importSession.ResolveImportToken(change.ImportToken) };
         var result = await _controller.ManageSubscriptionAsync(change);
-        _importSession.ForgetQr();
+        if (change.ImportToken != null) _importSession.ForgetQr(change.ImportToken);
         return result;
     }
 
@@ -366,7 +401,7 @@ public partial class MainWindow
     {
         var rule = payload.Deserialize<TunnelRule>(JsonOptions)
             ?? throw new InvalidOperationException("Invalid tunnel rule payload.");
-        return _controller.SaveTunnelAsync(rule);
+        return _controller.SaveTunnelAsync(rule, confirmDirect: GetOptionalBool(payload, "confirmDirect") ?? false);
     }
 
     private Task<AppStateSnapshot> SetTunnelFavoriteAsync(JsonElement payload)
@@ -374,13 +409,6 @@ public partial class MainWindow
         var tunnelId = GetRequiredString(payload, "id");
         var isFavorite = GetRequiredBool(payload, "isFavorite");
         return _controller.SetTunnelFavoriteAsync(tunnelId, isFavorite);
-    }
-
-    private Task<AppStateSnapshot> SetTunnelHiddenAsync(JsonElement payload)
-    {
-        var tunnelId = GetRequiredString(payload, "id");
-        var isHidden = GetRequiredBool(payload, "isHidden");
-        return _controller.SetTunnelHiddenAsync(tunnelId, isHidden);
     }
 
     private object CancelPingRun(JsonElement payload)
@@ -426,26 +454,8 @@ public partial class MainWindow
 
     private Task<AppStateSnapshot> ReassignRadarItemAsync(JsonElement payload)
     {
-        var processName = GetOptionalString(payload, "processName") ?? string.Empty;
-        var host = GetOptionalString(payload, "host") ?? string.Empty;
-        var targetTunnelId = GetRequiredString(payload, "targetTunnelId");
-        var routeModeStr = GetOptionalString(payload, "routeMode");
-        TunnelRouteMode? routeMode = null;
-        if (!string.IsNullOrWhiteSpace(routeModeStr) &&
-            Enum.TryParse<TunnelRouteMode>(routeModeStr, ignoreCase: true, out var parsedMode))
-        {
-            routeMode = parsedMode;
-        }
-        var targetKey = GetOptionalString(payload, "targetKey");
-        var newTunnelName = GetOptionalString(payload, "newTunnelName");
-
-        return _controller.ReassignRadarItemAsync(
-            processName,
-            host,
-            targetTunnelId,
-            routeMode,
-            targetKey,
-            newTunnelName, processPath: GetOptionalString(payload, "processPath"));
+        var edit = payload.Deserialize<RouteAssignment>(JsonOptions) ?? throw new ArgumentException();
+        return _controller.AssignRouteAsync(edit);
     }
 
     private Task<AppStateSnapshot> SetAutostartAsync(JsonElement payload)
@@ -528,12 +538,23 @@ public partial class MainWindow
         return _controller.SetFaceitRoutingSettingsAsync(enabled, moscowServer, farServer);
     }
 
-    private async Task<AppStateSnapshot> InstallAppUpdateAsync()
+    private Task<AppStateSnapshot> ToggleMainVpnAsync(JsonElement payload)
     {
+        bool enabled = GetRequiredBool(payload, "enabled");
+        return _controller.ToggleMainVpnAsync(enabled, expectedGuard: enabled ? null : GetRequiredBool(payload, "expectedGuard"));
+    }
+
+    private async Task<AppStateSnapshot> InstallAppUpdateAsync(JsonElement payload)
+    {
+        string version = GetRequiredString(payload, "version");
+        string sha256 = GetRequiredString(payload, "sha256");
+        if (!ReleaseManifestVerifier.IsPackageIdentity(version, sha256))
+            throw new ArgumentException(AppLocalization.T("update.packageChanged"));
+
         Interlocked.Increment(ref _inFlightCriticalOps);
         try
         {
-            return await _installUpdateHandler();
+            return await _installUpdateHandler(new(version, sha256));
         }
         finally
         {

@@ -10,7 +10,7 @@ namespace CarbonVPN.Core.Services;
 public sealed record BackupSlot(string Id, string Name, bool Enabled, bool AutoUpdate, int IntervalHours);
 public sealed record BackupSummary(DateTimeOffset CreatedAt, int Tunnels, int PreviousTunnels, int Favorites,
     int Profiles, int MissingSources, string Accent, bool ChangesRouting, bool Undo, string Source = "file",
-    string? Language = null);
+    string? Language = null, int UnresolvedServers = 0, bool Older = false);
 
 // Separate allow-list, not a redacted AppConfig. No controller keys, provider
 // responses, source links, device bindings or OS security settings.
@@ -27,16 +27,19 @@ public sealed record SettingsBackup(
     bool Smux = false, string? SmuxProtocol = null, int? SmuxMaxConnections = null,
     bool? SmuxPadding = null, bool SmuxOnlyTcp = false, bool RuDirect = false, bool AdBlock = false,
     string? Language = null, UserChain[]? UserChains = null, AppSpeedLimit[]? SpeedLimits = null,
-    RecoveryPolicy? MainRecovery = null, bool SimpleMode = false)
+    RecoveryPolicy? MainRecovery = null, bool SimpleMode = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault), JsonPropertyName("subscriptionViaVpnOnly")] bool SubscriptionRequestsPaused = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, string>? BackupKeys = null)
 {
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
+        AllowDuplicateProperties = false,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         MaxDepth = 12
     };
 
-    internal static SettingsBackup Capture(AppConfig config, string accent)
+    internal static SettingsBackup Capture(AppConfig config, string accent, CatalogEntry[]? entries = null)
     {
         var slots = (config.Profiles ?? []).Select((p, i) => new BackupSlot(p.Id,
             string.IsNullOrEmpty(p.Alias) ? AppLocalization.F("backup.defaultProfileSlot", i + 1) : p.Alias,
@@ -44,9 +47,10 @@ public sealed record SettingsBackup(
         string? language = AppLanguages.TryNormalize(config.Language, out string normalizedLanguage)
             ? normalizedLanguage
             : null;
-        return new(2, DateTimeOffset.UtcNow, accent, config.ChromeCompatibilityEnabled, config.AutoPingEnabled,
+        var backup = new SettingsBackup(2, DateTimeOffset.UtcNow, accent, config.ChromeCompatibilityEnabled, config.AutoPingEnabled,
             config.HotspotLteMode, config.GeminiCalibrationEnabled, config.FaceitMoscowWhitelistEnabled,
-            config.FaceitMoscowServer, config.FaceitFarServer, config.MainSelectionMode,
+            CatalogIdentity.ExportFaceitTarget(config.FaceitMoscowServer, moscow: true),
+            CatalogIdentity.ExportFaceitTarget(config.FaceitFarServer, moscow: false), config.MainSelectionMode,
             config.MainCountryCode, config.MainPinnedServer, [.. config.FavoriteServers],
             [.. config.Tunnels.Select(t => t.Clone())], slots,
             config.ProviderRulesEnabled,
@@ -69,7 +73,8 @@ public sealed record SettingsBackup(
             AntiDpiSettings.NormalizeSmuxMaxConnections(config.SmuxMaxConnections),
             config.SmuxPadding,
             config.SmuxOnlyTcp, config.RuDirectEnabled, config.AdBlockEnabled, language, [.. config.UserChains], [.. config.SpeedLimits],
-            config.MainRecovery.Copy(), config.SimpleMode);
+            config.MainRecovery.Copy(), config.SimpleMode, config.SubscriptionRequestsPaused);
+        return backup with { BackupKeys = CatalogIdentity.CaptureKeys(backup, entries) };
     }
 
     private const int SizeLimit = 8 * 1024 * 1024;
@@ -94,6 +99,7 @@ public sealed record SettingsBackup(
                 UserChains.DistinctBy(c => c.Id).Count() == UserChains.Length);
         Check(Server(Pinned) && (FaceitMoscow == "DIRECT" || Server(FaceitMoscow)) && Server(FaceitFar));
         Check(MainRecovery == null || RecoveryPolicy.Valid(MainRecovery));
+        Check(CatalogIdentity.ValidKeys(BackupKeys));
         if (DnsPreset is not null) Check(DnsSettings.IsValidPresetId(DnsPreset));
         if (RegionalDnsPreset is not null) Check(PresetCatalog.Dns.TryGetRegionalPreset(RegionalDnsPreset, out _));
         if (CustomDnsServers is not null)
@@ -114,7 +120,7 @@ public sealed record SettingsBackup(
         if (SmuxProtocol is not null) Check(AntiDpiSettings.IsValidSmuxProtocol(SmuxProtocol));
         if (SmuxMaxConnections is not null)
             Check(SmuxMaxConnections.Value is >= AntiDpiSettings.MinSmuxMaxConnections and <= AntiDpiSettings.MaxSmuxMaxConnections);
-        Check(Profiles.Length <= 2048 && Profiles.Select(p => p.Id).Distinct().Count() == Profiles.Length);
+        Check(Profiles.Length <= 2048 && Profiles.Select(p => p.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() == Profiles.Length);
         foreach (var slot in Profiles)
             Check(Guid.TryParseExact(slot.Id, "N", out _) && Text(slot.Name, 80) && slot.IntervalHours is >= 1 and <= 168);
         Check(Favorites.Length <= 100000 && Favorites.All(s => !string.IsNullOrEmpty(s) && Server(s)));
@@ -164,14 +170,7 @@ public sealed record SettingsBackup(
 
     public void Write(string path)
     {
-        byte[] bytes = SerializeToUtf8Bytes();
-        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            File.WriteAllBytes(tmp, bytes);
-            File.Move(tmp, path, true);
-        }
-        finally { File.Delete(tmp); }
+        PendingFile.Write(path, SerializeToUtf8Bytes());
     }
 
     public static SettingsBackup Read(string path)
@@ -194,24 +193,31 @@ public sealed record SettingsBackup(
     internal CatalogEntry[] Apply(AppConfig cfg, CatalogEntry[] existing)
     {
         Validate();
+        var keys = CatalogIdentity.RestoreKeys(this, existing, out _);
+        string Resolve(string name) => keys.GetValueOrDefault(name, name);
         cfg.ChromeCompatibilityEnabled = ChromeCompatibility;
         cfg.AutoPingEnabled = AutoPing;
         cfg.HotspotLteMode = HotspotLte;
         cfg.GeminiCalibrationEnabled = Gemini;
         cfg.GeminiCalibrationActiveNode = null;
         cfg.FaceitMoscowWhitelistEnabled = Faceit;
-        cfg.FaceitMoscowServer = FaceitMoscow;
-        cfg.FaceitFarServer = FaceitFar;
+        cfg.FaceitMoscowServer = FaceitMoscow == null ? null : Resolve(FaceitMoscow);
+        cfg.FaceitFarServer = FaceitFar == null ? null : Resolve(FaceitFar);
         cfg.MainSelectionMode = SelectionMode;
         cfg.MainCountryCode = Country;
-        cfg.MainPinnedServer = Pinned;
+        cfg.MainPinnedServer = Pinned == null ? null : Resolve(Pinned);
+        cfg.LastVerifiedAutoServer = null;
         cfg.MainRecovery = MainRecovery?.Copy() ?? new();
         cfg.SimpleMode = SimpleMode;
         if (SpeedLimits is not null) cfg.SpeedLimits = [.. SpeedLimits];
-        cfg.UserChains = [.. UserChains ?? []];
-        cfg.FavoriteServers = [.. Favorites];
+        cfg.UserChains = [.. (UserChains ?? []).Select(c => new UserChain(c.Id, Resolve(c.FirstId), Resolve(c.ExitId)))];
+        cfg.FavoriteServers = [.. Favorites.Select(Resolve)];
         cfg.Tunnels = [.. Tunnels.Select(t => t.Clone())];
+        foreach (var rule in cfg.Tunnels) rule.RestoreLegacyRule();
+        foreach (var tunnel in cfg.Tunnels.Where(t => t.RouteMode == TunnelRouteMode.PinnedServer))
+            tunnel.TargetKey = Resolve(tunnel.TargetKey);
         cfg.ProviderRulesEnabled = ProviderRules;
+        cfg.ProviderRuleApprovals = ProviderRules ? cfg.ProviderRuleApprovals ?? [] : [];
         cfg.RuDirectEnabled = RuDirect;
         cfg.AdBlockEnabled = AdBlock;
         if (DnsPreset is not null) cfg.DnsPreset = DnsSettings.NormalizePresetId(DnsPreset);
@@ -220,7 +226,10 @@ public sealed record SettingsBackup(
         cfg.DnsFakeIpEnabled = DnsFakeIp;
         cfg.Ipv6Enabled = Ipv6;
         cfg.AllowLanEnabled = AllowLan;
-        cfg.HideDeviceHwid = HideDeviceHwid;
+        // Importing preferences cannot grant permission to send identity
+        // headers or connect directly to a panel on this computer.
+        cfg.HideDeviceHwid |= HideDeviceHwid;
+        cfg.SubscriptionRequestsPaused |= SubscriptionRequestsPaused;
         cfg.TlsFragmentEnabled = TlsFragment;
         if (TlsFragmentPreset is not null) cfg.TlsFragmentPreset = AntiDpiSettings.NormalizeTlsFragmentPreset(TlsFragmentPreset);
         if (TlsFragmentLength is not null &&
@@ -247,7 +256,7 @@ public sealed record SettingsBackup(
         List<CatalogEntry> entries = [];
         foreach (var slot in Profiles)
         {
-            var match = existing.FirstOrDefault(e => e.Profile.Id == slot.Id);
+            var match = existing.FirstOrDefault(e => string.Equals(e.Profile.Id, slot.Id, StringComparison.OrdinalIgnoreCase));
             var profile = match?.Profile ?? new SubscriptionProfile { Id = slot.Id, Alias = slot.Name };
             profile = profile with
             {
@@ -257,7 +266,8 @@ public sealed record SettingsBackup(
             entries.Add(new(profile, match?.Source, match?.Nodes ?? [], match?.StorageStatus));
         }
         // Never allow an imported settings file to erase unrelated credentials.
-        entries.AddRange(existing.Where(e => e.Profile.Revision != null && Profiles.All(s => s.Id != e.Profile.Id)));
+        entries.AddRange(existing.Where(e => e.Profile.Revision != null &&
+            Profiles.All(s => !string.Equals(s.Id, e.Profile.Id, StringComparison.OrdinalIgnoreCase))));
         return [.. entries];
     }
 }

@@ -680,6 +680,278 @@ public sealed class ReleaseSigningTests
     }
 
     [Fact]
+    public void RetryAfterAnEarlyInstallErrorCannotInventAReadyPackage()
+    {
+        using var updates = new AppUpdateCoordinator(() => false, () => false, () => false, () => null,
+            () => new());
+        updates.RetryInstall("storage");
+        Assert.Equal("error", updates.GetSnapshot().Status);
+        Assert.Equal("storage", updates.GetSnapshot().Error);
+        Assert.Null(updates.ReadyVersion);
+    }
+
+    [Theory]
+    [InlineData("offline", "ready")]
+    [InlineData("unchanged", "ready")]
+    [InlineData("withdrawn", "up_to_date")]
+    [InlineData("busyManifest", "error")]
+    [InlineData("exclusiveLock", "error")]
+    [InlineData("bothBusy", "error")]
+    [InlineData("busyRestore", "up_to_date")]
+    [InlineData("busyBothChecks", "error")]
+    [InlineData("expiredAfterError", "up_to_date")]
+    [InlineData("busySchedule", "error")]
+    [InlineData("replaced", "available")]
+    [InlineData("newVersionSameBytes", "available")]
+    [InlineData("expiredWhileOpen", "available")]
+    [InlineData("expiredBeforeRestart", "available")]
+    [InlineData("afterStageError", "up_to_date")]
+    public async Task AReplacedOrWithdrawnUpdateDoesNotReturnAfterRestart(string scenario, string expected)
+    {
+        using EphemeralKeyRing keys = new();
+        var store = keys.CreateInitialTrustStore();
+        var now = DateTimeOffset.UtcNow;
+        var dir = Directory.CreateTempSubdirectory("CarbonVPN-cache-");
+        try
+        {
+            string version = "98.0.1";
+            byte[] setup = BuildSyntheticSetupBytes(), zip = BuildSyntheticPortableZip(version);
+            bool second = false;
+            HttpResponseMessage Reply(HttpRequestMessage req)
+            {
+                if (second && scenario == "offline") throw new HttpRequestException("offline");
+                if (second && scenario is "withdrawn" or "busyManifest" or "busySchedule" or "afterStageError" or
+                    "exclusiveLock" or "bothBusy" or "busyRestore" or "busyBothChecks" or "expiredAfterError")
+                    return new(HttpStatusCode.OK) { Content = new StringContent("""{"tag_name":"v1.0.0"}""") };
+                string path = req.RequestUri!.AbsolutePath;
+                if (req.RequestUri.AbsoluteUri == AppUpdateService.LatestReleaseApiUrl)
+                    return new(HttpStatusCode.OK) { Content = new StringContent(BuildGitHubApiReleaseJson(
+                        "v" + version, $"CarbonVPN-Setup-{version}-win-x64.exe", setup,
+                        $"CarbonVPN-v{version}-win-x64.zip", zip)) };
+                byte[] manifest = BuildManifestBytes(version, setup, zip,
+                    issuedAtUtc: now.AddHours(-1), expiresAtUtc: now.AddDays(10));
+                byte[] data = Path.GetExtension(path) switch
+                {
+                    ".json" => manifest,
+                    ".sig" => TestManifestSigner.Sign(manifest, keys.Primary, keys.PrimaryId),
+                    ".exe" => setup,
+                    ".zip" => zip,
+                    _ => throw new InvalidOperationException()
+                };
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent(data) };
+            }
+
+            AppUpdateCoordinator Create() => new(() => false, () => false, () => false, () => null,
+                () => new(), dir.FullName, new AppUpdateService(_ => new StubHandler(Reply), store, () => now));
+            using (var app = Create())
+            {
+                await app.CheckForUpdatesAsync();
+                Assert.Equal("available", app.GetSnapshot().Status);
+                await app.DownloadAsync(default);
+                Assert.Equal(version, app.ReadyVersion);
+                await app.ScheduleAsync(true, version, app.GetSnapshot().ExpectedSha256!, true, default);
+                Assert.True(app.Scheduled);
+            }
+
+            string cache = Path.Combine(dir.FullName, "updates", "ready");
+            string unrelated = Path.Combine(cache, "user.txt");
+            await File.WriteAllTextAsync(unrelated, "keep");
+            second = true;
+            if (scenario == "expiredBeforeRestart") now = now.AddDays(11);
+            if (scenario is "replaced" or "newVersionSameBytes" or "expiredWhileOpen" or "expiredBeforeRestart") version = "98.0.2";
+            if (scenario == "replaced")
+            {
+                setup = BuildSyntheticSetupBytes();
+                zip = BuildSyntheticPortableZip(version);
+            }
+            using (var app = Create())
+            {
+                string manifestFile = Path.Combine(cache, ReleaseManifestVerifier.ManifestFileName);
+                using (var locked = scenario is "busyRestore" or "busyBothChecks" ? File.Open(manifestFile, FileMode.Open, FileAccess.Read, FileShare.None) : null)
+                    await app.RestoreAsync(default);
+                Assert.Equal(scenario is not ("busyRestore" or "busyBothChecks" or "expiredBeforeRestart"), app.Scheduled);
+                if (scenario == "expiredBeforeRestart")
+                {
+                    Assert.Null(app.ReadyVersion);
+                    Assert.Single(Directory.GetFiles(cache, "*98.0.1*"));
+                }
+                if (scenario is "expiredWhileOpen" or "expiredAfterError")
+                {
+                    if (scenario == "expiredAfterError") app.MarkUpdateFailed("test");
+                    now = now.AddDays(11);
+                    Assert.Null(app.ReadyVersion);
+                    var expired = app.GetSnapshot();
+                    Assert.Equal("error", expired.Status);
+                    Assert.False(expired.UpdateAvailable || expired.InstallAtBoot);
+                    Assert.False(string.IsNullOrEmpty(expired.Error));
+                }
+                if (scenario == "afterStageError") app.MarkUpdateFailed("test");
+                using var hold = scenario switch
+                {
+                    "busyManifest" or "bothBusy" => File.OpenRead(manifestFile),
+                    "exclusiveLock" or "busyBothChecks" => File.Open(manifestFile, FileMode.Open, FileAccess.Read, FileShare.None),
+                    "busySchedule" => File.OpenRead(Path.Combine(dir.FullName, "updates", "boot.dat")),
+                    _ => null
+                };
+                using var signatureLock = scenario == "bothBusy"
+                    ? File.OpenRead(Path.Combine(cache, ReleaseManifestVerifier.SignatureFileName)) : null;
+                await app.CheckForUpdatesAsync();
+                Assert.Equal(expected, app.GetSnapshot().Status);
+                Assert.Equal(expected == "ready", app.Scheduled);
+            }
+            using var next = Create();
+            await next.RestoreAsync(default);
+            Assert.Equal(expected == "ready" ? "98.0.1" : null, next.ReadyVersion);
+            Assert.Equal(expected == "ready", next.Scheduled);
+            if (scenario is "exclusiveLock" or "bothBusy" or "busyBothChecks")
+            {
+                // A failed cleanup must not prevent a later, fresh download.
+                second = false;
+                version = "98.0.3";
+                zip = BuildSyntheticPortableZip(version);
+                await next.CheckForUpdatesAsync();
+                await next.DownloadAsync(default);
+                Assert.Equal(version, next.ReadyVersion);
+                using var restarted = Create();
+                await restarted.RestoreAsync(default);
+                Assert.Equal(version, restarted.ReadyVersion);
+                Assert.False(restarted.Scheduled);
+                Assert.Single(Directory.GetFiles(cache), f => f.EndsWith(".zip") || f.EndsWith(".exe"));
+            }
+            if (scenario == "expiredBeforeRestart") Assert.Empty(Directory.GetFiles(cache, "*98.0.1*"));
+            Assert.Equal("keep", await File.ReadAllTextAsync(unrelated));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task ANewDownloadAfterAnUpgradeDoesNotLeaveASecondOldInstaller()
+    {
+        using EphemeralKeyRing keys = new();
+        var dir = Directory.CreateTempSubdirectory("CarbonVPN-versions-");
+        try
+        {
+            var store = keys.CreateInitialTrustStore();
+            var cache = dir.CreateSubdirectory("ready");
+            const string note = "keep";
+            await File.WriteAllTextAsync(Path.Combine(cache.FullName, "note.txt"), note);
+            async Task Download(string current, string version)
+            {
+                byte[] setup = BuildSyntheticSetupBytes(), zip = BuildSyntheticPortableZip(version);
+                var manifest = BuildManifestBytes(version, setup, zip);
+                var target = $"CarbonVPN-Setup-{version}-win-x64.exe";
+                var info = new AppUpdateInfo
+                {
+                    CurrentVersion = current, LatestVersion = version, AssetKind = "installer", AssetName = target,
+                    DownloadUrl = $"{ReleasesBase}/download/v{version}/{target}", ManifestBytes = manifest,
+                    SignatureBytes = TestManifestSigner.Sign(manifest, keys.Primary, keys.PrimaryId)
+                };
+                using var service = CreateService(store, _ => new(HttpStatusCode.OK) { Content = new ByteArrayContent(setup) });
+                await service.DownloadToCacheAsync(info, cache.FullName, "installer", null, (_, _, _) => { }, default);
+                Assert.Equal(version, (await service.RestoreAsync(cache.FullName, current, "installer", default))?.LatestVersion);
+                Assert.Null(await service.RestoreAsync(cache.FullName, version, "installer", default));
+            }
+            await Download("2.0.0", "2.0.1");
+            await Download("2.0.1", "2.0.2");
+            Assert.Equal("CarbonVPN-Setup-2.0.2-win-x64.exe", Assert.Single(cache.GetFiles("*.exe")).Name);
+            Assert.Equal(note, await File.ReadAllTextAsync(Path.Combine(cache.FullName, "note.txt")));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BootUsesTheSelectedPackageOnceAfterStagingAndStartsOnlyWithProfiles(bool hasProfiles)
+    {
+        using EphemeralKeyRing keys = new();
+        var dir = Directory.CreateTempSubdirectory("CarbonVPN-boot-");
+        try
+        {
+            const string version = "98.0.2";
+            var cache = dir.CreateSubdirectory(Path.Combine("updates", "ready"));
+            byte[] setup = BuildSyntheticSetupBytes(), zip = BuildSyntheticPortableZip(version);
+            var manifest = BuildManifestBytes(version, setup, zip);
+            File.WriteAllBytes(Path.Combine(cache.FullName, ReleaseManifestVerifier.ManifestFileName), manifest);
+            File.WriteAllBytes(Path.Combine(cache.FullName, ReleaseManifestVerifier.SignatureFileName),
+                TestManifestSigner.Sign(manifest, keys.Primary, keys.PrimaryId));
+            File.WriteAllBytes(Path.Combine(cache.FullName, $"CarbonVPN-v{version}-win-x64.zip"), zip);
+            DateTimeOffset now = FixedNowUtc;
+            bool failStage = true;
+            AppUpdateCoordinator? current = null;
+            var service = new AppUpdateService(_ => new StubHandler(_ =>
+            {
+                // A user selected automatic boot while a background request was running.
+                Assert.Equal("checking", current!.GetSnapshot().Status);
+                current.ScheduleWhenReady();
+                current.RetryInstall("stale click");
+                Assert.Equal("checking", current.GetSnapshot().Status);
+                throw new HttpRequestException("offline");
+            }), keys.CreateInitialTrustStore(), () => now)
+            {
+                CreateStage = _ => failStage ? throw new IOException("staging busy") :
+                    dir.CreateSubdirectory("isolated-stage").FullName
+            };
+            using var app = current = new AppUpdateCoordinator(() => false, () => false, () => false, () => null,
+                () => new(), dir.FullName, service, () => hasProfiles);
+            await app.RestoreAsync(default);
+            Assert.Equal(version, app.ReadyVersion);
+            await app.CheckForUpdatesAsync();
+            Assert.True(app.Scheduled);
+            now = now.AddHours(1);
+            await Assert.ThrowsAsync<IOException>(() => app.PrepareAppUpdateAsync(startup: now.UtcTicks));
+            Assert.Equal(version, app.ReadyVersion);
+            Assert.True(app.Scheduled);
+            Assert.False(app.GetSnapshot().BootInstallAttempted);
+            failStage = false;
+            var prepared = await app.PrepareAppUpdateAsync(startup: now.UtcTicks);
+            Assert.NotNull(prepared);
+            Assert.Equal(hasProfiles, prepared.RelaunchWithStartOnLaunch);
+            Assert.True(File.Exists(prepared.HelperScriptPath));
+            app.RetryInstall("declined");
+            Assert.True(app.GetSnapshot().BootInstallAttempted);
+            Assert.False(app.Scheduled);
+            Assert.Null(await app.PrepareAppUpdateAsync(startup: now.UtcTicks));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task AManualRestartCannotAcceptADifferentReadyPackage()
+    {
+        using EphemeralKeyRing keys = new();
+        var dir = Directory.CreateTempSubdirectory("CarbonVPN-manual-");
+        try
+        {
+            const string version = "98.0.2";
+            var cache = dir.CreateSubdirectory(Path.Combine("updates", "ready"));
+            byte[] setup = BuildSyntheticSetupBytes(), zip = BuildSyntheticPortableZip(version);
+            var manifest = BuildManifestBytes(version, setup, zip);
+            File.WriteAllBytes(Path.Combine(cache.FullName, ReleaseManifestVerifier.ManifestFileName), manifest);
+            File.WriteAllBytes(Path.Combine(cache.FullName, ReleaseManifestVerifier.SignatureFileName),
+                TestManifestSigner.Sign(manifest, keys.Primary, keys.PrimaryId));
+            File.WriteAllBytes(Path.Combine(cache.FullName, $"CarbonVPN-v{version}-win-x64.zip"), zip);
+            File.WriteAllBytes(Path.Combine(cache.FullName, $"CarbonVPN-Setup-{version}-win-x64.exe"), setup);
+            using var app = new AppUpdateCoordinator(() => false, () => false, () => false, () => null,
+                () => new(), dir.FullName, CreateService(keys.CreateInitialTrustStore(), _ => throw new InvalidOperationException()));
+            await app.RestoreAsync(default);
+            Assert.Equal(version, app.ReadyVersion);
+            string hash = app.GetSnapshot().ExpectedSha256!;
+            await app.ScheduleAsync(true, version, hash, true, default);
+
+            // A stale request must fail before touching even the scheduled consent.
+            using var hold = File.OpenRead(Path.Combine(dir.FullName, "updates", "boot.dat"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => app.PrepareAppUpdateAsync());
+            await Assert.ThrowsAsync<InvalidOperationException>(() => app.PrepareAppUpdateAsync(selected: new("98.0.1", hash)));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => app.PrepareAppUpdateAsync(selected: new(version, new string('0', 64))));
+            Assert.True(app.Scheduled);
+            Assert.Null(app.GetSnapshot().Error);
+            Assert.Equal(version, app.ReadyVersion);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public async Task SignedCacheSurvivesRestartAndElevationWithoutRediscovery()
     {
         using EphemeralKeyRing keys = new();
@@ -714,13 +986,31 @@ public sealed class ReleaseSigningTests
                 () => dir.CreateSubdirectory(Guid.NewGuid().ToString("N")).FullName,
                 (script, _) => launched = File.ReadAllText(script).Contains("2.1.2", StringComparison.Ordinal));
             string file = Path.Combine(cache, name);
-            Assert.Equal(0, await offline.RunElevatedUpdateStagerCoreAsync(0, file, false, null, context));
+            var selected = restored!.ExpectedSha256;
+            Assert.Equal(25, await offline.RunElevatedUpdateStagerCoreAsync(0, file, false, null, context));
+            Assert.False(launched);
+            Assert.Equal(0, await offline.RunElevatedUpdateStagerCoreAsync(0, file, false, null, context, selected));
             Assert.True(launched);
             launched = false;
+            // A replacement may itself be signed by the publisher under the
+            // same version. Both copies are valid, but only one was confirmed.
             setup[63] ^= 1;
+            byte[] alternate = BuildManifestBytes("2.1.2", setup, zip);
+            await File.WriteAllBytesAsync(Path.Combine(cache, ReleaseManifestVerifier.ManifestFileName), alternate);
+            await File.WriteAllBytesAsync(Path.Combine(cache, ReleaseManifestVerifier.SignatureFileName),
+                TestManifestSigner.Sign(alternate, keys.Primary, keys.PrimaryId));
+            await File.WriteAllBytesAsync(file, setup);
+            var revised = await offline.RestoreAsync(cache, "2.1.1", "installer", default);
+            Assert.Equal("ready", revised?.Status);
+            Assert.NotEqual(selected, revised!.ExpectedSha256);
+            Assert.Equal(25, await offline.RunElevatedUpdateStagerCoreAsync(0, file, false, null, context, selected));
+            Assert.False(launched);
+
+            await File.WriteAllBytesAsync(Path.Combine(cache, ReleaseManifestVerifier.ManifestFileName), manifest);
+            await File.WriteAllBytesAsync(Path.Combine(cache, ReleaseManifestVerifier.SignatureFileName), signature);
             await File.WriteAllBytesAsync(file, setup);
             Assert.Null(await offline.RestoreAsync(cache, "2.1.1", "installer", default));
-            Assert.NotEqual(0, await offline.RunElevatedUpdateStagerCoreAsync(0, file, false, null, context));
+            Assert.NotEqual(0, await offline.RunElevatedUpdateStagerCoreAsync(0, file, false, null, context, selected));
             Assert.False(launched);
         }
         finally { dir.Delete(true); }
@@ -793,7 +1083,17 @@ public sealed class ReleaseSigningTests
                 () => { Directory.CreateDirectory(stagingDir); return stagingDir; },
                 (ps1, _) => launchedScript = ps1);
 
-            int rc = await svc.RunElevatedUpdateStagerCoreAsync(Environment.ProcessId, candidatePath, true, null, validCtx);
+            foreach (var request in new (string? File, string? Digest)[]
+                { (candidatePath, null), (candidatePath, new string('a', 64)), (null, new string('b', 64)) })
+            {
+                Assert.Equal(25, await svc.RunElevatedUpdateStagerCoreAsync(Environment.ProcessId,
+                    request.File, true, null, validCtx, request.Digest));
+                Assert.Equal(0, downloadCalls);
+                Assert.False(Directory.Exists(stagingDir));
+                Assert.Null(launchedScript);
+            }
+            int rc = await svc.RunElevatedUpdateStagerCoreAsync(Environment.ProcessId, candidatePath, true, null, validCtx,
+                Sha256Hex(setup));
             Assert.Equal(0, rc);
             Assert.Equal(1, downloadCalls);
             Assert.NotNull(launchedScript);
@@ -926,7 +1226,8 @@ public sealed class ReleaseSigningTests
     [Fact]
     public async Task InstallerFailureRestoresOldFilesAndPreservesUnrelatedFiles()
     {
-        var dir = Directory.CreateTempSubdirectory("Обновление с пробелами-");
+        // Each of these characters terminates a single-quoted literal in Windows PowerShell.
+        var dir = Directory.CreateTempSubdirectory("Обновление O'Neil-‘a’b‚c‛d-");
         try
         {
             string target = dir.CreateSubdirectory("app").FullName;

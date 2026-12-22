@@ -5,6 +5,7 @@ using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
 using Xunit;
+using static CarbonVPN.Tests.LoopbackExit;
 
 namespace CarbonVPN.Tests;
 
@@ -342,6 +343,14 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
         Assert.Equal(callsBefore + 1, prober.ApiProbeLog.Count);
         Assert.Single(appliedNodes);
 
+        prober.ApiVerdicts["🇨🇭 CH Fast Clean"] = GeminiProbeVerdict.Inconclusive;
+        Assert.Equal(GeminiWatchdogOutcome.TransientNetworkError,
+            await service.CheckCurrentAndFailoverAsync("🇨🇭 CH Fast Clean", nodes, prober,
+                (n, _) => { appliedNodes.Add(n); return Task.CompletedTask; }, targetCleanPoolSize: 4));
+        Assert.Single(appliedNodes);
+        Assert.Equal(3, service.BuildStatusSnapshot(true).ReserveCount);
+        Assert.False(service.IsNodeInBlockedCooldown("🇨🇭 CH Fast Clean"));
+
         prober.ApiVerdicts["🇨🇭 CH Fast Clean"] = GeminiProbeVerdict.GeoBlocked;
         callsBefore = prober.ApiProbeLog.Count;
         GeminiWatchdogOutcome failover1 = await service.CheckCurrentAndFailoverAsync(
@@ -561,7 +570,10 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
 
         int mixedPort = GetFreePort();
         int apiPort = GetFreePort();
-        int probePort = GetFreePort();
+        // The preferred port is only a hint. Exercise an occupied port during one run.
+        using var occupied = new TcpListener(IPAddress.Loopback, 0);
+        if (!stalled) occupied.Start();
+        int probePort = stalled ? GetFreePort() : ((IPEndPoint)occupied.LocalEndpoint).Port;
 
         ConfigStore store = new(tempDir);
         AppConfig cfg = store.Load();
@@ -587,7 +599,7 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
             AlwaysOn = true,
             RouteMode = TunnelRouteMode.PinnedServer,
             TargetKey = "🇷🇺 Москва #1",
-            Domains = ["keep-target.invalid"]
+            Domains = ["keep-target.invalid", "fonts.gstatic.com", "antigravity-pa.googleapis.com", "cloudcode-pa.googleapis.com"]
         });
         store.Save(cfg);
 
@@ -637,9 +649,12 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
             {
                 await directApi.SelectProxyAsync(MihomoConfigGenerator.ProbeSelectGroupName, "🇺🇸 США #2");
             }
-            using (TcpClient probeConn = await OpenHttpConnectTunnelAsync(probePort, "www.google.com", 443))
+            Assert.Equal(4, controller.ActiveProbePorts.Count);
+            if (!stalled) Assert.DoesNotContain(probePort, controller.ActiveProbePorts);
+            using (TcpClient probeConn = await OpenHttpConnectTunnelAsync(controller.ActiveProbePorts[0], "www.google.com", 443))
             {
                 Assert.Equal("US2:PING", await TaggedEchoAsync(probeConn));
+                if (!stalled) Assert.False(occupied.Pending());
             }
 
             // Run calibration -> SMART_GOOGLE_AI selects US #1 (reserve: US #2) and overrides manual_google!
@@ -653,9 +668,12 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
 
             using TcpClient geminiUs1 = await OpenHttpConnectTunnelAsync(mixedPort, "gemini.google.com", 443);
             Assert.Equal("US1:PING", await TaggedEchoAsync(geminiUs1));
-            using (TcpClient gstaticUs1 = await OpenHttpConnectTunnelAsync(mixedPort, "fonts.gstatic.com", 443))
+            using (TcpClient geminiAssets = await OpenHttpConnectTunnelAsync(mixedPort, "gemini.gstatic.com", 443))
+                Assert.Equal("US1:PING", await TaggedEchoAsync(geminiAssets));
+            foreach (var host in new[] { "fonts.gstatic.com", "antigravity-pa.googleapis.com", "cloudcode-pa.googleapis.com" })
             {
-                Assert.Equal("US1:PING", await TaggedEchoAsync(gstaticUs1));
+                using TcpClient unrelated = await OpenHttpConnectTunnelAsync(mixedPort, host, 443);
+                Assert.Equal("KEEP:PING", await TaggedEchoAsync(unrelated));
             }
             Assert.Equal("KEEP:PING", await TaggedEchoAsync(keepClient));
 
@@ -1352,6 +1370,8 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
         }];
         store.Save(cfg);
         int checks = 0, reserves = 0, lost = 0, replied = 0;
+        var checkingReplacement = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowVerification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool online = false;
         using var controller = new VpnController(folder.FullName, RuntimeDir, seed)
         {
@@ -1365,7 +1385,12 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
             bool ok = await api.CheckRouteAsync(target,
                 ["http://127.0.0.1:1/first", "http://127.0.0.1:1/second"], ct);
             if (!ok) Interlocked.Increment(ref lost);
-            if (ok && primary.Fail && target == "MAIN-VPN") Interlocked.Increment(ref replied);
+            if (ok && primary.Fail && target == "MAIN-VPN")
+            {
+                checkingReplacement.TrySetResult();
+                await allowVerification.Task.WaitAsync(ct);
+                Interlocked.Increment(ref replied);
+            }
             return ok;
         };
         try
@@ -1411,13 +1436,29 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
                 Assert.Fail($"No replacement: state={health?.State}, probes={checks}, failures={lost}, " +
                     $"standbys={reserves}, verified={replied}.");
             }
+            // The core can select B before the controller receives its final probe.
+            // Observe that interval deterministically, then wait for the published result.
+            try
+            {
+                await checkingReplacement.Task.WaitAsync(limit.Token);
+                Assert.False(controller.GetTrayState().MainConfirmed);
+                Assert.DoesNotContain(controller.GetSnapshot().RouteHealth,
+                    h => h.Group == "MAIN-VPN" && h.State == "verified");
+            }
+            finally { allowVerification.TrySetResult(); }
+            while (controller.GetSnapshot() is not { MainConfirmed: true, ActiveMainNode: "🇳🇱 Нидерланды #1" })
+                await Task.Delay(20, limit.Token);
+            Assert.Contains(controller.GetSnapshot().RouteHealth, h => h.Group == "MAIN-VPN" && h.State == "verified");
+            Assert.True(controller.GetTrayState().MainConfirmed);
             await AssertClientClosedAsync(live);
             using var after = await OpenHttpConnectTunnelAsync(running.MixedPort, "game.invalid", 443);
             Assert.Equal("B:PING", await TaggedEchoAsync(after));
             output.WriteLine("Main loopback: first reply {0} ms, idle probes 0, outage probes {1}.",
                 outage.ElapsedMilliseconds, Volatile.Read(ref checks) - idle);
             Assert.Equal("C:PING", await TaggedEchoAsync(other));
-            Assert.True(lost >= 1 && reserves >= 1 && replied >= 1);
+            Assert.True(Volatile.Read(ref lost) >= 1, "The failed route was never detected.");
+            Assert.True(Volatile.Read(ref reserves) >= 1, "No standby was probed.");
+            Assert.True(Volatile.Read(ref replied) >= 1, "No reply arrived through the switched route.");
             Assert.Equal(cfg.MainPinnedServer, store.Load().MainPinnedServer);
             Assert.Equal(cfg.MainPinnedServer, controller.GetSnapshot().MainPinnedServer);
             await controller.StopCoreAsync();
@@ -1507,54 +1548,6 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
 
     private static int GetFreePort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
-    private static async Task<TcpClient> OpenHttpConnectTunnelAsync(int proxyPort, string host, int port)
-    {
-        TcpClient client = new();
-        await client.ConnectAsync(IPAddress.Loopback, proxyPort);
-        NetworkStream stream = client.GetStream();
-        byte[] req = Encoding.ASCII.GetBytes($"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
-        await stream.WriteAsync(req);
-
-        byte[] buf = new byte[512];
-        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(5));
-        int read = await stream.ReadAsync(buf, cts.Token);
-        string resp = Encoding.ASCII.GetString(buf, 0, read);
-        Assert.Contains("200", resp);
-        return client;
-    }
-
-    private static async Task<string> TaggedEchoAsync(TcpClient client)
-    {
-        NetworkStream stream = client.GetStream();
-        await stream.WriteAsync("PING"u8.ToArray());
-        byte[] buf = new byte[64];
-        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(3));
-        int read = 0;
-        do
-        {
-            int count = await stream.ReadAsync(buf.AsMemory(read), cts.Token);
-            if (count == 0) throw new EndOfStreamException();
-            read += count;
-        } while (read < buf.Length && !buf.AsSpan(0, read).EndsWith(":PING"u8));
-        return Encoding.ASCII.GetString(buf, 0, read);
-    }
-
-    private static async Task AssertClientClosedAsync(TcpClient client)
-    {
-        NetworkStream stream = client.GetStream();
-        byte[] buf = new byte[64];
-        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(3));
-        try
-        {
-            int n = await stream.ReadAsync(buf, cts.Token);
-            Assert.Equal(0, n);
-        }
-        catch (IOException)
-        {
-            // Connection reset by Mihomo is also expected.
-        }
-    }
-
     private sealed class FakeGeminiProber : IGeminiNodeProber
     {
         public GeminiProbeVerdict DefaultApiVerdict { get; set; } = GeminiProbeVerdict.Clean;
@@ -1619,101 +1612,5 @@ public sealed class GeminiCalibrationTests(Xunit.Abstractions.ITestOutputHelper 
 
         public Task<GeminiProbeVerdict> ProbeWebAsync(string nodeName, CancellationToken ct) =>
             Task.FromResult(GeminiProbeVerdict.Clean);
-    }
-
-    private sealed class TaggedFakeSocks5Proxy(string tag) : IDisposable
-    {
-        public volatile bool Fail;
-        public volatile bool Silent;
-        private readonly TcpListener _listener = new(IPAddress.Parse("127.0.0.2"), 0);
-        private readonly CancellationTokenSource _cts = new();
-
-        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
-
-        public void Start()
-        {
-            _listener.Start();
-            _ = Task.Run(AcceptLoopAsync);
-        }
-
-        private async Task AcceptLoopAsync()
-        {
-            while (!_cts.IsCancellationRequested)
-            {
-                try
-                {
-                    TcpClient client = await _listener.AcceptTcpClientAsync(_cts.Token);
-                    _ = Task.Run(() => HandleClientAsync(client));
-                }
-                catch
-                {
-                    break;
-                }
-            }
-        }
-
-        private async Task HandleClientAsync(TcpClient client)
-        {
-            using (client)
-            {
-                try
-                {
-                    NetworkStream s = client.GetStream();
-                    byte[] buf = new byte[512];
-                    // A read may split or coalesce SOCKS frames. Consume exactly
-                    // the announced bytes before considering application data.
-                    await s.ReadExactlyAsync(buf.AsMemory(0, 2), _cts.Token);
-                    if (buf[0] != 5 || buf[1] == 0) return;
-                    int methods = buf[1];
-                    await s.ReadExactlyAsync(buf.AsMemory(0, methods), _cts.Token);
-                    if (!buf.AsSpan(0, methods).Contains((byte)0)) return;
-                    if (Fail) return;
-                    await s.WriteAsync(new byte[] { 5, 0 }, _cts.Token);
-
-                    await s.ReadExactlyAsync(buf.AsMemory(0, 4), _cts.Token);
-                    if (buf[0] != 5 || buf[1] != 1 || buf[2] != 0) return;
-                    int size = buf[3] switch { 1 => 4, 4 => 16, 3 => 0, _ => -1 };
-                    if (size < 0) return;
-                    if (size == 0)
-                    {
-                        await s.ReadExactlyAsync(buf.AsMemory(0, 1), _cts.Token);
-                        size = buf[0];
-                    }
-                    await s.ReadExactlyAsync(buf.AsMemory(0, size + 2), _cts.Token);
-                    await s.WriteAsync(new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 }, _cts.Token);
-
-                    byte[] prefix = Encoding.ASCII.GetBytes(tag + ":");
-                    while (!_cts.IsCancellationRequested)
-                    {
-                        const int read = 4;
-                        await s.ReadExactlyAsync(buf.AsMemory(0, read), _cts.Token);
-                        if (Silent) continue;
-                        if (buf.AsSpan(0, 4).SequenceEqual("HEAD"u8))
-                        {
-                            using var request = new StreamReader(s, Encoding.ASCII, leaveOpen: true);
-                            while (await request.ReadLineAsync(_cts.Token) is { Length: > 0 }) { }
-                            await Task.Delay(15, _cts.Token);
-                            await s.WriteAsync("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"u8.ToArray(), _cts.Token);
-                            return;
-                        }
-                        byte[] reply = new byte[prefix.Length + read];
-                        Buffer.BlockCopy(prefix, 0, reply, 0, prefix.Length);
-                        Buffer.BlockCopy(buf, 0, reply, prefix.Length, read);
-                        await s.WriteAsync(reply, _cts.Token);
-                    }
-                }
-                catch
-                {
-                    // Normal disconnect.
-                }
-            }
-        }
-
-        public void Dispose()
-        {
-            _cts.Cancel();
-            _listener.Stop();
-            _cts.Dispose();
-        }
     }
 }

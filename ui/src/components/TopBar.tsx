@@ -3,7 +3,7 @@ import { profilesOf } from '../subscriptions';
 import { ActionIcon } from '../motion';
 import { useI18n } from '../i18n';
 import React from 'react';
-import { Maximize2, Minus, X } from 'lucide-react';
+import { CircleHelp, Maximize2, Minus, X } from 'lucide-react';
 import type { AppStateSnapshot } from '../types';
 import { formatUpdatedTime } from '../utils/formatters';
 
@@ -14,6 +14,7 @@ interface TopBarProps {
   isRefreshingSub: boolean;
   busy: boolean;
   refreshDone: number;
+  onHelp: () => void;
   onRefreshSubscription: () => void;
   onWindowAction: (action: 'minimize' | 'maximize' | 'close' | 'hideToTray' | 'drag') => void;
 }
@@ -25,6 +26,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   isRefreshingSub,
   busy,
   refreshDone,
+  onHelp,
   onRefreshSubscription,
   onWindowAction,
 }) => {
@@ -162,6 +164,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
         </>}
 
         <div className="flex items-center gap-1">
+          <button type="button" className="icon-btn" data-open-help="" onClick={onHelp}
+            aria-label={t('help.title')} title={t('help.title')}><CircleHelp size={17} /></button>
           <button
             type="button"
             data-caption

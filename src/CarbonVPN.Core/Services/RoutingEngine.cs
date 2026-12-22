@@ -11,13 +11,6 @@ internal sealed record SaveTunnelMutation(
     TunnelRuntimeStatus? PreviousStatus,
     bool VisualFavoriteOnly);
 
-internal sealed record HideTunnelMutation(
-    TunnelRule? Target,
-    TunnelRule? PreviousRule,
-    TunnelRuntimeStatus? PreviousStatus,
-    bool Changed,
-    bool NeedsReload);
-
 internal sealed record DeleteTunnelMutation(
     TunnelRule? RemovedRule,
     TunnelRuntimeStatus? PreviousStatus);
@@ -153,12 +146,26 @@ internal sealed class RoutingEngine
     public IReadOnlyList<string> ConfigWarnings => _configWarnings;
     public IReadOnlyDictionary<string, string>? LastSelectors => _lastSelectors;
 
+    internal IReadOnlyDictionary<string, string> GoogleSelectors { get; private set; } = new Dictionary<string, string>();
+    internal RoutePlan CurrentPlan { get; private set; } = new();
+    internal int RouteGeneration { get; private set; }
+
+    internal void UpdateServiceRoutes(GeneratedMihomoConfig generated, AppConfig config)
+    {
+        CurrentPlan = generated.Plan;
+        GoogleSelectors = generated.GoogleSelectors;
+        _rawSmartGoogleAi = config.ManagedGoogle
+            ? config.GeminiCalibrationEnabled ? config.Google!.Web ?? generated.ActiveMainNode : null
+            : generated.ActiveSmartGoogleAiNode;
+    }
+
     public void UpdateGeneratedStatus(
         GeneratedMihomoConfig generated,
         AppConfig config,
         IReadOnlyList<ServerNode> nodes,
         IReadOnlyList<CountrySummary> countries)
     {
+        RouteGeneration++;
         GeminiConflicts = new RouteAnalyzer(generated.Plan).GeminiConflicts();
         RecoveryRoutes = generated.RecoveryRoutes;
         _configWarnings = generated.Warnings;
@@ -173,7 +180,7 @@ internal sealed class RoutingEngine
 
         _rawFaceitWeb = generated.FaceitWeb;
         _rawFaceitFar = generated.FaceitFar;
-        _rawSmartGoogleAi = generated.ActiveSmartGoogleAiNode;
+        UpdateServiceRoutes(generated, config);
 
         _rawActiveMainNode = generated.ActiveMainNode;
         _activeMainNode = HumanizeTargetName(generated.ActiveMainNode, config, countries);
@@ -267,30 +274,24 @@ internal sealed class RoutingEngine
 
             if (status.IsBlockedKillSwitch)
             {
+                status.IsDirect = false;
                 status.EffectiveTarget = AppLocalization.T("routing.target.blockedKillSwitch");
                 status.PingMs = null;
                 continue;
             }
 
-            if (!tunnel.AlwaysOn && !config.MainVpnEnabled &&
-                !(tunnel.RouteMode == TunnelRouteMode.PinnedServer && UserChains.IsChain(tunnel.TargetKey)))
+            // The generated selector already encodes the main-off action, including
+            // provider chains that cannot be identified from a leaf key alone.
+            string rawGroup = $"TUNNEL_{tunnel.Id}";
+            string target = liveSelectors != null && liveSelectors.TryGetValue(rawGroup, out string? liveTarget) &&
+                !string.IsNullOrWhiteSpace(liveTarget)
+                ? ResolveLiveSelector(liveTarget, liveSelectors) : _rawTunnelStatuses[tunnel.Id].EffectiveTarget;
+            status.IsDirect = target == "DIRECT" || target == "MAIN-VPN" && !config.MainVpnEnabled;
+            status.EffectiveTarget = HumanizeTargetName(target, config, countries);
+            if (status.IsDirect || target == "REJECT")
             {
-                status.EffectiveTarget = HumanizeTargetName("DIRECT", config, countries);
                 status.PingMs = null;
                 continue;
-            }
-
-            string rawGroup = $"TUNNEL_{tunnel.Id}";
-            if (liveSelectors is not null &&
-                liveSelectors.TryGetValue(rawGroup, out string? liveTarget) &&
-                !string.IsNullOrWhiteSpace(liveTarget))
-            {
-                status.EffectiveTarget = HumanizeTargetName(ResolveLiveSelector(liveTarget, liveSelectors), config, countries);
-            }
-            else
-            {
-                string rawTarget = _rawTunnelStatuses[tunnel.Id].EffectiveTarget;
-                status.EffectiveTarget = HumanizeTargetName(rawTarget, config, countries);
             }
 
             if (byName.TryGetValue(status.EffectiveTarget, out ServerNode? active))
@@ -312,41 +313,6 @@ internal sealed class RoutingEngine
         }
     }
 
-    public async Task SyncSelectorsAfterReloadAsync(
-        CoreSessionService core,
-        GeneratedMihomoConfig generated,
-        AppConfig config,
-        CancellationToken ct)
-    {
-        MihomoApiClient? api = core.ApiClient;
-        if (api is null || !core.IsRunning)
-        {
-            return;
-        }
-
-        try
-        {
-            Dictionary<string, MihomoProxyInfo> proxies = await api.GetProxiesAsync(ct).ConfigureAwait(false);
-            foreach ((string group, string expectedTarget) in generated.AllSelectorTargets(config.Tunnels))
-            {
-                if (proxies.TryGetValue(group, out MihomoProxyInfo? info) &&
-                    !string.Equals(info.Now, expectedTarget, StringComparison.Ordinal) &&
-                    info.All.Contains(expectedTarget, StringComparer.Ordinal))
-                {
-                    await core.SwitchSelectorAsync(group, expectedTarget, ct).ConfigureAwait(false);
-                }
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Non-fatal selector sync fallback.
-        }
-    }
-
     public async Task<bool> RefreshActiveNodeFromApiAsync(
         CoreSessionService core,
         AppConfig config,
@@ -364,25 +330,32 @@ internal sealed class RoutingEngine
         try
         {
             Dictionary<string, string> selectors = await api.GetSelectorTargetsAsync(ct).ConfigureAwait(false);
-            if (selectors.TryGetValue("MAIN-VPN", out string? mainTarget) && !string.IsNullOrWhiteSpace(mainTarget))
-            {
-                _lastSelectors = selectors;
-                string resolved = ResolveLiveSelector(mainTarget, selectors);
-                _mainBlocked = resolved == "REJECT";
-                _mainDirect = resolved == "DIRECT";
-                _mainConfirmed = _mainBlocked || _mainDirect || nodes.Any(n => n.Name == resolved);
-                _rawActiveMainNode = resolved;
-                _activeMainNode = HumanizeTargetName(resolved, config, countries);
-            }
-
-            SyncTunnelStatusMetadata(config, nodes, countries, selectors);
+            ApplyLiveSelectors(selectors, config, nodes, countries);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             // Keep locally computed ActiveMainNode on transient error.
         }
 
         return previous != (_mainConfirmed, _mainBlocked, _mainDirect, _activeMainNode);
+    }
+
+    internal void ApplyLiveSelectors(Dictionary<string, string> selectors, AppConfig config,
+        IReadOnlyList<ServerNode> nodes, IReadOnlyList<CountrySummary> countries)
+    {
+        if (selectors.TryGetValue("MAIN-VPN", out string? mainTarget) && !string.IsNullOrWhiteSpace(mainTarget))
+        {
+            _lastSelectors = selectors;
+            string resolved = ResolveLiveSelector(mainTarget, selectors);
+            _mainBlocked = resolved == "REJECT";
+            _mainDirect = resolved == "DIRECT";
+            _mainConfirmed = _mainBlocked || _mainDirect || nodes.Any(n => n.Name == resolved);
+            _rawActiveMainNode = resolved;
+            _activeMainNode = HumanizeTargetName(resolved, config, countries);
+        }
+
+        SyncTunnelStatusMetadata(config, nodes, countries, selectors);
     }
 
     public Dictionary<string, string> BuildSpecialRoutes(AppConfig config, IReadOnlyList<CountrySummary> countries)
@@ -568,6 +541,8 @@ internal sealed class RoutingEngine
         if (!Enum.IsDefined(rule.RouteMode)) throw new ArgumentException(AppLocalization.T("routing.invalidTunnelId"));
         if (!RecoveryPolicy.Valid(rule.Recovery)) throw new ArgumentException(AppLocalization.T("recovery.invalid"));
         TunnelRule copy = rule.Clone();
+        if (copy.RouteMode is TunnelRouteMode.CountryAuto or TunnelRouteMode.MoscowAuto)
+            copy.Recovery = copy.Recovery.BindCountry(config.Profiles);
         if (copy.RouteMode == TunnelRouteMode.PinnedServer)
         {
             copy.TargetKey = resolveServerKey(copy.TargetKey) ?? "";
@@ -681,34 +656,6 @@ internal sealed class RoutingEngine
         return true;
     }
 
-    public HideTunnelMutation ApplySetTunnelHidden(AppConfig config, string id, bool isHidden)
-    {
-        TunnelRule? existing = config.Tunnels.FirstOrDefault(
-            t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
-        if (existing is null || existing.IsHidden == isHidden)
-        {
-            return new HideTunnelMutation(existing, null, null, Changed: false, NeedsReload: false);
-        }
-
-        if (isHidden)
-        {
-            TunnelRule previousRule = existing.Clone();
-            TunnelRuntimeStatus? previousStatus = CloneRawTunnelStatus(existing.Id);
-
-            existing.IsHidden = true;
-            bool wasEnabled = existing.Enabled;
-            if (wasEnabled)
-            {
-                existing.Enabled = false;
-            }
-
-            return new HideTunnelMutation(existing, previousRule, previousStatus, Changed: true, NeedsReload: wasEnabled);
-        }
-
-        existing.IsHidden = false;
-        return new HideTunnelMutation(existing, null, null, Changed: true, NeedsReload: false);
-    }
-
     public DeleteTunnelMutation ApplyDeleteTunnel(AppConfig config, string id)
     {
         TunnelRule? existing = config.Tunnels.FirstOrDefault(
@@ -732,7 +679,9 @@ internal sealed class RoutingEngine
         TunnelRouteMode? routeMode,
         string? targetKey,
         string? newTunnelName,
-        string? processPath = null)
+        string? processPath = null,
+        bool exactDomains = false,
+        string? profileId = null)
     {
         string path = CoreConfigSchema.NormalizeProcessPath(processPath);
         if (!string.IsNullOrEmpty(processPath))
@@ -767,9 +716,10 @@ internal sealed class RoutingEngine
             {
                 Id = id,
                 Name = fallbackName,
-                Icon = "shield",
+                Icon = effectiveHost.Length > 0 ? "globe" : normProc.Equals("discord.exe", StringComparison.OrdinalIgnoreCase) ? "message" : "shield",
                 Enabled = true,
                 AlwaysOn = true,
+                ExactDomains = exactDomains,
                 RouteMode = routeMode ?? TunnelRouteMode.MainVpn,
                 TargetKey = targetKey ?? string.Empty
             };
@@ -790,8 +740,23 @@ internal sealed class RoutingEngine
             target.Enabled = true;
         }
 
+        if (profileId != null)
+        {
+            if (target.RouteMode != TunnelRouteMode.CountryAuto || previousRule != null ||
+                !Guid.TryParseExact(profileId, "N", out _) ||
+                config.Profiles?.Any(p => p.Id == profileId && p.Enabled && !p.AccessWithdrawn) != true)
+                throw new ArgumentException(AppLocalization.T("recovery.invalid"));
+            target.Recovery = new RecoveryPolicy { ProfileIds = [profileId] };
+        }
+        else if (target.RouteMode is TunnelRouteMode.CountryAuto or TunnelRouteMode.MoscowAuto)
+            target.Recovery = target.Recovery.BindCountry(config.Profiles);
+        if (target.RouteMode == TunnelRouteMode.PinnedServer && UserChains.IsChain(target.TargetKey))
+            target.AlwaysOn = target.KillSwitch = true;
+
         foreach (TunnelRule other in config.Tunnels)
         {
+            // Moving traffic from a monitor must not dismantle a saved prohibition.
+            if (other.RouteMode == TunnelRouteMode.Block && target.RouteMode != TunnelRouteMode.Block) continue;
             if (string.Equals(other.Id, target.Id, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
@@ -804,7 +769,7 @@ internal sealed class RoutingEngine
                 other.IpCidrs.RemoveAll(c =>
                     string.Equals(MihomoConfigGenerator.NormalizeIpCidr(c), normalizedCidr, StringComparison.OrdinalIgnoreCase));
             }
-            else if (!string.IsNullOrWhiteSpace(normHost))
+            else if (!string.IsNullOrWhiteSpace(normHost) && target.ExactDomains == other.ExactDomains)
             {
                 other.Domains.RemoveAll(d =>
                     string.Equals(MihomoConfigGenerator.NormalizeDomain(d), normHost, StringComparison.OrdinalIgnoreCase));
@@ -1244,6 +1209,7 @@ internal sealed class RoutingEngine
         previous.IsHidden == updated.IsHidden &&
         previous.Processes.SequenceEqual(updated.Processes, StringComparer.OrdinalIgnoreCase) &&
         previous.ProcessPaths.SequenceEqual(updated.ProcessPaths, StringComparer.OrdinalIgnoreCase) &&
+        previous.ExactDomains == updated.ExactDomains &&
         previous.Domains.SequenceEqual(updated.Domains, StringComparer.OrdinalIgnoreCase) &&
         previous.IpCidrs.SequenceEqual(updated.IpCidrs, StringComparer.OrdinalIgnoreCase);
 
@@ -1337,7 +1303,7 @@ internal sealed class RoutingEngine
     }
 
     public static string? GetSubscriptionHost(AppConfig config) =>
-        Uri.TryCreate(config.SubscriptionUrl, UriKind.Absolute, out Uri? subUri) &&
+        config.LegacyPanelBypass && Uri.TryCreate(config.SubscriptionUrl, UriKind.Absolute, out Uri? subUri) &&
         !string.IsNullOrWhiteSpace(subUri.Host)
             ? subUri.Host
             : null;
@@ -1360,7 +1326,7 @@ internal sealed class RoutingEngine
         string? subHost = GetSubscriptionHost(config);
         await CloseMatchingConnectionsBestEffortAsync(
             api,
-            conn => !config.SubscriptionHosts.Contains(conn.Metadata.Host, StringComparer.OrdinalIgnoreCase) &&
+            conn => (!config.LegacyPanelBypass || !config.SubscriptionHosts.Contains(conn.Metadata.Host, StringComparer.OrdinalIgnoreCase)) &&
                     ShouldCloseConnectionForTunnelChange(conn, previousRule, previousStatus, updatedRule, updatedStatus, subHost),
             ct).ConfigureAwait(false);
     }
@@ -1370,7 +1336,8 @@ internal sealed class RoutingEngine
         bool isRunning,
         AppConfig config,
         IReadOnlyDictionary<string, string> targets,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlySet<string>? modifiedNodes = null)
     {
         if (api is null || !isRunning)
         {
@@ -1387,10 +1354,15 @@ internal sealed class RoutingEngine
                     return false;
                 }
 
-                if (config.SubscriptionHosts.Contains(conn.Metadata.Host, StringComparer.OrdinalIgnoreCase) ||
+                if (config.LegacyPanelBypass && config.SubscriptionHosts.Contains(conn.Metadata.Host, StringComparer.OrdinalIgnoreCase) ||
                     (!string.IsNullOrWhiteSpace(subHost) && string.Equals(conn.Metadata.Host, subHost, StringComparison.OrdinalIgnoreCase)))
                 {
                     return false;
+                }
+
+                if (modifiedNodes is { Count: > 0 } && conn.Chains.Any(modifiedNodes.Contains))
+                {
+                    return true;
                 }
 
                 return UsesPreviousSelection(conn.Chains, targets);

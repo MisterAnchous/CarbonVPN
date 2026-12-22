@@ -15,6 +15,208 @@ namespace CarbonVPN.Tests;
 [Collection("ClashLoopback")]
 public sealed class SubscriptionPipelineTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UnsupportedYamlNodesShowIncompatibilityInsteadOfUnknownSource(bool encoded)
+    {
+        string source = "proxies:\n  - {name: Future, type: future, server: node.invalid, port: 443}";
+        if (encoded) source = Convert.ToBase64String(Encoding.UTF8.GetBytes(source));
+        var error = Assert.Throws<InvalidDataException>(() => SubscriptionCatalog.Inspect(source));
+        Assert.Equal(CarbonVPN.Core.Localization.AppLocalization.F("sub.allNodesIncompatible", 1), error.Message);
+    }
+
+    private const string AuditNode = "vless://11111111-1111-1111-1111-111111111111@node.example:443?";
+
+    [Theory]
+    [InlineData("security=reality")]
+    [InlineData("security=reality&pbk=NOTBASE64&sid=abc")]
+    [InlineData("security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=zzz")]
+    [InlineData("security=tls&type=ws&flow=xtls-rprx-vision")]
+    [InlineData("type=quic")]
+    [InlineData("type=kcp")]
+    public void UriNeverSilentlyDropsRequiredTransport(string query)
+    {
+        var parsed = SubscriptionPipeline.Default.Parse(AuditNode + "security=tls#Valid\n" + AuditNode + query + "#Broken");
+        Assert.Equal("Valid", Assert.Single(parsed.Nodes).Name);
+        var report = parsed.ToSafeReport();
+        Assert.Equal(1, report.SkippedNodes);
+        Assert.NotEmpty(report.Issues);
+    }
+
+    [Fact]
+    public void EncodedCredentialsAndFragmentAreReadOnceAndUnknownPluginsAreRejected()
+    {
+        const string method = "aes-256-gcm:sample1";
+        string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(method));
+        Assert.EndsWith("=", encoded);
+        string ss = $"ss://{Uri.EscapeDataString(encoded)}@node.example:1234";
+        string uri = "vmess://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(
+            """{"add":"server.example","id":"11111111-1111-1111-1111-111111111111","port":443}""")) + "#From%20fragment";
+        var parsed = SubscriptionPipeline.Default.Parse(string.Join('\n', uri, ss + "#Good",
+            ss + "?plugin=custom-obfs-x%3Bmode%3Dfoo#Wrong", ss + "?plugin=unknown#Unsupported",
+            ss + "?plugin=obfs-local%3Bobfs%3Dtls#WithPlugin"));
+        Assert.Equal(new[] { "From fragment", "Good", "WithPlugin" }, parsed.Nodes.Select(n => n.Name));
+        Assert.Equal("obfs", parsed.Nodes.Last().RawProxy["plugin"]);
+        Assert.Equal(2, parsed.ToSafeReport().SkippedNodes);
+    }
+
+    [Fact]
+    public void YamlMergesAreBoundedAndReportInvalidOrAmbiguousEntries()
+    {
+        const string document = """
+            shared: &base {type: socks5, server: one.example, port: 1080}
+            more: &extra {server: two.example, port: 1081}
+            proxies:
+              - {name: Germany, <<: [*base, *extra], port: 1082}
+              - {name: France, server: three.example, <<: *base}
+            """;
+        var merged = SubscriptionPipeline.Default.Parse(document);
+        Assert.Equal(2, merged.Nodes.Count);
+        Assert.Equal("one.example", merged.Nodes[0].Server);
+        Assert.Equal(1082, merged.Nodes[0].Port);
+        Assert.Equal("three.example", merged.Nodes[1].Server);
+        Assert.Equal(1080, merged.Nodes[1].Port);
+        var ambiguous = SubscriptionPipeline.Default.Parse(document.Replace("name: Germany", "name: A, name: B"));
+        Assert.Empty(ambiguous.Nodes);
+        Assert.NotEmpty(ambiguous.ToSafeReport().Issues);
+
+        var limited = SubscriptionPipeline.Default.Parse(document, new(MaxYamlNodeBudget: 12));
+        Assert.Empty(limited.Nodes);
+        Assert.NotEmpty(limited.ToSafeReport().Issues);
+        var rejected = SubscriptionPipeline.Default.Parse("""
+            proxies:
+              - {name: "bad\0name", type: socks5, server: a.example, port: 1080}
+              - {name: "💎 VIP Frankfurt", type: socks5, server: b.example, port: 1080}
+            """);
+        Assert.Equal(2, rejected.Nodes.Count + rejected.ToSafeReport().SkippedNodes);
+        Assert.DoesNotContain(rejected.Nodes, n => n.Name.Contains('\0'));
+    }
+
+    [Fact]
+    public void DecodedLengthIncludesOnlyPayloadAndLeadingCommentsDoNotHideJson()
+    {
+        foreach (int length in new[] { 10, 11, 12 })
+        {
+            string body = new('a', length);
+            string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(body));
+            Assert.True(FormatDetector.TryDecodeBase64Text(encoded, length, out var decoded));
+            Assert.Equal(body, decoded);
+            Assert.Throws<SubscriptionSizeLimitException>(() => FormatDetector.TryDecodeBase64Text(encoded, length - 1, out _));
+        }
+        const string config = """
+            // comment
+            /* comment */
+            {"outbounds":[{"type":"socks","tag":"Local","server":"node.example","server_port":1080}]}
+            """;
+        Assert.Single(SubscriptionPipeline.Default.Parse(config).Nodes);
+        Assert.Single(SubscriptionPipeline.Default.Parse(Convert.ToBase64String(Encoding.UTF8.GetBytes(config))).Nodes);
+    }
+
+    [Fact]
+    public void JsonCapabilityRejectionCountsAsOneSkippedNodeAndOneIssue()
+    {
+        var result = SubscriptionPipeline.Default.Parse("""
+            {"outbounds":[
+              {"type":"vless","tag":"bad","uuid":"11111111-1111-1111-1111-111111111111","server":"bad.example","server_port":443,
+               "transport":{"type":"grpc","service_name":"grpc"},"multiplex":{"enabled":true,"protocol":"smux"}},
+              {"type":"vless","tag":"ok","uuid":"11111111-1111-1111-1111-111111111111","server":"good.example","server_port":443}
+            ]}
+            """);
+        Assert.Equal("good.example", Assert.Single(result.Nodes).Server);
+        var report = result.ToSafeReport();
+        Assert.Equal(1, report.IncompatibleNodes);
+        Assert.Equal(1, report.SkippedNodes);
+        Assert.Single(report.Issues);
+    }
+
+    [Theory]
+    [InlineData("gzip", "Subscription disabled", SubscriptionIssue.SUBSCRIPTION_INACTIVE)]
+    [InlineData("br", "Device limit reached", SubscriptionIssue.DEVICE_LIMIT)]
+    [InlineData("deflate", "HWID required", SubscriptionIssue.HWID_CONSENT_REQUIRED)]
+    [InlineData("identity", "Subscription expired", SubscriptionIssue.SUBSCRIPTION_INACTIVE)]
+    public async Task DenialsCanFollowLongDiagnosticsInCompressedResponses(string encoding, string message, SubscriptionIssue expected)
+    {
+        byte[] raw = JsonSerializer.SerializeToUtf8Bytes(new { diagnostic = new string('x', 5000), message });
+        using var buffer = new MemoryStream();
+        using (Stream encoder = encoding switch
+        {
+            "gzip" => new GZipStream(buffer, CompressionMode.Compress, true),
+            "br" => new BrotliStream(buffer, CompressionMode.Compress, true),
+            "deflate" => new DeflateStream(buffer, CompressionMode.Compress, true),
+            _ => buffer
+        }) encoder.Write(raw);
+        using var panel = new LocalHttpServer((_, _) =>
+            (403, "Denied", new() { ["Content-Encoding"] = encoding }, buffer.ToArray()));
+        var error = await Assert.ThrowsAnyAsync<SubscriptionAccessException>(() =>
+            new SubscriptionFetcher().FetchAsync(panel.Origin, null, null, null, default));
+        Assert.Equal(expected, error.Issue);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>sign in</html>")]
+    [InlineData("<html>Open in Clash Verge</html>")]
+    public async Task CaptivePortalCannotCauseRepeatedDeviceIdentityRequests(string body)
+    {
+        int requests = 0, ids = 0;
+        using var panel = new LocalHttpServer((_, headers) =>
+        {
+            Interlocked.Increment(ref requests);
+            if (headers.ContainsKey("x-hwid")) Interlocked.Increment(ref ids);
+            return (200, "OK", [], Encoding.UTF8.GetBytes(body));
+        });
+        var headers = new Dictionary<string, string> { ["x-hwid"] = "synthetic" };
+        var err = await Assert.ThrowsAsync<SubscriptionAccessException>(() =>
+            new SubscriptionFetcher().FetchAsync(panel.Origin, null, headers, null, default));
+        Assert.Equal(SubscriptionIssue.SUBSCRIPTION_PROVIDER_ERROR, err.Issue);
+        Assert.Equal(1, requests);
+        Assert.Equal(1, ids);
+    }
+
+    [Fact]
+    public async Task RateLimitRetainsTheServersRequestedDelayForTheScheduler()
+    {
+        using var panel = new LocalHttpServer((_, _) => (429, "Too Many Requests", new() { ["Retry-After"] = "120" }, []));
+        var start = DateTimeOffset.UtcNow;
+        var error = await Assert.ThrowsAsync<SubscriptionAccessException>(() =>
+            new SubscriptionFetcher().FetchAsync(panel.Origin, null, null, null, default));
+        Assert.Equal(SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT, error.Issue);
+        Assert.InRange(error.RetryAfter!.Value, start.AddMinutes(2), DateTimeOffset.UtcNow.AddMinutes(2));
+    }
+
+    [Fact]
+    public async Task CrossOriginDeviceRefusalCannotReplacePaymentOrSupportLinks()
+    {
+        using var pay = new LocalHttpServer((_, _) => (403, "Denied", new()
+        {
+            ["Profile-Web-Page-Url"] = "https://payment.example.invalid/",
+            ["Support-Url"] = "https://support.example.invalid/",
+            ["x-device-limit-exceeded"] = "true"
+        }, []));
+        using var feed = new LocalHttpServer((_, _) => (302, "Found", new() { ["Location"] = pay.Origin }, []));
+        var error = await Assert.ThrowsAsync<SubscriptionDeviceLimitException>(() =>
+            new SubscriptionFetcher().FetchAsync(feed.Origin, null, null, null, default));
+        Assert.True(error.PartialMeta.DeviceLimitReached);
+        Assert.Null(error.PartialMeta.ProviderWebPageUrl);
+        Assert.Null(error.PartialMeta.SupportUrl);
+    }
+
+    [Fact]
+    public void MetadataUsesOnlyNonnegativeCountersAndMergesUserInfo()
+    {
+        var meta = new SubscriptionMeta();
+        SubscriptionMetadataExtractor.ApplyResponseHeaders([
+            new("Subscription-Userinfo", ["upload=-50; download=123; total=-100"]),
+            new("subscription-userinfo", ["expire=1790000000000"])], meta);
+        Assert.Equal(0, meta.UploadBytes);
+        Assert.Equal(123, meta.DownloadBytes);
+        Assert.Equal(0, meta.TotalBytes);
+        Assert.Equal(1790000000, meta.ExpireUnix);
+        SubscriptionMetadataExtractor.ParseUserInfoHeader($"upload={long.MaxValue};download=10", meta);
+        Assert.True(checked(meta.UploadBytes + meta.DownloadBytes) >= 0);
+    }
+
     private static string CreateTempDir(string prefix)
     {
         string dir = Path.Combine(Path.GetTempPath(), $"cvpn_s11_{prefix}_{Guid.NewGuid():N}");
@@ -433,6 +635,75 @@ public sealed class SubscriptionPipelineTests
             fetcher.FetchAsync($"http://127.0.0.1:{portA}/userinfo", null, idHeaders, null, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Fetcher_StalledProxyNeverFallsBackToTheSystemRoute(bool stallBody)
+    {
+        using var stalled = new TcpListener(IPAddress.Loopback, 0);
+        stalled.Start();
+        int port = ((IPEndPoint)stalled.LocalEndpoint).Port;
+        int lookups = 0;
+        var fetch = new SubscriptionFetcher(
+            resolveAddressesAsync: (_, _) =>
+            {
+                Interlocked.Increment(ref lookups);
+                return Task.FromResult<IPAddress[]>([IPAddress.Loopback]);
+            }, requestTimeout: TimeSpan.FromSeconds(1));
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var pending = fetch.FetchAsync("http://source.invalid/sub", port, null, null, watchdog.Token);
+        using var socket = await stalled.AcceptTcpClientAsync(watchdog.Token);
+        if (stallBody)
+            await socket.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
+                "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n["), watchdog.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.False(watchdog.IsCancellationRequested);
+        Assert.Equal(0, lookups);
+    }
+
+    [Fact]
+    public async Task Fetcher_UsesOnlyTheActiveProxyIncludingRedirectsAndRefusals()
+    {
+        int served = 0, lookups = 0;
+        using var proxy = new LocalHttpServer((_, _) => Interlocked.Increment(ref served) switch
+        {
+            1 => (200, "OK", [], Encoding.UTF8.GetBytes("vless://22222222-2222-2222-2222-222222222222@198.51.100.60:443?security=tls#Test")),
+            2 => (302, "Found", new() { ["Location"] = "http://127.0.0.1:99/blocked" }, []),
+            _ => (403, "Denied", [], [])
+        });
+        var fetch = new SubscriptionFetcher(resolveAddressesAsync: (_, _) =>
+        {
+            Interlocked.Increment(ref lookups);
+            return Task.FromResult<IPAddress[]>([IPAddress.Loopback]);
+        });
+        Task<SubscriptionFetchResult> Get() => fetch.FetchAsync("http://source.invalid/sub", proxy.Port, null, null, default);
+        Assert.Single((await Get()).Normalized.Nodes);
+        await Assert.ThrowsAsync<SubscriptionRedirectException>(Get);
+        await Assert.ThrowsAnyAsync<SubscriptionAccessException>(Get);
+        Assert.Equal(3, served);
+        Assert.Equal(0, lookups);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.2")]
+    [InlineData("::1")]
+    [InlineData("::ffff:127.0.0.1")]
+    [InlineData("0.0.0.0")]
+    [InlineData("::")]
+    [InlineData("169.254.1.1")]
+    [InlineData("fe80::1")]
+    [InlineData("224.0.0.1")]
+    [InlineData("ff02::1")]
+    public async Task ExternalPanelCannotRebindToALocalAddress(string ip)
+    {
+        int attempts = 0;
+        var fetch = new SubscriptionFetcher(
+            resolveAddressesAsync: (_, _) => Task.FromResult<IPAddress[]>([IPAddress.Parse(ip)]),
+            connectAsync: (_, _, _, _) => { attempts++; throw new IOException(); });
+        await Assert.ThrowsAsync<SocketException>(() => fetch.ConnectWithFallbackAsync("source.invalid", 443, default));
+        Assert.Equal(0, attempts);
+    }
+
     [Fact]
     public async Task Fetcher_MultiIpAndIpv6Fallback_RecoversWhenFirstAddressFails()
     {
@@ -445,12 +716,11 @@ public sealed class SubscriptionPipelineTests
         SubscriptionFetcher ipv4Fetcher = new(
             resolveAddressesAsync: (_, _) => Task.FromResult<IPAddress[]>(
                 [IPAddress.Parse("127.0.0.99"), IPAddress.Loopback]),
-            probeAdaptersAsync: (_, _) => Task.FromResult<List<AdapterCandidate>>([]),
             perAddressConnectTimeout: TimeSpan.FromSeconds(1),
             onConnectAttempt: addr => attemptedIpv4.Add(addr));
 
         SubscriptionFetchResult ipv4Res = await ipv4Fetcher.FetchAsync(
-            $"http://multi-ip.invalid:{ipv4Server.Port}/sub",
+            $"http://localhost:{ipv4Server.Port}/sub",
             localProxyPort: null,
             identityHeaders: null,
             regionalDnsPreset: null,
@@ -463,12 +733,11 @@ public sealed class SubscriptionPipelineTests
         SubscriptionFetcher dualFetcher = new(
             resolveAddressesAsync: (_, _) => Task.FromResult<IPAddress[]>(
                 [IPAddress.IPv6Loopback, IPAddress.Parse("127.0.0.99"), IPAddress.Loopback]),
-            probeAdaptersAsync: (_, _) => Task.FromResult<List<AdapterCandidate>>([]),
             perAddressConnectTimeout: TimeSpan.FromSeconds(1),
             onConnectAttempt: addr => attemptedDual.Add(addr));
 
         SubscriptionFetchResult dualRes = await dualFetcher.FetchAsync(
-            $"http://dual-stack.invalid:{ipv4Server.Port}/sub",
+            $"http://localhost:{ipv4Server.Port}/sub",
             localProxyPort: null,
             identityHeaders: null,
             regionalDnsPreset: null,
@@ -485,14 +754,13 @@ public sealed class SubscriptionPipelineTests
             SubscriptionFetcher ipv6Fetcher = new(
                 resolveAddressesAsync: (_, _) => Task.FromResult<IPAddress[]>(
                     [IPAddress.Loopback, IPAddress.IPv6Loopback]),
-                probeAdaptersAsync: (_, _) => Task.FromResult<List<AdapterCandidate>>([]),
                 perAddressConnectTimeout: TimeSpan.FromSeconds(1),
                 onConnectAttempt: addr => attemptedIpv6.Add(addr));
 
             if (hostAllowsIpv6Loopback)
             {
                 SubscriptionFetchResult ipv6Res = await ipv6Fetcher.FetchAsync(
-                    $"http://ipv6-only.invalid:{ipv6Server.Port}/sub",
+                    $"http://localhost:{ipv6Server.Port}/sub",
                     localProxyPort: null,
                     identityHeaders: null,
                     regionalDnsPreset: null,
@@ -504,7 +772,7 @@ public sealed class SubscriptionPipelineTests
             {
                 await Assert.ThrowsAsync<InvalidOperationException>(() =>
                     ipv6Fetcher.FetchAsync(
-                        $"http://ipv6-only.invalid:{ipv6Server.Port}/sub",
+                        $"http://localhost:{ipv6Server.Port}/sub",
                         localProxyPort: null,
                         identityHeaders: null,
                         regionalDnsPreset: null,
@@ -708,5 +976,21 @@ public sealed class SubscriptionPipelineTests
         Assert.Equal("🇩🇪 Custom JSON Node", result.Nodes[0].Name);
         Assert.Equal("Synthetic JSON Provider", result.Meta.Title);
         Assert.Equal("synthetic-json", result.Meta.ImportReport?.Format);
+    }
+
+    [Theory]
+    [InlineData("shadow-tls")]
+    [InlineData("shadow-tls;version=3")]
+    [InlineData("shadow-tls;host=only.example.com;version=3")]
+    [InlineData("restls")]
+    [InlineData("restls;host=only.example.com")]
+    [InlineData("jls")]
+    [InlineData("jls;host=only.example.com")]
+    public void BareShadowsocksShadowTlsRestlsJlsPluginsAreRejected(string pluginSpec)
+    {
+        string userInfo = Convert.ToBase64String(Encoding.UTF8.GetBytes("aes-256-gcm:secret"));
+        string uri = $"ss://{userInfo}@198.51.100.70:443/?plugin={Uri.EscapeDataString(pluginSpec)}#BarePlugin";
+        var parsed = SubscriptionService.ParseSubscriptionYaml(uri);
+        Assert.Empty(parsed.Nodes);
     }
 }

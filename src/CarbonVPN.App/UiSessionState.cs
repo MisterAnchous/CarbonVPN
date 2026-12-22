@@ -17,7 +17,7 @@ internal sealed class UiSessionState
 
     private static readonly HashSet<string> AllowedTabs = new(StringComparer.Ordinal)
     {
-        "dashboard", "tunnels", "radar", "game", "settings"
+        "dashboard", "tunnels", "radar", "game", "vps", "settings"
     };
 
     private static readonly HashSet<string> AllowedMonitorTabs = new(StringComparer.Ordinal)
@@ -174,7 +174,8 @@ internal sealed class UiSessionState
         Rect virtualScreen,
         Rect primaryWorkArea,
         double minWidth,
-        double minHeight)
+        double minHeight,
+        System.Windows.Size defaultSize)
     {
         double effMinWidth = Math.Min(minWidth, Math.Max(400, primaryWorkArea.Width));
         double effMinHeight = Math.Min(minHeight, Math.Max(300, primaryWorkArea.Height));
@@ -182,14 +183,17 @@ internal sealed class UiSessionState
         double maxWidth = Math.Max(effMinWidth, primaryWorkArea.Width);
         double maxHeight = Math.Max(effMinHeight, primaryWorkArea.Height);
 
-        double width = Math.Clamp(placement.Width, effMinWidth, maxWidth);
-        double height = Math.Clamp(placement.Height, effMinHeight, maxHeight);
+        // A maximized frame can be saved as normal during a Windows state transition.
+        // Leave an actual restore size behind the maximize button, even on the next launch.
+        bool fullFrame = placement.Width >= maxWidth && placement.Height >= maxHeight;
+        double width = Math.Clamp(fullFrame ? defaultSize.Width : placement.Width, effMinWidth, maxWidth);
+        double height = Math.Clamp(fullFrame ? defaultSize.Height : placement.Height, effMinHeight, maxHeight);
 
         Rect candidate = new(placement.Left, placement.Top, width, height);
         Rect overlap = Rect.Intersect(candidate, virtualScreen);
 
         // Require at least 120x80 visible overlap on the current virtual desktop; otherwise center on primary work area.
-        if (overlap.IsEmpty || overlap.Width < 120 || overlap.Height < 80)
+        if (fullFrame || overlap.IsEmpty || overlap.Width < 120 || overlap.Height < 80)
         {
             double centeredLeft = primaryWorkArea.Left + Math.Max(0, (primaryWorkArea.Width - width) / 2);
             double centeredTop = primaryWorkArea.Top + Math.Max(0, (primaryWorkArea.Height - height) / 2);

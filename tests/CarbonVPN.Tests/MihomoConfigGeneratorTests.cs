@@ -725,9 +725,21 @@ public sealed class MihomoConfigGeneratorTests
             await AssertClientClosedAsync(tgClient3);
             Assert.True(await EchoPingAsync(keepClient));
 
-            // 5. Re-enable and DeleteTunnelAsync drops socket too.
+            // A new block must have drained the original stream before the edit returns.
             tgRule.Enabled = true;
             await controller.SaveTunnelAsync(tgRule);
+            using (var blocked = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443))
+            {
+                Assert.True(await EchoPingAsync(blocked));
+                tgRule.RouteMode = TunnelRouteMode.Block;
+                await controller.SaveTunnelAsync(tgRule);
+                Assert.DoesNotContain((await api.GetConnectionsAsync()).Connections, c => c.Metadata.Host == "tg-reset.invalid");
+                Assert.True(await EchoPingAsync(keepClient));
+                await AssertClientClosedAsync(blocked);
+                await controller.UndoRouteAsync();
+            }
+
+            // 5. Re-enable and DeleteTunnelAsync drops socket too.
             using TcpClient tgClient4 = await OpenHttpConnectTunnelAsync(mixedPort, "tg-reset.invalid", 443);
             Assert.True(await EchoPingAsync(tgClient4));
 
@@ -801,8 +813,23 @@ public sealed class MihomoConfigGeneratorTests
                 return client;
             }
 
-            using TcpClient before = await ConnectAsync("www.faceit.com", "COUNTRY_DE");
             using TcpClient other = await ConnectAsync("notfaceit.com", "COUNTRY_DE");
+            var saved = new[] { store.ConfigPath, store.ConfigPath + ".bak", store.ConfigPath + ".sha256" }
+                .ToDictionary(path => path, File.ReadAllBytes);
+            using (File.OpenRead(store.ConfigPath))
+            {
+                var failure = await Record.ExceptionAsync(() => controller.SetFaceitRoutingSettingsAsync(true));
+                // Windows can reject a rename against a read-only share with either of these two errors.
+                Assert.True(failure is UnauthorizedAccessException { HResult: unchecked((int)0x80070005) }
+                    or IOException { HResult: unchecked((int)0x80070020) },
+                    failure?.GetType().Name ?? "File replacement unexpectedly succeeded.");
+            }
+            foreach (var (path, bytes) in saved) Assert.Equal(bytes, File.ReadAllBytes(path));
+            Assert.False(store.Load().FaceitMoscowWhitelistEnabled);
+            Assert.False(controller.GetSnapshot().FaceitMoscowWhitelistEnabled);
+            Assert.True(await EchoPingAsync(other));
+            // A reverted UI can still hide a live Moscow selector. Check the real exit.
+            using TcpClient before = await ConnectAsync("www.faceit.com", "COUNTRY_DE");
             await controller.SetFaceitRoutingSettingsAsync(true);
             await AssertClientClosedAsync(before);
             using TcpClient root = await ConnectAsync("faceit.com", "MOSCOW-AUTO");
@@ -948,16 +975,19 @@ public sealed class MihomoConfigGeneratorTests
             GeneratedMihomoConfig genAutoNoTun = MihomoConfigGenerator.Generate(config, fullNodes, enableTun: false);
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genAutoNoTun.Yaml, workDir);
 
-            // 2. Auto mode with NO far UDP nodes and NO Moscow nodes -> REJECT for far, REJECT for Moscow, no +.ping.faceit.com DNS policy.
+            // 2. Auto mode with NO far UDP nodes and NO Moscow nodes -> REJECT for far, REJECT for Moscow, DNS queries refused for both.
             List<ServerNode> deOnly = [.. fullNodes.Where(n => n.CountryCode == "DE")];
             GeneratedMihomoConfig genNoFarNoRu = MihomoConfigGenerator.Generate(config, deOnly, enableTun: true);
             Assert.DoesNotContain($"name: {MihomoConfigGenerator.FaceitFarUdpGroupName}", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.Contains("AND,((PROCESS-NAME,faceitservice.exe),(NETWORK,UDP),(DST-PORT,27015)),REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN-SUFFIX,moscow.eu.ping.faceit.com,REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN-SUFFIX,faceit.com,REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
-            Assert.DoesNotContain("+.faceit.com:", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            yaml.Load(new StringReader(genNoFarNoRu.Yaml));
+            var blocked = (YamlMappingNode)yaml.Documents[0].RootNode["dns"]["nameserver-policy"];
+            Assert.Equal("rcode://refused", blocked["+.faceit.com"][0].ToString());
             Assert.Contains("DOMAIN-SUFFIX,ping.faceit.com,REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
-            Assert.DoesNotContain("+.ping.faceit.com", genNoFarNoRu.Yaml, StringComparison.Ordinal);
+            Assert.Equal("rcode://refused", blocked["+.ping.faceit.com"][0].ToString());
+            Assert.Equal("rcode://refused", blocked["+.moscow.eu.ping.faceit.com"][0].ToString());
             Assert.DoesNotContain("#REJECT", genNoFarNoRu.Yaml, StringComparison.Ordinal);
 
             await MihomoConfigGenerator.ValidateWithMihomoAsync(MihomoExe, genNoFarNoRu.Yaml, workDir);

@@ -263,9 +263,8 @@ export function SwitchThumb({ checked, muted = false }: { checked: boolean; mute
   );
 }
 
-export function Disclosure({ open, children, onOpened }: React.PropsWithChildren<{
+export function Disclosure({ open, children }: React.PropsWithChildren<{
   open: boolean;
-  onOpened?: () => void;
 }>) {
   const { enabled } = usePresentationState();
   return (
@@ -274,9 +273,6 @@ export function Disclosure({ open, children, onOpened }: React.PropsWithChildren
         <motion.div
           initial={enabled && { height: 0, opacity: 0 }}
           animate={{ height: 'auto', opacity: 1 }}
-          onAnimationComplete={onOpened && ((target) => {
-            if (typeof target === 'object' && 'height' in target && target.height === 'auto') onOpened();
-          })}
           exit={{ height: 0, opacity: 0 }}
           transition={
             enabled
@@ -321,13 +317,13 @@ export function ActionIcon({ busy, done }: { busy: boolean; done: number }) {
   const [tick, setTick] = useState(false);
   const lastDone = useRef(done);
   useEffect(() => {
-    if (!done) { setTick(false); return; }
+    if (busy || !done) { setTick(false); return; }
     if (done === lastDone.current) return;
     lastDone.current = done;
     setTick(true);
     const t = setTimeout(() => setTick(false), 960);
     return () => clearTimeout(t);
-  }, [done]);
+  }, [busy, done]);
   return tick && !busy ? (
     <Check aria-hidden className="draw-check w-4 h-4 text-emerald-400" />
   ) : (
@@ -346,7 +342,7 @@ export function usePressFeedback(enabled: boolean) {
         return;
       const button =
         e.target instanceof Element && e.target.closest<HTMLButtonElement>('button:not(:disabled)');
-      if (!button || button.matches('[role=switch], [data-nav], [data-caption], .carbon-dial')) return;
+      if (!button || button.matches('[role=switch], [data-nav], [data-caption], .carbon-dial, .fold-heading')) return;
       release();
       down = button;
       const from = getComputedStyle(button).scale;

@@ -42,19 +42,25 @@ internal static partial class CoreErrorSanitizer
     [GeneratedRegex(@"-----BEGIN [^-]{1,64}-----[\s\S]*?-----END [^-]{1,64}-----", RegexOptions.CultureInvariant)]
     private static partial Regex PemBlockRegex();
 
-    [GeneratedRegex(@"(?i)\b(secret|password|passwd|pass|uuid|token|psk|private[-_]?key|private[-_]?key[-_]?passphrase|auth|auth[-_]?str|obfs[-_]?password|pre[-_]?shared[-_]?key|header[-_]?protection[-_]?key|primary[-_]?key|public[-_]?key|short[-_]?id|api[-_]?secret|authorization|cookie|x[-_]?hwid|key)\b(\s*[:=]\s*""?|\s*""\s*:\s*"")([^\s"",;}\]\r\n]+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?i)\b((?:[a-z0-9]+[-_])+(?:token|key|secret|password|passwd|pass|psk|auth|cookie|hwid|passphrase)|(?:access|refresh|api|sub|client|session|auth)(?:token|key|secret)|auth[-_]?str|short[-_]?id|pbk|sid|secret|password|passwd|pass|uuid|token|psk|auth|authorization|cookie|key)\b(\s*[:=]\s*""?|\s*""\s*:\s*"")([^\s"",;}\]\r\n]+)", RegexOptions.CultureInvariant)]
     private static partial Regex KeyValueSecretRegex();
 
     [GeneratedRegex(@"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}", RegexOptions.CultureInvariant)]
     private static partial Regex BearerTokenRegex();
 
-    [GeneratedRegex(@"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/@:]+(?::[^\s/@]*)?)@", RegexOptions.CultureInvariant)]
-    private static partial Regex UriCredentialsRegex();
+    [GeneratedRegex(@"(?i)\b[a-z][a-z0-9+.-]{0,62}(?:://|%3a%2f%2f|%253a%252f%252f)[^\s""<>]+", RegexOptions.CultureInvariant)]
+    private static partial Regex PrivateUriRegex();
+
+    [GeneratedRegex(@"(?i)(?:\b[A-Z]:[\\/]|\\\\)[^\r\n""<>]*", RegexOptions.CultureInvariant)]
+    private static partial Regex WindowsPathRegex();
+
+    [GeneratedRegex(@"(?i)(?:\b(?!(?:system|microsoft|carbonvpn)\.)(?:[a-z0-9-]{1,63}\.)+(?!(?:exe|dll|json|yaml|yml|bak|dat|log|txt|ps1|bat|cmd|zip|tmp|pem|sig|sys|cs|go|py|js|mjs|ts|tsx|css|html|png|svg|ico|sha256|lock|part|old|new|conf|config|props|targets|csproj|sln|trx|xml|csv|md|pdb|lnk|msi|cab|inf|cat|ioexception|invalidoperationexception|argumentexception|formatexception|exception)\b)[a-z]{2,63}\b(?!\.[a-z0-9-])|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?<![\da-f:])(?:[\da-f]{0,4}:){2,7}[\da-f]{0,4}(?![\da-f:]))", RegexOptions.CultureInvariant)]
+    private static partial Regex HostOrIpRegex();
 
     [GeneratedRegex(@"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", RegexOptions.CultureInvariant)]
     private static partial Regex UuidRegex();
 
-    [GeneratedRegex(@"(?<![A-Za-z0-9_./\\-])[A-Za-z0-9+/_=-]{32,}(?![A-Za-z0-9_./\\-])", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9_-])[A-Za-z0-9+/_=-]{32,}(?![A-Za-z0-9_-])", RegexOptions.CultureInvariant)]
     private static partial Regex LongOpaqueTokenRegex();
 
     internal static string SanitizeIdentifier(string? value, int maxLength = 64)
@@ -183,7 +189,11 @@ internal static partial class CoreErrorSanitizer
     {
         string s = PemBlockRegex().Replace(input, "[REDACTED_PEM]");
         s = BearerTokenRegex().Replace(s, "Bearer [REDACTED]");
-        s = UriCredentialsRegex().Replace(s, "$1[REDACTED]@");
+        s = PrivateUriRegex().Replace(s, "[URL]");
+        s = WindowsPathRegex().Replace(s, "[PATH]");
+        s = HostOrIpRegex().Replace(s, match =>
+            match.Value.Count(c => c == ':') == 2 && !match.Value.Contains("::", StringComparison.Ordinal)
+                ? match.Value : "[HOST]");
         s = KeyValueSecretRegex().Replace(s, "$1$2[REDACTED]");
         s = UuidRegex().Replace(s, "[REDACTED_UUID]");
         s = LongOpaqueTokenRegex().Replace(s, "[REDACTED]");
@@ -222,7 +232,7 @@ internal static partial class CoreErrorSanitizer
 /// <summary>
 /// Shared fail-closed schemas for Mihomo proxy protocols, proxy-groups, and routing rules.
 /// Compiled into both CarbonVPN.Core (pre-YAML validation) and CarbonVPN.Guard (IPC AST gate).
-/// Derived directly from the pinned mihomo v1.19.34-carbon.8 outbound and outboundgroup sources.
+/// Derived directly from the pinned mihomo v1.19.34 outbound and outboundgroup sources.
 /// </summary>
 internal static class CoreConfigSchema
 {
@@ -751,6 +761,7 @@ internal static class CoreConfigSchema
         }
 
         string trimmed = rule.Trim();
+        if (trimmed == "IP-CIDR6,::/0,REJECT,no-resolve") return true;
         if (trimmed.StartsWith("AND,", StringComparison.Ordinal))
         {
             return ValidateAndRule(trimmed, allowedTargets, out error);
@@ -876,6 +887,7 @@ internal static class CoreConfigSchema
         }
 
         string expr = rule[4..lastComma].Trim();
+        if (GoogleServiceRules.Accepts(expr, target)) return true;
         if (expr.Length < 6 || expr[0] != '(' || expr[^1] != ')')
         {
             error = AppLocalization.T("core.yaml.invalidRule");

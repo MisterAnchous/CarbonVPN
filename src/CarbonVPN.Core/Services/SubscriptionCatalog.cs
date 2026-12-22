@@ -49,13 +49,14 @@ internal sealed class SourcePayload : IEquatable<SourcePayload>
     public bool Equals(SourcePayload? other) =>
         other is not null &&
         string.Equals(Url, other.Url, StringComparison.Ordinal) &&
-        string.Equals(BodyHash, other.BodyHash, StringComparison.Ordinal);
+        string.Equals(BodyHash, other.BodyHash, StringComparison.Ordinal) &&
+        string.Equals(RoutingHeader, other.RoutingHeader, StringComparison.Ordinal);
 
     public override bool Equals(object? obj) => obj is SourcePayload other && Equals(other);
 
     public override int GetHashCode() => HashCode.Combine(
         StringComparer.Ordinal.GetHashCode(Url),
-        StringComparer.Ordinal.GetHashCode(BodyHash));
+        StringComparer.Ordinal.GetHashCode(BodyHash), RoutingHeader);
 
     public static bool operator ==(SourcePayload? left, SourcePayload? right) =>
         ReferenceEquals(left, right) || (left is not null && left.Equals(right));
@@ -63,17 +64,30 @@ internal sealed class SourcePayload : IEquatable<SourcePayload>
     public static bool operator !=(SourcePayload? left, SourcePayload? right) => !(left == right);
 }
 
-internal sealed record PersistedSourcePayload(string Url, string Body, string? RoutingHeader = null);
+internal sealed record PersistedSourcePayload(string Url, string Body, string? RoutingHeader = null,
+    Dictionary<string, string>? BackupKeys = null, string? ProfileId = null, string? Revision = null);
 
 internal sealed record CatalogEntry(SubscriptionProfile Profile, SourcePayload? Source, List<ServerNode> Nodes, string? StorageStatus = null)
 {
+    internal Dictionary<string, string>? BackupKeys { get; init; }
+
+    internal bool SamePayload(CatalogEntry other) =>
+        Source == other.Source && Nodes.Count == other.Nodes.Count &&
+        (BackupKeys == other.BackupKeys || BackupKeys != null && other.BackupKeys != null &&
+            BackupKeys.Count == other.BackupKeys.Count &&
+            BackupKeys.All(p => other.BackupKeys.GetValueOrDefault(p.Key) == p.Value));
+
     internal SubscriptionView View => new(Profile.Id, Profile.Title, Profile.Enabled, Profile.AutoUpdate,
-        Profile.IntervalHours, Source == null && Profile.Revision == null, Source?.Url == "", Profile.Meta,
+        Profile.IntervalHours, Source == null && Profile.Revision == null, Source?.Url == "",
+        Source == null ? Profile.Meta with { ProviderWebPageUrl = null, SupportUrl = null } :
+            ProviderLinks.ForView(Profile.AccessWithdrawn ? Profile.Meta with { NodeCount = 0 } : Profile.Meta, Source.Url),
         SubscriptionHwidModes.Normalize(Profile.HwidMode), Profile.HwidOrigin, Profile.AllowPartialNodes,
         StorageStatus);
+    internal bool CanRoute => Profile.Enabled && !Profile.AccessWithdrawn;
     internal bool Scheduled => Profile is { Enabled: true, AutoUpdate: true } && Source?.Url.Length > 0;
-    internal bool IsDue(DateTimeOffset now) => Scheduled && (Profile.Meta.UpdatedAt is null ||
-        now - Profile.Meta.UpdatedAt >= TimeSpan.FromHours(Profile.IntervalHours));
+    internal bool IsDue(DateTimeOffset now) => Scheduled &&
+        !(Profile.Meta.RetryAfter is { } retry && retry > now && retry - now <= TimeSpan.FromDays(1)) &&
+        (Profile.Meta.UpdatedAt is not { } last || last > now || now - last >= TimeSpan.FromHours(Profile.IntervalHours));
 }
 
 // Save new payloads under unique revisions. The atomic config replacement
@@ -162,6 +176,11 @@ internal sealed class SubscriptionCatalog(string dataDir)
             if (parsed.Format.Kind == SubscriptionFormatKind.WireGuardConf)
                 throw new InvalidDataException(AppLocalization.T("sub.invalidWireGuard"));
 
+            if (parsed.Format.Kind is SubscriptionFormatKind.ClashYaml or SubscriptionFormatKind.Base64ClashYaml &&
+                parsed.ValidationReport.UnsupportedNodes > 0)
+                throw new InvalidDataException(
+                    AppLocalization.F("sub.allNodesIncompatible", parsed.ValidationReport.UnsupportedNodes));
+
             if (parsed.Format.Kind is SubscriptionFormatKind.XrayJson or SubscriptionFormatKind.Base64XrayJson
                     or SubscriptionFormatKind.SingBoxJson or SubscriptionFormatKind.Base64SingBoxJson &&
                 parsed.ValidationReport.IncompatibleNodes > 0)
@@ -205,6 +224,11 @@ internal sealed class SubscriptionCatalog(string dataDir)
     {
         cfg.UserChains = [.. cfg.UserChains.Select(c => new UserChain(key(c.Id), key(c.FirstId), key(c.ExitId)))];
         if (!string.IsNullOrWhiteSpace(cfg.MainPinnedServer)) cfg.MainPinnedServer = key(cfg.MainPinnedServer);
+        if (!string.IsNullOrWhiteSpace(cfg.GameServer)) cfg.GameServer = key(cfg.GameServer);
+        if (!string.IsNullOrWhiteSpace(cfg.LastVerifiedAutoServer)) cfg.LastVerifiedAutoServer = key(cfg.LastVerifiedAutoServer);
+        if (cfg.MainRecovery.Current is { } current) cfg.MainRecovery = cfg.MainRecovery with { Current = key(current) };
+        foreach (var tunnel in cfg.Tunnels)
+            if (tunnel.Recovery.Current is { } active) tunnel.Recovery = tunnel.Recovery with { Current = key(active) };
         if (!string.IsNullOrWhiteSpace(cfg.GeminiCalibrationActiveNode)) cfg.GeminiCalibrationActiveNode = key(cfg.GeminiCalibrationActiveNode);
         if (!string.IsNullOrWhiteSpace(cfg.FaceitMoscowServer) && cfg.FaceitMoscowServer != "DIRECT")
             cfg.FaceitMoscowServer = key(cfg.FaceitMoscowServer);
@@ -274,24 +298,32 @@ internal sealed class SubscriptionCatalog(string dataDir)
             source, nodes);
     }
 
+    // Mark an immutable payload before applying a withdrawal. Even an older
+    // index restored after a failed transaction must not reactivate this revision.
+    internal void Withdraw(string revision) =>
+        PendingFile.Write(PayloadPath(revision) + ".withdrawn", [1]);
+
     public CatalogEntry Load(SubscriptionProfile profile)
     {
         if (profile.Revision == null) return new(profile, null, []);
         string path = PayloadPath(profile.Revision);
+        if (!profile.AccessWithdrawn && File.Exists(path + ".withdrawn"))
+            profile = profile with { AccessWithdrawn = true,
+                Meta = profile.Meta with { AccessIssue = nameof(SubscriptionIssue.SUBSCRIPTION_INACTIVE) } };
         var primary = LoadFile(profile, path, out var verified);
         if (primary.Source != null)
         {
-            VerifyBackup(profile, path + ".bak", verified!);
+            VerifyBackup(primary, path + ".bak", verified!);
             return primary;
         }
         var backup = LoadFile(profile, path + ".bak");
         if (backup.Source == null)
             return backup.StorageStatus == "locked" ? backup : primary;
-        if (primary.StorageStatus != "locked") RepairCopy(profile, backup.Source, path + ".bak", path);
+        if (primary.StorageStatus != "locked") RepairCopy(backup, path + ".bak", path);
         return backup with { StorageStatus = "recovered" };
     }
 
-    private void VerifyBackup(SubscriptionProfile profile, string path, byte[] verified)
+    private void VerifyBackup(CatalogEntry primary, string path, byte[] verified)
     {
         try
         {
@@ -299,9 +331,8 @@ internal sealed class SubscriptionCatalog(string dataDir)
             {
                 if (File.ReadAllBytes(path).AsSpan().SequenceEqual(verified)) return;
                 // Older revisions may have independently encrypted copies.
-                // Keep any readable backup even if the ciphertext differs.
-                var backup = LoadFile(profile, path);
-                if (backup.Source != null || backup.StorageStatus == "locked") return;
+                var backup = LoadFile(primary.Profile, path);
+                if (backup.StorageStatus == "locked" || backup.SamePayload(primary)) return;
             }
             PendingFile.Write(path, verified);
         }
@@ -311,13 +342,13 @@ internal sealed class SubscriptionCatalog(string dataDir)
         }
     }
 
-    private void RepairCopy(SubscriptionProfile profile, SourcePayload expected, string from, string to)
+    private void RepairCopy(CatalogEntry backup, string from, string to)
     {
         try
         {
             // Revisions are immutable. Never replace a file while it is in use.
             using var repair = new PendingFile(to, File.ReadAllBytes(from));
-            if (LoadFile(profile, to).Source == expected) repair.Commit();
+            if (LoadFile(backup.Profile, to).SamePayload(backup)) repair.Commit();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
@@ -335,6 +366,11 @@ internal sealed class SubscriptionCatalog(string dataDir)
             PersistedSourcePayload persisted;
             try { persisted = JsonSerializer.Deserialize<PersistedSourcePayload>(json) ?? throw new InvalidDataException(); }
             finally { CryptographicOperations.ZeroMemory(json); }
+            // Older clients wrote neither identifier. A newer encrypted copy
+            // belongs only to its original profile and immutable revision.
+            if ((persisted.ProfileId != null || persisted.Revision != null) &&
+                (persisted.ProfileId != profile.Id || persisted.Revision != profile.Revision))
+                throw new InvalidDataException();
             NormalizedSubscription normalized = SubscriptionPipeline.Default.Parse(
                 persisted.Body,
                 includePartial: profile.AllowPartialNodes);
@@ -349,7 +385,8 @@ internal sealed class SubscriptionCatalog(string dataDir)
             {
                 ImportReport = profile.Meta.ImportReport ?? normalized.ToSafeReport()
             };
-            var entry = Create(profile, compactSource, nodes, loadedMeta);
+            if (!CatalogIdentity.ValidKeys(persisted.BackupKeys)) throw new InvalidDataException();
+            var entry = Create(profile, compactSource, nodes, loadedMeta) with { BackupKeys = persisted.BackupKeys };
             // Recreate only known access messages in the current language. Never
             // surface an arbitrary string or a stale file-lock error from disk.
             var meta = entry.Profile.Meta;
@@ -393,37 +430,22 @@ internal sealed class SubscriptionCatalog(string dataDir)
         string revision = Guid.NewGuid().ToString("N");
         Directory.CreateDirectory(_directory);
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(
-            new PersistedSourcePayload(entry.Source.Url, bodyToPersist, entry.Source.RoutingHeader));
-        try
-        {
-            byte[] data = ProtectedData.Protect(json, null, DataProtectionScope.CurrentUser);
-            using var file = new FileStream(PayloadPath(revision), FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            file.Write(data);
-            file.Flush(true);
-        }
+            new PersistedSourcePayload(entry.Source.Url, bodyToPersist, entry.Source.RoutingHeader, entry.BackupKeys,
+                entry.Profile.Id, revision));
+        byte[] data;
+        try { data = ProtectedData.Protect(json, null, DataProtectionScope.CurrentUser); }
         finally { CryptographicOperations.ZeroMemory(json); }
-        var verified = LoadFile(entry.Profile with { Revision = revision }, PayloadPath(revision));
-        if (verified.Source != entry.Source)
-        {
-            File.Delete(PayloadPath(revision));
+        var profile = entry.Profile with { Revision = revision };
+        string path = PayloadPath(revision);
+        using var primary = new PendingFile(path, data);
+        using var backup = new PendingFile(path + ".bak", data);
+        if (!LoadFile(profile, path).SamePayload(entry) || !LoadFile(profile, path + ".bak").SamePayload(entry))
             throw new InvalidDataException(AppLocalization.T("sub.openSavedFailed"));
-        }
-        string backupPath = PayloadPath(revision) + ".bak";
-        try
-        {
-            File.Copy(PayloadPath(revision), backupPath);
-            if (LoadFile(entry.Profile with { Revision = revision }, backupPath).Source != entry.Source)
-                throw new InvalidDataException(AppLocalization.T("sub.openSavedFailed"));
-        }
-        catch
-        {
-            File.Delete(backupPath);
-            File.Delete(PayloadPath(revision));
-            throw;
-        }
+        primary.Commit();
+        backup.Commit();
         return entry with
         {
-            Profile = entry.Profile with { Revision = revision },
+            Profile = profile,
             StorageStatus = null,
             Source = entry.Source.WithoutPendingBody()
         };
@@ -435,8 +457,11 @@ internal sealed class SubscriptionCatalog(string dataDir)
         foreach (var entry in old)
         {
             if (entry.Profile.Revision is not { } id || retained.Contains(id)) continue;
-            try { File.Delete(PayloadPath(id)); File.Delete(PayloadPath(id) + ".bak"); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            foreach (var suffix in new[] { "", ".bak", ".withdrawn" })
+            {
+                try { File.Delete(PayloadPath(id) + suffix); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
         }
     }
 

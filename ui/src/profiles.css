@@ -430,8 +430,34 @@
   max-height: min(45vh, 390px); overflow:auto; user-select:text; white-space:pre-wrap;
 }
 .source-form [role="status"], .source-form .qr-success p { overflow-wrap:anywhere; }
+.source-form .error-box { max-height:6em; overflow-y:auto; overflow-wrap:anywhere; }
 
 .startup-conflict { display:grid; gap:8px; overflow-wrap:anywhere; }
 .general-app > .startup-conflict { padding:8px 0 14px 28px; font-size:13px; }
 .startup-conflict > .soft { justify-self:start; }
 .startup-conflict .muted { font-size:12px; }
+
+.source-form .quick-paste { width:100%; min-height:52px; font-size:17px; }
+.setup-options { display:grid; gap:9px; }
+.setup-options label { display:flex; align-items:center; gap:9px; cursor:pointer; }
+.setup-options input { width:16px; height:16px; accent-color:var(--accent); flex:none; }
+/* Let the fields scroll separately so keyboard focus never goes behind the buttons. */
+.dialog section:has(> .source-form > .source-fields) {
+  display:flex; flex-direction:column; max-height:calc(100dvh - 40px);
+}
+.source-form:has(> .source-fields) { display:flex; flex-direction:column; min-height:0; }
+.source-fields {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:inherit;
+  overflow:auto; margin:-6px; padding:6px; scroll-padding-block:6px;
+}
+.source-form .dialog-actions { flex:none; flex-wrap:wrap; padding-block:5px; }
+.source-form .hwid-consent-box .dialog-actions { position:sticky; bottom:0; background:var(--panel); }
+@media (max-height:480px) {
+  .dialog section:has(> .source-form > .source-fields) { padding:12px 16px; }
+  .source-form:has(> .source-fields) { gap:8px; }
+  .source-form:has(.setup-options) .qr-success { padding:3px 8px; }
+  .source-form:has(.setup-options) .qr-success strong { display:none; }
+  .source-form:has(.setup-options) .qr-success p { margin:0; }
+  .source-form > .dialog-actions { padding-block:0; }
+}
+.source-form summary { cursor:pointer; color:var(--accent); }

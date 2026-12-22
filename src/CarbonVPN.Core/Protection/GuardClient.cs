@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net;
 using System.Security.Principal;
+using System.Text.Json;
 using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Core.Services;
@@ -94,7 +95,7 @@ internal static class GuardClient
                     _ => 0
                 };
             case "trusttunnel":
-                return node.RawProxy.GetValueOrDefault("quic") is true or "true" ? (byte)17 : (byte)6;
+                return ProtocolCapabilities.IsTruthy(node.RawProxy.GetValueOrDefault("quic")) ? (byte)17 : (byte)6;
             case "openvpn":
                 return node.RawProxy.GetValueOrDefault("proto")?.ToString()?.Trim().StartsWith("tcp", StringComparison.OrdinalIgnoreCase) == true
                     ? (byte)6
@@ -120,20 +121,14 @@ internal static class GuardClient
 
     private static bool HasAlpnH3(Dictionary<string, object?> rawProxy)
     {
-        if (rawProxy.GetValueOrDefault("alpn") is not IEnumerable<object?> alpnList)
+        static bool H3(object? item) => item?.ToString()?.Split(',', StringSplitOptions.TrimEntries)
+            .Contains("h3", StringComparer.OrdinalIgnoreCase) == true;
+        return rawProxy.GetValueOrDefault("alpn") switch
         {
-            return false;
-        }
-
-        foreach (object? item in alpnList)
-        {
-            if (string.Equals(item?.ToString()?.Trim(), "h3", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
+            JsonElement { ValueKind: JsonValueKind.Array } array => array.EnumerateArray().Any(item => H3(item)),
+            IEnumerable<object?> items => items.Any(H3),
+            var single => H3(single)
+        };
     }
 }
 
@@ -144,13 +139,17 @@ internal sealed class GuardMonitor(int pid, IReadOnlyDictionary<string, ServerNo
     Func<string, CancellationToken, Task<bool>> probe,
     Func<GuardRequest, CancellationToken, Task<long>> send, string? requiredChain = null)
 {
+    // Reserve time for scheduling without extending the service lease.
+    internal const int RenewDelayMs = 1000;
+    internal const int CheckBudgetMs = GuardProtocol.LeaseMs - RenewDelayMs - 500;
+
     private long _token;
     private (string Exit, string Endpoint)? _selected;
 
     internal async Task<bool> CheckAsync(CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(5200);
+        deadline.CancelAfter(CheckBudgetMs);
         var token = deadline.Token;
         try
         {

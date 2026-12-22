@@ -16,7 +16,6 @@ public sealed partial class VpnController
     private CancellationTokenSource? _maintenanceCts;
     private SemaphoreSlim? _maintenanceSignal;
     private Task? _maintenanceTask;
-    private Task? _lastSmartUpdateTask;
     private long _backgroundMaintenanceWakeCount;
     private bool _smartDisposed;
 
@@ -36,14 +35,69 @@ public sealed partial class VpnController
         }
     }
 
+    private SmartRuleSource SmartSource(string rule) => rule switch
+    {
+        "ruDirect" => _ruDirect,
+        "adBlock" => _adBlock,
+        _ => throw new ArgumentException(AppLocalization.T("smart.unknownRule"))
+    };
+
+    public async Task<ProviderRuleRow[]> PreviewRulesAsync(string fingerprint, int offset, CancellationToken ct = default)
+    {
+        if (fingerprint.Length != 64 || offset < 0) throw new ArgumentException();
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try { return _subscriptions.PreviewRules(fingerprint, offset); }
+        finally { _opLock.Release(); }
+    }
+
+    public async Task<string[]> PreviewRegionalListAsync(CancellationToken ct = default)
+    {
+        var source = SmartSource("ruDirect");
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if ((source.Get(_config) ?? source.Pending) is { } cached) return [.. cached.Domains];
+            if (IsPreviewMode || IsSelfTestMode) return [];
+        }
+        finally { _opLock.Release(); }
+        // An explicit preview is read-only. It must not switch routing or accept list changes.
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(_lifecycleCts.Token, ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(10));
+        return (await source.DownloadAsync(limit.Token, mixedPort: GetRunningMixedPortOrNull()).ConfigureAwait(false)).Domains;
+    }
+
+    public async Task<SmartRuleReview> ReviewSmartRuleAsync(string rule, CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var source = SmartSource(rule);
+            if (!source.Enabled(_config) || source.Review is not { } review)
+                throw new InvalidOperationException(AppLocalization.T("smart.reviewChanged"));
+            return review with { Domains = [.. review.Domains] };
+        }
+        finally { _opLock.Release(); }
+    }
+
+    public async Task<AppStateSnapshot> ApproveSmartRuleAsync(string rule, Guid token, CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var source = SmartSource(rule);
+            if (!source.Enabled(_config) || source.Review?.Token != token || source.Pending is not { } next ||
+                source.Updating || source.Due(_config))
+                throw new InvalidOperationException(AppLocalization.T("smart.reviewChanged"));
+            await ApplySmartRuleAsync(source, next, ct).ConfigureAwait(false);
+            RescheduleBackgroundMaintenance();
+            return EmitState();
+        }
+        finally { _opLock.Release(); }
+    }
+
     public async Task<AppStateSnapshot> SetSmartRuleAsync(string rule, bool enabled, CancellationToken ct = default)
     {
-        SmartRuleSource source = rule switch
-        {
-            "ruDirect" => _ruDirect,
-            "adBlock" => _adBlock,
-            _ => throw new ArgumentException(AppLocalization.T("smart.unknownRule"))
-        };
+        var source = SmartSource(rule);
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -63,6 +117,13 @@ public sealed partial class VpnController
             }
             source.Failed = false;
             if (enabled) QueueSmartUpdate(source);
+            else
+            {
+                var job = source.InFlight;
+                source.InFlight = null;
+                BackgroundChecks.Cancel(job);
+                source.ForgetReview();
+            }
             RescheduleBackgroundMaintenance();
             return EmitState();
         }
@@ -78,14 +139,14 @@ public sealed partial class VpnController
         !_disposed &&
         !_smartDisposed &&
         !IsPreviewMode &&
-        (AreSmartRulesScheduled ||
+        (AppMaintenanceScheduled || AreSmartRulesScheduled ||
          ((!IsSelfTestMode || AutoUpdateSubscriptionCheckIntervalOverride is not null) &&
           _config.AutoUpdateSubscriptionEnabled &&
           _subscriptions.HasScheduledProfiles));
 
     /// <summary>
-    /// Starts, signals, or stops the single unified background maintenance scheduler for both
-    /// subscription auto-updates and SmartRules. Runs zero background loops/timers when both are disabled.
+    /// Share a single wake-up for subscriptions, smart lists and stable releases.
+    /// No background loop runs when all three are disabled.
     /// </summary>
     private void RescheduleBackgroundMaintenance()
     {
@@ -163,7 +224,7 @@ public sealed partial class VpnController
         TimeSpan? d1 = BackgroundChecks.SmartRuleDelay(
             now,
             _ruDirect.Enabled(_config),
-            _ruDirect.Get(_config)?.UpdatedAt,
+            _ruDirect.LastCheck(_config),
             _ruDirect.Failed,
             SmartRuleRefreshInterval,
             retryDelay,
@@ -171,7 +232,7 @@ public sealed partial class VpnController
         TimeSpan? d2 = BackgroundChecks.SmartRuleDelay(
             now,
             _adBlock.Enabled(_config),
-            _adBlock.Get(_config)?.UpdatedAt,
+            _adBlock.LastCheck(_config),
             _adBlock.Failed,
             SmartRuleRefreshInterval,
             retryDelay,
@@ -200,10 +261,12 @@ public sealed partial class VpnController
                         : MaintenanceCoalesceWindow);
 
                 var (delay, runSubs, runSmart) = BackgroundChecks.PlanCoalescedWake(subDelay, smartDelay, coalesceWindow);
-                if (delay is null)
+                if (AppCheckDelay() is { } app && (delay == null || app < delay))
                 {
-                    break;
+                    delay = app;
+                    runSubs = runSmart = false;
                 }
+                if (delay is null) break;
 
                 if (delay.Value > TimeSpan.Zero)
                 {
@@ -224,7 +287,14 @@ public sealed partial class VpnController
                 }
 
                 Interlocked.Increment(ref _backgroundMaintenanceWakeCount);
+                // No scheduled HTTP while Windows is still bringing up the link.
+                while (!UplinkAvailable() && !token.IsCancellationRequested)
+                {
+                    if (await signal.WaitAsync(TimeSpan.FromSeconds(15), token).ConfigureAwait(false)) break;
+                }
+                if (!UplinkAvailable()) continue;
 
+                QueueAppMaintenance(token);
                 if (runSmart)
                 {
                     firstSmart = false;
@@ -305,8 +375,7 @@ public sealed partial class VpnController
         {
             if (_smartDisposed || _disposed) return;
             token = _smartStop.Token;
-            Task task = Task.Run(() => RefreshSmartRuleAsync(source, token));
-            _lastSmartUpdateTask = task;
+            source.Queued = Task.Run(() => RefreshSmartRuleAsync(source, token));
         }
     }
 
@@ -314,7 +383,7 @@ public sealed partial class VpnController
     {
         CancellationTokenSource? maintenanceCts;
         Task? maintenanceTask;
-        Task? pendingTask;
+        Task? directTask, adsTask;
         lock (_smartLifecycleLock)
         {
             if (_smartDisposed) return;
@@ -324,72 +393,88 @@ public sealed partial class VpnController
             _maintenanceCts = null;
             _maintenanceTask = null;
             _maintenanceSignal = null;
-            pendingTask = _lastSmartUpdateTask;
-            _lastSmartUpdateTask = null;
+            directTask = _ruDirect.Queued;
+            adsTask = _adBlock.Queued;
             BackgroundChecks.Cancel(_smartStop);
             BackgroundChecks.Cancel(maintenanceCts);
         }
 
         BackgroundChecks.WaitForStop(maintenanceTask, TimeSpan.FromSeconds(1.5));
-        BackgroundChecks.WaitForStop(pendingTask, TimeSpan.FromSeconds(1.5));
+        BackgroundChecks.WaitForStop(directTask, TimeSpan.FromSeconds(1.5));
+        BackgroundChecks.WaitForStop(adsTask, TimeSpan.FromSeconds(1.5));
         maintenanceCts?.Dispose();
         _smartStop.Dispose();
     }
 
     private async Task RefreshSmartRuleAsync(SmartRuleSource source, CancellationToken ct)
     {
+        using var job = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
             await _opLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (_disposed || !source.Due(_config)) return;
-                source.Updating = true;
+                if (_disposed || !source.Due(_config) || !AllowPlannedChecks()) return;
+                source.InFlight = job;
                 NotifyStateChanged();
             }
             finally { _opLock.Release(); }
 
-            // Do not hold the controller lock while waiting for an external site.
             SmartList? fresh = null;
-            try { fresh = await source.DownloadAsync(ct, SmartRuleClient).ConfigureAwait(false); }
+            try { fresh = await source.DownloadAsync(job.Token, SmartRuleClient, GetRunningMixedPortOrNull()).ConfigureAwait(false); }
             catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or OperationCanceledException) { }
 
-            await _opLock.WaitAsync(ct).ConfigureAwait(false);
+            await _opLock.WaitAsync(_lifecycleCts.Token).ConfigureAwait(false);
             try
             {
-                if (_disposed || !source.Enabled(_config)) return;
+                if (_disposed || source.InFlight != job || job.IsCancellationRequested ||
+                    !source.Enabled(_config) || GameInProgress()) return;
                 source.Failed = fresh == null;
-                if (fresh == null) return;
-
-                SmartList? previous = source.Get(_config);
-                bool changed = source.CanAffectRoute(_config) &&
-                    (previous == null || !fresh.Domains.SequenceEqual(previous.Domains));
-                RunInStateLock(() => source.Set(_config, fresh));
-                try
-                {
-                    if (changed) await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-                    source.Save(fresh);
-                }
-                catch
-                {
-                    RunInStateLock(() => source.Set(_config, previous));
-                    source.Failed = true;
-                    if (changed && !_disposed) await RestoreSmartRulesAsync().ConfigureAwait(false);
-                }
+                if (fresh == null || source.NeedsReview(source.Get(_config), fresh)) return;
+                await ApplySmartRuleAsync(source, fresh, job.Token).ConfigureAwait(false);
             }
             finally
             {
-                source.Updating = false;
+                if (source.InFlight == job) source.InFlight = null;
                 try { if (!_disposed) NotifyStateChanged(); }
                 finally { _opLock.Release(); }
             }
         }
-        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or InvalidOperationException) { }
+    }
+
+    // Called with the controller lock held for both automatic tightening and
+    // explicit approval. Publish the cache only after the live change succeeds.
+    private async Task ApplySmartRuleAsync(SmartRuleSource source, SmartList fresh, CancellationToken ct)
+    {
+        SmartList? previous = source.Get(_config);
+        bool changed = source.CanAffectRoute(_config) &&
+            (previous == null || !fresh.Domains.SequenceEqual(previous.Domains));
+        RunInStateLock(() => source.Set(_config, fresh));
+        try
+        {
+            if (changed) await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
+            source.Save(fresh);
+            source.ForgetReview();
+            source.Failed = false;
+        }
+        catch
+        {
+            RunInStateLock(() => source.Set(_config, previous));
+            source.Failed = true;
+            if (changed && !_disposed) await RestoreSmartRulesAsync().ConfigureAwait(false);
+            throw new InvalidOperationException(AppLocalization.T("smart.toggleFailed"));
+        }
     }
 
     private async Task RestoreSmartRulesAsync()
     {
         try { await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None).ConfigureAwait(false); }
-        catch { RunInStateLock(() => _lastError = AppLocalization.T("smart.restoreFailed")); }
+        catch
+        {
+            if (_core.IsRunning) await FailClosedAsync().ConfigureAwait(false);
+            RunInStateLock(() => _lastError = AppLocalization.T("smart.restoreFailed"));
+            throw new InvalidOperationException(AppLocalization.T("smart.restoreFailed"));
+        }
     }
 }

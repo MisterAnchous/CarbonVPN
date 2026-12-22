@@ -10,7 +10,7 @@ public sealed record GameChange(string Action, string? Region = null, string[]? 
 
 public sealed record GameStatus(bool Cs2, bool Discord, bool Playing, bool Voice, bool Stalled,
     string? Route, string? Issue, string[] Eligible, string? Primary, bool Priority, bool PriorityFault,
-    long GameBytes, long VoiceBytes);
+    long GameBytes, long VoiceBytes, Dictionary<string, string>? Areas = null);
 
 public sealed record GameScore(string Server, int Replies, int TypicalMs, int WorstMs, int JitterMs, int Spikes,
     bool Suggested = false)
@@ -55,6 +55,34 @@ internal static class GameRoutes
         "eu-west-3" or "us-east-1" or "us-west-2" or "ap-northeast-1" or "ap-southeast-1" or
         "ap-southeast-2" or "sa-east-1";
 
+    // The region filters the VPN exit. The probe location only scores that shortlist.
+    internal static string Area(string code) => code.ToUpperInvariant() switch
+    {
+        "AL" or "AD" or "AT" or "BY" or "BE" or "BA" or "BG" or "HR" or "CY" or "CZ" or "DK"
+        or "EE" or "FI" or "FR" or "DE" or "GR" or "HU" or "IS" or "IE" or "IT" or "LV" or "LI"
+        or "LT" or "LU" or "MT" or "MD" or "MC" or "ME" or "NL" or "MK" or "NO" or "PL" or "PT"
+        or "RO" or "RU" or "RS" or "SK" or "SI" or "ES" or "SE" or "CH" or "UA" or "GB" or "UK"
+        or "AX" or "FO" or "GI" or "IM" or "JE" or "GG" or "SM" or "VA" or "XK" => "eu",
+        "US" or "CA" or "MX" or "CR" or "PA" or "DO" or "GT" or "PR" => "na",
+        "BR" or "CL" or "AR" or "CO" or "PE" or "UY" or "BO" or "EC" or "PY" or "VE" => "sa",
+        "AU" or "NZ" or "FJ" => "oc",
+        "HK" or "JP" or "KR" or "SG" or "TW" or "ID" or "MY" or "TH" or "IN" or "TR" or "GE"
+        or "KZ" or "IL" or "AE" or "VN" or "PH" or "CN" or "AZ" or "AM" or "UZ" or "KG" or "BD"
+        or "PK" or "NP" or "SA" or "BH" or "QA" or "LK" or "MO" => "as",
+        _ => "other"
+    };
+
+    internal static string Probe(string area) => area switch
+    {
+        "eu" => "eu-central-1", "na" => "us-east-1", "sa" => "sa-east-1",
+        "oc" => "ap-southeast-2", "as" => "ap-southeast-1", _ => "eu-central-1"
+    };
+
+    internal static ServerNode[] Shortlist(IEnumerable<ServerNode> eligible, string area, string? current) =>
+        [.. eligible.Where(n => Area(n.CountryCode) == area)
+            .OrderByDescending(n => n.Name == current).ThenBy(n => n.PingMs is > 0 ? n.PingMs : int.MaxValue)
+            .ThenByDescending(n => n.IsGaming).Take(4)];
+
     internal static bool IsCs2(string? process) => string.Equals(process, "cs2.exe", StringComparison.OrdinalIgnoreCase);
     internal static bool IsVoice(string? process) =>
         ZapretBundle.VoiceApps.Contains(process, StringComparer.OrdinalIgnoreCase);
@@ -71,14 +99,18 @@ internal static class GameRoutes
         BackgroundApps.Contains(limit.Process, StringComparer.OrdinalIgnoreCase);
 
     internal static bool ValidSettings(AppConfig config) =>
-        (config.GameServer == null || UserChains.IsLeaf(config.GameServer)) && ValidPriority(config.GamePriority);
+        (config.GameServer == null || UserChains.IsLeaf(config.GameServer)) &&
+        (config.GameRegion == null || config.GameServer != null && config.GameRegion is "eu" or "na" or "sa" or "as" or "oc" or "other") &&
+        ValidPriority(config.GamePriority);
 
     internal static ServerNode[] Eligible(AppConfig config, IReadOnlyList<ServerNode> nodes)
     {
         if (HasOwnRule(config) || UserChains.MainRequiresHop(config, nodes) || !RecoveryPolicy.Valid(config.MainRecovery)) return [];
         var policy = config.MainRecovery;
         var profile = PresetCatalog.ProviderHeuristics.EffectiveDefault;
-        var allowed = nodes.Where(n => UserChains.Eligible(n) && (!policy.Enabled || policy.Allows(n.CountryCode)) &&
+        var scope = RecoveryRoute.Scope(policy, nodes, config.MainSelectionMode == "PinnedServer" ? config.MainPinnedServer : null);
+        var allowed = nodes.Where(n => scope.Contains(n.ProviderId) && (config.HotspotLteMode || !n.IsLte || n.Name == config.MainPinnedServer) &&
+            UserChains.Eligible(n) && (!policy.Enabled || policy.Allows(n.CountryCode)) &&
             !profile.MatchesGamingProtocolViolation(n) && UserChains.CarriesUdp(n, ProtocolCapabilities.Inspect(n)));
         return [.. allowed.GroupBy(n => n.CountryCode).SelectMany(g =>
             g.Where(n => n.IsLte == (config.HotspotLteMode ? g.Any(s => s.IsLte) : g.All(s => s.IsLte))))];

@@ -15,6 +15,22 @@ $requiredFiles = @(
     'CarbonVPN.deps.json', 'CarbonVPN.runtimeconfig.json', 'wwwroot\index.html', 'runtime\mihomo.exe'
 )
 
+function Copy-CarbonDist {
+    & "$env:SystemRoot\System32\robocopy.exe" $releaseDir $distDir /E /IS /IT /IM /XJ /R:3 /W:1 /NFL /NDL /NJH /NJS /NP /XD _work probe_work WebView2 WebView2-Preview profiles updates /XF config.json* subscription.dat* subscription.txt* subscription_* hwid_seed.dat* webdav.dat* ui-preferences.json* update-profiles.check* |
+        ForEach-Object { Write-UpdateLog $_ }
+    if ($LASTEXITCODE -ge 8) {
+        throw "Robocopy failed with code $LASTEXITCODE."
+    }
+}
+
+function Start-CarbonDist {
+    $shell = New-Object -ComObject Shell.Application
+    $hwnd = 0
+    $desktop = $shell.Windows().FindWindowSW(0, 0, 8, [ref]$hwnd, 1)
+    if (!$desktop.Document.Application) { throw 'Desktop unavailable. Open CarbonVPN manually.' }
+    $desktop.Document.Application.ShellExecute($distExe, '--start-on-launch', $distDir, 'open', 1)
+}
+
 function Write-UpdateLog([string]$Message) {
     $line = '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $Message
     Write-Host $line
@@ -90,11 +106,7 @@ try {
     }
 
     Write-UpdateLog '[2/4] Copying release and verifying file hashes.'
-    & "$env:SystemRoot\System32\robocopy.exe" $releaseDir $distDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP |
-        ForEach-Object { Write-UpdateLog $_ }
-    if ($LASTEXITCODE -ge 8) {
-        throw "Robocopy failed with code $LASTEXITCODE."
-    }
+    Copy-CarbonDist
     foreach ($file in $requiredFiles) {
         $hash = (Get-FileHash -LiteralPath (Join-Path $distDir $file)).Hash
         if ($hash -ne $releaseHashes[$file]) {
@@ -103,17 +115,14 @@ try {
     }
 
     Write-UpdateLog '[3/4] Starting the updated CarbonVPN.'
-    $app = Start-Process -FilePath $distExe -ArgumentList '--start-on-launch' -WorkingDirectory $distDir -PassThru
-
+    Start-CarbonDist
     Write-UpdateLog '[4/4] Waiting for CarbonVPN-TUN.'
     $deadline = (Get-Date).AddSeconds(35)
     do {
-        if ($app.HasExited) {
-            throw "CarbonVPN exited during startup (code $($app.ExitCode))."
-        }
+        $app = Get-Process -Name CarbonVPN -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $distExe }
         $adapter = Get-NetAdapter -Name 'CarbonVPN-TUN' -ErrorAction SilentlyContinue |
             Where-Object { $_.Status -eq 'Up' }
-        if ($adapter) {
+        if ($app -and $adapter) {
             Write-UpdateLog 'Update complete. CarbonVPN-TUN is Up.'
             exit 0
         }

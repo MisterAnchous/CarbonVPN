@@ -5,7 +5,7 @@ export const regions = ['eu-central-1', 'eu-west-1', 'eu-west-2', 'eu-west-3', '
 export const journalRegions = [...regions, 'moscow', 'stockholm', 'warsaw'] as const;
 
 export interface GameStatus {
-  cs2: boolean; discord: boolean; playing: boolean; voice: boolean; stalled: boolean;
+  areas?: Record<string, string>; cs2: boolean; discord: boolean; playing: boolean; voice: boolean; stalled: boolean;
   route?: string; issue?: string; eligible: string[]; primary?: string;
   priority: boolean; priorityFault: boolean; gameBytes: number; voiceBytes: number;
 }

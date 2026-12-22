@@ -10,7 +10,9 @@ param(
     [string]$SetupPath,
     [string]$ExpectedSetupSha256,
     [string]$UpgradeSetupPath,
+    [string]$ExpectedUpgradeSha256,
     [string]$RollbackSetupPath,
+    [string]$ExpectedRollbackSha256,
     [string]$DhcpAdapter,
     [ValidateSet('Quick','BeforeReboot','AfterReboot')][string]$Phase = 'Quick',
     [switch]$PauseForTransitions,
@@ -106,16 +108,33 @@ function Assert-WfpState([bool]$enabled) {
 }
 
 function Assert-WfpDump([string]$xml, [bool]$enabled) {
-    if ($xml -notmatch '<filterKey>') { throw 'Incomplete WFP dump.' }
-    foreach ($key in '43e01f36-7d23-4cc3-9a2e-b6949be135a1','16640801-3c2a-4f85-8666-6e1c44dcdab9') {
+    $document = [xml]$xml
+    $filters = @($document.SelectNodes("//*[local-name()='filterKey']/.."))
+    if (!$filters.Count) { throw 'Incomplete WFP dump.' }
+    $provider = '43e01f36-7d23-4cc3-9a2e-b6949be135a1'
+    $layer = '16640801-3c2a-4f85-8666-6e1c44dcdab9'
+    foreach ($key in $provider,$layer) {
         if (($xml -match $key) -ne $enabled) { throw "Unexpected Guard WFP object state ($key)." }
     }
     if ($xml -match 'CarbonVPN [^<]*Dynamic') { throw 'Stray dynamic permits.' }
     foreach ($lifetime in 'Persistent','Boot') {
+        $flag = if ($lifetime -eq 'Boot') { 'FWPM_FILTER_FLAG_BOOTTIME' } else { 'FWPM_FILTER_FLAG_PERSISTENT' }
         foreach ($direction in 'In','Out') {
+            $operation = if ($direction -eq 'In') { 'RECV_ACCEPT' } else { 'CONNECT' }
             foreach ($family in 'IPv4','IPv6') {
-                $block = "CarbonVPN [^<]*$lifetime [^<]*Block [^<]*$direction [^<]*$family"
-                if (($xml -match $block) -ne $enabled) { throw "Unexpected $lifetime block ($direction $family)." }
+                $block = "^CarbonVPN .*?$lifetime .*?Block .*?$direction .*?$family$"
+                $matching = @($filters | Where-Object { $_.displayData.name -match $block })
+                if ($matching.Count -ne [int]$enabled) { throw "Unexpected $lifetime block ($direction $family)." }
+                if (!$enabled) { continue }
+                $filter = $matching[0]
+                $expectedLayer = "FWPM_LAYER_ALE_AUTH_$($operation)_V$($family[-1])"
+                $flags = $filter.SelectSingleNode("*[local-name()='flags']").InnerText
+                if ($filter.action.type -ne 'FWP_ACTION_BLOCK' -or $filter.layerKey -ne $expectedLayer -or
+                    $filter.providerKey -notmatch $provider -or $filter.subLayerKey -notmatch $layer -or
+                    $flags -notmatch $flag -or $flags -match 'DISABLED' -or
+                    $filter.SelectNodes("*[local-name()='filterCondition']/*").Count -ne 0) {
+                    throw "Inactive or incorrect $lifetime block ($direction $family)."
+                }
             }
         }
     }
@@ -133,15 +152,18 @@ function Invoke-TestAgent([string]$mode) {
     if ($child.ExitCode -ne 0) { throw "Guard failed ($mode), code $($child.ExitCode)." }
 }
 
-function Invoke-SilentSetup([string]$installerPath, [string]$expectedSha256) {
+function Confirm-SetupHash([string]$installerPath, [string]$expectedSha256) {
     $setup = Get-Item -LiteralPath $installerPath
     if ($setup.Name -notlike 'CarbonVPN-Setup-*-win-x64.exe') { throw 'Expected a CarbonVPN x64 Setup.' }
-    if ($expectedSha256) {
-        $actualHash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash
-        if ($actualHash -ne $expectedSha256.Trim().ToUpperInvariant()) {
-            throw "Setup SHA-256 mismatch: expected $expectedSha256, got $actualHash."
-        }
+    if ($expectedSha256 -notmatch '^[a-f0-9]{64}$') { throw 'Setup SHA-256 required.' }
+    if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash -ne $expectedSha256) {
+        throw 'Setup SHA-256 mismatch.'
     }
+    return $setup
+}
+
+function Invoke-SilentSetup([string]$installerPath, [string]$expectedSha256) {
+    $setup = Confirm-SetupHash $installerPath $expectedSha256
     $child = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -PassThru -Wait
     if ($child.ExitCode -ne 0) { throw "Setup failed ($($child.ExitCode))." }
 }
@@ -278,13 +300,13 @@ function Invoke-LockedChecks {
     Add-MatrixResult 'PrepareUpdateAndResume' 'PASS' 'Service stopped/resumed cleanly while persistent WFP lock remained intact.'
 
     if ($UpgradeSetupPath) {
-        Invoke-SilentSetup $UpgradeSetupPath ''
+        Invoke-SilentSetup $UpgradeSetupPath $ExpectedUpgradeSha256
         Assert-ServiceState 1
         Assert-WfpState $true
         Assert-Locked
         Add-MatrixResult 'InPlaceUpgradeUnderGuard' 'PASS' "Upgraded from $UpgradeSetupPath with Guard active."
         if ($RollbackSetupPath) {
-            Invoke-SilentSetup $RollbackSetupPath ''
+            Invoke-SilentSetup $RollbackSetupPath $ExpectedRollbackSha256
             Assert-ServiceState 1
             Assert-WfpState $true
             Assert-Locked
@@ -341,6 +363,10 @@ function Assert-NewBoot($record) {
     }
 }
 
+if ($RollbackSetupPath -and !$UpgradeSetupPath) { throw 'Rollback requires an upgrade package.' }
+if ($SetupPath) { [void](Confirm-SetupHash $SetupPath $ExpectedSetupSha256) }
+if ($UpgradeSetupPath) { [void](Confirm-SetupHash $UpgradeSetupPath $ExpectedUpgradeSha256) }
+if ($RollbackSetupPath) { [void](Confirm-SetupHash $RollbackSetupPath $ExpectedRollbackSha256) }
 if ($Phase -eq 'AfterReboot') {
     if ($SetupPath -or -not [IO.File]::Exists($marker)) { throw 'Missing BeforeReboot marker or unexpected Setup.' }
     Assert-NewBoot ([IO.File]::ReadAllText($marker) | ConvertFrom-Json)

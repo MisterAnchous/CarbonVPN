@@ -43,7 +43,9 @@ internal sealed class DiagnosticReports(VpnController controller, string directo
         if (preview) return;
         _previous = null;
         _start = Stopwatch.GetTimestamp();
-        _session = new ReportSession(_store, client, controller.GetSnapshot, controller.GetReportProxyPort);
+        controller.SetReportTransportEnabled(true);
+        _session = new ReportSession(_store, client, controller.GetSnapshot, controller.GetReportProxyPort,
+            controller.VerifyReportRouteAsync);
         controller.TrayStateChanged += State;
         controller.ConnectionProgress += Progress;
         try
@@ -109,6 +111,7 @@ internal sealed class DiagnosticReports(VpnController controller, string directo
     {
         var session = Interlocked.Exchange(ref _session, null);
         if (session is null) return;
+        controller.SetReportTransportEnabled(false);
         controller.TrayStateChanged -= State;
         controller.ConnectionProgress -= Progress;
         try

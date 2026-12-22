@@ -27,7 +27,7 @@ public sealed partial class VpnController
             running == 0 && view.State == "running" ? "stopped" : view.State;
         return new(state, _config.ZapretPreference, running,
             conflicts, view.Installed, usable, view.Video, view.Voice,
-            view.Revision, _config.ZapretCatalog?.CanRollback == true);
+            view.Revision, _config.ZapretCatalog?.CanRollback == true, _config.ZapretPendingAction);
     }
 
     public Task<AppStateSnapshot> ChangeZapretAsync(ZapretChange change, CancellationToken ct = default)
@@ -48,9 +48,20 @@ public sealed partial class VpnController
 
     private async Task<AppStateSnapshot> RunZapretAsync(ZapretChange change, CancellationToken ct)
     {
-        if (!await _zapretGate.WaitAsync(0, ct).ConfigureAwait(false)) return GetSnapshot();
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(_lifecycleCts.Token, ct);
         limit.CancelAfter(TimeSpan.FromSeconds(change.Action == "install" ? 65 : 28));
+        if (!await _zapretGate.WaitAsync(0, ct).ConfigureAwait(false))
+        {
+            if (change.Action is not ("disable" or "remove"))
+            {
+                var snapshot = GetSnapshot();
+                if (snapshot.Zapret is { State: "off" or "ready" } previous)
+                    snapshot.Zapret = previous with { State = "checking" };
+                return snapshot;
+            }
+            BackgroundChecks.Cancel(Volatile.Read(ref _zapretAction));
+            await _zapretGate.WaitAsync(limit.Token).ConfigureAwait(false);
+        }
         Volatile.Write(ref _zapretAction, limit);
         try
         {
@@ -60,9 +71,19 @@ public sealed partial class VpnController
         {
             if (!_disposed)
                 _zapretView = _zapretView with { State = ex is ZapretRollbackException ? "rollbackFailed" :
-                    change.Action == "install" ? "installFailed" :
+                    limit.IsCancellationRequested ? "cancelled" :
+                    ex is ZapretServiceException service ? service.State :
+                    change.Action is "install" or "status" or "disable" or "remove" ? ex switch
+                    {
+                        IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException
+                            or InvalidOperationException => "serviceFailed",
+                        _ when change.Action != "install" => "failed",
+                        HttpRequestException => "downloadFailed",
+                        ZapretVerificationException => "verifyFailed",
+                        _ => "installFailed"
+                    } :
                     change.Action is "update" or "rollback" ? "catalogFailed" :
-                    limit.IsCancellationRequested ? "cancelled" : "failed" };
+                    "failed" };
         }
         finally
         {
@@ -79,6 +100,11 @@ public sealed partial class VpnController
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (_config.ZapretPendingAction != null && action is not ("disable" or "remove"))
+            {
+                _zapretView = _zapretView with { State = "stopFailed" };
+                return;
+            }
             var catalog = _config.ZapretCatalog ?? ZapretCatalog.BuiltIn;
             if (action is "update" or "rollback")
             {
@@ -90,11 +116,23 @@ public sealed partial class VpnController
             }
             if (action is "disable" or "remove")
             {
-                // Remove the opt-in DIRECT exception even if the driver or pipe stopped responding.
-                await RevokeZapretRoutesAsync().ConfigureAwait(false);
-                if (_config.ZapretPreference != 0) SaveSetting(c => c.ZapretPreference = 0);
-                await ZapretService.CommandAsync(action == "remove" ? CoreCommand.ZapretRemove : CoreCommand.ZapretStop,
-                    0, ct).ConfigureAwait(false);
+                // Keep the last confirmed choice visible until the service acknowledges.
+                // Persist the withdrawal separately so a lost reply cannot re-enable it on startup.
+                try
+                {
+                    if (_config.ZapretPendingAction != action) SaveSetting(c => c.ZapretPendingAction = action);
+                }
+                catch
+                {
+                    RunInStateLock(() => _config.ZapretPendingAction = action);
+                    throw;
+                }
+                finally
+                {
+                    try { await RevokeZapretRoutesAsync().ConfigureAwait(false); }
+                    finally { await StopZapretAsync(action == "remove", ct).ConfigureAwait(false); }
+                }
+                SaveSetting(c => { c.ZapretPreference = 0; c.ZapretPendingAction = null; });
                 _zapretView = new("off", action != "remove" && _zapretView.Installed, Revision: _zapretView.Revision);
                 return;
             }
@@ -136,7 +174,10 @@ public sealed partial class VpnController
         if (action == "install")
         {
             NotifyStateChanged();
-            await ZapretService.InstallAsync(ct).ConfigureAwait(false);
+            // The first snapshot after restart may predate the service inventory.
+            var status = await ZapretService.CommandAsync(CoreCommand.ZapretStatus, 0, ct).ConfigureAwait(false);
+            if (status.Mode != 0) throw new ZapretServiceException("BUSY");
+            if (!status.Installed) await ZapretService.InstallAsync(GetRunningMixedPortOrNull(), ct).ConfigureAwait(false);
             _zapretView = _zapretView with { State = "ready", Installed = true };
             return;
         }
@@ -154,7 +195,7 @@ public sealed partial class VpnController
                 {
                     _zapretView = _zapretView with { State = "testing", Video = null, Voice = null };
                     NotifyStateChanged();
-                    (video, voice) = await ZapretService.TestAsync(effective, ct).ConfigureAwait(false);
+                    (video, voice) = await ZapretService.TestAsync(effective, GetRunningMixedPortOrNull(), ct).ConfigureAwait(false);
                     if (action == "auto" && (video == false || voice == false)) continue;
                 }
 
@@ -191,7 +232,7 @@ public sealed partial class VpnController
                     try
                     {
                         await RevokeZapretRoutesAsync().ConfigureAwait(false);
-                        try { await ZapretService.CommandAsync(CoreCommand.ZapretStop, 0, cleanup.Token).ConfigureAwait(false); }
+                        try { await StopZapretAsync(false, cleanup.Token).ConfigureAwait(false); }
                         catch { /* Report the rollback failure below. */ }
                     }
                     finally { _opLock.Release(); }
@@ -199,6 +240,13 @@ public sealed partial class VpnController
                 }
             }
         }
+    }
+
+    private async Task StopZapretAsync(bool remove, CancellationToken ct)
+    {
+        var result = await ZapretService.CommandAsync(remove ? CoreCommand.ZapretRemove : CoreCommand.ZapretStop,
+            0, ct).ConfigureAwait(false);
+        if (result.Mode != 0 || remove && result.Installed) throw new ZapretServiceException("COMPONENT_STOP");
     }
 
     private sealed class ZapretRollbackException : Exception;
@@ -215,7 +263,7 @@ public sealed partial class VpnController
             _zapretView = _zapretView with { Installed = active.Installed };
             if (active.Mode != target) await RevokeZapretRoutesAsync().ConfigureAwait(false);
             if (active.Mode != target && active.Mode != 0)
-                await ZapretService.CommandAsync(CoreCommand.ZapretStop, 0, ct).ConfigureAwait(false);
+                await StopZapretAsync(false, ct).ConfigureAwait(false);
             if (target != 0 && active.Mode != target)
                 active = await ZapretService.CommandAsync(CoreCommand.ZapretStart, target, ct).ConfigureAwait(false);
             if (target != 0 && (active.Mode != target || !active.Installed)) throw new InvalidDataException();
@@ -259,17 +307,19 @@ public sealed partial class VpnController
         try
         {
             var status = await ZapretService.CommandAsync(CoreCommand.ZapretStatus, 0, ct).ConfigureAwait(false);
-            if (status.Mode != expected || permitted != expected)
+            if (status.Mode != expected || permitted != expected || expected != 0 && !status.Installed)
             {
                 // A lost process or a newly overlapping tunnel revokes the exception.
                 await RevokeZapretRoutesAsync().ConfigureAwait(false);
                 if (status.Mode != 0)
-                    await ZapretService.CommandAsync(CoreCommand.ZapretStop, 0, ct).ConfigureAwait(false);
-                if (permitted != 0 && status.Mode == expected)
+                    await StopZapretAsync(false, ct).ConfigureAwait(false);
+                if (permitted != 0 && status.Installed && status.Mode == expected)
                 {
                     var narrowed = await ZapretService.CommandAsync(CoreCommand.ZapretStart, permitted, ct).ConfigureAwait(false);
-                    if (narrowed.Mode != permitted) throw new InvalidOperationException();
+                    if (!narrowed.Installed || narrowed.Mode != permitted) throw new InvalidOperationException();
                     await SetZapretRoutesAsync(permitted, ct).ConfigureAwait(false);
+                    _zapretView = new("running", true, Revision: _zapretView.Revision);
+                    return;
                 }
                 _zapretView = new(permitted != expected ? "conflict" : "stopped", status.Installed, Revision: _zapretView.Revision);
             }
@@ -279,7 +329,19 @@ public sealed partial class VpnController
         }
         catch when (expected != 0 && !_disposed)
         {
-            await RevokeZapretRoutesAsync().ConfigureAwait(false);
+            try { await RevokeZapretRoutesAsync().ConfigureAwait(false); }
+            finally
+            {
+                try
+                {
+                    using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await StopZapretAsync(false, cleanup.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // Preserve the original failure (for example ZapretRollbackException).
+                }
+            }
             throw;
         }
     }
@@ -301,7 +363,8 @@ public sealed partial class VpnController
                         var before = _zapretView;
                         try { await CheckZapretAsync(false, ct).ConfigureAwait(false); }
                         catch (Exception e) when (!ct.IsCancellationRequested)
-                        { _zapretView = before with { State = e is ZapretRollbackException ? "rollbackFailed" : "stopped" }; }
+                        { _zapretView = before with { State = e is ZapretRollbackException ? "rollbackFailed" :
+                            e is ZapretServiceException service ? service.State : "serviceFailed", Video = null, Voice = null }; }
                         if (_zapretView != before) NotifyStateChanged();
                     }
                     finally { _opLock.Release(); }

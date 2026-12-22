@@ -52,6 +52,17 @@ public sealed record ProtocolCapabilities
         Chains = SupportsChains
     };
 
+    internal string? Incompatibility => this switch
+    {
+        { HasVision: true, SupportsVision: false } => "incompatible_vision_transport",
+        { HasXhttp: true, SupportsXhttp: false } => "unsupported_transport:xhttp",
+        { HasReality: true, SupportsReality: false } => "unsupported_reality",
+        { HasSmux: true, SupportsSmux: false } => "incompatible_multiplex",
+        { HasEch: true, SupportsEch: false } => "unsupported_ech",
+        { HasTlsFragment: true, SupportsTlsFragment: false } => "unsupported_tls_fragment",
+        _ => null
+    };
+
     public static ProtocolCapabilities Inspect(ServerNode node)
     {
         ArgumentNullException.ThrowIfNull(node);
@@ -178,6 +189,21 @@ public sealed record ProtocolCapabilities
             ("sudoku", "ws" or "http") => true,
             ("snell", "obfs") => true,
             _ => false
+        };
+    }
+
+    // Predict the pinned core's actual adapter after per-node settings.
+    // Game and chain eligibility still requires the source to opt in to UDP.
+    internal static bool TcpOnlyAdapter(Dictionary<string, object?> proxy)
+    {
+        if (MapOf(proxy, "smux") is { } mux && IsTruthy(mux.GetValueOrDefault("enabled")) &&
+            !IsTruthy(mux.GetValueOrDefault("only-tcp"))) return false;
+        return proxy.GetValueOrDefault("type") switch
+        {
+            "http" or "ssh" => true,
+            "hysteria" or "hysteria2" or "tuic" or "openvpn" or "shadowquic" or "sudoku" => false,
+            "masque" when proxy.GetValueOrDefault("network") is "h3-l4proxy" => true,
+            _ => !IsTruthy(proxy.GetValueOrDefault("udp"))
         };
     }
 
@@ -458,8 +484,9 @@ public sealed record ProtocolCapabilities
     private static string? TextOf(Dictionary<string, object?>? dict, string key) =>
         dict?.GetValueOrDefault(key)?.ToString()?.Trim();
 
-    private static bool IsTruthy(object? value) => value switch
+    internal static bool IsTruthy(object? value) => value switch
     {
+        System.Text.Json.JsonElement element => IsTruthy(element.ToString()),
         bool b => b,
         int i => i != 0,
         long l => l != 0,

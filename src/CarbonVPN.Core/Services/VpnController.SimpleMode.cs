@@ -20,14 +20,14 @@ public sealed partial class VpnController
             throw new ArgumentException(AppLocalization.T("recovery.invalid"));
         draft.SimpleMode = request.Enabled;
         if (!request.Enabled) return entries;
-        if (!entries.Any(e => e.Profile.Enabled && e.Nodes.Count > 0))
+        if (!entries.Any(e => e.CanRoute && e.Nodes.Count > 0))
             throw new InvalidOperationException(AppLocalization.T("sub.emptyListHint"));
         // --start-on-launch starts the saved mode. The wizard explicitly
         // offers to connect the main VPN even from a tunnels-only session.
         if (request.Express || request.Autostart == true) draft.MainVpnEnabled = true;
         if (request.Express)
         {
-            if (!UserChains.MainRequiresHop(draft, entries.Where(e => e.Profile.Enabled).SelectMany(e => e.Nodes)))
+            if (!UserChains.MainRequiresHop(draft, entries.Where(e => e.CanRoute).SelectMany(e => e.Nodes)))
                 draft.MainRecovery = draft.MainRecovery with { Enabled = true };
         }
         else
@@ -74,9 +74,11 @@ public sealed partial class VpnController
             await _opLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (!request.Enabled)
+                // A view change must work before import and while a source is unavailable.
+                // Keep it independent of the legacy express setup and routing transaction.
+                if (!request.Enabled || request is { Express: false, Autostart: null, AutoUpdate: null, Recovery: null, RuDirect: null })
                 {
-                    if (_config.SimpleMode) SaveSetting(c => c.SimpleMode = false);
+                    if (_config.SimpleMode != request.Enabled) SaveSetting(c => c.SimpleMode = request.Enabled);
                     return EmitState();
                 }
                 var draft = SubscriptionCoordinator.CopyConfig(_config);
@@ -98,6 +100,7 @@ public sealed partial class VpnController
                 bool enable = request.Express || (request.Autostart ?? before.IsCurrent);
                 bool change = enable != before.IsCurrent;
                 bool attempted = false;
+                if (!enable && draft.AppMaintenance == "boot") draft.AppMaintenance = "prepare";
                 if (change && before.Status is not ("off" or "current"))
                     throw new InvalidOperationException(AppLocalization.T("autostart.conflict"));
                 try
@@ -138,6 +141,7 @@ public sealed partial class VpnController
                     }
                     throw;
                 }
+                if (!enable) _updates.CancelSchedule();
                 if (queueRule) QueueSmartUpdate(_ruDirect);
                 RescheduleBackgroundMaintenance();
                 WakeRecovery();

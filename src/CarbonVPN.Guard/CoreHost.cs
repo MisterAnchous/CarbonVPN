@@ -23,6 +23,10 @@ internal sealed partial class CoreHost : IDisposable
     private const int JobObjectExtendedLimitInformationClass = 9;
 
     private readonly object _gate = new();
+    // Serialize replacements through cleanup, including the config file.
+    // Component I/O has independent ownership and must not stall core health.
+    private readonly object _commands = new();
+    private readonly object _components = new();
     private readonly List<string> _recentOutput = [];
     private readonly string _coreExePath;
     private readonly string _workDir;
@@ -43,7 +47,7 @@ internal sealed partial class CoreHost : IDisposable
     private int _lastUnexpectedOwnerPid;
     private int? _lastUnexpectedExitCode;
     private string? _lastUnexpectedLogs;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     internal CoreHost(
         string coreExePath,
@@ -94,28 +98,30 @@ internal sealed partial class CoreHost : IDisposable
 
     internal void CheckHealth()
     {
-        DetachedCoreResources? detached = null;
-        Action? callback = null;
-        lock (_gate)
+        if (Monitor.TryEnter(_commands))
         {
-            if (_disposed)
-            {
-                return;
-            }
-
-            detached = CheckHealthLocked();
-            CheckZapretLocked();
-            if (detached is not null)
-            {
-                callback = _onCoreStopped;
-            }
+            try { CheckCoreHealth(); }
+            finally { Monitor.Exit(_commands); }
         }
-
-        if (detached is not null)
+        if (Monitor.TryEnter(_components))
         {
-            CleanupDetachedResources(detached);
-            callback?.Invoke();
+            try { if (!_disposed) CheckZapretLocked(); }
+            finally { Monitor.Exit(_components); }
         }
+    }
+
+    private void CheckCoreHealth()
+    {
+        DetachedCoreResources? detached;
+        lock (_gate) detached = _disposed ? null : CheckHealthLocked();
+        if (detached != null) FinishDetach(detached);
+    }
+
+    private void FinishDetach(DetachedCoreResources detached)
+    {
+        // Revoke permits before waiting for a process to exit, outside _gate.
+        try { _onCoreStopped?.Invoke(); }
+        finally { CleanupDetachedResources(detached); }
     }
 
     internal CoreIpcResponse HandleRequest(CoreClientIdentity client, CoreIpcRequest request)
@@ -131,108 +137,48 @@ internal sealed partial class CoreHost : IDisposable
                 ErrorMessage: AppLocalization.F("core.host.unsupportedVersion", request.Version));
         }
 
-        DetachedCoreResources? healthDetached = null;
-        DetachedCoreResources? cmdDetached = null;
-        Action? stopCallback = null;
-        CoreIpcResponse response;
-
-        lock (_gate)
+        static CoreIpcResponse Stopping() => new(false, "STOPPING", AppLocalization.T("core.host.stopping"));
+        if (request.Command is CoreCommand.ZapretStatus or CoreCommand.ZapretInstall or
+            CoreCommand.ZapretStart or CoreCommand.ZapretStop or CoreCommand.ZapretRemove)
         {
-            if (_disposed)
+            lock (_components) return _disposed ? Stopping() : HandleZapretLocked(client, request);
+        }
+
+        if (request.FileBytes != null || request.Component != 0 || request.ZapretMode != 0)
+            return new(false, "INVALID_COMMAND");
+        lock (_commands)
+        {
+            if (_disposed) return Stopping();
+            CheckCoreHealth();
+            DetachedCoreResources? detached = null;
+            if (request.Command == CoreCommand.StartCore)
             {
-                return new CoreIpcResponse(
-                    Ok: false,
-                    ErrorCode: "STOPPING",
-                    ErrorMessage: AppLocalization.T("core.host.stopping"));
+                if (ValidateStart(client, request) is { } error) return error;
+                lock (_gate)
+                    if (_process != null) detached = DetachCoreLocked(intentional: true);
+                if (detached != null) FinishDetach(detached);
+                detached = null;
             }
 
-            healthDetached = CheckHealthLocked();
-            if (healthDetached is not null)
+            CoreIpcResponse response;
+            lock (_gate)
             {
-                stopCallback = _onCoreStopped;
+                response = request.Command switch
+                {
+                    CoreCommand.Status => HandleStatusLocked(client),
+                    CoreCommand.StartCore => HandleStartCoreLocked(client, request),
+                    CoreCommand.WriteConfig => HandleWriteConfigLocked(client, request),
+                    CoreCommand.StopCore => HandleStopCoreLocked(client, out detached),
+                    _ => new CoreIpcResponse(false, "INVALID_COMMAND", AppLocalization.T("core.host.unknownCommand"))
+                };
             }
-
-            // For StartCore when replacing an existing core owned by the same client,
-            // detach and clean up the old process outside lock (_gate) before starting the new one.
-            if (request.Command == CoreCommand.StartCore &&
-                _process is not null &&
-                !SafeHasExited(_process) &&
-                !(_ownerProcess is not null && !SafeHasExited(_ownerProcess) && _ownerPid != client.ProcessId))
-            {
-                cmdDetached = DetachCoreLocked(intentional: true);
-                stopCallback = _onCoreStopped;
-            }
+            if (detached != null) FinishDetach(detached);
+            return response;
         }
-
-        if (healthDetached is not null)
-        {
-            CleanupDetachedResources(healthDetached);
-        }
-
-        if (cmdDetached is not null)
-        {
-            CleanupDetachedResources(cmdDetached);
-            cmdDetached = null;
-        }
-
-        lock (_gate)
-        {
-            if (_disposed)
-            {
-                return new CoreIpcResponse(
-                    Ok: false,
-                    ErrorCode: "STOPPING",
-                    ErrorMessage: AppLocalization.T("core.host.stopping"));
-            }
-
-            response = request.Command switch
-            {
-                CoreCommand.Status => HandleStatusLocked(client),
-                CoreCommand.StartCore => HandleStartCoreLocked(client, request),
-                CoreCommand.WriteConfig => HandleWriteConfigLocked(client, request),
-                CoreCommand.StopCore => HandleStopCoreLocked(client, out cmdDetached, ref stopCallback),
-                CoreCommand.ZapretStatus or CoreCommand.ZapretFile or CoreCommand.ZapretStart or
-                    CoreCommand.ZapretStop or CoreCommand.ZapretRemove => HandleZapretLocked(client, request),
-                _ => new CoreIpcResponse(
-                    Ok: false,
-                    ErrorCode: "INVALID_COMMAND",
-                    ErrorMessage: AppLocalization.T("core.host.unknownCommand"))
-            };
-        }
-
-        if (cmdDetached is not null)
-        {
-            CleanupDetachedResources(cmdDetached);
-        }
-
-        stopCallback?.Invoke();
-        return response;
     }
 
-    private CoreIpcResponse HandleStatusLocked(CoreClientIdentity client)
-    {
-        bool running = _process is not null && !SafeHasExited(_process);
-        bool owned = running && _ownerPid == client.ProcessId && _ownerProcess is not null && !SafeHasExited(_ownerProcess);
-        int? lastExit = !running && _lastUnexpectedOwnerPid == client.ProcessId ? _lastUnexpectedExitCode : null;
-        string? recentLogs = owned
-            ? GetRecentLogs()
-            : (!running && _lastUnexpectedOwnerPid == client.ProcessId ? _lastUnexpectedLogs : null);
-
-        return new CoreIpcResponse(
-            Ok: true,
-            ProtocolVersion: CoreProtocol.Version,
-            CoreRunning: running,
-            CorePid: owned ? _process!.Id : 0,
-            ConfigPath: owned ? _activeConfigPath : null,
-            OwnedByCaller: owned,
-            WfpGuardEnabled: _isWfpGuardEnabled(),
-            LastExitCode: lastExit,
-            RecentLogs: recentLogs);
-    }
-
-    private CoreIpcResponse HandleStartCoreLocked(
-        CoreClientIdentity client,
-        CoreIpcRequest request)
+    // _commands keeps the existing owner and session stable during validation.
+    private CoreIpcResponse? ValidateStart(CoreClientIdentity client, CoreIpcRequest request)
     {
         if (!CoreYamlValidator.Validate(request.Yaml, request.ApiPort, request.ApiSecret, out string? yamlError))
         {
@@ -274,6 +220,34 @@ internal sealed partial class CoreHost : IDisposable
                 ErrorMessage: AppLocalization.T("core.host.coreExeUntrusted"));
         }
 
+        return null;
+    }
+
+    private CoreIpcResponse HandleStatusLocked(CoreClientIdentity client)
+    {
+        bool running = _process is not null && !SafeHasExited(_process);
+        bool owned = running && _ownerPid == client.ProcessId && _ownerProcess is not null && !SafeHasExited(_ownerProcess);
+        int? lastExit = !running && _lastUnexpectedOwnerPid == client.ProcessId ? _lastUnexpectedExitCode : null;
+        string? recentLogs = owned
+            ? GetRecentLogs()
+            : (!running && _lastUnexpectedOwnerPid == client.ProcessId ? _lastUnexpectedLogs : null);
+
+        return new CoreIpcResponse(
+            Ok: true,
+            ProtocolVersion: CoreProtocol.Version,
+            CoreRunning: running,
+            CorePid: owned ? _process!.Id : 0,
+            ConfigPath: owned ? _activeConfigPath : null,
+            OwnedByCaller: owned,
+            WfpGuardEnabled: _isWfpGuardEnabled(),
+            LastExitCode: lastExit,
+            RecentLogs: recentLogs);
+    }
+
+    private CoreIpcResponse HandleStartCoreLocked(
+        CoreClientIdentity client,
+        CoreIpcRequest request)
+    {
         Process? ownerProc = null;
         Process? proc = null;
         IntPtr job = IntPtr.Zero;
@@ -452,8 +426,7 @@ internal sealed partial class CoreHost : IDisposable
 
     private CoreIpcResponse HandleStopCoreLocked(
         CoreClientIdentity client,
-        out DetachedCoreResources? detached,
-        ref Action? stopCallback)
+        out DetachedCoreResources? detached)
     {
         detached = null;
         if (_process is null)
@@ -481,7 +454,6 @@ internal sealed partial class CoreHost : IDisposable
         }
 
         detached = DetachCoreLocked(intentional: true);
-        stopCallback = _onCoreStopped;
         return new CoreIpcResponse(
             Ok: true,
             ProtocolVersion: CoreProtocol.Version,
@@ -514,29 +486,21 @@ internal sealed partial class CoreHost : IDisposable
 
     private void OnCoreProcessExited(Process exitedProc)
     {
-        DetachedCoreResources? detached = null;
-        Action? callback = null;
-        lock (_gate)
+        // Do not wait on Process.Dispose inside the Exited callback.
+        _ = Task.Run(() =>
         {
-            if (_disposed || _intentionalStop || !ReferenceEquals(_process, exitedProc))
+            lock (_commands)
             {
-                return;
+                DetachedCoreResources detached;
+                lock (_gate)
+                {
+                    if (_disposed || _intentionalStop || !ReferenceEquals(_process, exitedProc)) return;
+                    RecordUnexpectedExitLocked(exitedProc);
+                    detached = DetachCoreLocked(intentional: false);
+                }
+                FinishDetach(detached);
             }
-
-            RecordUnexpectedExitLocked(exitedProc);
-            detached = DetachCoreLocked(intentional: false);
-            callback = _onCoreStopped;
-        }
-
-        if (detached is not null)
-        {
-            // Dispose off the Exited callback thread so Process.Dispose never waits on itself.
-            _ = Task.Run(() =>
-            {
-                CleanupDetachedResources(detached);
-                callback?.Invoke();
-            });
-        }
+        });
     }
 
     private void RecordUnexpectedExitLocked(Process exitedProc)
@@ -697,26 +661,15 @@ internal sealed partial class CoreHost : IDisposable
 
     public void Dispose()
     {
-        DetachedCoreResources? detached = null;
-        Action? callback = null;
-        lock (_gate)
+        lock (_commands)
         {
-            if (_disposed)
-            {
-                return;
-            }
-
+            if (_disposed) return;
             _disposed = true;
-            StopZapretLocked();
-            if (_process is not null)
-            {
-                callback = _onCoreStopped;
-            }
-            detached = DetachCoreLocked(intentional: true);
+            DetachedCoreResources? detached;
+            lock (_gate) detached = _process == null ? null : DetachCoreLocked(intentional: true);
+            if (detached != null) FinishDetach(detached);
         }
-
-        CleanupDetachedResources(detached);
-        callback?.Invoke();
+        lock (_components) StopZapretLocked();
 
         if (_cleanupWorkDirOnDispose)
         {

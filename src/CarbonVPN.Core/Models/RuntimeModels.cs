@@ -30,6 +30,7 @@ public sealed class TunnelRuntimeStatus
     public string TunnelId { get; set; } = string.Empty;
     public string EffectiveTarget { get; set; } = string.Empty;
     public int? PingMs { get; set; }
+    public bool IsDirect { get; set; }
     public bool IsBlockedKillSwitch { get; set; }
     public string? Warning { get; set; }
     public int ActiveConnectionsCount { get; set; }
@@ -39,6 +40,7 @@ public sealed class TunnelRuntimeStatus
         TunnelId = TunnelId,
         EffectiveTarget = EffectiveTarget,
         PingMs = PingMs,
+        IsDirect = IsDirect,
         IsBlockedKillSwitch = IsBlockedKillSwitch,
         Warning = Warning,
         ActiveConnectionsCount = ActiveConnectionsCount
@@ -73,11 +75,15 @@ public sealed class RunningAppInfo
     public string? IconBase64 { get; set; }
 }
 
+public sealed record UpdatePackage(string Version, string Sha256);
+
 public sealed class AppUpdateInfo
 {
     public string CurrentVersion { get; set; } = "2.1.4";
     public string? LatestVersion { get; set; }
     public bool UpdateAvailable { get; set; }
+    public bool InstallAtBoot { get; set; }
+    public bool BootInstallAttempted { get; set; }
     public string Status { get; set; } = "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "verifying" | "ready" | "installing" | "error"
     public int? DownloadProgress { get; set; }
     public long DownloadedBytes { get; set; }
@@ -101,6 +107,7 @@ public sealed class AppUpdateInfo
     public string? ReleaseNotes { get; set; }
     public DateTimeOffset? PublishedAt { get; set; }
     public DateTimeOffset? CheckedAt { get; set; }
+    public bool CheckUnavailable { get; set; }
     public string? Error { get; set; }
 
     public AppUpdateInfo Clone() => new()
@@ -108,6 +115,8 @@ public sealed class AppUpdateInfo
         CurrentVersion = CurrentVersion,
         LatestVersion = LatestVersion,
         UpdateAvailable = UpdateAvailable,
+        InstallAtBoot = InstallAtBoot,
+        BootInstallAttempted = BootInstallAttempted,
         Status = Status,
         DownloadProgress = DownloadProgress,
         DownloadedBytes = DownloadedBytes,
@@ -129,12 +138,18 @@ public sealed class AppUpdateInfo
         ReleaseNotes = ReleaseNotes,
         PublishedAt = PublishedAt,
         CheckedAt = CheckedAt,
+        CheckUnavailable = CheckUnavailable,
         Error = Error
     };
 }
 
+public sealed record GoogleRouteStatus(string State, string? ActiveNode = null, string? Standby = null,
+    int Checked = 0, int Total = 0, DateTimeOffset? CheckedAt = null);
+
 public sealed class GeminiCalibrationStatus
 {
+    public GoogleRouteStatus? WebCheck { get; set; }
+    public GoogleRouteStatus? CodeCheck { get; set; }
     public bool Enabled { get; set; }
     public string Status { get; set; } = "idle"; // "idle" | "calibrating" | "ready" | "error"
     public string? ActiveNode { get; set; }
@@ -149,6 +164,8 @@ public sealed class GeminiCalibrationStatus
 
     public GeminiCalibrationStatus Clone() => new()
     {
+        WebCheck = WebCheck,
+        CodeCheck = CodeCheck,
         Enabled = Enabled,
         Status = Status,
         ActiveNode = ActiveNode,
@@ -163,15 +180,24 @@ public sealed class GeminiCalibrationStatus
     };
 }
 
+public sealed record ConnectionIssue(string Kind, DateTimeOffset ObservedAt, bool Active);
+
 public sealed class AppStateSnapshot
 {
+    public ConnectionIssue? RecentIssue { get; set; }
     public long Sequence { get; init; }
     public bool FirstRun { get; set; }
+    public bool InitialSetupPending { get; set; }
+    public string AppMaintenance { get; set; } = "manual";
+    public bool OfferAppMaintenance { get; set; }
+    public bool SubscriptionRequestsPaused { get; set; }
+    public string? AppMaintenancePaused { get; set; }
     public int RecoverableProfiles { get; set; }
     internal Services.SubscriptionCheck? LastSubscriptionCheck { get; set; }
     public bool CustomDataFolder { get; set; }
     public bool CoreRunning { get; set; }
     public bool WaitingForNetwork { get; set; }
+    public bool Starting { get; set; }
     public string Language { get; set; } = AppLanguages.Ru;
     public DateTimeOffset? ConnectedSinceUtc { get; set; }
     public string ConnectionMode { get; set; } = ConnectionModes.Tun;
@@ -189,13 +215,16 @@ public sealed class AppStateSnapshot
     public string? MainPinnedServer { get; set; }
     public RecoveryPolicy MainRecovery { get; set; } = new();
     public bool SimpleMode { get; set; }
+    public bool ExpiryReminders { get; set; }
     public string? GameServer { get; set; }
+    public string? GameRegion { get; set; }
     public AppSpeedLimit? GamePriority { get; set; }
     public bool GamePriorityActive { get; set; }
     public Services.ZapretStatus? Zapret { get; set; }
     public RouteHealth[] RouteHealth { get; set; } = [];
     public bool MainDirect { get; set; }
     public bool MainBlocked { get; set; }
+    public bool MainAccessWithdrawn { get; set; }
     public bool MainConfirmed { get; set; }
     public Dictionary<string, string> SpecialRoutes { get; set; } = [];
     public string? ActiveMainNode { get; set; }

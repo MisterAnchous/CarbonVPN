@@ -45,6 +45,7 @@ public sealed partial class VpnController
             latest.RunningZapret = _config.RunningZapret;
             latest.SmartLists = _config.SmartLists;
             latest.ApiSecret = _config.ApiSecret;
+            if (!IsPreviewMode) latest.Google = new();
             RunInStateLock(() =>
             {
                 _config = latest;
@@ -81,6 +82,7 @@ public sealed partial class VpnController
             var previous = _config.CopyForSettings();
             var draft = _config.CopyForSettings();
             draft.AutostartEnabled = enabled;
+            if (!enabled && draft.AppMaintenance == "boot") draft.AppMaintenance = "prepare";
             draft.StartMinimizedToTray = startMinimized;
             _configStore.SaveProfileJson(draft);
             try
@@ -105,7 +107,9 @@ public sealed partial class VpnController
                 throw;
             }
             _config.AutostartEnabled = enabled;
+            _config.AppMaintenance = draft.AppMaintenance;
             _config.StartMinimizedToTray = startMinimized;
+            if (!enabled) _updates.CancelSchedule();
             return EmitState();
         }
         finally
@@ -128,7 +132,21 @@ public sealed partial class VpnController
                 SaveSetting(config => config.Language = normalized);
 
             AppLocalization.SetDefaultLanguage(normalized);
-            RunInStateLock(() => _foreignVpn = ForeignVpnDetector.RebuildSummary(_foreignVpn));
+            RunInStateLock(() =>
+            {
+                string? previousConflict = _foreignVpn.Summary;
+                _foreignVpn = ForeignVpnDetector.RebuildSummary(_foreignVpn);
+                if (!string.IsNullOrEmpty(previousConflict) &&
+                    string.Equals(_lastError, previousConflict, StringComparison.Ordinal))
+                {
+                    _lastError = _foreignVpn.Summary;
+                }
+                else
+                {
+                    _lastError = null;
+                    _crashMessage = null;
+                }
+            });
 
             // Re-localize warnings, tunnel targets, special routes, and active main node
             // purely in memory without touching the running core or dropping any connection.
@@ -142,14 +160,33 @@ public sealed partial class VpnController
         }
     }
 
-    public Task<AppStateSnapshot> SetProviderRulesAsync(bool enabled, CancellationToken ct = default) =>
-        ApplyReloadableConfigChangeAsync(
-            isChanged: () => _config.ProviderRulesEnabled != enabled,
-            apply: () => _config.ProviderRulesEnabled = enabled,
-            revert: () => _config.ProviderRulesEnabled = !enabled,
-            rollbackError: AppLocalization.T("controller.rollbackRoutesFailed"),
-            applyError: AppLocalization.T("controller.applyProviderRulesFailed"),
-            ct: ct);
+    public async Task<AppStateSnapshot> SetProviderRulesAsync(bool enabled, CancellationToken ct = default, string[]? reviewed = null)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var available = _subscriptions.AvailableRuleFingerprints();
+            // The switch enables reviewed offers. A missing review grants no
+            // permission, even for an in-process caller or after an undo.
+            string[] approvals = enabled ? reviewed ?? [] : [];
+            if (approvals.Length > available.Length || approvals.Distinct().Count() != approvals.Length ||
+                approvals.Any(key => key is not { Length: 64 } || !available.Contains(key, StringComparer.Ordinal)))
+                throw new InvalidOperationException(AppLocalization.T("sub.listChangedRetry"));
+            bool previous = _config.ProviderRulesEnabled;
+            var old = _config.ProviderRuleApprovals;
+            if (previous == enabled && (old ?? []).SequenceEqual(approvals)) return EmitState();
+            void Apply(bool value, string[]? fingerprints)
+            {
+                _config.ProviderRulesEnabled = value;
+                _config.ProviderRuleApprovals = fingerprints;
+            }
+            RunInStateLock(() => Apply(enabled, [.. approvals]));
+            await ReloadAndSaveLockedAsync(() => Apply(previous, old), AppLocalization.T("controller.rollbackRoutesFailed"),
+                ct, AppLocalization.T("controller.applyProviderRulesFailed")).ConfigureAwait(false);
+            return EmitState();
+        }
+        finally { _opLock.Release(); }
+    }
 
     public async Task<AppStateSnapshot> SetDnsSettingsAsync(
         string? dnsPreset,
@@ -212,6 +249,45 @@ public sealed partial class VpnController
             force: true,
             ct: ct);
 
+    public async Task<AppStateSnapshot> ResumeSubscriptionRequestsAsync(CancellationToken ct = default)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_config.SubscriptionRequestsPaused)
+                SaveSetting(config => config.SubscriptionRequestsPaused = false);
+            return EmitState();
+        }
+        finally { _opLock.Release(); }
+    }
+
+    // Only the report transport uses this listener. It must remain pinned to a verified exit.
+    public async Task<bool> VerifyReportRouteAsync(Uri url, int port, CancellationToken ct)
+    {
+        const int slot = MihomoConfigGenerator.DefaultProbeSlotCount;
+        if (!_core.IsRunning || url.IsLoopback || url.Scheme != "https") return false;
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!_core.ReportsEnabled ||
+                !_config.MainVpnEnabled || !MainConfirmedForDisplay || _routing.MainBlocked || _routing.MainDirect ||
+                _config.GuardEnabled && _guard.State != "connected" || _core.ApiClient is not { } api ||
+                port != GetPrivatePort()) return false;
+            var plan = GenerateConfigForCurrentRuntime().Plan;
+            var route = new RouteAnalyzer(plan).Predict(new(ProcessName: "CarbonVPN.exe", ProcessPath: Environment.ProcessPath ?? "",
+                Host: url.IdnHost, Network: "tcp", DestinationPort: url.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            var live = await api.GetSelectorTargetsAsync(ct).ConfigureAwait(false);
+            string exit = RoutingEngine.ResolveLiveSelector("MAIN-VPN", live);
+            if (exit != _routing.MainSelector || !_subscriptions.Nodes.Any(n => n.Name == exit) ||
+                route.Target is "DIRECT" or "REJECT" || RoutingEngine.ResolveLiveSelector(route.Target, live) != exit)
+                return false;
+            string group = MihomoConfigGenerator.GetProbeSelectGroupName(slot);
+            if (live.GetValueOrDefault(group) != exit) await _core.SwitchSelectorAsync(group, exit, ct).ConfigureAwait(false);
+            return await api.SelectorAsync(group, ct).ConfigureAwait(false) == exit && MainConfirmedForDisplay;
+        }
+        finally { _opLock.Release(); }
+    }
+
     public async Task<AppStateSnapshot> SetHideDeviceHwidAsync(bool enabled, CancellationToken ct = default)
     {
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
@@ -219,6 +295,7 @@ public sealed partial class VpnController
         {
             if (_config.HideDeviceHwid == enabled) return EmitState();
             SaveSetting(config => config.HideDeviceHwid = enabled);
+            if (enabled) _subscriptions.CancelPendingFetches();
             return EmitState();
         }
         finally
@@ -343,32 +420,20 @@ public sealed partial class VpnController
                 return EmitState();
             }
 
-            _config.FaceitMoscowWhitelistEnabled = enabled;
-            _config.FaceitMoscowServer = normalizedMoscow;
-            _config.FaceitFarServer = normalizedFar;
-
-            bool hotReloaded = false;
-            try
+            RunInStateLock(() =>
             {
-                if (!IsPreviewMode && _core.IsRunning)
-                {
-                    await RegenerateAndHotReloadIfRunningAsync(ct).ConfigureAwait(false);
-                    hotReloaded = true;
-                }
-                else
-                {
-                    UpdatePreviewGeneratedStatus();
-                }
+                _config.FaceitMoscowWhitelistEnabled = enabled;
+                _config.FaceitMoscowServer = normalizedMoscow;
+                _config.FaceitFarServer = normalizedFar;
+            });
 
-                _configStore.Save(_config);
-            }
-            catch
+            bool hotReloaded = !IsPreviewMode && _core.IsRunning;
+            await ReloadAndSaveLockedAsync(() =>
             {
                 _config.FaceitMoscowWhitelistEnabled = prevEnabled;
                 _config.FaceitMoscowServer = prevMoscow;
                 _config.FaceitFarServer = prevFar;
-                throw;
-            }
+            }, AppLocalization.T("controller.rollbackRoutesFailed"), ct).ConfigureAwait(false);
 
             if (hotReloaded)
             {
@@ -378,7 +443,7 @@ public sealed partial class VpnController
                     _core.ApiClient,
                     _core.IsRunning,
                     siteRouteChanged,
-                    ct).ConfigureAwait(false);
+                    CancellationToken.None).ConfigureAwait(false);
             }
 
             EmitToast("info", prevEnabled != enabled
@@ -417,25 +482,36 @@ public sealed partial class VpnController
         }
     }
 
-    // Hold _opLock through both reloads so another change cannot overwrite a rollback.
+    // Hold _opLock through save and reload so another change cannot overwrite a rollback.
+    // Validate and commit the profile before touching the live core so a busy file
+    // never drops existing streams or transiently routes packets on uncommitted settings.
     private async Task ReloadAndSaveLockedAsync(
         Action revert, string rollbackError, CancellationToken ct, string? applyError = null, bool force = false)
     {
+        bool saved = false;
+        bool reloading = false;
         try
         {
-            await RegenerateAndHotReloadIfRunningAsync(ct, force: force).ConfigureAwait(false);
+            _ = GenerateConfigForCurrentRuntime();
             _configStore.Save(_config);
+            saved = true;
+            reloading = _core.IsRunning;
+            await RegenerateAndHotReloadIfRunningAsync(ct, force: force).ConfigureAwait(false);
         }
         catch (Exception failure)
         {
             RunInStateLock(revert);
             try
             {
-                await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None, force: force).ConfigureAwait(false);
+                if (saved) _configStore.Save(_config);
+                if (reloading)
+                    await RegenerateAndHotReloadIfRunningAsync(CancellationToken.None, force: force).ConfigureAwait(false);
             }
             catch (Exception rollbackFailure)
             {
+                if (_core.IsRunning) await FailClosedAsync().ConfigureAwait(false);
                 RunInStateLock(() => _lastError = rollbackError);
+                NotifyStateChanged();
                 throw new InvalidOperationException(rollbackError, new AggregateException(failure, rollbackFailure));
             }
 

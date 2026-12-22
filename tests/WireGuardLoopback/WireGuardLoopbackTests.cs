@@ -12,9 +12,10 @@ namespace CarbonVPN.Tests;
 public sealed class WireGuardLoopbackTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task IsolatedWireGuardProfileCarriesRealUdp(bool viaFirstHop)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task IsolatedWireGuardProfileCarriesRealUdp(bool viaFirstHop, bool busyPort)
     {
         string root = Directory.CreateTempSubdirectory("CarbonVPN-WG-").FullName;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -31,10 +32,12 @@ public sealed class WireGuardLoopbackTests
             while (await peer.StandardOutput.ReadLineAsync(ct) is { Length: > 0 } line)
                 profile.AppendLine(line);
 
-            int mixed = CoreSessionService.GetFreeLoopbackPort(true);
+            using var occupied = new TcpListener(IPAddress.Loopback, 0);
+            if (busyPort) occupied.Start();
+            int requested = busyPort ? ((IPEndPoint)occupied.LocalEndpoint).Port : CoreSessionService.GetFreeLoopbackPort(true);
             new ConfigStore(root).Save(new AppConfig
             {
-                AutoPingEnabled = false, MixedPort = mixed,
+                AutoPingEnabled = false, MixedPort = requested,
                 ApiPort = CoreSessionService.GetFreeLoopbackPort(true),
                 ProbePort = CoreSessionService.GetFreeLoopbackPort(true)
             });
@@ -55,10 +58,14 @@ public sealed class WireGuardLoopbackTests
                 selected = Assert.Single(state.UserChains).Id;
             }
             await app.SelectMainCountryAsync(node.CountryCode, selected, ct);
-            Assert.True((await app.StartCoreAsync(bypassForeignCheck: true, ct: ct)).CoreRunning);
+            var started = await app.StartCoreAsync(bypassForeignCheck: true, ct: ct);
+            Assert.True(started.CoreRunning);
+            int mixed = started.MixedPort;
+            if (busyPort) Assert.NotEqual(requested, mixed);
 
             using var ctrl = new TcpClient();
             await ctrl.ConnectAsync(IPAddress.Loopback, mixed, ct);
+            if (busyPort) Assert.False(occupied.Pending());
             var stream = ctrl.GetStream();
             await stream.WriteAsync(new byte[] { 5, 1, 0 }, ct);
             var reply = new byte[10];

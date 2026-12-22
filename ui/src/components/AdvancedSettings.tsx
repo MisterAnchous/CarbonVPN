@@ -15,6 +15,7 @@ export interface AdvancedSettingsProps {
   onSetAllowLan: (enabled: boolean) => void;
   onSetHideDeviceHwid: (enabled: boolean) => void;
   onSetAntiDpiSettings: (params: AntiDpiSettingsPayload) => Promise<void> | void;
+  onToggleHotspotLte: (enabled: boolean, interfaceName?: string | null) => void;
   onSetAutoPing: (enabled: boolean) => void;
 }
 
@@ -32,14 +33,35 @@ export function AdvancedSettings({
   onSetHideDeviceHwid,
   onSetAntiDpiSettings,
   onSetAutoPing,
+  onToggleHotspotLte,
   dns,
   active,
 }: Props) {
   const { t, language } = useI18n();
   const {
     savedDnsPreset, selectedDnsPreset, customDnsText, setCustomDnsText, dnsSaving, dnsError,
-    setDnsError, handleDnsPresetChange, handleSaveCustomDns,
+    setDnsError, handleRegionalDnsChange, handleDnsPresetChange, handleSaveCustomDns,
   } = dns;
+  const wifiAdapter = useMemo(
+    () =>
+      state.networkAdapters.find((a) => a.type === 'Wi-Fi' && a.isUp) ??
+      state.networkAdapters.find((a) => a.type === 'Wi-Fi') ??
+      null,
+    [state.networkAdapters],
+  );
+
+  const selectedInterface =
+    state.preferredHotspotInterface || wifiAdapter?.name || state.networkAdapters[0]?.name || '';
+
+  const selectedAdapterObj = useMemo(
+    () => state.networkAdapters.find((a) => a.name === selectedInterface) ?? null,
+    [state.networkAdapters, selectedInterface],
+  );
+
+  const isDeadAdapterSelected = Boolean(
+    !selectedAdapterObj || !selectedAdapterObj.isUp || !selectedAdapterObj.hasInternetAccess,
+  );
+
   const savedEchQuery = state.echQueryServerName ?? '';
   const [echQueryInput, setEchQueryInput] = useState(savedEchQuery);
   const [antiDpiError, setAntiDpiError] = useState<string | null>(null);
@@ -121,6 +143,10 @@ export function AdvancedSettings({
             ))}
           </select>
 
+          <p className="setting-hint">{t('route.dnsUndoHint')}</p>
+          <button type="button" className="soft" data-dns-restore="" disabled={dnsSaving ||
+            (selectedDnsPreset === 'auto' && savedDnsPreset === 'auto' && (state.regionalDnsPreset || 'none') === 'none')}
+            onClick={() => void dns.restoreDnsDefaults()}>{t('route.dnsUndo')}</button>
           {selectedDnsPreset === 'custom' && (
             <div className="space-y-2 pt-0.5">
               <textarea
@@ -144,7 +170,7 @@ export function AdvancedSettings({
                   data-testid="custom-dns-save"
                   disabled={dnsSaving}
                   onClick={() => void handleSaveCustomDns()}
-                  className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-zinc-100 hover:bg-white text-zinc-950 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                  className="px-3 py-1.5 rounded-xl text-xs font-semibold primary transition-colors cursor-pointer disabled:opacity-50 shrink-0"
                 >
                   {dnsSaving ? t('common.applying') : t('advanced.customDnsApply')}
                 </button>
@@ -152,6 +178,29 @@ export function AdvancedSettings({
             </div>
           )}
 
+          <div className="pt-2.5 border-t border-zinc-800/70 space-y-1.5">
+            <label
+              htmlFor="regional-dns-preset"
+              className="block text-[12px] font-semibold text-zinc-300"
+            >
+              {t('advanced.regionalDnsTitle')}
+            </label>
+            <p className="text-[12px] text-zinc-400 leading-relaxed">
+              {t('advanced.regionalDnsDesc')}
+            </p>
+            <select
+              id="regional-dns-preset"
+              aria-label={t('advanced.regionalDnsAria')}
+              data-testid="regional-dns-select"
+              disabled={dnsSaving}
+              value={state.regionalDnsPreset || 'none'}
+              onChange={(e) => void handleRegionalDnsChange(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-[#141418] border border-[#2b2b33] focus:border-zinc-500 focus:outline-none text-xs font-medium text-zinc-100 cursor-pointer disabled:opacity-60"
+            >
+              <option value="none">{t('advanced.regionalDnsUniversal')}</option>
+              <option value="ru">{t('advanced.regionalDnsRu')}</option>
+            </select>
+          </div>
           {dnsError && (
             <div
               role="alert"
@@ -189,9 +238,59 @@ export function AdvancedSettings({
       </SettingsFold>
 
       <SettingsFold id="network" icon={Network} title={t('advanced.network')} hint={t('advanced.networkHint')}
-        status={enabledSummary([state.chromeCompatibilityEnabled && 'Chrome', state.ipv6Enabled && 'IPv6',
+        status={enabledSummary([state.hotspotLteMode && 'LTE', state.chromeCompatibilityEnabled && 'Chrome', state.ipv6Enabled && 'IPv6',
           state.allowLanEnabled && 'LAN'])}
         warning={state.allowLanEnabled && state.guardEnabled ? t('advanced.lanGuardNote') : null}>
+        <div className="advanced-line" data-testid="hotspot-setting">
+          <div className="flex items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <h2 className="font-bold text-zinc-100">{t('dashboard.lteTitle')}</h2>
+              {state.servers.some(s => s.isLte) &&
+                <p className="text-xs text-zinc-400 leading-relaxed" data-metered-permission="">{t('dashboard.ltePermission')}</p>}
+              {state.hotspotLteMode && isDeadAdapterSelected &&
+                <p className="text-xs text-zinc-400">{t(state.networkAdapters.length
+                  ? 'dashboard.lteAdapterUnavailable' : 'dashboard.lteNoAdapters')}</p>}
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label={t('dashboard.lteTitle')}
+              aria-checked={state.hotspotLteMode}
+              onClick={() => onToggleHotspotLte(!state.hotspotLteMode, selectedInterface || null)}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer border ${
+                state.hotspotLteMode ? 'bg-zinc-200 border-zinc-100' : 'bg-zinc-800 border-zinc-700'
+              }`}
+            >
+              <SwitchThumb checked={state.hotspotLteMode} />
+            </button>
+          </div>
+          {state.hotspotLteMode && state.networkAdapters.length > 0 && (
+            <select
+              value={selectedInterface}
+              onChange={e => onToggleHotspotLte(true, e.target.value)}
+              className="w-full mt-3 px-3 py-2 rounded-xl bg-[#141418] border border-[#2b2b33] text-xs font-medium text-zinc-100 cursor-pointer truncate"
+              aria-label={t('dashboard.lteAdapterSelectTitle')}
+            >
+              {!selectedAdapterObj && (
+                <option value={selectedInterface} disabled>
+                  {selectedInterface}
+                  {t('dashboard.adapterUnavailableSuffix')}
+                </option>
+              )}
+              {state.networkAdapters.map((ad) => (
+                <option key={ad.name} value={ad.name} className="bg-[#121215] text-zinc-100">
+                  {ad.type === 'Wi-Fi' && !/wi-?fi/i.test(ad.name) ? 'Wi-Fi · ' : ''}
+                  {ad.name}
+                  {!ad.isUp
+                    ? t('dashboard.adapterOfflineSuffix')
+                    : !ad.hasInternetAccess
+                      ? t('dashboard.adapterNoInternetSuffix')
+                      : ''}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
         <div className="flex items-center justify-between gap-4 advanced-line">
           <div className="space-y-1">
             <h2 className="text-sm font-bold text-zinc-100">{t('settings.chromeTitle')}</h2>
@@ -287,9 +386,7 @@ export function AdvancedSettings({
             <div className="text-xs font-semibold text-zinc-200">{t('settings.autoPingSwitch')}</div>
             <p className="text-xs text-zinc-400">{t('settings.autoPingSubtitle')}</p>
             <div className="text-[12px] text-zinc-400">
-              {state.servers.length > 60
-                ? t('settings.autoPingLargeDesc')
-                : t('settings.autoPingSmallDesc')}
+              {t('settings.autoPingScope')}
               {state.autoPingEnabled && state.coreRunning && state.lastAutoPingAt && (
                 <div className="mt-1 tabular-nums">
                   {t('settings.autoPingLastRun', {
@@ -457,7 +554,7 @@ export function AdvancedSettings({
                     data-testid="antidpi-ech-save"
                     disabled={antiDpiSaving}
                     onClick={() => void applyAntiDpi({ echEnabled: true, echQueryServerName: echQueryInput.trim() })}
-                    className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-zinc-100 hover:bg-white text-zinc-950 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                    className="px-3 py-1.5 rounded-xl text-xs font-semibold primary transition-colors cursor-pointer disabled:opacity-50 shrink-0"
                   >
                     {t('common.apply')}
                   </button>

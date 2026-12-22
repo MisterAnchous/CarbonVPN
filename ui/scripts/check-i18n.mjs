@@ -1,147 +1,154 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const uiDir = path.resolve(__dirname, '..');
-const localesDir = path.join(uiDir, 'src', 'i18n', 'locales');
+const languages = { ru: 'ru', en: 'en', 'zh-CN': 'zhCN' };
+const cyrillic = /\p{Script=Cyrillic}/u;
 
-const localeFiles = {
-  ru: path.join(localesDir, 'ru.ts'),
-  en: path.join(localesDir, 'en.ts'),
-  'zh-CN': path.join(localesDir, 'zh-CN.ts'),
-};
-
-function parseLocaleFile(filePath) {
-  const content = fs.readFileSync(filePath, 'utf8');
-  const entries = new Map();
-  const duplicates = [];
-
-  // Match 'key': 'value' or multi-line 'key':\n 'value'
-  const pairRegex = /'([^']+)'\s*:\s*\n?\s*'((?:\\.|[^'\\])*)'/g;
-  let match;
-  while ((match = pairRegex.exec(content)) !== null) {
-    const [, key, rawValue] = match;
-    if (entries.has(key)) {
-      duplicates.push(key);
-    }
-    const unescaped = rawValue.replace(/\\'/g, "'").replace(/\\n/g, '\n').replace(/\\\\/g, '\\');
-    entries.set(key, unescaped);
+function unwrap(node) {
+  while (ts.isAsExpression(node) || ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node)) {
+    node = node.expression;
   }
-  return { entries, duplicates };
+  return node;
 }
 
-function extractPlaceholders(value) {
-  const found = new Set();
-  const regex = /\{([a-zA-Z0-9_]+)\}/g;
-  let m;
-  while ((m = regex.exec(value)) !== null) {
-    found.add(m[1]);
-  }
-  return [...found].sort();
-}
-
-const errors = [];
-const parsed = {};
-
-for (const [lang, filePath] of Object.entries(localeFiles)) {
-  if (!fs.existsSync(filePath)) {
-    errors.push(`Missing locale file: ${filePath}`);
-    continue;
-  }
-  const res = parseLocaleFile(filePath);
-  parsed[lang] = res.entries;
-  if (res.entries.size === 0) {
-    errors.push(`Locale "${lang}" parsed 0 keys.`);
-  }
-  if (res.duplicates.length > 0) {
-    errors.push(`Locale "${lang}" has duplicate keys: ${res.duplicates.join(', ')}`);
-  }
-  for (const [k, v] of res.entries) {
-    if (!v.trim()) {
-      errors.push(`Locale "${lang}" has empty value for key "${k}"`);
+function declaration(file, name) {
+  for (const statement of file.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const item of statement.declarationList.declarations) {
+      if (item.name.getText() === name && item.initializer) return item.initializer;
     }
   }
+  throw new Error(`Missing dictionary ${name} in ${file.fileName}`);
 }
 
-const baseKeys = [...(parsed.ru?.keys() ?? [])].sort();
-for (const lang of ['en', 'zh-CN']) {
-  const target = parsed[lang];
-  if (!target) continue;
-  const targetKeys = [...target.keys()].sort();
-  const missing = baseKeys.filter((k) => !target.has(k));
-  const extra = targetKeys.filter((k) => !parsed.ru.has(k));
-
-  if (missing.length > 0) {
-    errors.push(`Locale "${lang}" is missing ${missing.length} keys: ${missing.slice(0, 10).join(', ')}`);
+function entries(node, objects = false) {
+  const obj = unwrap(node);
+  if (!ts.isObjectLiteralExpression(obj)) throw new Error('Expected dictionary object literal');
+  const result = new Map();
+  for (const item of obj.properties) {
+    if (!ts.isPropertyAssignment(item) || !(ts.isStringLiteralLike(item.name) || ts.isIdentifier(item.name))) {
+      throw new Error(`Unsupported locale entry ${item.getText()}`);
+    }
+    const key = item.name.text;
+    if (result.has(key)) throw new Error(`Duplicate locale key "${key}"`);
+    const value = unwrap(item.initializer);
+    if (!objects && !ts.isStringLiteralLike(value)) throw new Error(`Expected literal value for "${key}"`);
+    result.set(key, objects ? entries(value) : value.text);
   }
-  if (extra.length > 0) {
-    errors.push(`Locale "${lang}" has ${extra.length} extra keys: ${extra.slice(0, 10).join(', ')}`);
-  }
+  return result;
+}
 
-  for (const key of baseKeys) {
-    if (!target.has(key)) continue;
-    const ruPlaceholders = extractPlaceholders(parsed.ru.get(key));
-    const langPlaceholders = extractPlaceholders(target.get(key));
-    if (ruPlaceholders.join(',') !== langPlaceholders.join(',')) {
-      errors.push(
-        `Placeholder mismatch for "${key}" in "${lang}": expected [${ruPlaceholders.join(', ')}], got [${langPlaceholders.join(', ')}]`,
-      );
+function checkDictionaries(dicts, scope, errors) {
+  const base = dicts.get('ru');
+  if (!base?.size) throw new Error(`Empty ${scope} base dictionary`);
+  for (const lang of Object.keys(languages)) {
+    const target = dicts.get(lang);
+    if (!target) throw new Error(`Missing ${scope} dictionary for ${lang}`);
+    for (const key of new Set([...base.keys(), ...target.keys()])) {
+      const label = `${scope} ${lang} "${key}"`;
+      if (!base.has(key)) errors.push(`Extra key ${label}`);
+      else if (!target.has(key)) errors.push(`Missing key ${label}`);
+      else {
+        const value = target.get(key);
+        if (!key.trim() || !value.trim()) errors.push(`Empty key or value ${label}`);
+        const text = key === 'advanced.regionalDnsRu' ? value.replaceAll('.рф', '') : value;
+        if (lang !== 'ru' && cyrillic.test(text)) errors.push(`Untranslated Cyrillic in ${label}`);
+        const slots = (s) => (s.match(/\{\w+\}/g) ?? []).sort().join(',');
+        if (/[{}]|%[sd]|\$\{/.test(value.replace(/(?<!\$)\{\w+\}/g, ''))) {
+          errors.push(`Unsupported placeholder in ${label}`);
+        }
+        if (slots(value) !== slots(base.get(key))) errors.push(`Placeholder mismatch in ${label}`);
+      }
     }
   }
+  for (const lang of dicts.keys()) if (!Object.hasOwn(languages, lang)) errors.push(`Unknown language ${lang}`);
+  return base;
 }
 
-// Verify all t('...') / translate('...') calls in ui/src point to valid keys
-function walk(dir, out = []) {
-  for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, item.name);
-    if (item.isDirectory()) walk(full, out);
-    else if (/\.(ts|tsx)$/.test(item.name)) out.push(full);
+// Exact input comparisons with provider names and diagnostic messages from the host.
+function isInput(file, node) {
+  if (file === 'ping.tsx' && node.text === 'Список серверов обновлён' &&
+      ts.isArrayLiteralExpression(node.parent) && ts.isNewExpression(node.parent.parent) &&
+      node.parent.parent.parent.name?.getText() === 'CATALOG_RELOAD_REASONS') return true;
+  if (!ts.isCallExpression(node.parent) || node.parent.arguments[0] !== node) return false;
+  const call = node.parent.expression.getText();
+  if (file === 'utils/formatters.ts') return call === 'lower.includes';
+  return file === 'components/DashboardView.tsx' &&
+    ((call === 'warning.startsWith' && ['Режим LTE активен: выбранный узел', 'Выбранный адаптер '].includes(node.text)) ||
+      (call === 'warning.endsWith' && node.text === 'используется автоопределение интерфейса.'));
+}
+
+export function validate(uiDir) {
+  const src = path.join(uiDir, 'src');
+  const config = ts.readConfigFile(path.join(uiDir, 'tsconfig.json'), ts.sys.readFile);
+  if (config.error) throw new Error(config.error.messageText);
+  const { fileNames, options } = ts.parseJsonConfigFileContent(config.config, ts.sys, uiDir);
+  const program = ts.createProgram(fileNames, options);
+  const checker = program.getTypeChecker();
+  function locale(name, variable) {
+    const file = program.getSourceFile(path.join(src, 'i18n', 'locales', name + '.ts'));
+    if (!file) throw new Error(`Missing locale file ${name}`);
+    if (file.parseDiagnostics.length) throw new Error(`Invalid locale syntax in ${name}`);
+    return declaration(file, variable);
   }
-  return out;
-}
+  const errors = [];
+  const dicts = new Map(Object.entries(languages).map(([name, v]) => [name, entries(locale(name, v))]));
+  const keys = checkDictionaries(dicts, 'UI', errors);
+  const reports = checkDictionaries(entries(locale('reports', 'words'), true), 'reports', errors);
+  const checkedTypes = new Set();
 
-const srcFiles = walk(path.join(uiDir, 'src'));
-const keyCallRegex = /\b(?:t|translate)\(\s*'([^']+)'/g;
-const cyrillicRegex = /[\u0400-\u04FF]/;
-const cyrillicAllowList = new Map([
-  ['src/utils/formatters.ts', (line) => line.includes('lower.includes(')],
-  ['src/demoActions.ts', (line) => line.includes('мост|bridge|авто|auto|balancer|балансир')],
-  ['src/ping.tsx', (line) => line.includes('Список серверов обновлён')],
-  [
-    'src/components/DashboardView.tsx',
-    (line) =>
-      line.includes('Режим LTE активен: выбранный узел') ||
-      line.includes('Выбранный адаптер '),
-  ],
-]);
-
-for (const file of srcFiles) {
-  const rel = path.relative(uiDir, file).replace(/\\/g, '/');
-  const content = fs.readFileSync(file, 'utf8');
-  let m;
-  while ((m = keyCallRegex.exec(content)) !== null) {
-    if (!parsed.ru.has(m[1])) {
-      errors.push(`Unknown translation key "${m[1]}" referenced in ${rel}`);
+  function checkKey(arg, where) {
+    const node = unwrap(arg);
+    if (ts.isConditionalExpression(node)) {
+      checkKey(node.whenTrue, where);
+      checkKey(node.whenFalse, where);
+      return;
+    }
+    const type = checker.getTypeAtLocation(node);
+    if (type.isUnion()) {
+      if (checkedTypes.has(type)) return;
+      checkedTypes.add(type);
+    }
+    for (const part of type.isUnion() ? type.types : [type]) {
+      if (part.isStringLiteral()) {
+        if (!keys.has(part.value)) errors.push(`Unknown translation key "${part.value}" in ${where}`);
+      } else if (ts.isTemplateExpression(node)) {
+        if (![...keys.keys()].some(k => k.startsWith(node.head.text) && k.endsWith(node.templateSpans.at(-1).literal.text))) {
+          errors.push(`Unknown translation template in ${where}`);
+        }
+      } else {
+        errors.push(`Unbounded translation key in ${where}`);
+      }
     }
   }
-  if (!rel.startsWith('src/i18n/') && rel !== 'src/mockState.ts') {
-    const allowLine = cyrillicAllowList.get(rel);
-    const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!cyrillicRegex.test(line)) continue;
-      if (line.trim().startsWith('//')) continue;
-      if (allowLine && allowLine(line)) continue;
-      errors.push(`Unexpected untranslated Cyrillic in ${rel}:${i + 1}: ${line.trim().slice(0, 80)}`);
+
+  for (const file of program.getSourceFiles()) {
+    const rel = path.relative(src, file.fileName).replaceAll('\\', '/');
+    if (file.isDeclarationFile || rel.startsWith('../')) continue;
+    const checkText = !rel.startsWith('i18n/') && rel !== 'mockState.ts';
+    function visit(node) {
+      const location = () => rel + ':' + (file.getLineAndCharacterOfPosition(node.getStart()).line + 1);
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
+          ['t', 'translate'].includes(node.expression.text) && node.arguments.length) {
+        checkKey(node.arguments[0], location());
+      }
+      if (checkText && (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node) || ts.isJsxText(node)) &&
+          cyrillic.test(node.text) && !isInput(rel, node)) errors.push(`Untranslated Cyrillic in ${location()}`);
+      ts.forEachChild(node, visit);
     }
+    visit(file);
+  }
+  if (errors.length) throw new Error(errors.join('\n'));
+  return keys.size + reports.size;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const count = validate(fileURLToPath(new URL('../', import.meta.url)));
+    console.log(`i18n parity check OK: ${count} keys verified across ru, en, zh-CN.`);
+  } catch (error) {
+    console.error('i18n parity check FAILED:\n' + error.message);
+    process.exitCode = 1;
   }
 }
-
-if (errors.length > 0) {
-  console.error('i18n parity check FAILED:');
-  for (const err of errors) console.error(' - ' + err);
-  process.exit(1);
-}
-
-console.log(`i18n parity check OK: ${baseKeys.length} keys verified across ru, en, zh-CN.`);

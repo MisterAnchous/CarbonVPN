@@ -40,7 +40,9 @@ public partial class App : System.Windows.Application
         int HoldMs = 0,
         int DeepSleepMs = 0,
         string? SeedFile = null,
-        bool StartIsolatedCore = false);
+        bool StartIsolatedCore = false,
+        int BenchOpenMs = 0,
+        string? StagedSha256 = null);
 
     private readonly CancellationTokenSource _shutdownCts = new();
     private Mutex? _singleInstanceMutex;
@@ -74,6 +76,7 @@ public partial class App : System.Windows.Application
                 code = await updater.RunElevatedUpdateStagerAsync(
                     options.ParentPid,
                     options.StagedUpdateFile,
+                    options.StagedSha256,
                     options.StartOnLaunch,
                     options.ProxyPort,
                     cts.Token);
@@ -158,6 +161,8 @@ public partial class App : System.Windows.Application
             }
 
             bool afterUpdate = !options.Preview && e.Args.Contains("--after-update", StringComparer.OrdinalIgnoreCase);
+            bool afterRollback = !afterUpdate && !options.Preview && options.ParentPid > 0 &&
+                e.Args.Contains("--after-rollback", StringComparer.OrdinalIgnoreCase);
             if (afterUpdate)
                 await VerifyPackageAsync();
 
@@ -174,7 +179,13 @@ public partial class App : System.Windows.Application
                 try { await _controller.InitializeAfterUpdateAsync(options.ParentPid, _shutdownCts.Token); }
                 catch (InvalidDataException) { SignalStartupFailure("Profiles"); throw; }
             }
+            else if (afterRollback)
+                await _controller.InitializeAfterRollbackAsync(options.ParentPid, _shutdownCts.Token);
             else await _controller.InitializeAsync(_shutdownCts.Token);
+
+            bool automaticStart = IsAutomaticStart(options);
+            if (automaticStart && !afterUpdate && !afterRollback && _controller.HasScheduledUpdate &&
+                await TryInstallAtBootAsync(_controller, options.Minimized, _shutdownCts.Token)) return;
 
             Reports = new DiagnosticReports(_controller, ConfigStore.ResolveDefaultDataDirectory(), options.Preview);
             await Task.Run(Reports.Initialize);
@@ -196,7 +207,13 @@ public partial class App : System.Windows.Application
                     Dispatcher,
                     ShowMainWindow,
                     RequestStartCoreForTrayAsync,
-                    ExitApplicationAsync);
+                    ExitApplicationAsync)
+                {
+                    ShowHelp = () => _ = ShowSectionAsync(_shutdownCts.Token, help: true),
+                    ShowProfiles = () => _ = ShowSectionAsync(_shutdownCts.Token, help: false)
+                };
+                if (automaticStart && !afterUpdate)
+                    _ = RemindAtLogonAsync(_controller, _shutdownCts.Token);
             }
 
             // Cold launch with --minimized never creates MainWindow or any WebView2 process.
@@ -226,11 +243,31 @@ public partial class App : System.Windows.Application
                 // Recheck the public release in the elevated process. Never accept a file or URL via CLI.
                 await _controller.CheckForUpdatesAsync(_shutdownCts.Token);
             }
+            bool waitingAfterUpdate = false;
             if (options.StartOnLaunch && !options.Preview)
             {
                 try
                 {
-                    if (showImmediately)
+                    if (!options.BypassForeignCheck)
+                    {
+                        if (afterUpdate)
+                        {
+                            // Offline is a valid, cancellable state. The local package,
+                            // UI, settings and core configuration have passed their checks.
+                            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            Task start = _controller.StartAtLogonAsync(_shutdownCts.Token, () => waiting.TrySetResult());
+                            await Task.WhenAny(start, waiting.Task);
+                            if (start.IsCompleted) await start;
+                            else
+                            {
+                                waitingAfterUpdate = true;
+                                ObserveFaultedTask(start);
+                            }
+                        }
+                        else await _controller.StartAtLogonAsync(_shutdownCts.Token);
+                        if (!waitingAfterUpdate && _controller.GetTrayState().LastError != null) SignalStartupFailure("Blocked");
+                    }
+                    else if (showImmediately)
                     {
                         var state = await RequestStartCoreAsync(bypassForeignCheck: options.BypassForeignCheck);
                         if (!state.CoreRunning) SignalStartupFailure("Blocked");
@@ -241,6 +278,7 @@ public partial class App : System.Windows.Application
                         if (!trayState.CoreRunning) SignalStartupFailure("Blocked");
                     }
                 }
+                catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested) { return; }
                 catch (Exception ex)
                 {
                     if (afterUpdate) throw;
@@ -248,16 +286,23 @@ public partial class App : System.Windows.Application
                         _controller.GetSnapshot().Subscriptions.Any(s => s.Enabled && !s.NeedsSource && s.StorageStatus is null or "recovered"))
                         ObserveFaultedTask(_controller.RetryOfflineStartupAsync(_shutdownCts.Token));
                     SignalStartupFailure(ex is UnauthorizedAccessException ? "Access" : "Core");
-                    _trayController?.ShowBalloon("CarbonVPN", ex.Message, Forms.ToolTipIcon.Warning);
+                    _trayController?.ShowBalloon("CarbonVPN", MihomoConfigGenerator.SanitizeUiError(ex.Message), Forms.ToolTipIcon.Warning);
                 }
             }
 
             if (afterUpdate)
             {
-                if (options.StartOnLaunch && !_controller.GetSnapshot().CoreRunning)
+                if (options.StartOnLaunch && !waitingAfterUpdate && !_controller.GetSnapshot().CoreRunning)
                     throw new InvalidOperationException("Startup failed after update.");
+                // Even a tray launch must pass the normal WebView and startup checks.
+                if (automaticStart && _controller.ReturnToTrayAfterUpdate)
+                    _windowLifecycle.HideWindowToTray();
                 _updateReady = new EventWaitHandle(true, EventResetMode.ManualReset,
                     $@"Local\CarbonVPN.Ready.{Environment.ProcessId}");
+                _controller.ResumeMaintenance();
+                // A scheduled handoff returns before the original tray exists.
+                // Claim this boot only after the new copy is accepted.
+                if (automaticStart) _ = RemindAtLogonAsync(_controller, _shutdownCts.Token);
             }
         }
         catch (Exception ex)
@@ -270,7 +315,7 @@ public partial class App : System.Windows.Application
                 return;
             }
             System.Windows.MessageBox.Show(
-                AppLocalization.F("app.startup.error", ex.Message),
+                AppLocalization.F("app.startup.error", MihomoConfigGenerator.SanitizeUiError(ex.Message)),
                 "CarbonVPN",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
@@ -313,7 +358,8 @@ public partial class App : System.Windows.Application
             prewarmedEnvTask = PrewarmWebViewEnvironmentAsync(isPreviewOrSelfTest: true);
             _controller = new VpnController
             {
-                IsSelfTestMode = true
+                IsSelfTestMode = true,
+                IsPreviewMode = options.Preview
             };
             await _controller.InitializeAsync(_shutdownCts.Token);
 
@@ -358,14 +404,27 @@ public partial class App : System.Windows.Application
 
             if (string.IsNullOrWhiteSpace(options.ScreenshotPath))
             {
-                await selfTestWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-dashboard.png"));
-                await selfTestWindow.SwitchUiTabAndWaitAsync("tunnels");
-                await selfTestWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-tunnels.png"));
-                await selfTestWindow.SwitchUiTabAndWaitAsync("radar");
-                await selfTestWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-dispatcher.png"));
-                await selfTestWindow.SwitchUiTabAndWaitAsync("settings");
-                await selfTestWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, "ui-preview-settings.png"));
-                await selfTestWindow.SwitchUiTabAndWaitAsync("dashboard");
+                Task<long> Capture(string view) =>
+                    selfTestWindow.CaptureScreenshotAsync(Path.Combine(artifactsDir, $"ui-preview-{view}.png"));
+                if (snapshot.SimpleMode)
+                {
+                    await selfTestWindow.NavigateForCaptureAsync(
+                        snapshot.FirstRun ? "[data-testid=welcome-settings]" : "[data-testid=simple-settings]",
+                        "[data-testid=simple-back]");
+                    await Capture("settings");
+                    await selfTestWindow.NavigateForCaptureAsync("[data-testid=simple-back]", "[data-testid=simple-home]");
+                    await Capture("dashboard");
+                }
+                else
+                {
+                    await Capture("dashboard");
+                    foreach (string tab in new[] { "tunnels", "radar", "game", "vps", "settings" })
+                    {
+                        string button = $"aside nav button[data-nav={tab}]";
+                        await selfTestWindow.NavigateForCaptureAsync(button, button + "[aria-current=page]");
+                        await Capture(tab == "radar" ? "dispatcher" : tab);
+                    }
+                }
             }
 
             ok = true;
@@ -436,6 +495,8 @@ public partial class App : System.Windows.Application
         bool webViewExitedAfterDeepSleep = false;
         int? corePidBefore = null;
         int? corePidAfter = null;
+        bool? mainConfirmedAtOpen = null;
+        string? uiFailureStage = null;
         int serverCount = 0;
         List<double> reopenLatenciesMs = [];
         List<double> deepSleepReopenLatenciesMs = [];
@@ -513,6 +574,8 @@ public partial class App : System.Windows.Application
                 MainWindow? warm = _windowLifecycle.ShowWindow();
                 if (warm is null) throw new InvalidOperationException("Failed to create warmup window.");
                 await warm.WaitForUiReadyAsync(TimeSpan.FromSeconds(30), _shutdownCts.Token);
+                mainConfirmedAtOpen = _controller.GetTrayState().MainConfirmed;
+                if (options.BenchOpenMs > 0) await Task.Delay(options.BenchOpenMs, _shutdownCts.Token);
                 int warmBrowserPid = warm.BrowserProcessId;
                 _windowLifecycle.HideWindowToTray();
                 await WaitForLifecycleStateAsync(_windowLifecycle, UiLifecycleState.DeepSleep, deepSleepDelay + TimeSpan.FromSeconds(10));
@@ -587,6 +650,7 @@ public partial class App : System.Windows.Application
         catch (Exception ex)
         {
             error = $"{ex.GetType().Name}: {MihomoConfigGenerator.SanitizeUiError(ex.Message)}";
+            uiFailureStage = _windowLifecycle?.CurrentWindow?.UiFailureStage;
             Console.Error.WriteLine($"[CarbonVPN SelfTest PerfBench Error] {error}");
         }
         finally
@@ -627,12 +691,15 @@ public partial class App : System.Windows.Application
                     timestampUtc = DateTimeOffset.UtcNow,
                     coldTrayZeroWindows,
                     webViewExitedAfterDeepSleep,
+                    mainConfirmedAtOpen,
                     windowCreateCount,
                     deepSleepCount,
                     serverCount,
                     corePidBefore,
                     corePidAfter,
                     cycles = options.BenchCycles,
+                    completedCycles = reopenLatenciesMs.Count,
+                    uiFailureStage,
                     reopenP50Ms = p50,
                     reopenP95Ms = p95,
                     reopenMaxMs = max,
@@ -728,7 +795,32 @@ public partial class App : System.Windows.Application
         return await _controller.StartCoreForTrayAsync(bypassForeignCheck, _shutdownCts.Token);
     }
 
-    private async Task<AppStateSnapshot> RequestInstallAppUpdateAsync()
+    private async Task<bool> TryInstallAtBootAsync(VpnController controller, bool minimized, CancellationToken ct)
+    {
+        try
+        {
+            long boot = await Task.Run(WindowsStart.QuietBoot, ct).WaitAsync(TimeSpan.FromSeconds(3), ct);
+            if (boot == 0 || controller.GetSnapshot().ForeignVpn.HasConflict)
+            {
+                controller.RetryAppInstall(AppLocalization.T("update.postponed"));
+                return false;
+            }
+            return (await InstallAppUpdateAsync(boot, returnToTray: minimized)).AppUpdate.Status == "installing";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            // An uncertain start, unavailable cache or denied prompt must not
+            // suppress the original request to connect with this version.
+            if (controller.HasScheduledUpdate) controller.RetryAppInstall(AppLocalization.T("update.postponed"));
+            return false;
+        }
+    }
+
+    private Task<AppStateSnapshot> RequestInstallAppUpdateAsync(UpdatePackage selected) => InstallAppUpdateAsync(null, selected);
+
+    private async Task<AppStateSnapshot> InstallAppUpdateAsync(long? startup, UpdatePackage? selected = null,
+        bool returnToTray = false)
     {
         if (_controller is null)
         {
@@ -737,7 +829,10 @@ public partial class App : System.Windows.Application
 
         if (_controller.GetSnapshot().Subscriptions.Any(p => p.StorageStatus is not (null or "recovered")))
             return _controller.RetryAppInstall(AppLocalization.T("sub.storage.invalid"));
-        PreparedAppUpdate? prepared = await _controller.PrepareAppUpdateAsync(_shutdownCts.Token);
+        // Preserve a known-good rollback source, including the original UI,
+        // service and core. Never schedule a replacement over a torn copy.
+        await VerifyPackageAsync();
+        PreparedAppUpdate? prepared = await _controller.PrepareAppUpdateAsync(_shutdownCts.Token, startup, selected);
         if (prepared is null)
         {
             return _controller.GetSnapshot();
@@ -746,7 +841,7 @@ public partial class App : System.Windows.Application
         bool handedOff = false;
         try
         {
-            await _controller.CaptureUpdateProfilesAsync(prepared, _shutdownCts.Token);
+            await _controller.CaptureUpdateProfilesAsync(prepared, _shutdownCts.Token, returnToTray);
             using Process updaterProc = AppUpdateService.StartPreparedUpdate(prepared);
             if (prepared.RequiresElevation)
             {
@@ -790,7 +885,7 @@ public partial class App : System.Windows.Application
         }
         catch (Exception ex)
         {
-            return _controller.RetryAppInstall(AppLocalization.F("app.update.launchFailed", ex.Message));
+            return _controller.RetryAppInstall(AppLocalization.F("app.update.launchFailed", MihomoConfigGenerator.SanitizeUiError(ex.Message)));
         }
         finally
         {
@@ -800,6 +895,33 @@ public partial class App : System.Windows.Application
         var snapshot = _controller.GetSnapshot();
         _ = Dispatcher.BeginInvoke(() => _ = ExitApplicationAsync(stopCore: true, exitCode: 0));
         return snapshot;
+    }
+
+    private async Task RemindAtLogonAsync(VpnController controller, CancellationToken ct)
+    {
+        try
+        {
+            var text = await Task.Run(() => controller.GetExpiryReminder(WindowsStart.LastBoot()), ct);
+            if (!ct.IsCancellationRequested && text != null)
+                _trayController?.ShowExpiryReminder(text, () => _ = ShowSectionAsync(ct, help: false));
+        }
+        catch (Exception ex) when (ex is System.Diagnostics.Eventing.Reader.EventLogException or
+            IOException or UnauthorizedAccessException or System.Security.SecurityException or
+            TimeoutException or OperationCanceledException or ObjectDisposedException)
+        {
+            // No reliable boot marker, no duplicate notification. The date remains visible in Profiles.
+        }
+    }
+
+    private async Task ShowSectionAsync(CancellationToken ct, bool help)
+    {
+        try
+        {
+            if (ct.IsCancellationRequested || _windowLifecycle?.ShowWindow() is not { } window) return;
+            await window.WaitForUiReadyAsync(TimeSpan.FromSeconds(30), ct);
+            if (help) window.ShowHelp(); else window.ShowProfiles();
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or InvalidOperationException) { }
     }
 
     private void ShowMainWindow()
@@ -817,6 +939,7 @@ public partial class App : System.Windows.Application
         }
 
         _isExiting = true;
+        try { _shutdownCts.Cancel(); } catch { }
 
         try
         {
@@ -1080,7 +1203,7 @@ public partial class App : System.Windows.Application
 
         e.Handled = true;
         Reports?.Record(ReportKind.DispatcherFault, ReportArea.Window, e.Exception);
-        _trayController?.ShowBalloon("CarbonVPN", e.Exception.Message, Forms.ToolTipIcon.Error);
+        _trayController?.ShowBalloon("CarbonVPN", MihomoConfigGenerator.SanitizeUiError(e.Exception.Message), Forms.ToolTipIcon.Error);
     }
 
     public static bool IsAdministrator()
@@ -1127,6 +1250,10 @@ public partial class App : System.Windows.Application
         return local;
     }
 
+    internal static bool IsAutomaticStart(CliOptions options) =>
+        options.StartOnLaunch && !options.BypassForeignCheck && !options.Preview && !options.SelfTest &&
+        !options.CheckUpdates && !options.ApplyUpdate && !options.SetAutostartTask && options.DeepLinkUri == null;
+
     internal static bool ShouldShowMainWindowImmediately(CliOptions options) =>
         !options.Minimized || options.Preview || !string.IsNullOrWhiteSpace(options.DeepLinkUri);
 
@@ -1147,11 +1274,13 @@ public partial class App : System.Windows.Application
         bool setAutostartTask = false;
         int parentPid = 0;
         string? stagedUpdateFile = null;
+        string? stagedSha256 = null;
         int? proxyPort = null;
         string? screenshotPath = null;
         string? reportPath = null;
         string? deepLinkUri = null;
         int benchCycles = 0;
+        int benchOpenMs = 0;
         int holdMs = 0;
         int deepSleepMs = 0;
         string? seedFile = null;
@@ -1194,6 +1323,10 @@ public partial class App : System.Windows.Application
             else if (string.Equals(arg, "--staged-file", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
                 stagedUpdateFile = args[++i].Trim('"');
+            }
+            else if (string.Equals(arg, "--staged-sha256", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                stagedSha256 = args[++i];
             }
             else if (string.Equals(arg, "--proxy-port", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
@@ -1249,6 +1382,10 @@ public partial class App : System.Windows.Application
                     benchCycles = parsedCycles;
                 }
             }
+            else if (string.Equals(arg, "--bench-open-ms", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (int.TryParse(args[++i], out int open) && open is > 0 and <= 600_000) benchOpenMs = open;
+            }
             else if (string.Equals(arg, "--hold-ms", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
                 if (int.TryParse(args[++i], out int parsedHold) && parsedHold is > 0 and <= 600_000)
@@ -1296,6 +1433,8 @@ public partial class App : System.Windows.Application
             holdMs,
             deepSleepMs,
             seedFile,
-            startIsolatedCore);
+            startIsolatedCore,
+            benchOpenMs,
+            stagedSha256);
     }
 }

@@ -33,7 +33,9 @@ public sealed record ZapretCatalog(string? Current, string? Previous, int Highes
 
     internal static Preset Verify(string source, ReleaseTrustStore? trust = null)
     {
-        if (source.Length is 0 or > 8192) throw new InvalidDataException();
+        if (source.Length is 0 or > 8192 || System.Text.Encoding.UTF8.GetByteCount(source) > 8192)
+            throw new InvalidDataException();
+        if (source[0] == '\uFEFF') source = source[1..];
         var envelope = JsonSerializer.Deserialize<Envelope>(source) ?? throw new InvalidDataException();
         trust ??= ReleaseTrustStore.Default;
         if (string.IsNullOrEmpty(envelope.KeyId) || trust.IsRevoked(envelope.KeyId) ||

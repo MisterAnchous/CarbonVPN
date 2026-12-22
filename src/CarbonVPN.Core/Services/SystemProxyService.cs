@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 using CarbonVPN.Core.Localization;
 using Microsoft.Win32;
@@ -160,6 +159,24 @@ public sealed class SystemProxyManager
         }
     }
 
+    internal bool IsActive
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_activeBackup == null || !_appliedPort.HasValue) return false;
+                try
+                {
+                    var current = _backend.ReadCurrent();
+                    return current.ProxyEnable && current.ProxyServer == _activeBackup.AppliedProxyServer &&
+                        current.ProxyOverride == _activeBackup.AppliedProxyOverride && string.IsNullOrWhiteSpace(current.AutoConfigUrl);
+                }
+                catch (Exception) { return false; }
+            }
+        }
+    }
+
     public int? AppliedPort
     {
         get
@@ -180,7 +197,9 @@ public sealed class SystemProxyManager
         }
     }
 
-    public void Enable(int mixedPort)
+    public void Enable(int mixedPort) => EnableWhileRunning(mixedPort, static () => true);
+
+    internal void EnableWhileRunning(int mixedPort, Func<bool> isCoreRunning)
     {
         if (mixedPort is <= 0 or > 65535)
         {
@@ -189,6 +208,7 @@ public sealed class SystemProxyManager
 
         lock (_gate)
         {
+            if (!isCoreRunning()) throw new InvalidOperationException(AppLocalization.T("proxy.applyFailed"));
             SystemProxyState previousState = ResolveOriginalUserStateLocked();
             string proxyServer = $"127.0.0.1:{mixedPort}";
             SystemProxyBackupRecord record = new(
@@ -212,6 +232,9 @@ public sealed class SystemProxyManager
                     ProxyOverride: DefaultBypassList,
                     AutoConfigUrl: null), AppLocalization.T("proxy.applyFailed"));
 
+                // An exit callback can run before Enable acquires the gate or wait
+                // behind this write. Never leave a newly dead proxy in either race.
+                if (!isCoreRunning()) throw new InvalidOperationException(AppLocalization.T("proxy.applyFailed"));
                 _activeBackup = record;
                 _appliedPort = mixedPort;
             }
@@ -301,7 +324,11 @@ public sealed class SystemProxyManager
             return existingBackup.PreviousState;
         }
 
-        return _backend.ReadCurrent();
+        var current = _backend.ReadCurrent();
+        if (OurEndpoint(current.ProxyServer) && current.ProxyOverride == DefaultBypassList &&
+            string.IsNullOrWhiteSpace(current.AutoConfigUrl))
+            throw new InvalidDataException(AppLocalization.T("proxy.restoreFailed"));
+        return current;
     }
 
     private bool RestoreFromBackupLocked(SystemProxyBackupRecord backup)
@@ -346,46 +373,57 @@ public sealed class SystemProxyManager
     private void WriteBackupAtomicLocked(SystemProxyBackupRecord record)
     {
         Directory.CreateDirectory(_dataDir);
-        string json = JsonSerializer.Serialize(record, JsonOptions);
-        string tempPath = Path.Combine(_dataDir, $"{BackupFileName}.tmp.{Guid.NewGuid():N}");
-        File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tempPath, _backupPath, overwrite: true);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
+        PendingFile.Write(_backupPath + ".bak", bytes);
+        PendingFile.Write(_backupPath, bytes);
     }
+
+    private static bool OurEndpoint(string? server) => server != null &&
+        server.StartsWith("127.0.0.1:", StringComparison.Ordinal) && ushort.TryParse(server.AsSpan(10),
+            System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var port) && port > 0;
 
     private bool TryReadBackupFileLocked(out SystemProxyBackupRecord? record)
     {
         record = null;
-        if (!File.Exists(_backupPath))
+        bool unreadable = false;
+        foreach (var path in new[] { _backupPath, _backupPath + ".bak" })
         {
-            return false;
-        }
-
-        try
-        {
-            string json = File.ReadAllText(_backupPath, Encoding.UTF8);
-            SystemProxyBackupRecord? parsed = JsonSerializer.Deserialize<SystemProxyBackupRecord>(json, JsonOptions);
-            if (parsed is null || parsed.PreviousState is null || string.IsNullOrWhiteSpace(parsed.AppliedProxyServer))
+            if (!File.Exists(path)) continue;
+            try
             {
-                return false;
+                if (new FileInfo(path) is { Length: > 0 and <= 1024 * 1024 } file &&
+                    !file.Attributes.HasFlag(FileAttributes.ReparsePoint) &&
+                    JsonSerializer.Deserialize<SystemProxyBackupRecord>(File.ReadAllBytes(path), JsonOptions)
+                        is { Version: 1, PreviousState: not null } parsed && OurEndpoint(parsed.AppliedProxyServer))
+                {
+                    record = parsed;
+                    return true;
+                }
             }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+            unreadable = true;
+        }
 
-            record = parsed;
-            return true;
-        }
-        catch
+        // A stale local listener must never become the next "original" user proxy.
+        // Leave both files untouched if no verified restore is possible.
+        if (unreadable)
         {
-            return false;
+            var current = _backend.ReadCurrent();
+            if (OurEndpoint(current.ProxyServer)) throw new InvalidDataException(AppLocalization.T("proxy.restoreFailed"));
+            // A user who has already changed the system proxy can recover.
+            // Retain damaged evidence separately instead of overwriting it.
+            foreach (var path in new[] { _backupPath, _backupPath + ".bak" })
+                if (File.Exists(path)) File.Move(path, path + ".unreadable." + Guid.NewGuid().ToString("N"));
         }
+        return false;
     }
 
     private void DeleteBackupFileLocked()
     {
         try
         {
-            if (File.Exists(_backupPath))
-            {
-                File.Delete(_backupPath);
-            }
+            File.Delete(_backupPath + ".bak");
+            File.Delete(_backupPath);
         }
         catch
         {

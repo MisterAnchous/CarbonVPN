@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -23,7 +24,7 @@ internal sealed class CorePipeServer : IDisposable
     private readonly Func<NamedPipeServerStream, CoreClientIdentity> _clientVerifier;
     private readonly Action<CoreCommand, CoreIpcResponse>? _onCommandHandled;
     private readonly CancellationTokenSource _cts = new();
-    private NamedPipeServerStream? _pipe;
+    private readonly int _listeners;
     private Task? _loopTask;
     private bool _disposed;
 
@@ -32,8 +33,12 @@ internal sealed class CorePipeServer : IDisposable
         PipeSecurity pipeSecurity,
         CoreHost host,
         Func<NamedPipeServerStream, CoreClientIdentity> clientVerifier,
-        Action<CoreCommand, CoreIpcResponse>? onCommandHandled = null)
+        Action<CoreCommand, CoreIpcResponse>? onCommandHandled = null,
+        bool singleParent = false)
     {
+        // The private portable pipe belongs to one pinned parent. It has
+        // no need for CreateNewInstance access on a non-SYSTEM account.
+        _listeners = singleParent ? 1 : 8;
         _pipeName = pipeName;
         _pipeSecurity = pipeSecurity;
         _host = host;
@@ -44,22 +49,24 @@ internal sealed class CorePipeServer : IDisposable
     internal void Start()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_pipe is not null)
+        if (_loopTask != null) return;
+        var pipes = new List<NamedPipeServerStream>(_listeners);
+        try
         {
-            return;
+            // Reserve the name atomically, then create all listeners before
+            // accepting clients. A stalled peer must not own the whole channel.
+            for (int i = 0; i < _listeners; i++)
+                pipes.Add(NamedPipeServerStreamAcl.Create(
+                    _pipeName, PipeDirection.InOut, _listeners, PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | (i == 0 ? PipeOptions.FirstPipeInstance : PipeOptions.None),
+                    65536, 65536, _pipeSecurity));
         }
-
-        _pipe = NamedPipeServerStreamAcl.Create(
-            _pipeName,
-            PipeDirection.InOut,
-            maxNumberOfServerInstances: 1,
-            PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance,
-            inBufferSize: 65536,
-            outBufferSize: 65536,
-            _pipeSecurity);
-
-        _loopTask = ServeAsync(_pipe, _cts.Token);
+        catch
+        {
+            foreach (var pipe in pipes) pipe.Dispose();
+            throw;
+        }
+        _loopTask = Task.WhenAll(pipes.Select(pipe => ServeAsync(pipe, _cts.Token)));
     }
 
     private async Task ServeAsync(NamedPipeServerStream pipe, CancellationToken ct)
@@ -89,7 +96,7 @@ internal sealed class CorePipeServer : IDisposable
                                 ErrorMessage: AppLocalization.T("core.pipe.authRejected")),
                             CoreProtocol.MaxResponseBytes,
                             reqTimeout.Token).ConfigureAwait(false);
-                        await WaitForClientCloseAsync(pipe, ct).ConfigureAwait(false);
+                        await WaitForClientCloseAsync(pipe, reqTimeout.Token, rejected: true).ConfigureAwait(false);
                         continue;
                     }
 
@@ -101,7 +108,7 @@ internal sealed class CorePipeServer : IDisposable
                     await CoreProtocol
                         .WriteMessageAsync(pipe, response, CoreProtocol.MaxResponseBytes, reqTimeout.Token)
                         .ConfigureAwait(false);
-                    await WaitForClientCloseAsync(pipe, ct).ConfigureAwait(false);
+                    await WaitForClientCloseAsync(pipe, reqTimeout.Token).ConfigureAwait(false);
 
                     _onCommandHandled?.Invoke(request.Command, response);
                 }
@@ -123,23 +130,32 @@ internal sealed class CorePipeServer : IDisposable
         }
     }
 
-    internal static async Task WaitForClientCloseAsync(NamedPipeServerStream pipe, CancellationToken ct)
+    internal static async Task WaitForClientCloseAsync(NamedPipeServerStream pipe, CancellationToken ct, bool rejected = false)
     {
         // Wait briefly for the client to finish reading the response and close its handle
         // before DisconnectNamedPipe runs (which would otherwise discard unread bytes).
         using CancellationTokenSource drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        drainCts.CancelAfter(500);
-        byte[] drain = new byte[1];
+        drainCts.CancelAfter(rejected ? 25 : 500);
+        // A rejected peer may still be writing its first request. Discard at most
+        // one bounded frame without parsing it, then read once more for EOF.
+        int remaining = rejected ? sizeof(int) + CoreProtocol.MaxRequestBytes + 1 : 1;
+        int chunk = rejected ? 16384 : 1;
+        byte[] drain = ArrayPool<byte>.Shared.Rent(chunk);
         try
         {
-            while (await pipe.ReadAsync(drain, drainCts.Token).ConfigureAwait(false) > 0)
+            while (remaining > 0 && !drainCts.IsCancellationRequested)
             {
-                // Drain any remaining unread client bytes (e.g., on UNAUTHORIZED rejection).
+                int read = await pipe.ReadAsync(drain.AsMemory(0, Math.Min(remaining, chunk)), drainCts.Token)
+                    .ConfigureAwait(false);
+                if (read == 0) break;
+                remaining -= read;
             }
         }
-        catch
+        catch (OperationCanceledException) when (drainCts.IsCancellationRequested) { }
+        catch (IOException) { /* Peer closed the pipe. */ }
+        finally
         {
-            // Timeout or peer closed pipe cleanly.
+            ArrayPool<byte>.Shared.Return(drain);
         }
     }
 
@@ -209,8 +225,9 @@ internal sealed class CorePipeServer : IDisposable
 
         if (expectedStartTimeUtc.HasValue)
         {
-            using Process proc = Process.GetProcessById(pid);
-            if (proc.HasExited || Math.Abs((proc.StartTime.ToUniversalTime() - expectedStartTimeUtc.Value).TotalSeconds) > 1.0)
+            if (!GetProcessTimes(processHandle, out long created, out _, out _, out _) ||
+                DateTime.FromFileTimeUtc(created) != expectedStartTimeUtc.Value ||
+                !GetExitCodeProcess(processHandle, out uint exitCode) || exitCode != 259 /* STILL_ACTIVE */)
             {
                 throw new UnauthorizedAccessException("Client process start time mismatch.");
             }
@@ -311,6 +328,15 @@ internal sealed class CorePipeServer : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint code);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(SafeProcessHandle process, out long creation, out long exit,
+        out long kernelTime, out long userTime);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

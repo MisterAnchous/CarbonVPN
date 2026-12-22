@@ -210,10 +210,22 @@ public sealed class ControllerDecompositionTests
         Assert.Equal("error", guard.State);
         Assert.Single(harness.Backend.SentRequests);
 
-        // Non-required stop swallows the IPC failure without throwing.
+        Assert.Equal(1, harness.EmitStateCalls);
+        // Best effort must still warn the UI about a failed revocation.
         await guard.StopAsync(revoke: true, required: false);
         Assert.Equal("error", guard.State);
         Assert.Equal(2, harness.Backend.SentRequests.Count);
+        Assert.Equal(2, harness.EmitStateCalls);
+
+        // Even after CoreRunning and CoreServiceManaged flip false (e.g. lost remote monitor),
+        // StopAsync(revoke: true) must still revoke the Guard lease when Guard is installed.
+        harness.CoreRunning = false;
+        harness.CoreServiceManaged = false;
+        harness.Backend.IsInstalled = true;
+        harness.Backend.OnSend = null;
+        await guard.StopAsync(revoke: true, required: false);
+        Assert.Equal("locked", guard.State);
+        Assert.Equal(3, harness.Backend.SentRequests.Count);
     }
 
     [Fact]
@@ -293,6 +305,22 @@ public sealed class ControllerDecompositionTests
         Assert.Equal(probePorts.Count, probePorts.Distinct().Count());
         Assert.DoesNotContain(apiPort, probePorts);
         Assert.DoesNotContain(mixedPort, probePorts);
+    }
+
+    [Fact]
+    public void AdjacentPrimaryProbesDoNotClaimEachOthersPortsBeforeTheCoresStart()
+    {
+        // Both plans are prepared before either core can bind. Only the first
+        // port of each plan is configured. The rest are private HTTP listeners.
+        int port = Enumerable.Range(20000, 256).First(p =>
+            CoreSessionService.IsLoopbackPortAvailable(p) && CoreSessionService.IsLoopbackPortAvailable(p + 1));
+        var first = CoreSessionService.ResolveAvailableProbePorts(new AppConfig { ProbePort = port }, reportsEnabled: true);
+        var second = CoreSessionService.ResolveAvailableProbePorts(new AppConfig { ProbePort = port + 1 }, reportsEnabled: true);
+        Assert.Equal(port, first[0]);
+        Assert.Equal(port + 1, second[0]);
+        Assert.Equal(MihomoConfigGenerator.DefaultProbeSlotCount + 1, first.Count);
+        Assert.Equal(first.Count, second.Count);
+        Assert.Empty(first.Intersect(second));
     }
 
     [Fact]
@@ -398,9 +426,8 @@ public sealed class ControllerDecompositionTests
     }
 
     [Fact]
-    public void RoutingEngine_ApplyReorderAndHideTunnels_MaintainsRuleOrderAndArchiveSemantics()
+    public void RoutingEngine_ApplyReorderKeepsRestoredRulesDisabled()
     {
-        var routing = new RoutingEngine();
         var config = new AppConfig
         {
             Tunnels =
@@ -414,17 +441,13 @@ public sealed class ControllerDecompositionTests
         Assert.True(RoutingEngine.ApplyReorderTunnels(config, ["c", "a", "b"]));
         Assert.Equal(["c", "a", "b"], config.Tunnels.Select(t => t.Id).ToArray());
 
-        HideTunnelMutation hideEnabled = routing.ApplySetTunnelHidden(config, "a", true);
-        Assert.True(hideEnabled.Changed);
-        Assert.True(hideEnabled.NeedsReload);
-        Assert.True(hideEnabled.Target!.IsHidden);
-        Assert.False(hideEnabled.Target.Enabled);
-
-        HideTunnelMutation unhide = routing.ApplySetTunnelHidden(config, "a", false);
-        Assert.True(unhide.Changed);
-        Assert.False(unhide.NeedsReload);
-        Assert.False(unhide.Target!.IsHidden);
-        Assert.False(unhide.Target.Enabled);
+        TunnelRule old = config.Tunnels[1];
+        old.IsHidden = true;
+        Assert.True(old.RestoreLegacyRule());
+        Assert.False(old.IsHidden);
+        Assert.False(old.Enabled);
+        Assert.False(old.RestoreLegacyRule());
+        Assert.True(config.Tunnels[2].Enabled);
     }
 
     [Fact]
@@ -725,7 +748,7 @@ public sealed class ControllerDecompositionTests
                 AcquireOpLockAsync = ct => opLock.WaitAsync(ct),
                 ReleaseOpLock = () => opLock.Release(),
                 OnBeforeReloadAsync = _ => Task.CompletedTask,
-                OnReloadCommittedAsync = (_, _, _, _) =>
+                OnReloadCommittedAsync = (_, _, _, _, _) =>
                 {
                     reloadCommittedCalls++;
                     return Task.CompletedTask;
@@ -739,15 +762,27 @@ public sealed class ControllerDecompositionTests
 
             var p1 = new SubscriptionProfile { Alias = "Provider", Enabled = true };
             var p2 = new SubscriptionProfile { Alias = "Provider", Enabled = true };
-            var n1 = new ServerNode { ProviderId = p1.Id, Name = SubscriptionCatalog.Key(p1.Id, "DE-1"), OriginalName = "Germany" };
-            var n2 = new ServerNode { ProviderId = p2.Id, Name = SubscriptionCatalog.Key(p2.Id, "DE-2"), OriginalName = "Germany" };
-            var n3 = new ServerNode { ProviderId = p2.Id, Name = SubscriptionCatalog.Key(p2.Id, "NL-1"), OriginalName = "Netherlands" };
-
-            await subs.CommitCatalogAsync(
-                [
-                    new CatalogEntry(p1, new SourcePayload("https://example.invalid/1", "proxies: []"), [n1]),
-                    new CatalogEntry(p2, new SourcePayload("https://example.invalid/2", "proxies: []"), [n2, n3])
-                ],
+            const string firstBody = """
+                proxies:
+                  - {name: Germany, type: socks5, server: 127.0.0.2, port: 11001}
+                """;
+            const string secondBody = """
+                proxies:
+                  - {name: Germany, type: socks5, server: 127.0.0.2, port: 11002}
+                  - {name: Netherlands, type: socks5, server: 127.0.0.2, port: 11003}
+                """;
+            var first = SubscriptionCatalog.Create(p1, new SourcePayload("https://example.invalid/1", firstBody),
+                SubscriptionService.ParseSubscriptionYaml(firstBody).Nodes, new());
+            var second = SubscriptionCatalog.Create(p2, new SourcePayload("https://example.invalid/2", secondBody),
+                SubscriptionService.ParseSubscriptionYaml(secondBody).Nodes, new());
+            Assert.Single(first.Nodes);
+            Assert.Equal(2, second.Nodes.Count);
+            var catalog = new SubscriptionCatalog(tempDir);
+            Assert.Throws<InvalidDataException>(() => catalog.Stage(first with
+            {
+                Source = new SourcePayload("https://example.invalid/1", "proxies: []")
+            }));
+            await subs.CommitCatalogAsync([first, second],
                 reload: true,
                 CancellationToken.None);
 
@@ -756,7 +791,7 @@ public sealed class ControllerDecompositionTests
             Dictionary<string, string> titles = subs.ProviderTitles();
             Assert.Equal("Provider", titles[p1.Id]);
             Assert.Equal("Provider · 2", titles[p2.Id]);
-            Assert.Equal(n3.Name, subs.ResolveServerKey("Netherlands"));
+            Assert.Equal(SubscriptionCatalog.Key(p2.Id, "Netherlands"), subs.ResolveServerKey("Netherlands"));
             Assert.Throws<InvalidOperationException>(() => subs.ResolveServerKey("Germany"));
 
             var backup = new SettingsBackupCoordinator(tempDir, subs, new SettingsBackupCoordinatorHost
@@ -794,7 +829,7 @@ public sealed class ControllerDecompositionTests
     // PingOrchestrator & GeminiCalibrationCoordinator
 
     [Fact]
-    public void PingOrchestrator_SelectAutoPingTargets_PrioritizesActivePinnedAndFavorites()
+    public void PingOrchestrator_PrioritizesCurrentAndEligibleFavoritesThenRotates()
     {
         List<ServerNode> nodes = Enumerable.Range(1, 80)
             .Select(i => new ServerNode
@@ -806,18 +841,12 @@ public sealed class ControllerDecompositionTests
             })
             .ToList();
 
-        List<ServerNode> selected = PingOrchestrator.SelectAutoPingTargets(
-            nodes,
-            favoriteServers: ["cvpn-node-79"],
-            activeMainNode: "cvpn-node-77",
-            mainPinnedServer: "cvpn-node-78",
-            fullPingThreshold: 60,
-            fallbackTopCount: 10);
-
-        Assert.Contains(selected, n => n.Name == "cvpn-node-77");
-        Assert.Contains(selected, n => n.Name == "cvpn-node-78");
-        Assert.Contains(selected, n => n.Name == "cvpn-node-79");
-        Assert.True(selected.Count <= 13);
+        var route = new RecoveryRoute("MAIN-VPN", new() { Enabled = true, Current = "cvpn-node-77" },
+            "DE", "cvpn-node-78", [nodes[77], .. nodes.Where(n => n.Name != "cvpn-node-78")]);
+        var first = PingOrchestrator.SelectAutoPingTargets([route], null, ["cvpn-node-79"], 0);
+        Assert.Equal(["cvpn-node-77", "cvpn-node-79", "cvpn-node-78"], first.Select(n => n.Name));
+        var second = PingOrchestrator.SelectAutoPingTargets([route], null, ["cvpn-node-79"], 1);
+        Assert.Equal(["cvpn-node-77", "cvpn-node-01", "cvpn-node-02"], second.Select(n => n.Name));
     }
 
     [Fact]

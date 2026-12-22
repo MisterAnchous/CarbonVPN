@@ -5,8 +5,8 @@ namespace CarbonVPN.Core.Services;
 internal interface IZapretBackend
 {
     Task<(bool Installed, int Mode)> CommandAsync(CoreCommand command, int mode, CancellationToken ct);
-    Task InstallAsync(CancellationToken ct);
-    Task<(bool? Video, bool? Voice)> TestAsync(int mode, CancellationToken ct);
+    Task InstallAsync(int? mixedPort, CancellationToken ct);
+    Task<(bool? Video, bool? Voice)> TestAsync(int mode, int? mixedPort, CancellationToken ct);
 }
 
 internal sealed class ZapretBackend : IZapretBackend
@@ -19,7 +19,7 @@ internal sealed class ZapretBackend : IZapretBackend
         return (result.ZapretInstalled, result.ZapretMode);
     }
 
-    public Task InstallAsync(CancellationToken ct) => ZapretAccess.InstallAsync(ct);
+    public Task InstallAsync(int? mixedPort, CancellationToken ct) => ZapretAccess.InstallAsync(mixedPort, ct);
 
-    public Task<(bool?, bool?)> TestAsync(int mode, CancellationToken ct) => ZapretAccess.TestAsync(mode, ct);
+    public Task<(bool?, bool?)> TestAsync(int mode, int? mixedPort, CancellationToken ct) => ZapretAccess.TestAsync(mode, mixedPort, ct);
 }

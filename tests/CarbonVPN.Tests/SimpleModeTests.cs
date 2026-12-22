@@ -75,6 +75,8 @@ public sealed class SimpleModeTests
         var folder = Directory.CreateTempSubdirectory("SimpleCarbon-");
         try
         {
+            // Exercise rollback from an explicitly chosen advanced view.
+            new ConfigStore(folder.FullName).SaveProfileJson(new AppConfig { SimpleMode = false });
             var seed = Path.Combine(folder.FullName, "test.yaml");
             File.WriteAllText(seed, "proxies:\n  - {name: Germany, type: socks5, server: 127.0.0.2, port: 34567}");
             using var client = new VpnController(folder.FullName, TestPaths.ResolveRuntimeDir())
@@ -102,6 +104,17 @@ public sealed class SimpleModeTests
             Assert.Equal(["DE"], advanced.MainRecovery.Countries);
         }
         finally { folder.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TrayCanCancelBusyStartupExactlyOnce(bool simple)
+    {
+        var menu = new TrayMenuState(false, true, Busy: true, SimpleMode: simple, WaitingForNetwork: true);
+        Assert.False(Assert.Single(TrayMenu.BuildEntries(menu), e => e.Command == TrayMenu.DisconnectVpn).Disabled);
+        Assert.True(Assert.Single(TrayMenu.BuildEntries(menu with { Stopping = true }),
+            e => e.Command == TrayMenu.DisconnectVpn).Disabled);
     }
 
     [Fact]
@@ -243,6 +256,7 @@ public sealed class SimpleModeTests
         {
             using var client = new VpnController(folder.FullName, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
             await client.InitializeAsync();
+            await client.SetSimpleModeAsync(new(false));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
                 client.SetSimpleModeAsync(new(true, Express: true), new CancellationToken(true)));
             Assert.False(client.GetSnapshot().SimpleMode);

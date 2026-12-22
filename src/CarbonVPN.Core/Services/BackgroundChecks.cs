@@ -58,7 +58,7 @@ internal static class BackgroundChecks
     internal static TimeSpan SubscriptionDelay(DateTimeOffset now, DateTimeOffset? updated,
         TimeSpan interval, TimeSpan checkPeriod, bool first)
     {
-        if (updated.HasValue && now - updated.Value < interval)
+        if (updated.HasValue && updated.Value <= now && now - updated.Value < interval)
         {
             var remaining = interval - (now - updated.Value);
             return remaining < checkPeriod ? remaining : checkPeriod;

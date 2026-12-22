@@ -52,8 +52,165 @@ public sealed class ClashRoutingTests : IDisposable
     private static AppConfig Config(CatalogEntry entry) => new()
     {
         ApiSecret = Guid.NewGuid().ToString("N"),
+        ProviderRuleApprovals = entry.Nodes[0].Routing?.Offer is { } offer ? [offer.Fingerprint] : [],
         MainSelectionMode = "PinnedServer", MainPinnedServer = entry.Nodes[1].Name
     };
+
+    [Fact]
+    public async Task ConsentBindsTheActualExitAndGuardRejectsAnIndirectDirectHop()
+    {
+        string profile = Profile.Replace("proxies: [001]", "proxies: [DIRECT, 001]");
+        var entry = Entry(profile);
+        var cfg = Config(entry);
+        cfg.ProviderRulesEnabled = true;
+        Assert.Contains("DOMAIN,private.invalid,", await Validate(cfg, entry.Nodes));
+        cfg.GuardEnabled = true;
+        string guarded = await Validate(cfg, entry.Nodes);
+        Assert.DoesNotContain("DOMAIN,private.invalid,", guarded);
+        var yaml = new YamlDotNet.RepresentationModel.YamlStream();
+        yaml.Load(new StringReader(guarded));
+        var groups = (YamlDotNet.RepresentationModel.YamlSequenceNode)yaml.Documents[0].RootNode["proxy-groups"];
+        var required = groups.Children.Where(gr => gr["name"].ToString().StartsWith("cvpn-group-", StringComparison.Ordinal)).ToList();
+        Assert.NotEmpty(required);
+        // A group with a discarded DIRECT member must never justify opening
+        // the chained exit itself as an allowed network endpoint under Guard.
+        Assert.False(entry.Nodes[1].Routing!.CanStartAt(entry.Nodes[1], entry.Nodes[1]));
+        Assert.True(entry.Nodes[1].Routing!.CanStartAt(entry.Nodes[1], entry.Nodes[0]));
+        Assert.All(required, gr => Assert.DoesNotContain("DIRECT",
+            ((YamlDotNet.RepresentationModel.YamlSequenceNode)gr["proxies"]).Children.Select(item => item.ToString())));
+        cfg.GuardEnabled = false;
+        string fresh = profile.Replace("18080", "18099");
+        var replacement = SubscriptionCatalog.Create(entry.Profile, new("", fresh),
+            SubscriptionService.ParseSubscriptionYaml(fresh).Nodes, new());
+        Assert.False(replacement.Nodes[0].Routing!.Approved(cfg));
+        Assert.DoesNotContain("DOMAIN,private.invalid,", await Validate(cfg, replacement.Nodes));
+        cfg.ProviderRuleApprovals = null;
+        Assert.DoesNotContain("DOMAIN,private.invalid,", await Validate(cfg, entry.Nodes));
+    }
+
+    [Fact]
+    public async Task GuardCannotUseAnExplicitDirectDialerOrChangeTheStoredProfile()
+    {
+        var entry = Entry(Profile.Replace("dialer-proxy: MAIN-VPN", "dialer-proxy: DIRECT"));
+        var cfg = Config(entry);
+        cfg.ProviderRulesEnabled = true;
+        Assert.Contains("dialer-proxy: DIRECT", await Validate(cfg, entry.Nodes));
+        cfg.GuardEnabled = true;
+        string guarded = await Validate(cfg, entry.Nodes);
+        Assert.DoesNotContain("dialer-proxy: DIRECT", guarded);
+        Assert.Contains("dialer-proxy: REJECT", guarded);
+        Assert.DoesNotContain("DOMAIN,private.invalid,", guarded);
+        Assert.False(entry.Nodes[1].Routing!.CanStartAt(entry.Nodes[1], entry.Nodes[1]));
+        cfg.GuardEnabled = false;
+        Assert.Contains("dialer-proxy: DIRECT", await Validate(cfg, entry.Nodes));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChromeQuicAndTcpHonorTheSameAdAndProviderBlocks(bool ad)
+    {
+        var entry = Entry(ad ? Profile : Profile.Replace("blocked.invalid", "gemini.google.com"));
+        var cfg = Config(entry);
+        cfg.ChromeCompatibilityEnabled = false;
+        cfg.ProviderRulesEnabled = true;
+        cfg.AdBlockEnabled = ad;
+        cfg.SmartLists.AdBlock = new(["gemini.google.com"], DateTimeOffset.UtcNow);
+        cfg.Google = new();
+        cfg.GeminiCalibrationEnabled = true;
+        var plan = MihomoConfigGenerator.Generate(cfg, entry.Nodes, false).Plan;
+        var analyzer = new RouteAnalyzer(plan);
+        foreach (var network in new[] { "tcp", "udp" })
+            Assert.Equal("REJECT", analyzer.Predict(new("chrome.exe", Host: "gemini.google.com",
+                Network: network, DestinationPort: "443")).Target);
+        Assert.False(plan.DnsPolicy.ContainsKey("gemini.google.com"));
+        await Validate(cfg, entry.Nodes);
+    }
+
+    [Fact]
+    public async Task GuardBootstrapAndPresetNeverIntroduceAnUnprotectedRoute()
+    {
+        var entry = Entry(Profile);
+        var cfg = Config(entry);
+        cfg.GuardEnabled = cfg.FaceitMoscowWhitelistEnabled = true;
+        cfg.FaceitMoscowServer = "DIRECT";
+        var plan = MihomoConfigGenerator.Generate(cfg, entry.Nodes, false).Plan;
+        Assert.Contains(plan.Rules, r => r.Source == RouteSource.Faceit);
+        Assert.DoesNotContain(plan.Rules, r => r.Source == RouteSource.Faceit && r.Target == "DIRECT");
+        Assert.Equal("REJECT", new RouteAnalyzer(plan).Predict(new(Host: "2001:db8::1")).Target);
+        string yaml = await Validate(cfg, entry.Nodes);
+        var parsed = new YamlDotNet.RepresentationModel.YamlStream();
+        parsed.Load(new StringReader(yaml));
+        var bootstrap = (YamlDotNet.RepresentationModel.YamlSequenceNode)parsed.Documents[0].RootNode["dns"]["default-nameserver"];
+        Assert.NotEmpty(bootstrap.Children);
+        Assert.All(bootstrap.Children, n => Assert.StartsWith("https://", n.ToString()));
+        cfg.MainVpnEnabled = cfg.GuardEnabled = cfg.FaceitMoscowWhitelistEnabled = false;
+        cfg.Tunnels = [new() { Id = "missing", Domains = ["blocked.invalid"], AlwaysOn = true, KillSwitch = true,
+            RouteMode = TunnelRouteMode.PinnedServer, TargetKey = "gone" },
+            new() { Id = "app", Processes = ["demo.exe"], AlwaysOn = true, KillSwitch = true,
+            RouteMode = TunnelRouteMode.PinnedServer, TargetKey = entry.Nodes[0].Name }];
+        yaml = await Validate(cfg, entry.Nodes);
+        Assert.Contains("rcode://refused", yaml);
+        Assert.Contains("enhanced-mode: fake-ip", yaml);
+        foreach (string ip in new[] { "10.0.0.1", "192.168.10.1", "172.20.1.1", "100.64.1.1", "fd00::2" })
+            Assert.False(DnsSettings.TryNormalizeCustomServer(ip, out _, out _));
+    }
+
+    [Fact]
+    public async Task NumericIpv6PolicyClosesLoopbackTcpAndUdpOnReloadAndMatchesTheAnalyzer()
+    {
+        // IPv6 is only the destination in the SOCKS header. All traffic stays on IPv4 loopback.
+        using var exit = new LoopbackExit.TaggedFakeSocks5Proxy("V6");
+        exit.Start();
+        var entry = Entry($"proxies:\n  - {{name: Berlin, type: socks5, server: 127.0.0.2, port: {exit.Port}, udp: true}}");
+        var node = Assert.Single(entry.Nodes);
+        var cfg = new AppConfig
+        {
+            ApiPort = FreePort(), MixedPort = FreePort(), ApiSecret = Guid.NewGuid().ToString("N"),
+            MainSelectionMode = "PinnedServer", MainPinnedServer = node.Name, MainVpnEnabled = true, AutoPingEnabled = false
+        };
+        const string address = "2001:db8::1";
+        string Generate(bool enabled)
+        {
+            cfg.Ipv6Enabled = enabled;
+            var generated = MihomoConfigGenerator.Generate(cfg, entry.Nodes, enableTun: false,
+                overrideMixedPort: cfg.MixedPort, overrideApiPort: cfg.ApiPort, overrideProbePorts: []);
+            var analyzer = new RouteAnalyzer(generated.Plan);
+            foreach (var protocol in new[] { "tcp", "udp" })
+            {
+                string Target(string ip) => analyzer.Predict(new(DestinationIp: ip, Network: protocol, DestinationPort: "8080")).Target;
+                Assert.Equal(enabled ? "DIRECT" : "REJECT", Target("::1"));
+                Assert.Equal(enabled ? node.Name : "REJECT", Target(address));
+                Assert.Equal("DIRECT", Target("127.0.0.1"));
+            }
+            Assert.True(CoreYamlValidator.Validate(generated.Yaml, cfg.ApiPort, cfg.ApiSecret, out var error), error);
+            return generated.Yaml;
+        }
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        using var core = new MihomoProcessSupervisor();
+        await core.StartAsync(Generate(true), _root, TestPaths.ResolveMihomoExe(), cfg.ApiPort, cfg.ApiSecret, ct);
+        using var packets = new LoopbackExit.TaggedUdp();
+        await packets.OpenAsync(cfg.MixedPort, ct);
+        using var initial = await LoopbackExit.OpenHttpConnectTunnelAsync(cfg.MixedPort, $"[{address}]", 8080);
+        Assert.Equal("V6:PING", await LoopbackExit.TaggedEchoAsync(initial));
+        Assert.Equal("V6", await packets.EchoAsync(IPAddress.Parse(address), ct));
+        Assert.Equal(1, exit.Datagrams);
+
+        await core.HotReloadAsync(Generate(false), ct);
+        await LoopbackExit.AssertClientClosedAsync(initial);
+        using var refused = await LoopbackExit.OpenHttpConnectTunnelAsync(cfg.MixedPort, $"[{address}]", 8080);
+        await LoopbackExit.AssertClientClosedAsync(refused);
+        using (var silence = new CancellationTokenSource(TimeSpan.FromMilliseconds(400)))
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => packets.EchoAsync(IPAddress.Parse(address), silence.Token));
+        Assert.Equal(1, exit.Datagrams);
+        Assert.Equal("V6", await packets.EchoAsync((byte)1, ct));
+
+        await core.HotReloadAsync(Generate(true), ct);
+        Assert.Equal("V6", await packets.EchoAsync(IPAddress.Parse(address), ct));
+        Assert.Equal(3, exit.Datagrams);
+        await core.StopAsync();
+    }
 
     private async Task<string> Validate(AppConfig cfg, List<ServerNode> nodes, bool tun = false)
     {
@@ -76,6 +233,7 @@ public sealed class ClashRoutingTests : IDisposable
         Assert.DoesNotContain("private.invalid", yaml);
         Assert.Equal(4, yaml.Split("name: cvpn-group-").Length - 1);
         cfg.ProviderRulesEnabled = true;
+        cfg.ProviderRuleApprovals = [.. new[] { a, b }.Select(e => e.Nodes[0].Routing!.Offer!.Fingerprint)];
         string enabled = await Validate(cfg, nodes, tun: true);
         Assert.DoesNotContain("forbidden.invalid", enabled);
         foreach (var e in new[] { a, b })
@@ -104,7 +262,7 @@ public sealed class ClashRoutingTests : IDisposable
             TargetKey = "missing", KillSwitch = true, Domains = ["protected.invalid"], Processes = ["game.exe"] }];
         string yaml = await Validate(cfg, entry.Nodes);
         int start = yaml.IndexOf("DOMAIN,private.invalid,", StringComparison.Ordinal);
-        foreach (string prior in new[] { "DOMAIN-SUFFIX,faceit.com,", "DOMAIN-SUFFIX,google.com,",
+        foreach (string prior in new[] { "DOMAIN-SUFFIX,faceit.com,", "DOMAIN-SUFFIX,gemini.google.com,",
             "PROCESS-NAME,game.exe,TUNNEL_game", "DOMAIN-SUFFIX,protected.invalid,TUNNEL_game",
             "192.168.0.0/16,DIRECT", "chrome.exe)),CHROME-UDP-443" })
             Assert.InRange(yaml.IndexOf(prior, StringComparison.Ordinal), 0, start - 1);
@@ -190,6 +348,7 @@ public sealed class ClashRoutingTests : IDisposable
         var parsed = SubscriptionService.ParseSubscriptionYaml(body);
         Assert.Equal(["Good", "Via"], parsed.Nodes.Select(n => n.Name));
         var cfg = new AppConfig { ApiSecret = Guid.NewGuid().ToString("N"), ProviderRulesEnabled = true,
+            ProviderRuleApprovals = [parsed.Nodes[0].Routing!.Offer!.Fingerprint],
             MainSelectionMode = "PinnedServer", MainPinnedServer = "Via" };
         string yaml = await Validate(cfg, parsed.Nodes);
         Assert.Contains("DOMAIN,keep.invalid,Via", yaml);
@@ -214,6 +373,10 @@ public sealed class ClashRoutingTests : IDisposable
               - DOMAIN,discard.invalid,GLOBAL
               - DOMAIN,*,DIRECT
               - DOMAIN-SUFFIX,.,DIRECT
+              - DOMAIN,-edge.example.com,DIRECT
+              - DOMAIN-SUFFIX,edge-.example.com,REJECT
+              - PROCESS-NAME,.helper.exe,DIRECT
+              - IP-CIDR6,::ffff:192.0.2.1/128,DIRECT
               - IP-CIDR,0.0.0.0/0,DIRECT
               - IP-CIDR,192.0.2.0/33,DIRECT
               - IP-CIDR6,192.0.2.0/24,DIRECT
@@ -244,6 +407,7 @@ public sealed class ClashRoutingTests : IDisposable
         var c = Entry(body);
         var cfg = Config(a);
         cfg.ProviderRulesEnabled = true;
+        cfg.ProviderRuleApprovals = [.. new[] { a, b, c }.Select(e => e.Nodes[0].Routing!.Offer!.Fingerprint)];
         cfg.AdBlockEnabled = true;
         cfg.SmartLists.AdBlock = new(["+.ads.example.org"], DateTimeOffset.UtcNow);
         var result = MihomoConfigGenerator.Generate(cfg, [.. a.Nodes, .. b.Nodes, .. c.Nodes], enableTun: false);
@@ -313,7 +477,7 @@ public sealed class ClashRoutingTests : IDisposable
     }
 
     [Fact]
-    public async Task SmartRulesFollowExplicitRoutesAndGuardBeforeSubscriptionRules()
+    public async Task ExplicitRulesAndBlocksPrecedeRegionalDirectAndGuardRemovesIt()
     {
         var entry = Entry(Profile);
         var cfg = Config(entry);
@@ -327,13 +491,21 @@ public sealed class ClashRoutingTests : IDisposable
         string yaml = await Validate(cfg, entry.Nodes, tun: true);
         int ads = yaml.IndexOf("RULE-SET,carbon-ads,REJECT", StringComparison.Ordinal);
         int ru = yaml.IndexOf("RULE-SET,carbon-ru,DIRECT", StringComparison.Ordinal);
-        foreach (string prior in new[] { "DOMAIN-SUFFIX,faceit.com,", "DOMAIN-SUFFIX,google.com,",
+        foreach (string prior in new[] { "DOMAIN-SUFFIX,faceit.com,", "DOMAIN-SUFFIX,gemini.google.com,",
             "PROCESS-NAME,game.exe,TUNNEL_game", "DOMAIN-SUFFIX,ads.ru,TUNNEL_game",
             "192.168.0.0/16,DIRECT", "chrome.exe)),CHROME-UDP-443" })
             Assert.InRange(yaml.IndexOf(prior, StringComparison.Ordinal), 0, ads - 1);
         Assert.DoesNotContain("PROCESS-NAME,game.exe,REJECT", yaml);
         Assert.DoesNotContain("DOMAIN-SUFFIX,ads.ru,REJECT", yaml);
-        Assert.True(ads < ru && ru < yaml.IndexOf("DOMAIN,private.invalid,", StringComparison.Ordinal));
+        int provider = yaml.IndexOf("DOMAIN,private.invalid,", StringComparison.Ordinal);
+        Assert.True(ads < provider && provider < ru);
+        var conflict = Entry(Profile.Replace("blocked.invalid", "blocked.ru"));
+        var conflicting = Config(conflict);
+        conflicting.RuDirectEnabled = conflicting.ProviderRulesEnabled = true;
+        conflicting.SmartLists.RuDirect = cfg.SmartLists.RuDirect;
+        var analyzer = new RouteAnalyzer(MihomoConfigGenerator.Generate(conflicting, conflict.Nodes, false).Plan);
+        Assert.Equal("REJECT", analyzer.Predict(new(Host: "blocked.ru")).Target);
+        Assert.Equal("DIRECT", analyzer.Predict(new(Host: "ordinary.ru")).Target);
         Assert.EndsWith("MATCH,MAIN-VPN", yaml.TrimEnd());
         foreach (var bad in new[] { "type: file", "type: http", "path: bad", "url: https://example.invalid", "type: inline\n    path: bad" })
         {
@@ -430,6 +602,107 @@ public sealed class ClashRoutingTests : IDisposable
     private static int FreePort() => CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
 
     [Fact]
+    public void SectionAndRecognisedTrafficMultiplierSurviveMissingLteInAName()
+    {
+        var entry = Entry("""
+            proxies:
+              - {name: "Germany 0.5X", type: http, server: 127.0.0.2, port: 18080}
+              - {name: "⬇️ Для моб. операторов ⬇️", type: http, server: 127.0.0.1, port: 1}
+              - {name: "Germany Mobile", type: http, server: 127.0.0.3, port: 18081}
+              - {name: "⬇️ Остальные по алфавиту ⬇️", type: http, server: 127.0.0.1, port: 1}
+              - {name: "Germany Ordinary", type: http, server: 127.0.0.4, port: 18082}
+            """);
+        Assert.Equal([true, true, false], entry.Nodes.Select(n => n.IsLte));
+        var cfg = new AppConfig { InitialSetupPending = true };
+        VpnController.PrepareFirstConnection(cfg, entry, new(true, false));
+        Assert.Equal(entry.Nodes[2].Name, RecoveryRoute.Create(cfg, entry.Nodes)!.Initial);
+    }
+
+    [Theory]
+    [InlineData("Germany LTE", true)]
+    [InlineData("Germany Relay", false)]
+    public void FirstConnectionChecksTheTariffOfIndirectHops(string name, bool charged)
+    {
+        var entry = Entry($$"""
+            proxies:
+              - {name: Germany Exit, type: http, server: 127.0.0.2, port: 18080, dialer-proxy: Ring}
+              - {name: Germany Inner, type: http, server: 127.0.0.3, port: 18081, dialer-proxy: Via}
+              - {name: {{name}}, type: http, server: 127.0.0.4, port: 18082}
+              - {name: Germany Free, type: http, server: 127.0.0.5, port: 18083}
+            proxy-groups:
+              - {name: Ring, type: select, proxies: [Germany Inner]}
+              - {name: Via, type: fallback, proxies: [Germany Free, {{name}}]}
+            """);
+        var cfg = new AppConfig { InitialSetupPending = true };
+        VpnController.PrepareFirstConnection(cfg, entry, new(true, false));
+        var generated = MihomoConfigGenerator.Generate(cfg, entry.Nodes, false);
+        Assert.Equal(entry.Nodes[charged ? 3 : 0].Name, generated.ActiveMainNode);
+        Assert.Equal(charged, entry.Nodes[0].IsLte);
+        Assert.Equal(charged, entry.Nodes[1].IsLte);
+        Assert.False(entry.Nodes[3].IsLte);
+        if (!charged) return;
+        Assert.Equal([entry.Nodes[3]], RecoveryRoute.AutomaticServices(cfg, entry.Nodes));
+        cfg.MainRecovery = cfg.MainRecovery with { Enabled = false };
+        var legacy = MihomoConfigGenerator.Generate(cfg, entry.Nodes, false);
+        Assert.Equal([entry.Nodes[3].Name], legacy.Plan.AutoGroupMembers[legacy.ActiveMainNode]);
+        cfg.HotspotLteMode = true;
+        Assert.Contains(entry.Nodes[0], RecoveryRoute.AutomaticServices(cfg, entry.Nodes));
+    }
+
+    [Theory]
+    [InlineData("url-test")]
+    [InlineData("fallback")]
+    [InlineData("load-balance")]
+    public async Task DormantProviderChainsDoNotProbePaidRelaysUntilChosen(string kind)
+    {
+        using var relay = new LoopbackExit.TaggedFakeSocks5Proxy("relay");
+        relay.Start();
+        var catalog = new SubscriptionCatalog(_root);
+        var entry = catalog.Stage(Entry($$"""
+            proxies:
+              - {name: Germany Basic, type: socks5, server: 127.0.0.2, port: 18080}
+              - {name: Germany Via, type: socks5, server: 127.0.0.2, port: 18081, dialer-proxy: Inner}
+              - {name: Germany LTE, type: socks5, server: 127.0.0.2, port: {{relay.Port}}}
+            proxy-groups:
+              - {name: Inner, type: select, proxies: [Relay]}
+              - {name: Relay, type: {{kind}}, proxies: [Germany LTE]}
+            """));
+        var cfg = Config(entry);
+        cfg.MainPinnedServer = entry.Nodes[0].Name;
+        cfg.ApiPort = FreePort();
+        cfg.MixedPort = FreePort();
+        cfg.ProbePort = FreePort();
+        cfg.AutoPingEnabled = false;
+        cfg.Profiles = [entry.Profile];
+        new ConfigStore(_root).Save(cfg);
+        using var app = new VpnController(_root, TestPaths.ResolveRuntimeDir())
+            { IsSelfTestMode = true, ForeignVpnForTests = new() };
+        await app.InitializeAsync();
+        Assert.True((await app.StartCoreAsync()).CoreRunning);
+        try
+        {
+            await Task.Delay(750);
+            Assert.Equal(0, relay.Accepted);
+            var pid = app.CoreProcessId;
+            var state = await app.SelectMainCountryAsync("DE", entry.Nodes[1].Name);
+            Assert.Equal(entry.Nodes[1].Name, state.MainPinnedServer);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            while (relay.Accepted == 0) await Task.Delay(20, timeout.Token);
+            Assert.Equal(pid, app.CoreProcessId);
+            await app.SelectMainCountryAsync("DE", entry.Nodes[0].Name);
+            using var api = new MihomoApiClient(app.ActiveApiPort!.Value, app.ActiveApiSecret!);
+            var providers = await api.GetProxiesAsync();
+            Assert.Equal(entry.Nodes[0].Name, providers["MAIN-VPN"].Now);
+            Assert.Equal("Selector", providers[SubscriptionCatalog.Key("group-" + entry.Profile.Id, "Relay")].Type);
+            await Task.Delay(250);
+            int after = relay.Accepted;
+            await Task.Delay(750);
+            Assert.Equal(after, relay.Accepted);
+        }
+        finally { await app.StopCoreAsync(); }
+    }
+
+    [Fact]
     public async Task EncryptedReloadAndHotSwitch_RealCoreUsesTheCorrectLocalFirstHopWithoutTun()
     {
         using TcpListener hop = new(IPAddress.Parse("127.0.0.2"), 0);
@@ -451,13 +724,11 @@ public sealed class ClashRoutingTests : IDisposable
         Assert.False(app.GetSnapshot().ProviderRulesEnabled);
         Assert.True((await app.StartCoreAsync(bypassForeignCheck: true)).CoreRunning);
         using var api = new MihomoApiClient(Assert.IsType<int>(app.ActiveApiPort), Assert.IsType<string>(app.ActiveApiSecret));
-        if ((await api.GetVersionAsync())!.Contains("-carbon.", StringComparison.Ordinal))
-        {
-            var route = await api.ReadMainAsync(true, default);
-            Assert.Equal(first.Nodes[1].Name, route.Id);
-            Assert.Equal(first.Nodes[0].Name, route.FirstHop);
-            Assert.Equal("127.0.0.2", Assert.Single(route.Addresses));
-        }
+        Assert.Equal(MihomoProcessSupervisor.RequiredVersion, await api.GetVersionAsync());
+        var route = await api.ReadMainAsync(true, default);
+        Assert.Equal(first.Nodes[1].Name, route.Id);
+        Assert.Equal(first.Nodes[0].Name, route.FirstHop);
+        Assert.Equal("127.0.0.2", Assert.Single(route.Addresses));
         Assert.DoesNotContain(await api.GetRulesAsync(), r => r.Payload == "private.invalid");
         using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6)))
         {
@@ -483,7 +754,9 @@ public sealed class ClashRoutingTests : IDisposable
             }
             await delay;
         }
-        var state = await app.SetProviderRulesAsync(true);
+        var reviewed = app.GetSnapshot().Subscriptions.Select(p => p.ClashRules!.Fingerprint).Distinct().ToArray();
+        Assert.Equal(2, reviewed.Length);
+        var state = await app.SetProviderRulesAsync(true, reviewed: reviewed);
         Assert.True(state.ProviderRulesEnabled);
         Assert.True(store.Load().ProviderRulesEnabled);
         Assert.DoesNotContain("private.invalid", JsonSerializer.Serialize(state));
@@ -501,5 +774,109 @@ public sealed class ClashRoutingTests : IDisposable
         Assert.DoesNotContain(await api.GetRulesAsync(), r => r.Payload == "private.invalid");
         Assert.Equal(first.Nodes[1].Name, (await api.GetProxiesAsync())["MAIN-VPN"].Now);
         await app.StopCoreAsync();
+    }
+
+    [Fact]
+    public void OfferFingerprintReflectsLteSectionDividerAndCanonicalizesNestedOptions()
+    {
+        const string normalYaml = """
+            proxies:
+              - {name: "Germany 1", type: vless, server: 198.51.100.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, network: ws, ws-opts: {path: /a, headers: {Host: a.invalid, X-Test: "1"}}}
+            proxy-groups:
+              - {name: ProviderExit, type: select, proxies: ["Germany 1"]}
+            rules:
+              - DOMAIN,corp.invalid,ProviderExit
+            """;
+        const string reorderedNestedYaml = """
+            proxies:
+              - {name: "Germany 1", type: vless, server: 198.51.100.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, network: ws, ws-opts: {headers: {X-Test: "1", Host: a.invalid}, path: /a}}
+            proxy-groups:
+              - {name: ProviderExit, type: select, proxies: ["Germany 1"]}
+            rules:
+              - DOMAIN,corp.invalid,ProviderExit
+            """;
+        const string lteSectionYaml = """
+            proxies:
+              - {name: "💎 LTE 💎", type: socks5, server: 127.0.0.1, port: 1}
+              - {name: "Germany 1", type: vless, server: 198.51.100.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, network: ws, ws-opts: {path: /a, headers: {Host: a.invalid, X-Test: "1"}}}
+            proxy-groups:
+              - {name: ProviderExit, type: select, proxies: ["Germany 1"]}
+            rules:
+              - DOMAIN,corp.invalid,ProviderExit
+            """;
+
+        var sharedProfile = new SubscriptionProfile();
+        CatalogEntry WithSharedProfile(string body)
+        {
+            var parsed = SubscriptionService.ParseSubscriptionYaml(body).Nodes;
+            return SubscriptionCatalog.Create(sharedProfile, new("", body), parsed, new());
+        }
+
+        var normalNode = WithSharedProfile(normalYaml).Nodes[0];
+        var reorderedNode = WithSharedProfile(reorderedNestedYaml).Nodes[0];
+        var lteNode = WithSharedProfile(lteSectionYaml).Nodes.Single(n => n.OriginalName == "Germany 1");
+
+        Assert.False(normalNode.IsLte);
+        Assert.True(lteNode.IsLte);
+        Assert.Equal(normalNode.Routing!.Offer!.Fingerprint, reorderedNode.Routing!.Offer!.Fingerprint);
+        Assert.NotEqual(normalNode.Routing!.Offer!.Fingerprint, lteNode.Routing!.Offer!.Fingerprint);
+    }
+
+    [Fact]
+    public void RouteAnalyzerProhibitsRevokedClashDirectAndProviderGroupsAndDetectsTcpOnlyProviderGroup()
+    {
+        const string tcpOnlyProviderYaml = """
+            proxies:
+              - {name: TcpExit, type: http, server: 127.0.0.2, port: 18080}
+              - {name: UdpExit, type: socks5, server: 127.0.0.3, port: 18081, udp: true}
+            proxy-groups:
+              - {name: TcpGroup, type: select, proxies: [TcpExit]}
+            rules:
+              - DOMAIN,tcp-only.invalid,TcpGroup
+              - DOMAIN,direct-rule.invalid,DIRECT
+            """;
+        var entry = Entry(tcpOnlyProviderYaml);
+        var cfg = Config(entry);
+        cfg.ProviderRulesEnabled = true;
+        cfg.MainSelectionMode = "PinnedServer";
+        cfg.MainPinnedServer = entry.Nodes[1].Name;
+
+        var plan = MihomoConfigGenerator.Generate(cfg, entry.Nodes, enableTun: false).Plan;
+        var analyzer = new RouteAnalyzer(plan);
+
+        var udpPrediction = analyzer.Predict(new RouteQuery("app.exe", Host: "tcp-only.invalid", Network: "udp", DestinationPort: "443"));
+        Assert.Equal("REJECT", udpPrediction.Target);
+        Assert.Equal("udpUnsupported", udpPrediction.Reason);
+
+        // Revoking Clash DIRECT or cvpn-group-* must be flagged by Prohibits when a new stricter tunnel claims the domain.
+        var revokedDirectSocket = new MihomoConnectionItem
+        {
+            Id = "clash-direct",
+            Rule = "DOMAIN",
+            RulePayload = "direct-rule.invalid",
+            Chains = ["DIRECT"],
+            Metadata = new() { Network = "tcp", Host = "direct-rule.invalid", DestinationPort = "443" }
+        };
+        var providerGroup = plan.Rules.First(r => r.Expression.Contains("tcp-only.invalid")).Target;
+        Assert.StartsWith("cvpn-group-", providerGroup, StringComparison.Ordinal);
+        var providerGroupSocket = new MihomoConnectionItem
+        {
+            Id = "clash-group",
+            Rule = "DOMAIN",
+            RulePayload = "tcp-only.invalid",
+            Chains = [entry.Nodes[0].Name, providerGroup],
+            Metadata = new() { Network = "tcp", Host = "tcp-only.invalid", DestinationPort = "443" }
+        };
+
+        cfg.Tunnels =
+        [
+            new() { Id = "claim-direct", RouteMode = TunnelRouteMode.MainVpn, Domains = ["direct-rule.invalid"] },
+            new() { Id = "claim-group", RouteMode = TunnelRouteMode.MainVpn, Domains = ["tcp-only.invalid"] }
+        ];
+        var nextPlan = MihomoConfigGenerator.Generate(cfg, entry.Nodes, enableTun: false).Plan;
+        var nextAnalyzer = new RouteAnalyzer(nextPlan);
+        string[] prohibited = nextAnalyzer.Prohibited([revokedDirectSocket, providerGroupSocket]);
+        Assert.Contains("clash-direct", prohibited);
+        Assert.Contains("clash-group", prohibited);
     }
 }

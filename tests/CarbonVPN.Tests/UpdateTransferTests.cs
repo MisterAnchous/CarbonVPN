@@ -171,6 +171,42 @@ public sealed class UpdateTransferTests
     }
 
     [Fact]
+    public async Task MissedCheckDoesNotClaimSuccessOrHidePackageErrors()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var response = HttpStatusCode.ServiceUnavailable;
+            var service = new AppUpdateService(_ => new Stub(_ => new(response)
+            {
+                Content = new StringContent("""{"tag_name":"v0.0.1"}""")
+            }));
+            using var updates = new AppUpdateCoordinator(() => false, () => false, () => false,
+                () => null, () => new(), dir.FullName, service);
+            await updates.CheckForUpdatesAsync();
+            var missed = updates.GetSnapshot();
+            Assert.True(missed.CheckUnavailable);
+            Assert.Null(missed.CheckedAt);
+            Assert.Null(missed.Error);
+
+            response = HttpStatusCode.OK;
+            await updates.CheckForUpdatesAsync();
+            var success = updates.GetSnapshot();
+            Assert.Equal("up_to_date", success.Status);
+            Assert.False(success.CheckUnavailable);
+            Assert.NotNull(success.CheckedAt);
+
+            response = HttpStatusCode.ServiceUnavailable;
+            await updates.CheckForUpdatesAsync();
+            Assert.Equal(success.CheckedAt, updates.GetSnapshot().CheckedAt);
+            updates.MarkUpdateFailed("Invalid signature");
+            Assert.False(updates.GetSnapshot().CheckUnavailable);
+            Assert.Equal("Invalid signature", updates.GetSnapshot().Error);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public async Task Check_StopsAtSharedDeadlineAndPreservesCallerCancellation()
     {
         var handler = new HangingHandler();
@@ -218,7 +254,8 @@ public sealed class UpdateTransferTests
         try
         {
             await service.DownloadFileWithFallbackAsync(info.DownloadUrl!, path, "1.1.0", 3, newPort, null, default, info.PackageAssetId);
-            Assert.Equal(newPort.HasValue ? 3 : 1, opened);
+            // The new route opens just its proxy. No unrequested direct fallback.
+            Assert.Equal(newPort.HasValue ? 2 : 1, opened);
             Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path));
         }
         finally { File.Delete(path); }
@@ -332,7 +369,8 @@ public sealed class UpdateTransferTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task TruncatedTransfer_UsesRangeOrRestartsIfIgnored(bool resume)
+    [InlineData(null)]
+    public async Task TruncatedTransfer_UsesRangeOrRestartsIfIgnored(bool? resume)
     {
         string path = Path.GetTempFileName();
         try
@@ -347,14 +385,16 @@ public sealed class UpdateTransferTests
                     shortBody.Headers.ContentLength = 6;
                     return new(HttpStatusCode.OK) { Content = shortBody };
                 }
-                Assert.Equal("bytes=3-", req.Headers.Range?.ToString());
-                if (!resume) return new(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3, 4, 5, 6]) };
+                if (calls == 2) Assert.Equal("bytes=3-", req.Headers.Range?.ToString());
+                else Assert.Null(req.Headers.Range);
+                if (resume == null && calls == 2) return new(HttpStatusCode.RequestedRangeNotSatisfiable);
+                if (resume != true) return new(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3, 4, 5, 6]) };
                 var rest = new ByteArrayContent([4, 5, 6]);
                 rest.Headers.ContentRange = new ContentRangeHeaderValue(3, 5, 6);
                 return new(HttpStatusCode.PartialContent) { Content = rest };
             }));
             await service.DownloadFileWithFallbackAsync($"{Releases}/download/v1.1.1/{Zip}", path, "1.1.0", 0, null, null, default);
-            Assert.Equal(2, calls);
+            Assert.Equal(resume == null ? 3 : 2, calls);
             Assert.Equal(new byte[] { 1, 2, 3, 4, 5, 6 }, File.ReadAllBytes(path));
         }
         finally { File.Delete(path); }
@@ -579,5 +619,108 @@ public sealed class UpdateTransferTests
         {
             try { Directory.Delete(root, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task CancelDownloadResetsProgressAndBackgroundNetworkFailureKeepsAvailable()
+    {
+        var dir = Directory.CreateTempSubdirectory("update-cancel-");
+        try
+        {
+            using var primary = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            using var backup = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var trustStore = ReleaseTrustStore.FromKeys(
+            [
+                new TrustedReleaseKey("test-primary-2026", "primary", primary.ExportSubjectPublicKeyInfoPem()),
+                new TrustedReleaseKey("test-backup-2026", "backup", backup.ExportSubjectPublicKeyInfoPem())
+            ]);
+            const string version = "99.0.0";
+            const string zipName = $"CarbonVPN-v{version}-win-x64.zip";
+            string manifestJson = JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1,
+                project = "MisterAnchous/CarbonVPN",
+                version,
+                tag = $"v{version}",
+                architecture = "win-x64",
+                issuedAtUtc = "2026-12-01T00:00:00Z",
+                expiresAtUtc = "2027-06-01T00:00:00Z",
+                files = new object[]
+                {
+                    new { name = $"CarbonVPN-Setup-{version}-win-x64.exe", kind = "installer", size = 2L * 1024 * 1024, sha256 = new string('a', 64) },
+                    new { name = zipName, kind = "portable", size = 2L * 1024 * 1024, sha256 = new string('b', 64) },
+                    new { name = "SHA256SUMS.txt", kind = "checksums", size = 256L, sha256 = new string('c', 64) },
+                    new { name = "mihomo-carbon-source.zip", kind = "core-source", size = 2L * 1024 * 1024, sha256 = new string('d', 64) }
+                }
+            });
+            byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestJson + "\n");
+            byte[] sigBytes = TestManifestSigner.Sign(manifestBytes, primary, "test-primary-2026");
+
+            bool hangDownload = true;
+            var downloadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handler = new AsyncStub(async (req, token) =>
+            {
+                string path = req.RequestUri!.AbsolutePath;
+                if (path.EndsWith("/latest", StringComparison.Ordinal))
+                {
+                    string json = JsonSerializer.Serialize(new
+                    {
+                        tag_name = $"v{version}",
+                        html_url = $"{Releases}/tag/v{version}",
+                        assets = new[]
+                        {
+                            new { name = "release.json", browser_download_url = $"{Releases}/download/v{version}/release.json" },
+                            new { name = "release.json.sig", browser_download_url = $"{Releases}/download/v{version}/release.json.sig" },
+                            new { name = zipName, browser_download_url = $"{Releases}/download/v{version}/{zipName}" }
+                        }
+                    });
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
+                }
+                if (path.EndsWith("/release.json", StringComparison.Ordinal))
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(manifestBytes) };
+                if (path.EndsWith("/release.json.sig", StringComparison.Ordinal))
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(sigBytes) };
+                downloadStarted.TrySetResult();
+                if (hangDownload)
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                throw new HttpRequestException("temporary background outage");
+            });
+
+            var service = new AppUpdateService(
+                _ => handler,
+                trustStore: trustStore,
+                utcNowProvider: () => new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero));
+            using var updates = new AppUpdateCoordinator(
+                () => false, () => false, () => false, () => 10808, () => new AppStateSnapshot(), dir.FullName, service);
+
+            await updates.CheckForUpdatesAsync();
+            Assert.Equal("available", updates.GetSnapshot().Status);
+
+            // Cancel active download -> returns to available with zeroed progress/bytes.
+            var dlTask = updates.DownloadAsync(CancellationToken.None, background: false);
+            await downloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            updates.CancelDownload();
+            await dlTask.WaitAsync(TimeSpan.FromSeconds(5));
+            var afterCancel = updates.GetSnapshot();
+            Assert.Equal("available", afterCancel.Status);
+            Assert.Equal(0, afterCancel.DownloadedBytes);
+            Assert.Null(afterCancel.DownloadProgress);
+
+            // Background network failure -> keeps Status="available" + CheckUnavailable=true (no scary error state).
+            hangDownload = false;
+            await updates.DownloadAsync(CancellationToken.None, background: true);
+            var afterBgFail = updates.GetSnapshot();
+            Assert.Equal("available", afterBgFail.Status);
+            Assert.True(afterBgFail.CheckUnavailable);
+            Assert.Null(afterBgFail.Error);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    private sealed class AsyncStub(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => respond(request, ct);
     }
 }

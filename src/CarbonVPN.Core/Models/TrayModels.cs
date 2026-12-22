@@ -22,7 +22,25 @@ public sealed record TrayState(
     string ActiveCountryNameRu,
     string? LastError,
     bool SimpleMode = false,
-    bool WaitingForNetwork = false);
+    bool WaitingForNetwork = false,
+    string? RecoveryIssue = null,
+    string? UpdateReady = null,
+    bool Starting = false,
+    bool AutostartEnabled = false,
+    bool SystemProxyActive = false);
+
+public enum TrayRefreshOutcomeKind
+{
+    Started,
+    Succeeded,
+    SavedServers,
+    Failed
+}
+
+public sealed record TrayRefreshUpdate(
+    TrayRefreshOutcomeKind Kind,
+    string? Message = null,
+    bool OpenProfiles = false);
 
 public sealed record TrayFavoriteServerItem(
     string ServerKey,

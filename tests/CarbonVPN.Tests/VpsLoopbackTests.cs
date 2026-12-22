@@ -128,6 +128,8 @@ public sealed class VpsLoopbackTests
                     await IsolatedExit.RunAsync(node, new AppConfig(), TestPaths.ResolveMihomoExe(), folder.FullName,
                         async (port, token) =>
                         {
+                            var probe = Assert.Single(folder.GetDirectories("test-exit-*"));
+                            Assert.Empty(probe.GetFiles("config.yaml*"));
                             async Task Respond()
                             {
                                 using var incoming = await output.AcceptTcpClientAsync(token);
@@ -265,9 +267,11 @@ public sealed class VpsLoopbackTests
             Assert.True((await api.MeasureDelayDetailedAsync("MAIN-VPN", url, 2500, "204", token)).DelayMs > 0);
             Assert.True(Volatile.Read(ref answered) >= 3);
             Assert.Equal(primary, store.Load().MainPinnedServer);
-            // The pair is a restricted selector, even without general recovery.
-            // A manual change must put the ordinary selector back into the core.
+            // Changing the country must not implicitly trust the other provider.
             await controller.SelectMainCountryAsync("NL", ct: token);
+            Assert.Equal("REJECT", await api.SelectorAsync("MAIN-VPN", token));
+            // Explicitly allowing that subscription restores the ordinary selector.
+            await controller.SetMainRecoveryAsync(new() { ProfileIds = [alternate.Profile.Id] }, token);
             Assert.Equal("COUNTRY_NL", await api.SelectorAsync("MAIN-VPN", token));
             Assert.Null(store.Load().MainPinnedServer);
             Assert.DoesNotContain(controller.GetSnapshot().RouteHealth, h => h.Group == "MAIN-VPN");

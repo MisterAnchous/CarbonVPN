@@ -48,13 +48,15 @@ public static class HotspotNetworkAdvisor
         catch (NetworkInformationException) { return NetworkInterface.GetIsNetworkAvailable(); }
     }
 
-    public static List<AdapterCandidate> GetAdapters()
+    public static List<AdapterCandidate> GetAdapters() => GetAdapters(NetworkInterface.GetAllNetworkInterfaces);
+
+    internal static List<AdapterCandidate> GetAdapters(Func<NetworkInterface[]> enumerate)
     {
         List<AdapterCandidate> result = [];
 
         try
         {
-            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            foreach (NetworkInterface nic in enumerate())
             {
                 if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
                 {

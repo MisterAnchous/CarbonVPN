@@ -56,6 +56,27 @@ public sealed class ConfigRecoveryTests : IDisposable
         Assert.Empty(config.FavoriteServers);
     }
 
+    [Theory]
+    [InlineData("subscription.dat", "")]
+    [InlineData("subscription_cache.yaml", "broken")]
+    [InlineData("subscription.dat", "crlf")]
+    [InlineData("subscription_cache.yaml", "valid")]
+    public void PartialIndexNeverReimportsLegacyFilesAndRepairsDamagedChecksum(string legacy, string checksum)
+    {
+        var profile = SaveProfile();
+        string path = Store.ConfigPath + ".sha256";
+        string digest = File.ReadAllText(path);
+        File.WriteAllText(Store.ConfigPath, """{"language":"ru"}""");
+        File.WriteAllText(Path.Combine(_root.FullName, legacy), "stale");
+        File.WriteAllText(path, checksum switch { "valid" => digest, "crlf" => digest + "\r\n", _ => checksum });
+        Assert.Equal(profile.Id, Assert.Single(Store.Load().Profiles!).Id);
+        Assert.Equal(digest, File.ReadAllText(path));
+        Assert.Equal(File.ReadAllBytes(BackupPath), File.ReadAllBytes(Store.ConfigPath));
+        File.WriteAllText(Store.ConfigPath, "{");
+        File.WriteAllText(path, new string('a', 64));
+        Assert.Throws<InvalidDataException>(() => Store.Load());
+    }
+
     [Fact]
     public void ExplicitClearInEarlierClientStillWinsOverOldBackupAndPayload()
     {
@@ -282,6 +303,85 @@ public sealed class ConfigRecoveryTests : IDisposable
     }
 
     [Fact]
+    public void AFailedStageRemovesBothUncommittedCopies()
+    {
+        var catalog = new SubscriptionCatalog(_root.FullName);
+        var invalid = SubscriptionCatalog.Create(new(), new("", "unparseable payload"), [], new());
+        Assert.Throws<InvalidDataException>(() => catalog.Stage(invalid));
+        Assert.Empty(_root.GetFiles("*.dat*", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public void EmptyAndTemporaryPayloadsDoNotBlockTheFirstIndexButARealCopyDoes()
+    {
+        var dir = _root.CreateSubdirectory("profiles");
+        string path = Path.Combine(dir.FullName, Guid.NewGuid().ToString("N") + ".dat");
+        File.WriteAllBytes(path, []);
+        File.WriteAllBytes(path + ".tmp.abcd", [1]);
+        File.WriteAllBytes(path + ".bak", [2]);
+        Assert.Throws<InvalidDataException>(() => Store.Load());
+        File.Delete(path + ".bak");
+        Assert.True(Store.Load().InitialSetupPending);
+        Assert.Equal(2, dir.GetFiles().Length);
+    }
+
+    [Fact]
+    public async Task LegacyMigrationOnlyRetiresTheSourceAfterTheIndexCommits()
+    {
+        Store.Save(new AppConfig { SubscriptionUrl = "https://example.invalid/synthetic" });
+        string cache = new SubscriptionService(_root.FullName).CachePath;
+        File.WriteAllText(cache, SyntheticNode);
+        _ = Store.Load();
+        using (var app = new VpnController(_root.FullName) { IsSelfTestMode = true })
+        using (File.Open(Store.ConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var error = await Record.ExceptionAsync(() => app.InitializeAsync());
+            Assert.True(error is IOException or UnauthorizedAccessException, error?.GetType().Name);
+        }
+        var dir = new DirectoryInfo(Path.Combine(_root.FullName, "profiles"));
+        Assert.True(dir.Exists);
+        Assert.Empty(dir.GetFiles());
+        Assert.Equal(SyntheticNode, File.ReadAllText(cache));
+        Assert.True(File.Exists(Store.SubscriptionDataPath));
+        using var retry = new VpnController(_root.FullName) { IsSelfTestMode = true };
+        await retry.InitializeAsync();
+        Assert.Single(retry.GetSnapshot().Servers);
+        Assert.Single(Store.Load().Profiles!);
+        Assert.Equal(2, dir.GetFiles().Length);
+        Assert.False(File.Exists(cache));
+        Assert.False(File.Exists(Store.SubscriptionDataPath));
+    }
+
+    [Fact]
+    public void RestoreRejectsDuplicatePropertiesAndCaseAliasesBeforeApplyingAnything()
+    {
+        var backup = SettingsBackup.Capture(new AppConfig(), "carbon");
+        string valid = System.Text.Encoding.UTF8.GetString(backup.SerializeToUtf8Bytes());
+        string duplicate = valid.Insert(1, "\"hideDeviceHwid\":false,");
+        Assert.Throws<InvalidDataException>(() => SettingsBackup.ReadBytes(System.Text.Encoding.UTF8.GetBytes(duplicate)));
+        var slot = new BackupSlot(new string('a', 32), "A", true, false, 24);
+        var bad = backup with { Profiles = [slot, slot with { Id = slot.Id.ToUpperInvariant() }] };
+        Assert.Throws<InvalidDataException>(() => SettingsBackup.ReadBytes(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(bad)));
+        Assert.Throws<InvalidDataException>(() => bad.SerializeToUtf8Bytes());
+    }
+
+    [Fact]
+    public void UnresolvedLegacyFaceitLabelsAllowUndoWithoutExportingOrRebindingThem()
+    {
+        var config = new AppConfig { FaceitMoscowServer = "legacy-private-label", FaceitFarServer = "private-far" };
+        var backup = SettingsBackup.Capture(config, "carbon");
+        var data = backup.SerializeToUtf8Bytes();
+        Assert.DoesNotContain("private", System.Text.Encoding.UTF8.GetString(data));
+        var parsed = SettingsBackup.ReadBytes(data);
+        _ = CatalogIdentity.RestoreKeys(parsed, [], out var missing);
+        Assert.Equal(2, missing);
+        var restored = new AppConfig();
+        parsed.Apply(restored, []);
+        Assert.True(UserChains.IsLeaf(restored.FaceitMoscowServer));
+        Assert.True(UserChains.IsLeaf(restored.FaceitFarServer));
+    }
+
+    [Fact]
     public void FailedLegacySaveKeepsTheEncryptedLink()
     {
         const string url = "https://example.invalid/synthetic";
@@ -363,5 +463,36 @@ public sealed class ConfigRecoveryTests : IDisposable
         });
         Assert.Equal(before, File.ReadAllBytes(Store.ConfigPath));
         Assert.Equal(before, File.ReadAllBytes(BackupPath));
+    }
+
+    [Fact]
+    public async Task SettingsBackupRestoreHandlesUppercaseGuidAndLockedUiPreferences()
+    {
+        using var app = Controller();
+        await app.InitializeAsync();
+        await app.ManageSubscriptionAsync(new("add", Source: SyntheticNode, Title: "Primary"));
+        var existing = Assert.Single(Store.Load().Profiles!);
+
+        string backupPath = Path.Combine(_root.FullName, "upper.carbonbackup");
+        await app.ExportBackupAsync(backupPath);
+        string raw = File.ReadAllText(backupPath).Replace(
+            $"\"id\":\"{existing.Id}\"",
+            $"\"id\":\"{existing.Id.ToUpperInvariant()}\"",
+            StringComparison.OrdinalIgnoreCase);
+        File.WriteAllText(backupPath, raw);
+
+        // BuildSummary must match the existing profile case-insensitively (0 missing sources).
+        var (backup, preview) = app.InspectBackup(backupPath);
+        Assert.Equal(0, preview.MissingSources);
+
+        // Lock ui-preferences.json: restore must STILL succeed and preserve the catalog without duplicating profiles.
+        var uiPrefs = new UiPreferencesStore(_root.FullName);
+        uiPrefs.Save(new("glacier"));
+        using (File.Open(Path.Combine(_root.FullName, "ui-preferences.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var restored = await app.RestoreBackupAsync(backup);
+            Assert.Single(restored.Subscriptions);
+            Assert.Equal(existing.Id, restored.Subscriptions[0].Id, ignoreCase: true);
+        }
     }
 }

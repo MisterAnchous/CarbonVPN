@@ -39,7 +39,7 @@ public sealed class UiStartupTests
                 using var controller = new VpnController(root.FullName, TestPaths.ResolveRuntimeDir()) { IsSelfTestMode = true };
                 await controller.InitializeAsync();
                 using var lifecycle = new WindowLifecycleManager(controller, dispatcher, _ => throw new InvalidOperationException(),
-                    () => throw new InvalidOperationException(), preferencesDataDir: root.FullName)
+                    _ => throw new InvalidOperationException(), preferencesDataDir: root.FullName)
                     { SkipWebViewInitForTests = true, OffscreenForTests = true };
                 var window = lifecycle.ShowWindow()!;
                 var rejected = await window.HandleIpcMessageAsync("""{"id":"1","action":"uiReady","payload":{}}""");
@@ -50,6 +50,7 @@ public sealed class UiStartupTests
                 await window.HandleIpcMessageAsync("""{"id":"4","action":"uiReady","payload":{}}""");
                 Assert.False(window.UiReadyReceived);
                 Assert.False(window.GetLifecycleStateForTests().UiRevealed);
+                Assert.Equal("uiFailed", window.UiFailureStage);
                 var retry = Assert.IsType<System.Windows.Controls.Button>(window.FindName("RetryUiButton"));
                 Assert.True(retry.IsVisible);
                 retry.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));

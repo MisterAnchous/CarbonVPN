@@ -68,7 +68,7 @@ export function ChainDialog({ state, create, remove, close }: Props) {
               }}>
               <CountryFlag code={n.countryCode} serverName={n.name} />
               <span className="truncate">{stripFlagEmojis(n.name)}</span>
-              <small className="muted truncate">{[n.providerTitle, formatProtocolLabel(n.protocol)].filter(Boolean).join(' · ')}</small>
+              <small className="muted truncate">{[n.isLte && 'LTE', n.providerTitle, formatProtocolLabel(n.protocol)].filter(Boolean).join(' · ')}</small>
               {current === n.id && <Check size={16} />}
             </button>
           ))}

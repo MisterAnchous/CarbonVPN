@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -287,15 +288,10 @@ public static class AutostartService
         {
             // With the CarbonVPN Windows service running at boot, the UI starts silently
             // as a standard user via HKCU\Run — zero UAC prompts and no elevated WebView2.
-            if (TaskExists())
-            {
-                RunSchtasks($"/Delete /TN \"{TaskName}\" /F");
-            }
-            WriteUserRunEntry(BuildRunCommandLine(normalizedExePath, startMinimized));
+            SetServiceStartup(BuildRunCommandLine(normalizedExePath, startMinimized), TaskExists(),
+                WriteUserRunEntry, RemoveLegacyRunEntry, () => RunSchtasks($"/Delete /TN \"{TaskName}\" /F"));
             return;
         }
-
-        RemoveLegacyRunEntry();
 
         if (!IsAdministrator())
         {
@@ -313,6 +309,7 @@ public static class AutostartService
         {
             File.WriteAllText(protectedXml, xml, new UnicodeEncoding(bigEndian: false, byteOrderMark: true));
             RunSchtasks($"/Create /TN \"{TaskName}\" /XML \"{protectedXml}\" /F");
+            RemoveLegacyRunEntry();
         }
         finally
         {
@@ -327,6 +324,24 @@ public static class AutostartService
             {
                 // Best-effort protected temp XML cleanup.
             }
+        }
+    }
+
+    internal static void SetServiceStartup(string command, bool replacingTask, Action<string> writeRun,
+        Action removeRun, Action deleteTask)
+    {
+        writeRun(command);
+        if (!replacingTask) return;
+        try { deleteTask(); }
+        catch (Exception failure)
+        {
+            try { removeRun(); }
+            catch (Exception rollback)
+            {
+                throw new InvalidOperationException(AppLocalization.T("autostart.rollbackFailed"),
+                    new AggregateException(failure, rollback));
+            }
+            throw;
         }
     }
 
@@ -553,7 +568,11 @@ public static class AutostartService
                      {
                          Path.Combine(installDir, "runtime", "mihomo.exe"),
                          Path.Combine(installDir, "guard", "CarbonVPN.Guard.exe"),
-                         Path.Combine(installDir, "CarbonVPN.Guard.dll")
+                         Path.Combine(installDir, "CarbonVPN.Guard.dll"),
+                         Path.Combine(installDir, "CarbonVPN.dll"),
+                         Path.Combine(installDir, "CarbonVPN.Core.dll"),
+                         Path.Combine(installDir, "CarbonVPN.deps.json"),
+                         Path.Combine(installDir, "CarbonVPN.runtimeconfig.json")
                      })
             {
                 if (File.Exists(companionFile) && !IsFileSafeForElevation(companionFile))
@@ -746,11 +765,29 @@ public static class AutostartService
         key?.DeleteValue(ValueName, throwOnMissingValue: false);
     }
 
-    private static bool TaskExists() => QueryTask(xml: false, out _);
+    internal enum TaskQueryStatus { Found, NotFound, Failed }
 
-    private static bool TryQueryTaskXml(out string xml) => QueryTask(xml: true, out xml);
+    private static bool TaskExists()
+    {
+        return QueryTask(xml: false, out _) switch
+        {
+            TaskQueryStatus.Found => true,
+            TaskQueryStatus.NotFound => false,
+            _ => throw new InvalidOperationException(AppLocalization.T("autostart.schedulerLaunchFailed"))
+        };
+    }
 
-    private static bool QueryTask(bool xml, out string output)
+    private static bool TryQueryTaskXml(out string xml)
+    {
+        return QueryTask(xml: true, out xml) switch
+        {
+            TaskQueryStatus.Found => true,
+            TaskQueryStatus.NotFound => false,
+            _ => throw new InvalidOperationException(AppLocalization.T("autostart.schedulerLaunchFailed"))
+        };
+    }
+
+    private static TaskQueryStatus QueryTask(bool xml, out string output)
     {
         string arguments = $"/Query /TN \"{TaskName}\"" + (xml ? " /XML" : "");
         using Process proc = new()
@@ -765,16 +802,109 @@ public static class AutostartService
             }
         };
         proc.Start();
-        var stdout = proc.StandardOutput.ReadToEndAsync();
-        var stderr = proc.StandardError.ReadToEndAsync();
-        if (!proc.WaitForExit(5000) || !Task.WaitAll([stdout, stderr], 1000))
+        var stdoutTask = ReadAllBytesAsync(proc.StandardOutput.BaseStream);
+        var stderrTask = ReadAllBytesAsync(proc.StandardError.BaseStream);
+        if (!proc.WaitForExit(5000) || !Task.WaitAll([stdoutTask, stderrTask], 1000))
         {
             if (!proc.HasExited) proc.Kill();
             throw new TimeoutException(AppLocalization.T("autostart.schedulerLaunchFailed"));
         }
-        output = stdout.GetAwaiter().GetResult();
-        return proc.ExitCode == 0 && (!xml || output.Contains("<Task", StringComparison.OrdinalIgnoreCase));
+        output = DecodeConsoleBytes(stdoutTask.GetAwaiter().GetResult());
+        string stderr = DecodeConsoleBytes(stderrTask.GetAwaiter().GetResult());
+        return ClassifyTaskQuery(proc.ExitCode, xml, output, stderr);
     }
+
+    internal static TaskQueryStatus ClassifyTaskQuery(int exitCode, bool xml, string stdout, string stderr)
+    {
+        if (exitCode == 0)
+        {
+            return !xml || stdout.Contains("<Task", StringComparison.OrdinalIgnoreCase)
+                ? TaskQueryStatus.Found
+                : TaskQueryStatus.Failed;
+        }
+
+        string detail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
+        if (ContainsAny(detail, AccessDeniedHints()))
+        {
+            return TaskQueryStatus.Failed;
+        }
+
+        return ContainsAny(detail, NotFoundHints())
+            ? TaskQueryStatus.NotFound
+            : TaskQueryStatus.Failed;
+    }
+
+    private static string[] AccessDeniedHints() =>
+    [
+        "access is denied",
+        "0x80070005",
+        new Win32Exception(5).Message.TrimEnd('.')
+    ];
+
+    private static string[] NotFoundHints() =>
+    [
+        "cannot find the file",
+        "cannot find the path",
+        "does not exist",
+        "0x80070002",
+        "0x80070003",
+        new Win32Exception(2).Message.TrimEnd('.'),
+        new Win32Exception(3).Message.TrimEnd('.')
+    ];
+
+    private static bool ContainsAny(string text, IEnumerable<string> needles)
+    {
+        foreach (string needle in needles)
+        {
+            if (!string.IsNullOrWhiteSpace(needle) &&
+                text.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static async Task<byte[]> ReadAllBytesAsync(Stream stream)
+    {
+        using MemoryStream ms = new();
+        await stream.CopyToAsync(ms).ConfigureAwait(false);
+        return ms.ToArray();
+    }
+
+    internal static string DecodeConsoleBytes(byte[] bytes)
+    {
+        if (bytes.Length == 0) return string.Empty;
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        try
+        {
+            return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            // Windows console utilities (schtasks.exe) write redirected pipes using the OEM code page.
+            int chars = MultiByteToWideChar(1 /* CP_OEMCP */, 0, bytes, bytes.Length, null, 0);
+            if (chars > 0)
+            {
+                char[] buffer = new char[chars];
+                if (MultiByteToWideChar(1 /* CP_OEMCP */, 0, bytes, bytes.Length, buffer, chars) > 0)
+                    return new string(buffer);
+            }
+            return Encoding.UTF8.GetString(bytes);
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int MultiByteToWideChar(
+        uint codePage,
+        uint flags,
+        byte[] multiByteStr,
+        int cbMultiByte,
+        [Out] char[]? wideCharStr,
+        int cchWideChar);
 
     private static void RunSchtasks(string arguments)
     {
@@ -792,12 +922,12 @@ public static class AutostartService
                 }
             };
             proc.Start();
-            var output = proc.StandardOutput.ReadToEndAsync();
-            var error = proc.StandardError.ReadToEndAsync();
+            var output = ReadAllBytesAsync(proc.StandardOutput.BaseStream);
+            var error = ReadAllBytesAsync(proc.StandardError.BaseStream);
             if (!proc.WaitForExit(15000) || !Task.WaitAll([output, error], 1000))
                 throw new TimeoutException(AppLocalization.T("autostart.schedulerLaunchFailed"));
-            string stdout = output.GetAwaiter().GetResult();
-            string stderr = error.GetAwaiter().GetResult();
+            string stdout = DecodeConsoleBytes(output.GetAwaiter().GetResult());
+            string stderr = DecodeConsoleBytes(error.GetAwaiter().GetResult());
             if (proc.ExitCode != 0)
             {
                 string detail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;

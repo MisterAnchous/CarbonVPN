@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Net.NetworkInformation;
 using CarbonVPN.Protection;
+using Windows.Win32;
+using Windows.Win32.NetworkManagement.IpHelper;
 
 namespace CarbonVPN.Guard;
 
@@ -14,21 +16,7 @@ internal sealed partial class CoreHost
     private static string ComponentRoot => Path.Combine(GuardProtocol.CoreWorkRoot, "zapret-" + ZapretBundle.Version);
     private static string ComponentPath(int index) => Path.Combine(ComponentRoot, ZapretBundle.Files[index].Name);
 
-    private static bool VerifyComponent()
-    {
-        for (int i = 0; i < ZapretBundle.Files.Length; ++i)
-        {
-            var path = ComponentPath(i);
-            var file = new FileInfo(path);
-            if (!file.Exists || file.Length is <= 0 or > ZapretBundle.MaxFile ||
-                file.Attributes.HasFlag(FileAttributes.ReparsePoint) || !ZapretBundle.Matches(i, File.ReadAllBytes(path)))
-                return false;
-        }
-        // Lua supports automatic .gz discovery. Do not permit side-loaded files,
-        // DLLs or scripts, even if they have the same base name.
-        return Directory.EnumerateFileSystemEntries(ComponentRoot).All(path =>
-            ZapretBundle.Files.Any(f => f.Name.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase)));
-    }
+    private static bool VerifyComponent() => ZapretStore.Verify(ComponentRoot);
 
     private bool CheckZapretLocked()
     {
@@ -82,33 +70,25 @@ internal sealed partial class CoreHost
             {
                 return StopZapretLocked() ? new(true) : Error("COMPONENT_STOP");
             }
-            if (_isWfpGuardEnabled() && request.Command is CoreCommand.ZapretStart or CoreCommand.ZapretFile)
+            if (_isWfpGuardEnabled() && request.Command is CoreCommand.ZapretStart or CoreCommand.ZapretInstall)
                 return Error("COMPONENT_GUARD");
             if (request.Command == CoreCommand.ZapretStatus && _zapret != null)
                 return new(true, ZapretInstalled: true, ZapretMode: _zapretMode, OwnedByCaller: true);
+
+            if (request.Command == CoreCommand.ZapretInstall)
+            {
+                if (_zapret != null) return Error("BUSY");
+                return ZapretStore.Install(ComponentRoot, request.FileBytes!, path => CorePipeSecurity.EnsureProtectedDirectory(path));
+            }
 
             CorePipeSecurity.EnsureProtectedDirectory(ComponentRoot);
             switch (request.Command)
             {
                 case CoreCommand.ZapretStatus:
                     return new(true, ZapretInstalled: VerifyComponent());
-                case CoreCommand.ZapretFile:
-                    if (_zapret != null) return Error("BUSY");
-                    var target = ComponentPath(request.Component);
-                    string temp = Path.Combine(ComponentRoot, Guid.NewGuid().ToString("N") + ".part");
-                    try
-                    {
-                        using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                            stream.Write(request.FileBytes!);
-                        File.Move(temp, target, true);
-                    }
-                    finally { File.Delete(temp); }
-                    return new(true);
                 case CoreCommand.ZapretRemove:
                     if (!StopZapretLocked()) return Error("COMPONENT_STOP");
-                    for (int i = 0; i < ZapretBundle.Files.Length; ++i) File.Delete(ComponentPath(i));
-                    Directory.Delete(ComponentRoot, false);
-                    return new(true);
+                    return ZapretStore.Remove(ComponentRoot);
                 case CoreCommand.ZapretStart:
                     if (_zapret != null) return _zapretMode == request.ZapretMode ?
                         new(true, ZapretInstalled: true, ZapretMode: _zapretMode, OwnedByCaller: true) : Error("BUSY");
@@ -126,20 +106,41 @@ internal sealed partial class CoreHost
         }
     }
 
+    private static unsafe (int Index, bool Hardware) Uplink(NetworkInterface adapter)
+    {
+        if (adapter.OperationalStatus != OperationalStatus.Up || adapter.NetworkInterfaceType is not
+            (NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211 or
+             NetworkInterfaceType.Wwanpp or NetworkInterfaceType.Wwanpp2) ||
+            !Guid.TryParse(adapter.Id, out var guid)) return default;
+        MIB_IF_ROW2 row = default;
+        if (PInvoke.ConvertInterfaceGuidToLuid(&guid, &row.InterfaceLuid) != 0 ||
+            PInvoke.GetIfEntry2(&row) != 0 || !row.InterfaceAndOperStatusFlags.HardwareInterface ||
+            row.InterfaceAndOperStatusFlags.EndPointInterface || row.InterfaceAndOperStatusFlags.FilterInterface)
+            return default;
+        try
+        {
+            var properties = adapter.GetIPProperties();
+            if (properties.GatewayAddresses.Count == 0 || !adapter.Supports(NetworkInterfaceComponent.IPv4))
+                return default;
+            int index = properties.GetIPv4Properties()?.Index ?? 0;
+            return (index, index == row.InterfaceIndex);
+        }
+        catch (NetworkInformationException)
+        {
+            return default;
+        }
+        catch (PlatformNotSupportedException)
+        {
+            return default;
+        }
+    }
+
+    internal static int[] UplinkIndexes(IEnumerable<(int Index, bool Hardware)> adapters) =>
+        [.. adapters.Where(a => a.Hardware && a.Index > 0).Select(a => a.Index).Distinct().Take(32)];
+
     private void StartZapretLocked(CoreClientIdentity client, int mode)
     {
-        // Only physical uplink classes with a gateway. Exclude tunnelling
-        // interfaces and loopback so inner VPN traffic cannot be modified.
-        int[] indexes = [.. NetworkInterface.GetAllNetworkInterfaces()
-            .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType is
-                NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211 or
-                NetworkInterfaceType.Wwanpp or NetworkInterfaceType.Wwanpp2)
-            .Where(n => !n.Name.Contains("tun", StringComparison.OrdinalIgnoreCase) &&
-                        !n.Description.Contains("tunnel", StringComparison.OrdinalIgnoreCase))
-            .Select(n => n.GetIPProperties())
-            .Where(p => p.GatewayAddresses.Count > 0)
-            .Select(p => p.GetIPv4Properties()?.Index ?? 0)
-            .Where(id => id > 0).Distinct()];
+        int[] indexes = UplinkIndexes(NetworkInterface.GetAllNetworkInterfaces().Select(Uplink));
         var start = new ProcessStartInfo(ComponentPath(0))
         {
             WorkingDirectory = ComponentRoot, UseShellExecute = false, CreateNoWindow = true,

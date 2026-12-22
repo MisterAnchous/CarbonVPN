@@ -62,7 +62,18 @@ public sealed class RouteDebuggerTests
     [InlineData(@"C:\x.exe", "notexample.org", null, "DIRECT")]
     public void FirstMatch(string path, string host, string? id, string target)
     {
-        var p = Analyze(Profile()).Predict(new(ProcessPath: path, Host: host));
+        var config = Profile();
+        var query = new RouteQuery(ProcessPath: path, Host: host);
+        if (host.Contains(':'))
+        {
+            config.Ipv6Enabled = false;
+            var disabled = Analyze(config).Predict(query);
+            Assert.Equal("REJECT", disabled.Target);
+            Assert.Equal("System", disabled.Source);
+            Assert.Null(disabled.TunnelId);
+            config.Ipv6Enabled = true;
+        }
+        var p = Analyze(config).Predict(query);
         Assert.Equal(id, p.TunnelId);
         Assert.Equal(target, p.Target);
         Assert.True(p.Priority > 0);

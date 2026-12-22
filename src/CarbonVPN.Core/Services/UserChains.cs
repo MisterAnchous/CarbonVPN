@@ -14,9 +14,13 @@ internal static partial class UserChains
 
     internal static bool IsChain(string? id) => id != null && ChainKey().IsMatch(id);
     internal static bool RequiresHop(ServerNode node) => node.Chain != null || node.RawProxy.ContainsKey("dialer-proxy");
+    // A managed pin no longer present in the catalog may have required a
+    // provider hop. An old display label cannot prove it was an ordinary exit.
+    internal static bool RequiresPinnedPath(AppConfig config, string? key, ServerNode? node) =>
+        node != null ? RequiresHop(node) : config.Profiles != null || key?.StartsWith("cvpn-", StringComparison.Ordinal) == true;
     internal static bool MainRequiresHop(AppConfig config, IEnumerable<ServerNode> nodes) =>
-        string.Equals(config.MainSelectionMode, "PinnedServer", StringComparison.OrdinalIgnoreCase) && (IsChain(config.MainPinnedServer) ||
-        nodes.Any(n => n.Name == config.MainPinnedServer && RequiresHop(n)));
+        string.Equals(config.MainSelectionMode, "PinnedServer", StringComparison.OrdinalIgnoreCase) &&
+        RequiresPinnedPath(config, config.MainPinnedServer, nodes.FirstOrDefault(n => n.Name == config.MainPinnedServer));
     internal static bool IsLeaf(string? id) => id != null && LeafKey().IsMatch(id);
     internal static bool ValidReferences(UserChain chain) =>
         IsChain(chain.Id) && LeafKey().IsMatch(chain.FirstId ?? "") && LeafKey().IsMatch(chain.ExitId ?? "") &&
@@ -61,6 +65,7 @@ internal static partial class UserChains
             nodes.Add(new ServerNode
             {
                 Chain = chain, Name = chain.Id, ProviderId = exit.ProviderId,
+                IsLte = first.IsLte || exit.IsLte,
                 OriginalName = $"{first.DisplayName} → {exit.DisplayName}",
                 CountryCode = exit.CountryCode, CountryNameRu = exit.CountryNameRu,
                 Server = exit.Server, Port = exit.Port, Protocol = exit.Protocol,

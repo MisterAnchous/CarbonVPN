@@ -80,5 +80,10 @@ public sealed class QrImport
         return pending.Value;
     }
 
-    public void Forget() => Interlocked.Exchange(ref _pending, null);
+    public bool Forget(string? token = null)
+    {
+        var current = Volatile.Read(ref _pending);
+        if (token != null && current?.Token != token) return false;
+        return Interlocked.CompareExchange(ref _pending, null, current) == current;
+    }
 }

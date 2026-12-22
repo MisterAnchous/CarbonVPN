@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 namespace CarbonVPN.Protection;
 
 // Shared by the unprivileged downloader and the installed service. The wire
-// protocol carries an index, never a path, executable name, Lua or options.
+// protocol carries only pinned contents, never user paths or command lines.
 internal static class ZapretBundle
 {
     internal const string Version = "1.0.9";
@@ -25,25 +25,39 @@ internal static class ZapretBundle
         .Where((_, i) => (mode & (i < VideoHosts.Length ? Video : Voice)) != 0 && (mode & (8 << i)) == 0);
     // Binary digests from the upstream SHA-256 manifest. Script digests are for
     // the two unmodified files in the same tag, with repository line endings.
-    internal static readonly (string Name, string Sha256)[] Files =
+    internal static readonly (string Name, int Size, string Sha256)[] Files =
     [
-        ("winws2.exe", "9F03A077DDF22CC5704176BD5C2BCBF54246F83BF3F04D001301F91E2408ED2D"),
-        ("WinDivert.dll", "16ABD6A029E65557C6A309BEA7B13BF81FFF4E193567582E1CDDBF6719F323E0"),
-        ("WinDivert64.sys", "8DA085332782708D8767BCACE5327A6EC7283C17CFB85E40B03CD2323A90DDC2"),
-        ("cygwin1.dll", "103104A52E5293CE418944725DF19E2BF81AD9269B9A120D71D39028E821499B"),
-        ("zapret-antidpi.lua", "89F7185D50F9313FD0678EE71EDFEE96B1D5A88925226067824EE0396F2D9BEE"),
-        ("zapret-lib.lua", "E5A0E83CA363F8DF8FF8E7460FA1DC5E3B4A930932BE1048593A9465FFFBD944")
+        ("winws2.exe", 667136, "9F03A077DDF22CC5704176BD5C2BCBF54246F83BF3F04D001301F91E2408ED2D"),
+        ("WinDivert.dll", 47616, "16ABD6A029E65557C6A309BEA7B13BF81FFF4E193567582E1CDDBF6719F323E0"),
+        ("WinDivert64.sys", 94144, "8DA085332782708D8767BCACE5327A6EC7283C17CFB85E40B03CD2323A90DDC2"),
+        ("cygwin1.dll", 2954293, "103104A52E5293CE418944725DF19E2BF81AD9269B9A120D71D39028E821499B"),
+        ("zapret-antidpi.lua", 55907, "89F7185D50F9313FD0678EE71EDFEE96B1D5A88925226067824EE0396F2D9BEE"),
+        ("zapret-lib.lua", 96738, "E5A0E83CA363F8DF8FF8E7460FA1DC5E3B4A930932BE1048593A9465FFFBD944")
     ];
 
-    internal static bool Matches(int index, byte[]? content) =>
-        (uint)index < Files.Length && content is { Length: > 0 and <= MaxFile } &&
+    internal static readonly int PayloadLength = Files.Sum(f => f.Size);
+
+    internal static bool ValidPayload(ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length != PayloadLength) return false;
+        for (int i = 0; i < Files.Length; i++)
+        {
+            int length = Files[i].Size;
+            if (!Matches(i, payload[..length])) return false;
+            payload = payload[length..];
+        }
+        return true;
+    }
+
+    internal static bool Matches(int index, ReadOnlySpan<byte> content) =>
+        (uint)index < Files.Length && content.Length == Files[index].Size && content.Length <= MaxFile &&
         Convert.ToHexString(SHA256.HashData(content)) == Files[index].Sha256;
 
     internal static bool ValidRequest(CoreIpcRequest request)
     {
         if (request.Yaml != null || request.ApiPort != 0 || request.ApiSecret != null) return false;
-        if (request.Command == CoreCommand.ZapretFile)
-            return request.ZapretMode == 0 && Matches(request.Component, request.FileBytes);
+        if (request.Command == CoreCommand.ZapretInstall)
+            return request.Component == 0 && request.ZapretMode == 0 && ValidPayload(request.FileBytes);
         if (request.FileBytes != null || request.Component != 0) return false;
         if (request.Command == CoreCommand.ZapretStart) return ValidMode(request.ZapretMode);
         return request.ZapretMode == 0 && request.Command is CoreCommand.ZapretStatus or

@@ -14,10 +14,20 @@ public sealed class LiveIsolatedMihomoIntegrationTests
 {
     public const string TestSubscriptionEnvVar = "CARBONVPN_TEST_SUBSCRIPTION_FILE";
 
-    private static string? ResolveTestSubscriptionFile()
+    public sealed class LiveSubscriptionFactAttribute : FactAttribute
+    {
+        public LiveSubscriptionFactAttribute()
+        {
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(TestSubscriptionEnvVar)))
+                Skip = "Live subscription not configured. Requires an explicit CARBONVPN_TEST_SUBSCRIPTION_FILE.";
+        }
+    }
+
+    private static string RequireTestSubscription()
     {
         string? path = Environment.GetEnvironmentVariable(TestSubscriptionEnvVar);
-        return !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? path : null;
+        if (!File.Exists(path)) throw new InvalidOperationException("The selected live test file is missing.");
+        return ReadFirstSubscriptionUrl(path) ?? throw new InvalidDataException("A live test URL is required.");
     }
 
     private static string CreateWorkDir()
@@ -71,20 +81,10 @@ public sealed class LiveIsolatedMihomoIntegrationTests
                               || l.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
     }
 
-    [Fact]
+    [LiveSubscriptionFact]
     public async Task LiveSubscriptionRefresh_FetchesNodesAndMetadata()
     {
-        string? subFile = ResolveTestSubscriptionFile();
-        if (subFile is null)
-        {
-            return;
-        }
-
-        string? url = ReadFirstSubscriptionUrl(subFile);
-        if (string.IsNullOrWhiteSpace(url))
-        {
-            return;
-        }
+        string url = RequireTestSubscription();
 
         string tempDir = CreateWorkDir();
         try
@@ -106,22 +106,13 @@ public sealed class LiveIsolatedMihomoIntegrationTests
         }
     }
 
-    [Fact]
+    [LiveSubscriptionFact]
     public async Task LiveIsolatedMihomo_VerifiesDeToNlSwap_ZeroDropMainOff_KillSwitchReject_AndHotReload()
     {
-        string? subFile = ResolveTestSubscriptionFile();
         string runtimeDir = TestPaths.ResolveRuntimeDir();
         string mihomoExe = Path.Combine(runtimeDir, "mihomo.exe");
-        if (subFile is null || !File.Exists(mihomoExe))
-        {
-            return;
-        }
-
-        string? url = ReadFirstSubscriptionUrl(subFile);
-        if (string.IsNullOrWhiteSpace(url))
-        {
-            return;
-        }
+        Assert.True(File.Exists(mihomoExe), "Live test core is missing.");
+        string url = RequireTestSubscription();
 
         string workDir = CreateWorkDir();
         using MihomoProcessSupervisor supervisor = new();
@@ -147,10 +138,9 @@ public sealed class LiveIsolatedMihomoIntegrationTests
                     .Where(n => n.CountryCode == "NL" && !n.IsLte && !n.IsBridge)
                     .OrderByDescending(n => n.Protocol is "hysteria2" or "hy2")
             ];
-            if (moscowCandidate is null || deCandidate is null || nlCandidates.Count == 0)
-            {
-                return;
-            }
+            Assert.NotNull(moscowCandidate);
+            Assert.NotNull(deCandidate);
+            Assert.NotEmpty(nlCandidates);
 
             cfg.MainVpnEnabled = true;
             cfg.MainSelectionMode = "PinnedServer";
@@ -289,22 +279,13 @@ public sealed class LiveIsolatedMihomoIntegrationTests
         }
     }
 
-    [Fact]
+    [LiveSubscriptionFact]
     public async Task ProbePing_InPreviewMode_MeasuresRealDistinctLatenciesNotFake1ms()
     {
-        string? subFile = ResolveTestSubscriptionFile();
         string runtimeDir = TestPaths.ResolveRuntimeDir();
         string mihomoExe = Path.Combine(runtimeDir, "mihomo.exe");
-        if (subFile is null || !File.Exists(mihomoExe))
-        {
-            return;
-        }
-
-        string? url = ReadFirstSubscriptionUrl(subFile);
-        if (string.IsNullOrWhiteSpace(url))
-        {
-            return;
-        }
+        Assert.True(File.Exists(mihomoExe), "Live test core is missing.");
+        string url = RequireTestSubscription();
 
         string tempDir = CreateWorkDir();
         try
@@ -328,10 +309,7 @@ public sealed class LiveIsolatedMihomoIntegrationTests
                     .Take(6)
                     .Select(s => s.Name)
             ];
-            if (probeNames.Count < 3)
-            {
-                return;
-            }
+            Assert.True(probeNames.Count >= 3, "At least three test nodes are required.");
 
             AppStateSnapshot pinged = await controller.PingServersBatchAsync(probeNames);
             List<int> measured =

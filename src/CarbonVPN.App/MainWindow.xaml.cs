@@ -40,7 +40,7 @@ public partial class MainWindow : Window
 
     private readonly VpnController _controller;
     private readonly Func<bool, Task<AppStateSnapshot>> _startCoreHandler;
-    private readonly Func<Task<AppStateSnapshot>> _installUpdateHandler;
+    private readonly Func<UpdatePackage, Task<AppStateSnapshot>> _installUpdateHandler;
     private readonly UiPreferencesStore _preferencesStore;
     private readonly UiSessionState _sessionState;
     private readonly AppImportSession _importSession;
@@ -52,9 +52,11 @@ public partial class MainWindow : Window
 
     private Task<CoreWebView2Environment>? _prewarmedEnvironmentTask;
     private DispatcherTimer? _splashFallbackTimer;
+    private AnimationClock? _splashProgressClock;
     private Task? _webViewInitTask;
     private UiPreferences _preferences;
     private WindowPlacementPreferences? _lastNormalPlacement;
+    internal System.Windows.Size DefaultWindowSize { get; }
     private string _appliedLanguage = string.Empty;
     private bool MotionAllowed => SystemParameters.ClientAreaAnimation;
     private bool WindowActive => IsVisible && WindowState != WindowState.Minimized;
@@ -65,6 +67,7 @@ public partial class MainWindow : Window
     private bool _lastWindowActive;
     private bool _wasInactive;
     private bool _pendingStateSync;
+    private volatile bool _sentTrayRefreshBusy;
     private bool _subscribedFullState;
     private bool _webViewSuspended;
     private bool _webViewSuspending;
@@ -72,10 +75,13 @@ public partial class MainWindow : Window
     private int _inFlightCriticalOps;
     private int _browserProcessId;
     private CancellationTokenSource? _suspendCts;
-    private readonly List<string> _deferredResponses = [];
+    private readonly Queue<string> _deferredMessages = new();
+    private int _deferredChars;
+    internal Func<string, bool>? WebMessageSinkForTests { get; set; }
 
     public bool AllowClose { get; set; }
     public bool SelfTestGetStateVerified { get; private set; }
+    internal string? UiFailureStage { get; private set; }
     public bool UiReadyReceived { get; private set; }
     internal int BrowserProcessId => Volatile.Read(ref _browserProcessId);
     internal bool HasInFlightCriticalOperation => Volatile.Read(ref _inFlightCriticalOps) > 0;
@@ -112,6 +118,10 @@ public partial class MainWindow : Window
             return;
 
         var chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
+        // Keep the native WebView2 child HWND out of the system resize handles.
+        RootGrid.Margin = WindowState == WindowState.Maximized
+            ? new Thickness(7)
+            : chrome?.ResizeBorderThickness ?? default;
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
         {
             if (chrome is not null)
@@ -134,7 +144,7 @@ public partial class MainWindow : Window
     public MainWindow(
         VpnController controller,
         Func<bool, Task<AppStateSnapshot>> startCoreHandler,
-        Func<Task<AppStateSnapshot>> installUpdateHandler,
+        Func<UpdatePackage, Task<AppStateSnapshot>> installUpdateHandler,
         Task<CoreWebView2Environment>? prewarmedEnvironmentTask = null,
         string? preferencesDataDir = null)
         : this(
@@ -153,7 +163,7 @@ public partial class MainWindow : Window
     internal MainWindow(
         VpnController controller,
         Func<bool, Task<AppStateSnapshot>> startCoreHandler,
-        Func<Task<AppStateSnapshot>> installUpdateHandler,
+        Func<UpdatePackage, Task<AppStateSnapshot>> installUpdateHandler,
         Task<CoreWebView2Environment>? prewarmedEnvironmentTask,
         UiPreferencesStore preferencesStore,
         UiSessionState sessionState,
@@ -180,6 +190,7 @@ public partial class MainWindow : Window
         MinHeight = Math.Min(MinHeight, work.Height);
         Width = Math.Min(Width, work.Width);
         Height = Math.Min(Height, work.Height);
+        DefaultWindowSize = new(Width, Height);
         IsVisibleChanged += OnWindowIsVisibleChanged;
         SystemParameters.StaticPropertyChanged += OnSystemPreferenceChanged;
 
@@ -196,6 +207,7 @@ public partial class MainWindow : Window
         _controller.PingUpdated += OnPingUpdated;
         _controller.TelemetryUpdated += OnTelemetryUpdated;
         _controller.ToastEmitted += OnControllerToastEmitted;
+        _controller.SubscriptionRefreshUpdated += OnControllerSubscriptionRefreshUpdated;
     }
 
     private void OnWindowIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e) =>
@@ -457,7 +469,7 @@ public partial class MainWindow : Window
         while (!cts.Token.IsCancellationRequested)
         {
             var result = await WebView.CoreWebView2.ExecuteScriptAsync(
-                "document.readyState === 'complete' && ((document.getElementById('root')?.childElementCount ?? 0) > 0)");
+                "document.readyState === 'complete' && ((document.getElementById('root')?.childElementCount ?? 0) > 0)").WaitAsync(cts.Token);
             if (string.Equals(result, "true", StringComparison.OrdinalIgnoreCase))
             {
                 break;
@@ -483,26 +495,29 @@ public partial class MainWindow : Window
             Directory.CreateDirectory(dir);
         }
 
-        await using (var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            await WebView.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, fs);
-            await fs.FlushAsync();
-        }
-
-        return new FileInfo(outputPath).Length;
+        // A paused compositor might never return a frame. Do not truncate a
+        // previous capture while waiting for the asynchronous WebView call.
+        using var buffer = new MemoryStream();
+        await WebView.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, buffer)
+            .WaitAsync(TimeSpan.FromSeconds(15));
+        if (buffer.Length == 0) throw new InvalidDataException("Empty WebView capture.");
+        await File.WriteAllBytesAsync(outputPath, buffer.GetBuffer().AsMemory(0, checked((int)buffer.Length)));
+        return buffer.Length;
     }
 
-    public async Task SwitchUiTabAndWaitAsync(string tabIdOrText)
+    internal async Task NavigateForCaptureAsync(string button, string destination)
     {
-        if (WebView.CoreWebView2 is null)
-        {
-            return;
-        }
-
-        var escaped = JsonSerializer.Serialize(tabIdOrText);
-        await WebView.CoreWebView2.ExecuteScriptAsync(
-            $"(() => {{ const target = {escaped}; const byNav = document.querySelector(`aside nav button[data-nav=\"${{target}}\"]`); if (byNav) {{ byNav.click(); return; }} const btns = Array.from(document.querySelectorAll('aside nav button')); const b = btns.find(x => x.textContent && x.textContent.includes(target)); if (b) b.click(); }})()");
-        await Task.Delay(400);
+        if (!_controller.IsSelfTestMode || WebView.CoreWebView2 is not { } browser)
+            throw new InvalidOperationException("The preview window is not ready.");
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        string click = $"(() => {{ const b = document.querySelector({JsonSerializer.Serialize(button)}); " +
+            "if (!b || b.disabled || !b.getClientRects().length) return false; b.click(); return true; })()";
+        if (await browser.ExecuteScriptAsync(click).WaitAsync(limit.Token) != "true")
+            throw new InvalidOperationException($"Unavailable preview control {button}.");
+        string ready = $"!!document.querySelector({JsonSerializer.Serialize(destination)})?.getClientRects().length";
+        while (await browser.ExecuteScriptAsync(ready).WaitAsync(limit.Token) != "true")
+            await Task.Delay(50, limit.Token);
+        await Task.Delay(400, limit.Token); // Let the transition finish before the compositor capture.
     }
 
     private async void OnWindowLoaded(object sender, RoutedEventArgs e)
@@ -548,7 +563,7 @@ public partial class MainWindow : Window
         }
         catch (Exception)
         {
-            ShowUiFailure();
+            ShowUiFailure("initialize");
         }
     }
 
@@ -556,9 +571,6 @@ public partial class MainWindow : Window
     {
         ApplyWindowCorners();
         HandleWindowActivityChanged();
-        RootGrid.Margin = WindowState == WindowState.Maximized
-            ? new Thickness(7)
-            : new Thickness(0);
         if (IsVisible && WindowState == WindowState.Minimized)
         {
             _lifecycleCallbacks?.OnMinimized(this);
@@ -598,7 +610,9 @@ public partial class MainWindow : Window
         _suspendCts?.Cancel();
         _suspendCts?.Dispose();
         _suspendCts = null;
-        _deferredResponses.Clear();
+        _reviewCancellation?.Cancel();
+        _review = null;
+        ClearDeferredMessages();
         _controller.SetUiStreamingActive(false);
 
         if (_splashFallbackTimer is not null)
@@ -626,6 +640,7 @@ public partial class MainWindow : Window
         _controller.PingUpdated -= OnPingUpdated;
         _controller.TelemetryUpdated -= OnTelemetryUpdated;
         _controller.ToastEmitted -= OnControllerToastEmitted;
+        _controller.SubscriptionRefreshUpdated -= OnControllerSubscriptionRefreshUpdated;
 
         TryDisposeWebView();
         _prewarmedEnvironmentTask = null;
@@ -681,7 +696,7 @@ public partial class MainWindow : Window
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
         _navigationCompletedTcs.TrySetResult(e.IsSuccess);
-        if (!e.IsSuccess) ShowUiFailure();
+        if (!e.IsSuccess) ShowUiFailure("navigate");
         else if (UiReadyReceived) RevealWebViewAndHideSplash();
         else ArmSplashFallbackTimer(TimeSpan.FromSeconds(15));
     }
@@ -698,16 +713,18 @@ public partial class MainWindow : Window
                 CoreWebView2ProcessFailedKind.RenderProcessExited => ReportKind.RenderExit,
                 _ => ReportKind.RenderHang
             }, ReportArea.Window);
-            ShowUiFailure();
+            ShowUiFailure(e.ProcessFailedKind.ToString());
         }
     }
 
-    private object ShowUiFailure()
+    private object ShowUiFailure(string stage)
     {
         if (!_closingDisposed && !_uiFailed)
         {
             Reports?.Record(ReportKind.UiFailed, ReportArea.Window);
+            UiFailureStage = stage;
             _uiFailed = true;
+            ClearDeferredMessages();
             _uiRevealed = false;
             UiReadyReceived = false;
             _splashFallbackTimer?.Stop();
@@ -772,6 +789,7 @@ public partial class MainWindow : Window
 
         if (!_uiRevealed)
         {
+            if (transitioned && active) ArmSplashFallbackTimer(TimeSpan.FromSeconds(15));
             if (active && MotionAllowed) StartSplashLoadingAnimation();
             else StopSplashLoadingAnimation();
         }
@@ -832,7 +850,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        FlushDeferredResponses();
+        FlushDeferredMessages();
         PostIpcEvent("presentation", PresentationState());
 
         if ((forceStateSync || _wasInactive || _pendingStateSync) && _uiRevealed && WebView.CoreWebView2 is not null)
@@ -840,6 +858,16 @@ public partial class MainWindow : Window
             _wasInactive = false;
             _pendingStateSync = false;
             PostIpcEvent("state", _controller.GetSnapshot());
+            if (_controller.IsTrayRefreshing)
+            {
+                _sentTrayRefreshBusy = true;
+                PostIpcEvent("subscriptionRefresh", new { phase = "started", message = (string?)null });
+            }
+            else if (_sentTrayRefreshBusy)
+            {
+                _sentTrayRefreshBusy = false;
+                PostIpcEvent("subscriptionRefresh", new { phase = "idle", message = (string?)null });
+            }
         }
     }
 
@@ -855,13 +883,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private bool TryPostWebMessageAsJson(CoreWebView2 core, string json)
+    private bool TryPostWebMessageAsJson(string json)
     {
-        if (_closingDisposed)
-        {
-            return false;
-        }
-
+        if (_closingDisposed || _webViewSuspending || _webViewSuspended) return false;
+        if (SkipWebViewInitForTests && WebMessageSinkForTests is { } sink) return sink(json);
+        if (WebView.CoreWebView2 is not { } core || IsCoreSuspended(core)) return false;
         try
         {
             core.PostWebMessageAsJson(json);
@@ -1021,30 +1047,20 @@ public partial class MainWindow : Window
         }
     }
 
-    private void FlushDeferredResponses()
+    private void ClearDeferredMessages()
     {
-        if (_deferredResponses.Count == 0 || _closingDisposed || WebView.CoreWebView2 is not { } core ||
-            _webViewSuspending || _webViewSuspended || IsCoreSuspended(core))
-        {
-            return;
-        }
+        _deferredMessages.Clear();
+        _deferredChars = 0;
+    }
 
-        var pending = _deferredResponses.ToArray();
-        _deferredResponses.Clear();
-        for (int i = 0; i < pending.Length; i++)
+    private void FlushDeferredMessages()
+    {
+        if (_closingDisposed || _uiFailed || _webViewSuspending || _webViewSuspended) return;
+        while (_deferredMessages.TryPeek(out var json))
         {
-            if (!TryPostWebMessageAsJson(core, pending[i]))
-            {
-                if (!_closingDisposed)
-                {
-                    for (int j = i; j < pending.Length; j++)
-                    {
-                        _deferredResponses.Add(pending[j]);
-                    }
-                    _pendingStateSync = true;
-                }
-                break;
-            }
+            if (!TryPostWebMessageAsJson(json)) return;
+            _deferredMessages.Dequeue();
+            _deferredChars -= json.Length;
         }
     }
 
@@ -1064,7 +1080,7 @@ public partial class MainWindow : Window
 
     private void StartSplashLoadingAnimation()
     {
-        if (_uiFailed || SplashProgressThumb.HasAnimatedProperties) return;
+        if (_uiFailed || _splashProgressClock != null) return;
         SplashShield.BeginAnimation(System.Windows.Shapes.Shape.StrokeDashOffsetProperty,
             new DoubleAnimation(60, 0, TimeSpan.FromMilliseconds(520))
             {
@@ -1080,12 +1096,17 @@ public partial class MainWindow : Window
             RepeatBehavior = RepeatBehavior.Forever,
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut }
         };
-        SplashProgressThumb.BeginAnimation(Canvas.LeftProperty, slideAnimation);
+        _splashProgressClock = slideAnimation.CreateClock();
+        SplashProgressThumb.ApplyAnimationClock(Canvas.LeftProperty, _splashProgressClock);
     }
 
     private void StopSplashLoadingAnimation()
     {
-        SplashProgressThumb.BeginAnimation(Canvas.LeftProperty, null);
+        // Detaching a repeating animation alone can leave WPF rendering
+        // until its clock is collected, even after the last window closes.
+        _splashProgressClock?.Controller?.Remove();
+        _splashProgressClock = null;
+        SplashProgressThumb.ApplyAnimationClock(Canvas.LeftProperty, null);
         SplashShield.BeginAnimation(System.Windows.Shapes.Shape.StrokeDashOffsetProperty, null);
         SplashGlint.BeginAnimation(System.Windows.Media.TranslateTransform.XProperty, null);
     }
@@ -1108,7 +1129,9 @@ public partial class MainWindow : Window
     private void OnSplashFallbackTimerTick(object? sender, EventArgs e)
     {
         _splashFallbackTimer?.Stop();
-        if (!_uiRevealed) ShowUiFailure();
+        if (!_uiRevealed && IsVisible && WindowState != WindowState.Minimized)
+            ShowUiFailure(!_navigationCompletedTcs.Task.IsCompletedSuccessfully ? "navigationTimeout" :
+                _firstGetStateTcs.Task.IsCompletedSuccessfully ? "readyTimeout" : "stateTimeout");
     }
 
     private void RevealWebViewAndHideSplash()
@@ -1127,6 +1150,7 @@ public partial class MainWindow : Window
         _uiRevealed = true;
         _splashFallbackTimer?.Stop();
         _uiReadyTcs.TrySetResult(true);
+        FlushDeferredMessages();
 
         WebView.Margin = new Thickness(0);
         WebView.Visibility = WindowActive || _controller.IsSelfTestMode ? Visibility.Visible : Visibility.Hidden;
@@ -1333,7 +1357,34 @@ public partial class MainWindow : Window
         PostIpcEvent("toast", new { kind, message });
     }
 
-    private void PostIpcEvent(string eventName, object? data)
+    private void OnControllerSubscriptionRefreshUpdated(TrayRefreshUpdate update)
+    {
+        if (!_ipcActive)
+        {
+            return;
+        }
+
+        _sentTrayRefreshBusy = update.Kind == TrayRefreshOutcomeKind.Started;
+        string phase = update.Kind switch
+        {
+            TrayRefreshOutcomeKind.Started => "started",
+            TrayRefreshOutcomeKind.Succeeded => "succeeded",
+            TrayRefreshOutcomeKind.SavedServers => "savedServers",
+            _ => "failed"
+        };
+        PostIpcEvent("subscriptionRefresh", new
+        {
+            phase,
+            message = string.IsNullOrWhiteSpace(update.Message)
+                ? null
+                : MihomoConfigGenerator.SanitizeUiError(update.Message)
+        });
+    }
+
+    internal void ShowHelp() => PostIpcEvent("openHelp", true);
+    internal void ShowProfiles() => PostIpcEvent("openProfiles", true);
+
+    private void PostIpcEvent(string eventName, object? data, bool reliable = false)
     {
         if (_closingDisposed)
         {
@@ -1347,47 +1398,31 @@ public partial class MainWindow : Window
             data
         }, JsonOptions);
 
-        PostJsonOnUiThread(json, isResponse: false);
+        // Snapshots can be rebuilt. Navigation, import, and VPS transitions are
+        // one-shot events and must stay ordered with the corresponding replies.
+        PostJsonOnUiThread(json, reliable: reliable || eventName is "openHelp" or "openProfiles" or "deepLinkImport" or "vpsTesting");
     }
 
-    private void PostJsonOnUiThread(string json, bool isResponse)
+    private void PostJsonOnUiThread(string json, bool reliable)
     {
-        if (_closingDisposed)
-        {
-            return;
-        }
+        if (_closingDisposed) return;
 
         void Deliver()
         {
-            if (_closingDisposed || WebView.CoreWebView2 is not { } core)
+            if (_closingDisposed || _uiFailed) return;
+            if (_deferredMessages.Count != 0) FlushDeferredMessages();
+            if (_deferredMessages.Count == 0 && TryPostWebMessageAsJson(json)) return;
+            _pendingStateSync = true;
+            if (!reliable) return;
+            if (_deferredMessages.Count >= 128 || json.Length > 16 * 1024 * 1024 - _deferredChars)
             {
+                ShowUiFailure("messageBacklog");
                 return;
             }
-
-            if (_webViewSuspending || _webViewSuspended || IsCoreSuspended(core))
-            {
-                if (isResponse)
-                {
-                    _deferredResponses.Add(json);
-                }
-                else
-                {
-                    _pendingStateSync = true;
-                }
-                return;
-            }
-
-            if (!TryPostWebMessageAsJson(core, json) && !_closingDisposed)
-            {
-                if (isResponse)
-                {
-                    _deferredResponses.Add(json);
-                }
-                else
-                {
-                    _pendingStateSync = true;
-                }
-            }
+            _deferredMessages.Enqueue(json);
+            _deferredChars += json.Length;
+            if (WindowActive && !_webViewSuspending && !_webViewSuspended)
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, FlushDeferredMessages);
         }
 
         if (Dispatcher.CheckAccess())

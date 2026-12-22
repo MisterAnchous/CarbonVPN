@@ -49,17 +49,15 @@ public sealed class CatalogAndInsightsTests : IDisposable
         var selectors = await api.GetProxiesAsync();
         Assert.Equal(main, selectors["MAIN-VPN"].Now);
         Assert.Equal(tunnel, selectors["TUNNEL_bound"].Now);
-        if ((await api.GetVersionAsync())!.Contains("-carbon.", StringComparison.Ordinal))
-        {
-            var actual = await api.ReadMainAsync(true, default);
-            Assert.Equal(main, actual.Id);
-            Assert.Equal("127.0.0.3", Assert.Single(actual.Addresses));
-            Assert.Null((await app.GetTrafficAsync(true)).Warning);
-            var watch = Guid.Parse(await app.StartDnsAsync());
-            Assert.NotNull(await app.GetDnsAsync(watch, 0));
-            await app.StopDnsAsync(watch);
-            Assert.Null(await app.GetDnsAsync(watch, 0));
-        }
+        Assert.Equal(MihomoProcessSupervisor.RequiredVersion, await api.GetVersionAsync());
+        var actual = await api.ReadMainAsync(true, default);
+        Assert.Equal(main, actual.Id);
+        Assert.Equal("127.0.0.3", Assert.Single(actual.Addresses));
+        Assert.Null((await app.GetTrafficAsync(true)).Warning);
+        var watch = Guid.Parse(await app.StartDnsAsync());
+        Assert.NotNull(await app.GetDnsAsync(watch, 0));
+        await app.StopDnsAsync(watch);
+        Assert.Null(await app.GetDnsAsync(watch, 0));
         string id = merged.Subscriptions[1].Id;
         var blocked = await app.ManageSubscriptionAsync(new("edit", id, Enabled: false));
         Assert.True(blocked.MainBlocked);

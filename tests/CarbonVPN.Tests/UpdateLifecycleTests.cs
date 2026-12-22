@@ -22,6 +22,16 @@ public sealed class UpdateLifecycleTests
         finally { dir.Delete(true); }
     }
 
+    [Theory]
+    [InlineData("  c:/Apps/Test/../CarbonVPN/  ", true)]
+    [InlineData(@"C:\APPS\CarbonVPN", true)]
+    [InlineData(@"Apps\CarbonVPN", false)]
+    [InlineData(@"C:\Apps\CarbonVPN-old", false)]
+    [InlineData("C:/Apps/CarbonVPN\0", false)]
+    [InlineData(null, false)]
+    public void OnlyACanonicalAbsoluteInstallLocationSelectsSetup(string? location, bool expected) =>
+        Assert.Equal(expected, AppUpdateService.MatchesInstallLocation(@"C:\Apps\CarbonVPN", location));
+
     [Fact]
     public void AlternateUninstallerIsStillSetup()
     {
@@ -42,6 +52,26 @@ public sealed class UpdateLifecycleTests
         Assert.NotEmpty(info.Error!);
     }
 
+    [Theory]
+    [InlineData(true, false, "v2.2.0")]
+    [InlineData(false, true, "v2.2.0")]
+    [InlineData(false, false, "v2.2.0-rc.1")]
+    public void DraftAndPreviewBuildsStayOutOfStableDiscovery(bool draft, bool prerelease, string tag)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(new { tag_name = tag, draft, prerelease });
+        Assert.Throws<InvalidOperationException>(() => AppUpdateService.ParseReleaseJson(json, "2.1.6", "portable"));
+    }
+
+    [Theory]
+    [InlineData("beta.2", "beta.10")]
+    [InlineData("beta", "beta.1")]
+    [InlineData("rc.1", "rc.alpha")]
+    public void PreReleaseUsesNumericIdentifiers(string earlier, string later)
+    {
+        Assert.True(AppUpdateService.IsNewerVersion("2.0.0-" + earlier, "2.0.0-" + later));
+        Assert.False(AppUpdateService.IsNewerVersion("2.0.0-" + later, "2.0.0-" + earlier));
+    }
+
     [Fact]
     public void WrongChannelIsNotAnUpgrade()
     {
@@ -58,6 +88,13 @@ public sealed class UpdateLifecycleTests
         {
             Assert.Contains("CarbonVPN.Ready.", script);
             Assert.Contains("rollback-backup", script);
+            Assert.Contains("Confirm-Tree $installDir $saved", script);
+            Assert.Contains("Read-CarbonPayload -Root $installDir", script);
+            Assert.Contains("Get-Service 'CarbonVPNGuard').Status -ne 'Running'", script);
+            Assert.Contains("Recover-CarbonAndNotify", script);
+            Assert.Contains("if (!$changed) { return }", script);
+            Assert.Contains("CarbonVPN files are unchanged", script);
+            Assert.Contains("Recovery could not be confirmed", script);
             Assert.DoesNotContain(" /MIR ", script);
         }
     }

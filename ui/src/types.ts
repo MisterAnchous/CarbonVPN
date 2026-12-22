@@ -1,4 +1,4 @@
-export type NavTabId = 'dashboard' | 'tunnels' | 'radar' | 'game' | 'settings';
+export type NavTabId = 'dashboard' | 'tunnels' | 'radar' | 'game' | 'vps' | 'settings';
 
 export type ConnectionMode = 'Tun' | 'SystemProxy';
 
@@ -14,6 +14,7 @@ export interface RecoveryPolicy {
   enabled: boolean;
   restricted: boolean;
   countries: string[];
+  profileIds?: string[] | null;
 }
 
 export interface RouteHealth {
@@ -35,6 +36,7 @@ export interface TunnelRule {
   processPaths?: string[];
   processes: string[];
   domains: string[];
+  exactDomains?: boolean;
   ipCidrs: string[];
   isBuiltInPreset: boolean;
   isFavorite?: boolean;
@@ -103,7 +105,7 @@ interface UserChain {
 }
 
 export interface VpsResult {
-  state: string; token?: string; fingerprint?: string; existing?: boolean;
+  state: string; token?: string; fingerprint?: string; existing?: boolean; serverId?: string | null;
   memoryMb?: number; freeMb?: number; serviceMb?: number; tcp?: boolean | null; tcpUdp?: boolean | null;
   quic?: boolean | null; quicUdp?: boolean | null; count?: number;
   serverRestored?: boolean | null; clientRestored?: boolean | null;
@@ -170,6 +172,13 @@ export interface NodeCompatibilitySummary {
   differences: string[];
 }
 
+export interface ProviderRuleRow {
+  type: string;
+  value: string;
+  action: 'block' | 'direct' | 'vpn';
+  target?: string | null;
+}
+
 interface ProviderRoutingOffer {
   name: string;
   fingerprint: string;
@@ -216,12 +225,14 @@ interface SubscriptionMeta {
   downloadBytes: number;
   totalBytes: number;
   expireUnix: number;
+  expiryConfirmedAt?: string | null;
+  accessIssue?: string | null;
   announceText: string;
   updatedAt?: string | null;
   nodeCount: number;
   lastError?: string | null;
-  providerWebPageUrl?: string | null;
-  supportUrl?: string | null;
+  providerOrigin?: string | null;
+  supportOrigin?: string | null;
   renewLabel?: string | null;
   deviceLimit?: number | null;
   activeDevices?: number | null;
@@ -243,6 +254,8 @@ export interface SubscriptionView {
   isLocal: boolean;
   needsSource: boolean;
   storageStatus?: string | null;
+  clashRules?: ProviderRoutingOffer | null;
+  accessWithdrawn?: boolean;
   hwidMode?: 'private' | 'pseudonym' | 'denied' | 'legacy' | string;
   hwidOrigin?: string | null;
   allowPartialNodes?: boolean;
@@ -277,7 +290,7 @@ export type BridgeError = Error & {
   code?: string;
   details?: unknown;
 };
-export type EditSubscription = (change: SubscriptionChange) => Promise<void>;
+export type EditSubscription = (change: SubscriptionChange, reviewToken?: string) => Promise<void>;
 export type ImportPreview = {
   token: string;
   description: string;
@@ -291,7 +304,13 @@ export interface ProtocolRegistrationStatus {
   clashClaimedByOther: boolean;
   clashCurrentHandler?: string | null;
 }
+export interface SmartRuleReview {
+  token: string;
+  domains: string[];
+}
+
 interface SmartRuleStatus {
+  pendingCount?: number;
   enabled: boolean;
   updatedAt?: string | null;
   updating?: boolean;
@@ -353,7 +372,7 @@ export interface CloudBackupTestResult {
 
 export type BackupSummary = {
   createdAt: string; tunnels: number; previousTunnels: number; favorites: number; profiles: number;
-  missingSources: number; accent: string; language?: string | null; changesRouting: boolean; undo: boolean; source?: 'file' | 'undo' | 'cloud' | string;
+  missingSources: number; unresolvedServers?: number; older?: boolean; accent: string; language?: string | null; changesRouting: boolean; undo: boolean; source?: 'file' | 'undo' | 'cloud' | string;
 };
 export type TrafficRow = { day: number; provider: string; app: string; upload: number; download: number };
 export type TrafficReport = { today: number; rows: TrafficRow[]; warning?: string };
@@ -383,6 +402,7 @@ interface TunnelRuntimeStatus {
   tunnelId: string;
   effectiveTarget: string;
   pingMs?: number | null;
+  isDirect?: boolean;
   isBlockedKillSwitch: boolean;
   warning?: string | null;
   activeConnectionsCount: number;
@@ -435,6 +455,8 @@ interface AppUpdateInfo {
   currentVersion: string;
   latestVersion?: string | null;
   updateAvailable: boolean;
+  installAtBoot?: boolean;
+  bootInstallAttempted?: boolean;
   status: AppUpdateStatus | string;
   downloadProgress?: number | null;
   downloadedBytes: number;
@@ -449,12 +471,24 @@ interface AppUpdateInfo {
   releaseNotes?: string | null;
   publishedAt?: string | null;
   checkedAt?: string | null;
+  checkUnavailable?: boolean;
   error?: string | null;
 }
 
 type GeminiCalibrationState = 'idle' | 'calibrating' | 'ready' | 'error';
 
+export interface GoogleRouteStatus {
+  state: string;
+  activeNode?: string | null;
+  standby?: string | null;
+  checked: number;
+  total: number;
+  checkedAt?: string | null;
+}
+
 interface GeminiCalibrationStatus {
+  webCheck?: GoogleRouteStatus | null;
+  codeCheck?: GoogleRouteStatus | null;
   enabled: boolean;
   status: GeminiCalibrationState | string;
   activeNode?: string | null;
@@ -471,11 +505,14 @@ interface GeminiCalibrationStatus {
 export interface AppStateSnapshot {
   sequence?: number;
   firstRun?: boolean;
+  recentIssue?: { kind: string; observedAt: string; active: boolean } | null;
+  initialSetupPending?: boolean;
   recoverableProfiles?: number;
   customDataFolder?: boolean;
   language?: string;
   coreRunning: boolean;
   waitingForNetwork?: boolean;
+  starting?: boolean;
   connectedSinceUtc?: string | null;
   connectionMode?: ConnectionMode | string;
   activeConnectionMode?: ConnectionMode | string | null;
@@ -493,15 +530,19 @@ export interface AppStateSnapshot {
   mainRecovery?: RecoveryPolicy;
   routeHealth?: RouteHealth[];
   simpleMode?: boolean;
+  expiryReminders?: boolean;
   gameServer?: string | null;
+  gameRegion?: string | null;
   gamePriority?: AppSpeedLimit | null;
   gamePriorityActive?: boolean;
   zapret?: {
     state: string; preference: number; running: number; conflicts: number; installed: boolean; available: boolean;
+    pendingAction?: 'disable' | 'remove' | null;
     videoReachable?: boolean | null; voiceReachable?: boolean | null; revision: number; canRollback: boolean;
   };
   mainConfirmed?: boolean;
   mainBlocked?: boolean;
+  mainAccessWithdrawn?: boolean;
   mainDirect?: boolean;
   specialRoutes?: Record<string, string>;
   activeMainNode?: string | null;
@@ -571,6 +612,10 @@ export interface AppStateSnapshot {
   uploadSpeedBps: number;
   downloadSpeedBps: number;
   appUpdate?: AppUpdateInfo;
+  appMaintenance?: 'manual' | 'check' | 'prepare' | 'boot';
+  offerAppMaintenance?: boolean;
+  appMaintenancePaused?: 'cost' | 'game' | 'vpn' | null;
+  subscriptionRequestsPaused?: boolean;
   geminiCalibration?: GeminiCalibrationStatus;
   cloudBackup?: CloudBackupStatus;
   lastError?: string | null;
@@ -584,6 +629,8 @@ export interface ToastMessage {
 
 export type Telemetry = Pick<
   AppStateSnapshot,
+  | 'sequence'
+  | 'systemProxyActive'
   | 'activeMainNode'
   | 'mainConfirmed'
   | 'mainBlocked'

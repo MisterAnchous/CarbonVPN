@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json;
 using CarbonVPN.Core.Models;
 using CarbonVPN.Protection;
@@ -634,14 +633,19 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
         errorCode = null;
         string? server = GetString(ob, "server")?.Trim();
         int? port = GetInt(ob, "server_port");
-        List<string> serverPorts = GetStringList(ob, "server_ports");
-
-        if (string.IsNullOrWhiteSpace(server))
+        string? ports = null;
+        if (TryGetProp(ob, "server_ports", out var hopping))
         {
-            errorCode = "invalid_endpoint";
-            return null;
+            var entries = GetStringList(ob, "server_ports");
+            if (hopping.ValueKind == JsonValueKind.Array && entries.Count != hopping.GetArrayLength() ||
+                !NodeCatalog.TryNormalizePorts(string.Join(",", entries), out ports, out int first))
+            {
+                errorCode = "invalid_endpoint";
+                return null;
+            }
+            if (!TryGetProp(ob, "server_port", out _)) port = first;
         }
-        if (port is not (> 0 and <= 65535) && serverPorts.Count == 0)
+        if (string.IsNullOrWhiteSpace(server) || port is not (> 0 and <= 65535))
         {
             errorCode = "invalid_endpoint";
             return null;
@@ -651,27 +655,10 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
         {
             ["type"] = "hysteria2",
             ["server"] = server,
+            ["port"] = port.Value,
             ["udp"] = true
         };
-        if (port is > 0 and <= 65535)
-        {
-            map["port"] = port.Value;
-        }
-        if (serverPorts.Count > 0)
-        {
-            // sing-box uses "20000:30000", mihomo uses "20000-30000"
-            IEnumerable<string> normalizedPorts = serverPorts.Select(p => p.Replace(':', '-'));
-            map["ports"] = string.Join(",", normalizedPorts);
-            if (!map.ContainsKey("port"))
-            {
-                // Ensure top-level port exists if mihomo requires numeric port
-                string first = normalizedPorts.First().Split('-')[0];
-                if (int.TryParse(first, NumberStyles.None, CultureInfo.InvariantCulture, out int fp) && fp is >= 1 and <= 65535)
-                {
-                    map["port"] = fp;
-                }
-            }
-        }
+        if (ports != null) map["ports"] = ports;
 
         string? password = GetString(ob, "password");
         if (!string.IsNullOrEmpty(password)) map["password"] = password;
@@ -890,7 +877,12 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
                 }
 
                 List<string> allowedIps = GetStringList(p, "allowed_ips");
-                if (allowedIps.Count == 0) allowedIps = ["0.0.0.0/0", "::/0"];
+                if (!TryGetProp(p, "allowed_ips", out var allowed)) allowedIps = ["0.0.0.0/0", "::/0"];
+                else if (allowedIps.Count == 0 || allowed.ValueKind == JsonValueKind.Array && allowed.GetArrayLength() != allowedIps.Count)
+                {
+                    errorCode = "invalid_wireguard_allowed_ips";
+                    return null;
+                }
 
                 Dictionary<string, object?> peerObj = new(StringComparer.Ordinal)
                 {
@@ -922,8 +914,10 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
             map["public-key"] = firstPub!;
             if (firstPsk is not null) map["pre-shared-key"] = firstPsk;
             if (firstReserved is not null) map["reserved"] = firstReserved;
-            if (firstKeepAlive is > 0 and <= 3600) map["persistent-keepalive"] = firstKeepAlive.Value;
+            if (firstKeepAlive is < 0 or > 65535) { errorCode = "invalid_endpoint"; return null; }
+            if (firstKeepAlive is > 0) map["persistent-keepalive"] = firstKeepAlive.Value;
             if (peersList.Count > 1) map["peers"] = peersList;
+            else map["allowed-ips"] = ((Dictionary<string, object?>)peersList[0]!)["allowed-ips"];
         }
         else
         {
@@ -936,6 +930,7 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
             map["server"] = server;
             map["port"] = port;
             map["public-key"] = pub;
+            if (TryGetProp(ob, "allowed_ips", out _)) map["allowed-ips"] = GetStringList(ob, "allowed_ips");
 
             string? rawPsk = GetString(ob, "pre_shared_key");
             if (!string.IsNullOrWhiteSpace(rawPsk))
@@ -959,7 +954,11 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
             }
         }
 
-        if (GetInt(ob, "mtu") is > 0 and <= 9000 and int mtu) map["mtu"] = mtu;
+        if (GetInt(ob, "mtu") is int mtu && mtu != 0)
+        {
+            if (mtu is < 576 or > 65535) { errorCode = "invalid_endpoint"; return null; }
+            map["mtu"] = mtu;
+        }
         if (GetInt(ob, "workers") is > 0 and <= 64 and int workers) map["workers"] = workers;
 
         if (GetBool(ob, "system_interface") == true || GetBool(ob, "system") == true ||

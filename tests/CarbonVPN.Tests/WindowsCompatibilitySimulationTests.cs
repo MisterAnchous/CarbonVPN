@@ -73,6 +73,15 @@ public sealed class WindowsCompatibilitySimulationTests
 
             AppStateSnapshot started = await controller.StartCoreAsync(bypassForeignCheck: true);
             Assert.True(started.CoreRunning);
+            int api = Assert.IsType<int>(controller.ActiveApiPort);
+            Assert.DoesNotContain(api, new[] { occupiedApiPort, occupiedMixedPort });
+            Assert.DoesNotContain(started.MixedPort, new[] { occupiedApiPort, occupiedMixedPort, api });
+            using var client = new MihomoApiClient(api, controller.ActiveApiSecret!);
+            Assert.NotEmpty(await client.GetRulesAsync(CancellationToken.None));
+            using var connection = new TcpClient();
+            await connection.ConnectAsync(IPAddress.Loopback, started.MixedPort).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(connection.Connected);
+            Assert.False(blockerMixed.Pending() || blockerApi.Pending());
             await controller.StopCoreAsync();
         }
         finally

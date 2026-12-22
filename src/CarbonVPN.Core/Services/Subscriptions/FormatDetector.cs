@@ -45,11 +45,13 @@ internal static class FormatDetector
 
         // Fast pre-check without allocating huge intermediate buffers.
         int nonWhitespaceCount = 0;
+        int padding = 0;
         foreach (char c in input)
         {
             if (!char.IsWhiteSpace(c))
             {
                 nonWhitespaceCount++;
+                padding = c == '=' ? Math.Min(2, padding + 1) : 0;
             }
         }
 
@@ -58,7 +60,7 @@ internal static class FormatDetector
             return false;
         }
 
-        long estimatedDecodedBytes = ((long)nonWhitespaceCount * 3) / 4;
+        long estimatedDecodedBytes = ((long)(nonWhitespaceCount - padding) * 3) / 4;
         if (estimatedDecodedBytes > maxDecodedBytes)
         {
             throw new SubscriptionSizeLimitException("base64", AppLocalization.T("sub.payloadTooLarge"));
@@ -188,6 +190,9 @@ internal static class FormatDetector
                 return candidates;
             }
 
+            if (WireGuardConfParser.HasInterfaceHeader(decodedTrimmed))
+                return [new(SubscriptionFormatKind.WireGuardConf, "wireguard-conf", decodedTrimmed, true)];
+
             SubscriptionFormatKind decodedJsonKind = DetectJsonFormatKind(decodedTrimmed, limits.MaxStructureDepth, wasBase64: true);
             if (decodedJsonKind != SubscriptionFormatKind.Unknown)
             {
@@ -266,7 +271,8 @@ internal static class FormatDetector
 
     internal static SubscriptionFormatKind DetectJsonFormatKind(string trimmed, int maxDepth, bool wasBase64)
     {
-        if (string.IsNullOrEmpty(trimmed) || (trimmed[0] != '{' && trimmed[0] != '['))
+        if (string.IsNullOrEmpty(trimmed) || (trimmed[0] is not ('{' or '[') &&
+            !trimmed.StartsWith("//", StringComparison.Ordinal) && !trimmed.StartsWith("/*", StringComparison.Ordinal)))
         {
             return SubscriptionFormatKind.Unknown;
         }

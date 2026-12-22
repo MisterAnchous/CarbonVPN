@@ -192,11 +192,7 @@ public sealed class RouteRecoveryTests
         var job = new RouteRecovery(RecoveryRoute.Create(cfg, nodes)!);
         Assert.Equal(["d2", "d3", "d4"], job.Batch("d1"));
         Assert.Equal(["d5", "nl"], job.Batch("d1"));
-        Assert.Equal("d2", await job.FindAsync("d1", async (s, ct) =>
-        {
-            if (s == "d2") await Task.Delay(20, ct);
-            return true;
-        }, CancellationToken.None));
+        Assert.Equal("d2", await job.FindAsync("d1", (_, _) => Task.FromResult(true), CancellationToken.None));
         foreach (long now in new long[] { 10, 100000, 9000000 })
         {
             job.Complete("retrying", now);
@@ -204,6 +200,54 @@ public sealed class RouteRecoveryTests
             Assert.True(job.Due(now + RouteRecovery.RetryMs, false));
             Assert.True(job.Due(now, true));
         }
+    }
+
+    [Fact]
+    public async Task EarlierStandbyWinsOnlyBeforeTheSelectionWindowCloses()
+    {
+        var cfg = new AppConfig { MainRecovery = Strict };
+        ServerNode[] nodes = [Node("d1", "DE"), Node("d2", "DE"), Node("d3", "DE"), Node("d4", "DE")];
+        foreach (int arrivalMs in new[] { 20, 39, 40, 41 })
+        {
+            var job = new RouteRecovery(RecoveryRoute.Create(cfg, nodes)!);
+            var preferred = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            CancellationTokenSource? window = null;
+            int deadline = -1;
+            var selection = job.FindAsync("d1", (name, token) => name == "d2"
+                ? preferred.Task.WaitAsync(token) : Task.FromResult(true), limit.Token,
+                (stop, delay) =>
+                {
+                    Assert.Null(window);
+                    window = stop;
+                    deadline = delay;
+                });
+            Assert.NotNull(window);
+            Assert.Equal(40, deadline);
+            Assert.False(selection.IsCompleted);
+            // At the boundary, deliver expiration first. The real timer is exercised below.
+            if (arrivalMs >= deadline) window.Cancel();
+            preferred.SetResult(true);
+            Assert.Equal(arrivalMs < 40 ? "d2" : "d3", await selection);
+            Assert.False(limit.IsCancellationRequested);
+        }
+    }
+
+    [Fact]
+    public async Task LateSuccessfulResponseCannotReplaceWinnerAfterWindowIsClosed()
+    {
+        var cfg = new AppConfig { MainRecovery = Strict };
+        var job = new RouteRecovery(RecoveryRoute.Create(cfg,
+            [Node("current", "DE"), Node("late", "DE"), Node("working", "DE")])!);
+        // An HTTP response can have completed in the transport before cancellation
+        // is observed. Deliver it to the caller only after the selection has closed.
+        var late = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var selection = job.FindAsync("current", (name, _) => name == "late" ? late.Task : Task.FromResult(true),
+            limit.Token, (window, _) => window.Cancel());
+        Assert.False(selection.IsCompleted);
+        late.SetResult(true);
+        Assert.Equal("working", await selection.WaitAsync(limit.Token));
     }
 
     [Fact]
@@ -226,11 +270,13 @@ public sealed class RouteRecoveryTests
     }
 
     [Theory]
-    [InlineData(true, "second-de")]
-    [InlineData(false, "fi")]
-    public async Task ForeignStandbyOnlyReceivesATestAfterLocalFailure(bool localWorks, string expected)
+    [InlineData(true, false, "second-de")]
+    [InlineData(false, false, "fi")]
+    [InlineData(true, true, "second-de")]
+    [InlineData(false, true, "fi")]
+    public async Task ForeignStandbyOnlyReceivesATestAfterLocalFailure(bool localWorks, bool strict, string expected)
     {
-        var cfg = new AppConfig { MainRecovery = new() { Enabled = true }, MainCountryCode = "DE" };
+        var cfg = new AppConfig { MainRecovery = new() { Enabled = true, Restricted = strict, Countries = ["DE", "FI"] }, MainCountryCode = "DE" };
         var job = new RouteRecovery(RecoveryRoute.Create(cfg,
             [Node("first-de","DE"), Node("fi","FI"), Node("second-de","DE")])!);
         bool answered = false;

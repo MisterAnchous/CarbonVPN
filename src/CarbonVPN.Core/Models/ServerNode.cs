@@ -26,6 +26,13 @@ public sealed class ServerNode
     public int SubscriptionIndex { get; set; }
     public string? Section { get; set; }
 
+    internal ServerNode ForProbe(int? latency)
+    {
+        var copy = (ServerNode)MemberwiseClone();
+        copy.PingMs = latency;
+        return copy;
+    }
+
     private int _pingMsRaw = int.MinValue;
 
     public int? PingMs

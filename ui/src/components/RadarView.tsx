@@ -2,7 +2,6 @@ import { RouteDebugger, ConnectionTools } from './RouteTools';
 import type { Assignment } from '../bridge';
 import type { RunningAppInfo } from '../types';
 import { RefreshGlyph } from '../motion';
-import { menuKeys } from './Controls';
 import { Disclosure } from '../motion';
 import { useRadarRows } from '../rows';
 import { useRadarItems } from '../radarStore';
@@ -16,14 +15,11 @@ import {
   ChevronDown,
   Pause,
   Play,
-  PlusCircle,
   Search,
 } from 'lucide-react';
 import type { AppStateSnapshot, RadarItem } from '../types';
 import { translate, useI18n, type Language } from '../i18n';
 import { formatBytes, formatSpeed, stripFlagEmojis } from '../utils/formatters';
-import { CountryFlag } from './CountryFlag';
-import { TunnelIcon } from './TunnelIcon';
 
 interface RadarViewProps {
   state: AppStateSnapshot;
@@ -148,24 +144,15 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
   const [ctrlHeld, setCtrlHeld] = useState(false);
   const [displayedItems, setDisplayedItems] = useState<RadarItem[]>(items);
   const syncNextItemsRef = useRef(false);
-  const [menu, setMenu] = useState<{ key: string; above: boolean; height: number } | null>(null);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const tunnelNames = useMemo(() => new Map(state.tunnels.map((t) => [t.id, t.name])), [state.tunnels]);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const isFrozen = paused || ctrlHeld;
-  const holdRows = isFrozen || menu !== null;
+  const holdRows = isFrozen || editingKey !== null;
 
   const origin = useRef<HTMLButtonElement | null>(null);
-  const openMenu = (key: string, button: HTMLButtonElement) => {
-    origin.current = button;
-    const rect = button.getBoundingClientRect();
-    const top = rect.top - (button.closest('main')?.getBoundingClientRect().top ?? 0);
-    const bottom = window.innerHeight - rect.bottom;
-    const above = bottom < 360 && top > bottom;
-    setMenu({ key, above, height: Math.max(100, (above ? top : bottom) - 16) });
-  };
-
   // Task-Manager-style Ctrl freeze: freeze list while Ctrl is held, resume immediately on release.
   // Also preserve vertical wheel scrolling while Ctrl is held (Chromium/WebView2 swallows Ctrl+Wheel for zoom).
   useEffect(() => {
@@ -195,7 +182,7 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && origin.current?.getAttribute('aria-expanded') === 'true') {
-        setMenu(null);
+        setEditingKey(null);
         origin.current.focus({ preventScroll: true });
       }
       if (e.key === 'Control' || e.ctrlKey) {
@@ -333,19 +320,10 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
     observer.observe(tail.current);
     return () => observer.disconnect();
   }, [limit, filteredItems.length]);
-  const triggerReassign = async (
-    item: RadarItem,
-    params: Omit<Assignment, 'processName' | 'host' | 'processPath'>,
-  ) => {
-    setMenu(null);
-    if (
-      await onReassignRadarItem({
-        processName: item.processName,
-        host: item.host || item.destinationIp,
-        ...params,
-      })
-    )
-      setChanged(true);
+  const assign = async (choice: Assignment) => {
+    const ok = await onReassignRadarItem(choice);
+    if (ok) setChanged(true);
+    return ok;
   };
 
   return (
@@ -405,14 +383,14 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
         </div>
       </div>
 
-      <RouteDebugger state={state} undo={onUndo} load={onLoadRunningApps}>
+      <RouteDebugger state={state} assign={assign} undo={onUndo} load={onLoadRunningApps}>
       <div className="relative min-w-0 flex-1">
         <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
         <input
           type="text"
           value={search}
           onChange={(e) => {
-            setMenu(null);
+            setEditingKey(null);
             setSearch(e.target.value);
           }}
           placeholder={t('radar.searchPlaceholder')}
@@ -450,13 +428,11 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
             </div>
           ) : (
             visible.map((item) => {
-              const isMenuOpen = menu?.key === item.key;
+              const editing = editingKey === item.key;
               const expanded = expandedKey === item.key;
               const app = item.processName || t('radar.systemProcess');
               const address = item.host || item.destinationIp;
               const hasIp = item.destinationIp && item.destinationIp !== address;
-              const suggestedName =
-                item.processName.replace(/\.exe$/i, '') || item.host || t('radar.ruleFallbackName');
               const route = describeRoute(item, tunnelNames, language);
 
               return (
@@ -548,8 +524,12 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
                         type="button"
                         title={t('radar.changeRouteTitle')}
                         aria-label={t('radar.changeRouteAria', { app })}
-                        aria-expanded={isMenuOpen}
-                        onClick={(e) => openMenu(item.key, e.currentTarget)}
+                        aria-expanded={editing}
+                        onClick={(e) => {
+                          origin.current = e.currentTarget;
+                          setExpandedKey(item.key);
+                          setEditingKey(editing ? null : item.key);
+                        }}
                         className="grid place-items-center w-8 h-8 rounded-lg border border-zinc-700/70 bg-[#1a1a1f] hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
                       >
                         <ArrowRightLeft className="w-3.5 h-3.5" />
@@ -559,114 +539,16 @@ export const RadarView: React.FC<RadarViewProps> = React.memo(({
                         title={expanded ? t('common.collapse') : t('route.why')}
                         aria-label={t('route.why') + ' ' + app}
                         aria-expanded={expanded}
-                        onClick={() => setExpandedKey(expanded ? null : item.key)}
+                        onClick={() => { setEditingKey(null); setExpandedKey(expanded ? null : item.key); }}
                         className="grid place-items-center w-7 h-8 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
                       >
                         <ChevronDown className={`w-4 h-4 ${expanded ? 'rotate-180' : ''}`} />
                       </button>
-                      {isMenuOpen && (
-                        <>
-                          <div className="fixed inset-0 z-30" onClick={() => setMenu(null)} />
-                          <div
-                            style={{ maxHeight: menu.height }}
-                            ref={(el) => {
-                              if (el && !el.contains(document.activeElement))
-                                el.querySelector('button')?.focus({ preventScroll: true });
-                            }}
-                            onKeyDown={menuKeys}
-                            className={`menu-surface absolute right-0 overflow-y-auto w-64 z-40 rounded-2xl bg-[#141418] border border-zinc-700/80 shadow-2xl p-1.5 space-y-1 ${
-                              menu.above
-                                ? 'origin-bottom-right bottom-full mb-1.5'
-                                : 'origin-top-right top-full mt-1.5'
-                            }`}
-                          >
-                            {state.hasMoscowServers && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void triggerReassign(item, {
-                                    targetTunnelId: '__new__',
-                                    routeMode: 'MoscowAuto',
-                                    newTunnelName: t('radar.newRuleMoscowName', { name: suggestedName }),
-                                  })
-                                }
-                                className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-100 hover:bg-[#202026] transition-colors cursor-pointer"
-                              >
-                                <CountryFlag code="RU" size="xs" />
-                                <span>{t('radar.newRuleMoscow')}</span>
-                              </button>
-                            )}
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void triggerReassign(item, {
-                                  targetTunnelId: '__new__',
-                                  routeMode: 'Direct',
-                                  newTunnelName: t('radar.newRuleDirectName', { name: suggestedName }),
-                                })
-                              }
-                              className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-200 hover:bg-[#202026] transition-colors cursor-pointer"
-                            >
-                              <PlusCircle className="w-3.5 h-3.5 text-zinc-400" />
-                              <span>{t('radar.newRuleDirect')}</span>
-                            </button>
-
-                            {state.countries.some((country) => country.countryCode === 'DE') && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void triggerReassign(item, {
-                                    targetTunnelId: '__new__',
-                                    routeMode: 'CountryAuto',
-                                    targetKey: 'DE',
-                                    newTunnelName: t('radar.newRuleGermanyName', { name: suggestedName }),
-                                  })
-                                }
-                                className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-left text-xs font-medium text-zinc-100 hover:bg-[#202026] transition-colors cursor-pointer"
-                              >
-                                <CountryFlag code="DE" size="xs" />
-                                <span>{t('radar.newRuleGermany')}</span>
-                              </button>
-                            )}
-
-                            {state.tunnels.some((tunnel) => !tunnel.isHidden) && (
-                              <>
-                                <div className="my-1 border-t border-zinc-800" />
-                                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                                  {t('radar.addToTunnel')}
-                                </div>
-                                <div className="max-h-40 overflow-y-auto space-y-0.5">
-                                  {state.tunnels
-                                    .filter((tunnel) => !tunnel.isHidden)
-                                    .map((tunnel) => (
-                                      <button
-                                        key={tunnel.id}
-                                        type="button"
-                                        onClick={() =>
-                                          void triggerReassign(item, {
-                                            targetTunnelId: tunnel.id,
-                                          })
-                                        }
-                                        className="w-full flex items-center gap-2 px-3 py-1.5 rounded-xl text-left text-xs text-zinc-300 hover:bg-[#202026] transition-colors cursor-pointer"
-                                      >
-                                        <TunnelIcon
-                                          icon={tunnel.icon}
-                                          className="w-3.5 h-3.5 text-zinc-300 shrink-0"
-                                        />
-                                        <span className="truncate">{tunnel.name}</span>
-                                      </button>
-                                    ))}
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        </>
-                      )}
                     </div>
                   </div>
                   <Disclosure open={expanded}>
-                    {expanded && <ConnectionTools item={item} state={state} assign={onReassignRadarItem}
+                    {expanded && <ConnectionTools item={item} state={state} assign={assign} undo={onUndo}
+                      editing={editing} edit={open => setEditingKey(open ? item.key : null)}
                       current={route.label} exit={route.exit}>
                     <p className="px-4 mt-2 muted">{t(state.isPreviewMode ? 'route.sample' : 'route.facts')}</p>
                     <dl className="radar-details">

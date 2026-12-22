@@ -50,51 +50,64 @@ public sealed class UiPreferencesStore(string directory)
 
     public UiPreferences Read()
     {
-        try
-        {
-            var prefs = JsonSerializer.Deserialize<UiPreferences>(File.ReadAllText(_path), Options);
-            if (prefs is null)
-            {
-                return new();
-            }
-
-            string accent = UiPreferences.ColorOf(prefs.Accent) != null ? prefs.Accent : "carbon";
-            WindowPlacementPreferences? window = prefs.Window is { } w && w.IsValid() ? w : null;
-            return new UiPreferences(accent, window, prefs.TunnelOrder);
-        }
+        try { return ReadForUpdate(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
+            // The UI can display defaults. Never use them for a partial write.
             return new();
         }
     }
 
-    private static readonly object WriteGate = new();
+    private UiPreferences ReadForUpdate()
+    {
+        try
+        {
+            var prefs = JsonSerializer.Deserialize<UiPreferences>(File.ReadAllText(_path), Options)
+                ?? throw new JsonException();
+            return new(UiPreferences.ColorOf(prefs.Accent) != null ? prefs.Accent : "carbon",
+                prefs.Window is { } w && w.IsValid() ? w : null, prefs.TunnelOrder);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return new(); }
+    }
 
     public UiPreferences Update(Func<UiPreferences, UiPreferences> change)
     {
-        lock (WriteGate)
-        {
-            var next = change(Read());
-            Save(next);
-            return next;
-        }
+        using var lease = DataFileLock.Acquire(_path);
+        return Write(change(ReadForUpdate()));
     }
 
     public void Save(UiPreferences preferences)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+        using var lease = DataFileLock.Acquire(_path);
+        Write(preferences);
+    }
+
+    private UiPreferences Write(UiPreferences preferences)
+    {
         var normalized = new UiPreferences(
             UiPreferences.ColorOf(preferences.Accent) != null ? preferences.Accent : "carbon",
             preferences.Window is { } w && w.IsValid() ? w : null, preferences.TunnelOrder);
         var temp = $"{_path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            File.WriteAllText(temp, JsonSerializer.Serialize(normalized, Options));
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, normalized, Options);
+                stream.Flush(true);
+            }
             File.Move(temp, _path, overwrite: true);
+            return normalized;
         }
         finally
         {
-            File.Delete(temp);
+            try
+            {
+                if (File.Exists(temp)) File.Delete(temp);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Preserve the original write/move failure if antivirus holds the temp file.
+            }
         }
     }
 }

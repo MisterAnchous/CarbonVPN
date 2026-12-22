@@ -1,7 +1,10 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text.Json;
 using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
+using CarbonVPN.Protection;
 using YamlDotNet.RepresentationModel;
 
 namespace CarbonVPN.Core.Services;
@@ -10,6 +13,8 @@ internal sealed record StaticProxyGroupInput(string Name, string Type, IReadOnly
 
 // A subscription is a source of local references, never a partial mihomo configuration.
 // Parse once, then bind again when the catalog assigns stable, provider-specific node IDs.
+public sealed record ProviderRuleRow(string Type, string Value, string Action, string? Target);
+
 internal sealed class ClashRouting
 {
     private sealed record Group(string Name, string Type, string[] Members);
@@ -25,6 +30,15 @@ internal sealed class ClashRouting
     private bool _routingHeaderApproved;
     private int _brokenChains;
     private int _skippedRules;
+    internal ProviderRoutingOffer? Offer { get; private set; }
+
+    internal ProviderRuleRow[] Preview(int offset) =>
+        [.. _rules.Skip(offset).Take(100).Select(r =>
+            new ProviderRuleRow(r.Type, r.Value, r.Target == "REJECT" ? "block" :
+                _direct.Contains(r.Target) ? "direct" : "vpn", r.Target is "DIRECT" or "REJECT" ? null : r.Target))];
+
+    internal bool Approved(AppConfig config) => Offer == null ||
+        config.ProviderRuleApprovals?.Contains(Offer.Fingerprint, StringComparer.Ordinal) == true;
 
     internal static ClashRouting? ParseStatic(
         List<ServerNode> nodes,
@@ -112,7 +126,19 @@ internal sealed class ClashRouting
                 resolved.Add(name);
                 plan._ordered.Add((name, [via]));
                 plan._required.Add(via);
+                if (plan._direct.Contains(via)) plan._direct.Add(name);
             }
+        }
+
+        // A provider can put the billing label on an intermediate relay.
+        // Include all possible first hops, even behind nested fallback groups.
+        var metered = nodes.Where(n => n.IsLte).Select(n => n.Name).ToHashSet(StringComparer.Ordinal);
+        if (metered.Count > 0)
+        {
+            foreach (var (name, dependencies) in plan._ordered)
+                if (dependencies.Any(metered.Contains)) metered.Add(name);
+            foreach (var node in nodes)
+                if (metered.Contains(node.Name)) node.IsLte = true;
         }
 
         // Groups are topologically ordered, so one reverse pass includes all dependencies.
@@ -261,12 +287,37 @@ internal sealed class ClashRouting
                 !value.Any(char.IsAsciiLetterOrDigit)) return null;
             if (type is "DOMAIN" or "DOMAIN-SUFFIX" && Uri.CheckHostName(value) != UriHostNameType.Dns) return null;
         }
+        if (!CoreConfigSchema.ValidateRule($"{type},{value},REJECT", null, null, out _)) return null;
         return new(type, value, fields[2]);
     }
 
     internal void Bind(List<ServerNode> nodes, string providerId)
     {
         _keys.Clear();
+        if (_rules.Count > 0)
+        {
+            // Include nested groups, their order and the source in the reviewed permissions.
+            // Raw domains, apps and server names must not enter the manifest or the IPC summary.
+            int direct = _rules.Count(r => _direct.Contains(r.Target));
+            int blocked = _rules.Count(r => r.Target == "REJECT");
+            // Bind consent to the actual endpoints, including credentials, scope
+            // metadata (LTE/country/bridge) and canonicalized transport options.
+            var endpoints = nodes.OrderBy(n => n.DisplayName, StringComparer.Ordinal).Select(n => new
+            {
+                n.DisplayName,
+                Scope = new { n.CountryCode, n.IsLte, n.LteMultiplier, n.IsBridge, n.IsPersonalServer },
+                Proxy = n.RawProxy.Where(kv => kv.Key is not ("name" or "dialer-proxy"))
+                    .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                    .ToDictionary(kv => kv.Key, kv => CatalogIdentity.Canonical(kv.Value), StringComparer.Ordinal)
+            });
+            Offer = new ProviderRoutingOffer
+            {
+                Fingerprint = Convert.ToHexStringLower(SHA256.HashData(
+                    JsonSerializer.SerializeToUtf8Bytes(new { providerId, _rules, _groups, _dialers, endpoints }))),
+                TotalRules = _rules.Count, DirectCount = direct, BlockCount = blocked,
+                ProxyCount = _rules.Count - direct - blocked, IgnoredCount = _skippedRules
+            };
+        }
         foreach (var node in nodes) _keys[node.DisplayName] = node.Name;
         foreach (var group in _groups) _keys[group.Name] = SubscriptionCatalog.Key("group-" + providerId, group.Name);
         _keys["DIRECT"] = "DIRECT";
@@ -278,12 +329,24 @@ internal sealed class ClashRouting
         }
     }
 
+    internal void IncludeDependencies(HashSet<string> active)
+    {
+        for (int i = _ordered.Count - 1; i >= 0; i--)
+        {
+            var (name, dependencies) = _ordered[i];
+            if (active.Contains(_keys[name]))
+                foreach (var dependency in dependencies) active.Add(_keys[dependency]);
+        }
+    }
+
     // The local API may select a member of a group, but Guard must never bootstrap
     // an unrelated endpoint, even if it belongs to the same subscription.
     internal bool CanStartAt(ServerNode exit, ServerNode endpoint)
     {
         if (endpoint.Routing != this) return false;
-        if (_dialers.TryGetValue(endpoint.DisplayName, out var next) && !_direct.Contains(next)) return false;
+        // Guard replaces DIRECT hops with REJECT. A chained node is never
+        // itself a first hop, even if a nested group used to allow DIRECT.
+        if (_dialers.ContainsKey(endpoint.DisplayName)) return false;
 
         var reachable = new HashSet<string>(StringComparer.Ordinal) { endpoint.DisplayName };
         foreach (var (name, dependencies) in _ordered)
@@ -312,7 +375,8 @@ internal sealed class ClashRouting
             var entry = new Dictionary<string, object?>
             {
                 ["name"] = _keys[group.Name], ["type"] = group.Type,
-                ["proxies"] = group.Members.Select(m => _keys[m]).ToList(), ["hidden"] = true
+                ["proxies"] = group.Members.Select(m => guard && m == "DIRECT" ? "REJECT" : _keys[m])
+                    .Distinct(StringComparer.Ordinal).ToList(), ["hidden"] = true
             };
             // Never use a subscription-supplied test URL, regex, external provider or fallback.
             if (group.Type != "select")

@@ -67,6 +67,7 @@ public sealed partial class VpnController
                                     running ? _config.GamePriority : null), limit.Token).ConfigureAwait(false);
                                 _priorityApi = api;
                                 _gamePriorityActive = running;
+                                if (!running) RecheckPausedMaintenance("game");
                                 _gamePriorityFault = false;
                                 NotifyStateChanged();
                             }
@@ -161,7 +162,8 @@ public sealed partial class VpnController
         if (!game || download != _lastGameDownload || _lastReceived == 0) _lastReceived = now;
         _lastGameDownload = download;
         return new(cs, voice, game, talking, game && now - _lastReceived >= 6000, actual, issue,
-            [.. allowed.Select(n => n.Name)], primary, _gamePriorityActive && _core.IsRunning, _gamePriorityFault, bytes, talk);
+            [.. allowed.Select(n => n.Name)], primary, _gamePriorityActive && _core.IsRunning, _gamePriorityFault, bytes, talk,
+            allowed.ToDictionary(n => n.Name, n => GameRoutes.Area(n.CountryCode), StringComparer.Ordinal));
     }
 
     public async Task<GameResult> GameAsync(GameChange request, CancellationToken ct = default)
@@ -173,7 +175,8 @@ public sealed partial class VpnController
         }
         if (!await _gameGate.WaitAsync(0, ct).ConfigureAwait(false)) return new("busy");
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifecycleCts.Token);
-        bool testing = request.Action == "measure";
+        bool select = request.Action is "auto" or "manual";
+        bool testing = request.Action == "measure" || select;
         limit.CancelAfter(TimeSpan.FromSeconds(testing ? 18 : 12));
         var token = limit.Token;
         if (testing) Volatile.Write(ref _gameAction, limit);
@@ -212,16 +215,37 @@ public sealed partial class VpnController
                     }
                     var draft = _config.CopyForSettings();
                     draft.GameServer = request.Action == "reset" ? null : request.Server;
+                    draft.GameRegion = null;
                     if (draft.GameServer != null && GameRoutes.Target(draft, _subscriptions.Nodes) != draft.GameServer)
                         return new("conflict");
                     if (_core.IsRunning)
                         await CommitRoutesAsync(draft, false, token, RouteChange.Game).ConfigureAwait(false);
-                    else SaveSetting(c => c.GameServer = draft.GameServer);
+                    else SaveSetting(c => { c.GameServer = draft.GameServer; c.GameRegion = null; });
                     _offer = null;
                     NotifyStateChanged();
                     return new(request.Action == "apply" ? "applied" : "reset");
                 }
-                if (!testing || !GameRoutes.Region(request.Region) || request.Servers is not { Length: >= 1 and <= 4 } ids ||
+                if (select)
+                {
+                    if (status.Issue != null) return new(status.Issue);
+                    if (request.Servers != null || request.Token != null) return new("input");
+                    var allowed = GameRoutes.Eligible(_config, _subscriptions.Nodes);
+                    if (request.Action == "manual")
+                    {
+                        var chosen = allowed.FirstOrDefault(n => n.Name == request.Server);
+                        if (chosen == null || request.Region != null) return new("input");
+                        request = request with { Region = GameRoutes.Area(chosen.CountryCode), Servers = [chosen.Name] };
+                    }
+                    else
+                    {
+                        if (request.Server != null || request.Region is not ("eu" or "na" or "sa" or "as" or "oc" or "other"))
+                            return new("input");
+                        var choices = GameRoutes.Shortlist(allowed, request.Region, _config.GameServer ?? status.Primary);
+                        if (choices.Length == 0) return new("none");
+                        request = request with { Servers = [.. choices.Select(n => n.Name)] };
+                    }
+                }
+                if (!testing || !select && !GameRoutes.Region(request.Region) || request.Servers is not { Length: >= 1 and <= 4 } ids ||
                     ids.Distinct().Count() != ids.Length || ids.Any(id => !status.Eligible.Contains(id))) return new("input");
                 if (status.Issue != null) return new(status.Issue);
                 core = _core.ApiClient!;
@@ -231,8 +255,9 @@ public sealed partial class VpnController
             finally { _opLock.Release(); }
 
             // Do not block Stop, Guard or subscription changes while measuring.
-            var samples = await (IsSelfTestMode ? TestRegion!(request.Region!, request.Servers!, token) :
-                core.GameSamplesAsync(request.Region!, request.Servers!, token)).ConfigureAwait(false);
+            var probe = select ? GameRoutes.Probe(request.Region!) : request.Region!;
+            var samples = await (IsSelfTestMode ? TestRegion!(probe, request.Servers!, token) :
+                core.GameSamplesAsync(probe, request.Servers!, token)).ConfigureAwait(false);
             await _opLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
@@ -243,6 +268,20 @@ public sealed partial class VpnController
                 if (request.Servers!.Any(id => !current.Eligible.Contains(id))) return new("expired");
                 var scores = GameScore.Rank([.. request.Servers!.Zip(samples, GameScore.Calculate)],
                     _config.GameServer ?? current.Primary);
+                if (select)
+                {
+                    if (samples.Length != request.Servers.Length || scores.Length == 0 || scores[0].Replies < 5)
+                        return new("unreachable", current);
+                    var chosen = scores[0];
+                    var draft = _config.CopyForSettings();
+                    draft.GameServer = chosen.Server;
+                    draft.GameRegion = request.Action == "auto" ? request.Region : null;
+                    if (GameRoutes.Target(draft, _subscriptions.Nodes) != chosen.Server) return new("expired");
+                    token.ThrowIfCancellationRequested();
+                    await CommitRoutesAsync(draft, false, token, RouteChange.Game).ConfigureAwait(false);
+                    NotifyStateChanged();
+                    return new("applied", current);
+                }
                 _offer = new(Guid.NewGuid().ToString("N"), core, before,
                     [.. scores.Where(s => s.Replies >= 5).Select(s => s.Server)], Environment.TickCount64 + 180000);
                 return new("measured", current, _offer.Token, scores);

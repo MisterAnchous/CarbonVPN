@@ -210,7 +210,18 @@ public static partial class DeepLinkParser
         urlValue = null;
         titleValue = null;
 
-        // Strip trailing fragment only if it belongs to the outer wrapper (when not part of a proxy URI like vless://...#Name).
+        // Preserve a raw node URI's own #remark. Encoded %23 is decoded later with the target.
+        int fragment = query.IndexOf('#');
+        if (fragment >= 0)
+        {
+            ReadOnlySpan<char> tail = query.AsSpan(0, fragment);
+            tail = tail[(tail.LastIndexOf('&') + 1)..];
+            int separator = tail.IndexOf('=');
+            string value = tail[(separator + 1)..].ToString();
+            if (!SchemePrefixRegex().IsMatch(value) || value.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                value.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                query = query[..fragment];
+        }
         string[] segments = query.Split('&', StringSplitOptions.RemoveEmptyEntries);
         for (int i = 0; i < segments.Length; i++)
         {

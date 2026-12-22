@@ -9,6 +9,9 @@ internal sealed class GeminiCalibrationCoordinatorHost
     public required Func<bool> IsPreviewMode { get; init; }
     public required Func<bool> IsSelfTestMode { get; init; }
     public required Func<AppConfig> GetConfig { get; init; }
+    public Func<bool, CancellationToken, Task<AppStateSnapshot>>? SetManagedAsync { get; init; }
+    public Action? RequestManagedCheck { get; init; }
+    public Func<bool>? ProbeAllowed { get; init; }
     public required Action SaveConfig { get; init; }
     public required Func<List<ServerNode>> GetNodes { get; init; }
     public required Func<string?, string> NodeLabel { get; init; }
@@ -86,7 +89,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
     public GeminiCalibrationStatus BuildStatusSnapshot(bool enabled) =>
         _geminiCalibration.BuildStatusSnapshot(enabled);
 
-    public void RestorePersistedActiveNodeOnStartup(AppConfig config, IReadOnlyList<ServerNode> nodes, ConfigStore configStore)
+    public void RestorePersistedActiveNodeOnStartup(AppConfig config, IReadOnlyList<ServerNode> nodes, ConfigStore? configStore)
     {
         if (string.IsNullOrWhiteSpace(config.GeminiCalibrationActiveNode) || nodes.Count == 0)
         {
@@ -102,16 +105,20 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         else
         {
             config.GeminiCalibrationActiveNode = null;
-            configStore.Save(config);
+            configStore?.Save(config);
         }
     }
 
-    public void PruneUnavailableNodes(IReadOnlyList<ServerNode> nodes) =>
+    public void PruneUnavailableNodes(IReadOnlyList<ServerNode> nodes)
+    {
+        CancelReserveRefill();
+        CancelActiveCalibration();
         _geminiCalibration.PruneUnavailableNodes(nodes);
+    }
 
     public (bool TriggerInitial, bool ScheduleStartupReserve) OnCoreStarted(AppConfig config)
     {
-        if (!config.GeminiCalibrationEnabled)
+        if (config.ManagedGoogle || !config.GeminiCalibrationEnabled)
         {
             return (false, false);
         }
@@ -152,8 +159,13 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
 
     public void SyncAfterBackupRestore()
     {
-        SyncWatchdogForCurrentConfig();
         AppConfig config = _host.GetConfig();
+        if (config.ManagedGoogle)
+        {
+            OnCoreStoppedOrCrashed();
+            return;
+        }
+        SyncWatchdogForCurrentConfig();
         if (config.GeminiCalibrationEnabled && _host.IsCoreRunning() && !_host.IsSelfTestMode() && NeedsInitialCalibration())
         {
             TriggerBackgroundCalibration();
@@ -171,6 +183,8 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         {
             AppConfig config = _host.GetConfig();
             List<ServerNode> nodes = _host.GetNodes();
+            if (config.ManagedGoogle && _host.SetManagedAsync != null)
+                return await _host.SetManagedAsync(enabled, ct).ConfigureAwait(false);
             bool wasEnabled = config.GeminiCalibrationEnabled;
 
             if (enabled)
@@ -316,6 +330,12 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                     throw new InvalidOperationException(AppLocalization.T("gemini.startCoreFirst"));
                 }
 
+                if (config.ManagedGoogle)
+                {
+                    _host.RequestManagedCheck?.Invoke();
+                    return _host.EmitState();
+                }
+                if (_host.ProbeAllowed?.Invoke() == false) return _host.EmitState();
                 List<ServerNode> nodes = _host.GetNodes();
                 if (nodes.Count == 0)
                 {
@@ -337,7 +357,6 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             List<ServerNode> candidateNodes = await PreFilterCandidatesByPingAsync(
                 nodesSnapshot,
                 hotspotLteMode,
-                api!,
                 runCts.Token).ConfigureAwait(false);
 
             bool foundClean = await _geminiCalibration.CalibrateAsync(
@@ -400,7 +419,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         {
             AppConfig config = _host.GetConfig();
             List<ServerNode> nodes = _host.GetNodes();
-            if (!config.GeminiCalibrationEnabled ||
+            if (config.ManagedGoogle || !config.GeminiCalibrationEnabled || _host.ProbeAllowed?.Invoke() == false ||
                 !_host.IsCoreRunning() ||
                 _host.GetLiveApiClient() is null ||
                 _host.GetActivePrimaryProbePort() <= 0 ||
@@ -425,7 +444,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             ct).ConfigureAwait(false);
 
         (IGeminiNodeProber prober, bool ownsProber) = CreateProber(api!, probePorts);
-        Func<string, CancellationToken, Task<int?>>? delayMeasurer = GetDelayMeasurer(api!);
+        Func<string, CancellationToken, Task<int?>>? delayMeasurer = DelayMeasurer;
         bool fastReturn = !_host.IsSelfTestMode() || EnableFastCalibrationReturnInSelfTest;
         bool shouldRefillReserve = false;
         try
@@ -492,7 +511,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         {
             AppConfig config = _host.GetConfig();
             List<ServerNode> nodes = _host.GetNodes();
-            if (!config.GeminiCalibrationEnabled ||
+            if (config.ManagedGoogle || !config.GeminiCalibrationEnabled || _host.ProbeAllowed?.Invoke() == false ||
                 !_host.IsCoreRunning() ||
                 _host.GetLiveApiClient() is null ||
                 _host.GetActivePrimaryProbePort() <= 0 ||
@@ -527,7 +546,6 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
             List<ServerNode> candidateNodes = await PreFilterCandidatesByPingAsync(
                 nodesSnapshot,
                 hotspotLteMode,
-                api!,
                 ct).ConfigureAwait(false);
 
             // Preserve existing in-memory reserve nodes in the available set so a single 1200ms pre-filter miss doesn't drop them.
@@ -639,7 +657,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         try
         {
             AppConfig config = _host.GetConfig();
-            if (!config.GeminiCalibrationEnabled)
+            if (config.ManagedGoogle || !config.GeminiCalibrationEnabled || _host.ProbeAllowed?.Invoke() == false)
             {
                 return;
             }
@@ -918,38 +936,15 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
         return (new MihomoGeminiNodeProber(api, probePorts), true);
     }
 
-    private Func<string, CancellationToken, Task<int?>>? GetDelayMeasurer(MihomoApiClient api)
-    {
-        if (DelayMeasurer is not null)
-        {
-            return DelayMeasurer;
-        }
-
-        if (_host.IsSelfTestMode() && (ProberFactory is not null || MultiPortProberFactory is not null))
-        {
-            return null;
-        }
-
-        return (nodeName, token) => api.MeasureDelayAsync(nodeName, timeoutMs: 3000, ct: token);
-    }
-
     private async Task<List<ServerNode>> PreFilterCandidatesByPingAsync(
         List<ServerNode> nodesSnapshot,
         bool hotspotLteMode,
-        MihomoApiClient api,
         CancellationToken ct)
     {
         Func<string, CancellationToken, Task<int?>>? delayMeasurer = DelayMeasurer;
-        if (delayMeasurer is null)
-        {
-            if (_host.IsSelfTestMode() && (ProberFactory is not null || MultiPortProberFactory is not null))
-            {
-                return nodesSnapshot;
-            }
-
-            delayMeasurer = (name, token) =>
-                api.MeasureDelayAsync(name, "https://www.gstatic.com/generate_204", timeoutMs: 1200, ct: token);
-        }
+        // A shared /delay measurement changes the country url-test winner.
+        // Production ranks by isolated response time only.
+        if (delayMeasurer is null) return [.. nodesSnapshot.Select(n => n.ForProbe(null))];
 
         List<ServerNode> candidates =
         [
@@ -974,10 +969,9 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
                 int? delay = await delayMeasurer(node.Name, ct).ConfigureAwait(false);
                 if (delay is > 0)
                 {
-                    node.PingMs = delay;
                     lock (aliveLock)
                     {
-                        alive.Add(node);
+                        alive.Add(node.ForProbe(delay));
                     }
                 }
             }
@@ -997,7 +991,7 @@ internal sealed class GeminiCalibrationCoordinator : IDisposable
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
 
-        // Safe fallback: if every candidate failed ping pre-filter (e.g. offline/blocked gstatic), keep full list.
+        // A missing latency sample cannot veto a service check.
         return alive.Count > 0 ? alive : nodesSnapshot;
     }
 

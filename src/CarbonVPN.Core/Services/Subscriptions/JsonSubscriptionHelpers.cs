@@ -608,20 +608,10 @@ internal static partial class JsonSubscriptionHelpers
         List<ServerNode> capabilityValidNodes = new(parsedNodes.Count);
         foreach (ServerNode node in parsedNodes)
         {
-            ProtocolCapabilities caps = ProtocolCapabilities.Inspect(node);
-            string? capError = null;
-            if (caps.HasVision && !caps.SupportsVision) capError = "incompatible_vision_transport";
-            else if (caps.HasXhttp && !caps.SupportsXhttp) capError = "unsupported_transport:xhttp";
-            else if (caps.HasReality && !caps.SupportsReality) capError = "unsupported_reality";
-            else if (caps.HasSmux && !caps.SupportsSmux) capError = "incompatible_multiplex";
-            else if (caps.HasEch && !caps.SupportsEch) capError = "unsupported_ech";
-            else if (caps.HasTlsFragment && !caps.SupportsTlsFragment) capError = "unsupported_tls_fragment";
-
-            if (capError is not null)
+            if (ProtocolCapabilities.Inspect(node).Incompatibility is { } capError)
             {
-                report.IncompatibleNodes++;
                 string proto = candidateByName.TryGetValue(node.Name, out var c) ? c.OriginalProtocol : node.Protocol;
-                report.RecordNodeSummary(node.Name, proto, NodeImportStatus.Incompatible, [capError]);
+                report.RecordIncompatibleNode(node.Name, proto, capError);
                 continue;
             }
 

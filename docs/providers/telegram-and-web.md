@@ -37,52 +37,27 @@ CarbonVPN also accepts `clash://install-config?url=...` and open `happ://add/<ur
 
 ---
 
-## 3. Telegram bots (self-hosted HTTPS page — no central redirector)
+## 3. One button in Telegram
 
-Telegram `InlineKeyboardButton` URLs only accept `https://` or `tg://` links — custom schemes like `carbonvpn://` are rejected by the Telegram Bot API.
+Point the [InlineKeyboardButton](https://core.telegram.org/bots/api#inlinekeyboardbutton) at your HTTPS page. The custom scheme lives on the page. A customer without a registered Windows handler can still copy the link.
 
-> **Security principle:** Do **not** route user subscription URLs through any third-party redirector. Host a tiny static HTML page on **your own domain** (`https://sub.provider.example/open-carbonvpn.html`) and pass the subscription link in the **URL fragment (`#...`)** so the token is never even written to web server access logs!
+1. Host the [page](examples/bot-import-page.html) as `open-carbonvpn.html` and [the local QR library](examples/qrcode.js) together in an isolated folder on your HTTPS origin. Serve UTF-8, using `text/javascript` for the library. Avoid analytics, redirects, third-party scripts, caching personal links and automatic file rewriting. Send `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and `Content-Security-Policy: frame-ancestors 'none'`.
+2. Only feeds from the same HTTPS origin, including port, work by default. If needed, put the exact feed origin such as `https://sub.provider.example:2096` in the `content` attribute of `<meta name="subscription-origin" content="">`. Omit paths and trailing slashes. Never take this setting from a button parameter.
+3. Build the button in the bot’s test menu. This example uses a synthetic address.
 
-Ready-to-deploy single-file template: [`examples/bot-import-page.html`](examples/bot-import-page.html).
+```python
+from urllib.parse import urlencode
 
-### How it works
-
-1. Your Telegram bot builds an inline button pointing to your own static page with the subscription URL in the `#` fragment:
-   ```python
-   from urllib.parse import urlencode
-
-   sub_url = "https://sub.provider.example/demo-token"
-   params = urlencode({"url": sub_url, "name": "Provider VPN"})
-   button_url = f"https://sub.provider.example/open-carbonvpn.html#{params}"
-   ```
-2. When the user clicks the button in Telegram:
-   - Your static HTML page reads `window.location.hash` purely in the browser (zero backend needed, token never sent in HTTP logs).
-   - It shows the HTTPS origin. **Open in CarbonVPN** invokes `carbonvpn://import?url=...&name=...` only on click.
-   - If CarbonVPN is not installed yet, the page offers a direct download link to `https://github.com/MisterAnchous/CarbonVPN/releases/latest` and a **Copy subscription link** button as a fallback.
-
-### Example `InlineKeyboardMarkup` payload (Telegram Bot API)
-
-```json
-{
-  "inline_keyboard": [
-    [
-      {
-        "text": "Open in CarbonVPN (Windows)",
-        "url": "https://sub.provider.example/open-carbonvpn.html#url=https%3A%2F%2Fsub.provider.example%2Fdemo-token&name=Provider%20VPN"
-      }
-    ],
-    [
-      {
-        "text": "Download CarbonVPN",
-        "url": "https://github.com/MisterAnchous/CarbonVPN/releases/latest"
-      }
-    ]
-  ]
-}
+params = urlencode({"url": "https://sub.provider.example/demo-token", "name": "Provider VPN"})
+url = "https://sub.provider.example/open-carbonvpn.html#" + params
+reply_markup = {"inline_keyboard": [[{"text": "CarbonVPN · Windows", "url": url}]]}
 ```
 
-## Check before rollout
+4. The fragment after `#` is omitted from the page request. The bot, browser, scripts and extensions may read it. Clearing the address bar does not erase messages, clipboard contents or browser history. The provider receives the actual feed request on import. QR generation runs locally on click. The code hides after one minute or on leaving the page. Keep it private.
+5. If the handler does not open, copy the link and paste it into CarbonVPN. If clipboard access is blocked, copy the selected text manually. For a phone, display the QR code and select Camera on the PC. Provide ordinary HTTPS feeds for `happ://crypt*`. Never request secrets in chat or use external converters.
 
-Host the template without third-party scripts or analytics. Fragments can still be read by scripts, extensions, chat clients and browser history. Replace the sample host with your own trusted domain. Use a short-lived test subscription and keep credentials out of screenshots.
+### Before enabling the button
 
-Ask someone unfamiliar with the panel to start with a clean Windows profile. Check that the download works without a handler, the copy fallback preserves special characters and the button opens the intended provider. Cancel at the source preview and confirm nothing was added. Retry, compare the proposed count with the test account and verify the exit. Record the Windows version, mode and elapsed time from first launch, omitting the link. The automated template test cannot replace this independent check.
+The main download is Windows 10/11 x64 Setup from the [2.2.0 release](https://github.com/MisterAnchous/CarbonVPN/releases/tag/v2.2.0). When adopting another release, verify its origin, update the URL and all three labels and recalculate the inline script digest. Update existing Portable copies in the same distribution mode. If Windows blocks installation, stop, verify the source and consult the administrator. Keep protection enabled. [SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) can warn even for signed software. Update signatures are separate from Windows publisher signatures.
+
+Use the [pilot checklist and offline worksheet in Russian](pilot.ru.md). The QR generator is [qrcode-generator 2.0.4](https://github.com/kazuhikoarase/qrcode-generator), MIT license included. If the browser rejects a modified QR script, copying still works.

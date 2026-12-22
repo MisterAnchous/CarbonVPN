@@ -3,6 +3,8 @@
 Test the value and cost of duplicates for a future client/VPS pair. Sequence
 numbers here are for a simulated match only. This is not a WAN transport.
 """
+if not __debug__:
+    raise SystemExit("CarbonVPN checks require Python assertions. Remove -O and PYTHONOPTIMIZE.")
 import heapq
 import json
 import socket

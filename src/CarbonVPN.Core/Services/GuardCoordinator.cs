@@ -137,6 +137,7 @@ internal sealed class GuardCoordinator
                 else if (_host.IsCoreRunning())
                 {
                     await _host.HotReloadCoreAsync(CancellationToken.None).ConfigureAwait(false);
+                    if (enabled) Start();
                 }
             }
             catch
@@ -212,7 +213,7 @@ internal sealed class GuardCoordinator
                     }
                     finally { _host.ReleaseOpLock(); }
                 }
-                await Task.Delay(2000, token).ConfigureAwait(false);
+                await Task.Delay(GuardMonitor.RenewDelayMs, token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -241,16 +242,13 @@ internal sealed class GuardCoordinator
         }
         if (!_host.GetConfig().GuardEnabled || !revoke || _host.IsPreviewMode() || _host.IsSelfTestMode()) return;
         _guardState = "locked";
-        if ((!_host.IsProcessElevated() && !_host.IsCoreServiceManaged()) || !_host.IsCoreRunning()) return;
+        if (!_host.IsProcessElevated() && !_host.IsCoreServiceManaged() && !_backend.Installed()) return;
         try { await _backend.SendAsync(GuardRequest.Locked, CancellationToken.None).ConfigureAwait(false); }
         catch
         {
             _guardState = "error";
-            if (required)
-            {
-                NotifyState();
-                throw new InvalidOperationException(AppLocalization.T("guard.serviceNoReply"));
-            }
+            NotifyState();
+            if (required) throw new InvalidOperationException(AppLocalization.T("guard.serviceNoReply"));
         }
     }
 

@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>Сравнение клиентов · CarbonVPN</title>
+  <style>
+    :root {color-scheme:light dark; --paper:#f3f5f8; --card:white; --text:#14222c; --sub:#475d6b;
+      --line:#d3dfe4; --label:#00624c; --wash:#e1f3eb; --warn:#a63413}
+    @media(prefers-color-scheme:dark) {
+      :root {--paper:#0e151b; --card:#192228; --text:#f1f8fb; --sub:#bad0d8;
+        --line:#374349; --label:#79efc6; --wash:#173730; --warn:#ffab91}
+    }
+    * {box-sizing:border-box}
+    body {background:var(--paper); color:var(--text); font:1rem/1.5 system-ui,sans-serif; margin:0}
+    main {width:min(68rem,100%); margin:auto; padding:clamp(.65rem,2.4vw,2rem)}
+    h1 {font-size:clamp(1.6rem,4vw,2.4rem); letter-spacing:-.03em; margin:.3em 0; line-height:1.15}
+    p {max-width:76ch; color:var(--sub); margin:.5em 0 1em}
+    .columns {display:grid; grid-template-columns:1fr 1fr; gap:1.5rem; align-items:start}
+    .card {background:var(--card); padding:1rem; border:1px solid var(--line); border-radius:1rem}
+    table {width:100%; table-layout:fixed; border-collapse:collapse; font-size:.9rem; font-variant-numeric:tabular-nums}
+    th,td {padding:.45rem .15rem; overflow-wrap:anywhere; text-align:right; border-bottom:1px solid var(--line)}
+    th:first-child {text-align:left; width:48%}
+    tbody th {font-weight:450}
+    th[colspan] {color:var(--label); font-weight:650; padding-top:1.15rem}
+    input {width:95%; padding:.45rem .1rem; font:inherit; font-size:1rem; border-radius:.4rem;
+      background:var(--paper); border:1px solid var(--line); text-align:right; color:var(--text)}
+    button {padding:.55rem .85rem; background:var(--wash); color:var(--label); font:inherit;
+      border:1px solid var(--line); border-radius:.65rem; cursor:pointer}
+    :focus-visible {outline:3px solid var(--label); outline-offset:2px}
+    .score {position:sticky; top:1rem}
+    #decision {background:var(--wash); padding:1rem; border-radius:.75rem; font-weight:600; color:var(--label)}
+    #decision[data-alert] {color:var(--warn)}
+    @media(max-width:850px) {.columns{grid-template-columns:1fr}.score{position:static}.card{padding:.75rem}}
+    @media print {body {background:white;color:black;font-size:10pt}.columns{display:block}.score{position:static}
+      button{display:none} table, input {font-size:9pt} th,td,input{padding:.08rem}.card{break-inside:avoid}}
+  </style>
+</head>
+<body>
+<main>
+  <h1>Сравнение двух клиентов</h1>
+  <p>Один провайдер и один период. Слева в каждой паре вводите данные привычного клиента, справа — CarbonVPN.
+    Заполняйте только известные итоги группы. Пропуск означает отсутствие данных, ноль означает измеренный ноль.</p>
+  <div class="columns">
+    <div class="card">
+      <table id="counts">
+        <thead><tr><th>Наблюдения</th><th>Привычный</th><th>CarbonVPN</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="card score">
+      <div id="decision" role="status">Введите наблюдения</div>
+      <table id="rates">
+        <thead><tr><th>Результат</th><th>Привычный</th><th>CarbonVPN</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p>На 100 дней считаются активные дни всех участников, в том числе неудачные попытки. Стоимость поддержки рассчитана на 100 начатых установок. Проценты считаются до округления.</p>
+      <p>Расчёты остаются в окне. Для сохранения используйте печать в PDF. Не вводите имена, ссылки и идентификаторы.</p>
+      <button type="button" id="print">Печать</button>
+    </div>
+  </div>
+</main>
+<script>
+  const inputs = [
+    'Безопасность',
+    ['breaches','Подтверждённые нарушения'], ['duration','Дней наблюдения'], ['renewals','Проверено продлений'],
+    ['updates','Проверено обновлений'],
+    'От бота до задачи',
+    ['starts','Начали установку из бота'], ['opens','Открыли приложение'], ['finished','Выполнили первую задачу'],
+    ['eligible','Открыли с исправной подпиской'], ['fast','Подключились сами за 60 секунд из них'],
+    ['left','Выбыли за весь период'], ['windows','Остановились на защите Windows'],
+    'Доступность',
+    ['people','Участники с активными днями'], ['noRepairs','Из них без ручного ремонта'],
+    ['days','Активные пользовательские дни'], ['repairs','Вынужденные ремонты'],
+    ['attempts','Попытки выполнить задачи'], ['done','Завершённые задачи'],
+    ['minutes','Минуты недоступности'], ['lost','Сорванные звонки'], ['unresolved','Связь не восстановилась'],
+    'Поддержка',
+    ['first','Обращения при подключении'], ['device','По устройствам'], ['upgrade','При обновлении'],
+    ['renew','При продлении'], ['other','Остальные обращения'], ['support','Всего минут поддержки'],
+    ['guide','Минуты подготовки инструкции'], ['author','Помощь автора, случаев']
+  ];
+  const rates = [
+    ['От бота до задачи','finished','starts','%'], ['Успели за 60 секунд','fast','eligible','%'],
+    ['Ремонты на 100 дней','repairs','days'], ['Без ремонта','noRepairs','people','%'],
+    ['Успешные задачи','done','attempts','%'], ['Минуты простоя на 100 дней','minutes','days'],
+    ['Потерянные звонки на 100 дней','lost','days'], ['Без восстановления на 100 дней','unresolved','days'],
+    ['Обращения на 100 установок','tickets','starts'], ['Минуты на 100 установок','support','starts'],
+    ['Подключение на 100 установок','first','starts'], ['Устройства на 100 установок','device','starts'],
+    ['Обновление на 100 установок','upgrade','starts'], ['Продление на 100 установок','renew','starts']
+  ];
+  const counts = document.querySelector('#counts tbody');
+  const results = document.querySelector('#rates tbody');
+  const decision = document.querySelector('#decision');
+  const format = new Intl.NumberFormat('ru', { maximumFractionDigits: 2 });
+  const groups = [{}, {}];
+  for (const item of inputs) {
+    const row = counts.insertRow();
+    const label = document.createElement('th');
+    row.append(label);
+    if (typeof item === 'string') {
+      label.textContent = item;
+      label.colSpan = 3;
+      continue;
+    }
+    const [key, name] = item;
+    label.textContent = name;
+    label.scope = 'row';
+    groups.forEach((g, i) => {
+      const field = document.createElement('input');
+      field.type = 'number';
+      field.min = 0;
+      field.max = 1000000000;
+      field.step = 1;
+      field.id = key + i;
+      field.setAttribute('aria-label', name + ' · ' + (i ? 'CarbonVPN' : 'Привычный'));
+      field.addEventListener('input', calculate);
+      row.insertCell().append(field);
+      g[key] = field;
+    });
+  }
+  function calculate() {
+    results.replaceChildren();
+    const parsed = groups.map(group => {
+      const v = {};
+      for (const [k, el] of Object.entries(group)) {
+        if (!el.validity.valid) v.invalid = true;
+        if (el.value !== '' && el.validity.valid) v[k] = el.valueAsNumber;
+      }
+      v.tickets = v.first + v.device + v.upgrade + v.renew + v.other;
+      v.invalid ||= v.opens > v.starts || v.eligible > v.opens || v.fast > v.eligible ||
+        v.finished > v.opens || v.left > v.starts || v.windows > v.starts || v.people > v.starts ||
+        v.noRepairs > v.people || v.done > v.attempts || v.days < v.people ||
+        v.days > v.people * v.duration || v.minutes > v.days * 1440 ||
+        v.people - v.noRepairs > v.repairs || (v.repairs > 0 && v.people === v.noRepairs && v.people != null);
+      return v;
+    });
+    const [a, b] = parsed;
+    const values = rates.map(([name, count, base, unit]) => {
+      const row = results.insertRow();
+      const label = document.createElement('th');
+      label.scope = 'row';
+      label.textContent = name;
+      row.append(label);
+      return parsed.map(v => {
+        const rate = !v.invalid && v[base] > 0 ? 100 * v[count] / v[base] : NaN;
+        row.insertCell().textContent = Number.isFinite(rate) ? format.format(rate) + (unit || '') : '—';
+        return rate;
+      });
+    });
+    const stop = parsed.some(v => v.breaches > 0);
+    const invalid = parsed.some(v => v.invalid);
+    const incomplete = groups.some(group => Object.values(group).some(el => el.value === '')) ||
+      values.flat().some(rate => !Number.isFinite(rate));
+    const better = index => values[index][1] < values[index][0];
+    const worse = index => values[index][1] > values[index][0];
+    decision.toggleAttribute('data-alert', stop || invalid);
+    decision.textContent = stop ? 'Остановите расширение. Разберите нарушение защиты, профиля или приватности.' :
+      invalid ? 'Проверьте числа. Часть не может превышать целое. Введите целые неотрицательные значения.' :
+      incomplete ? 'Данных пока недостаточно. Прочерк означает, что показатель не рассчитан.' :
+      a.duration !== b.duration || parsed.some(v => v.duration < 14 || !v.renewals || !v.updates)
+        ? 'Сравните одинаковые периоды от 14 дней с продлением и обновлением.' :
+      b.fast * 10 < 9 * b.eligible || b.author || !better(2) || !better(8) || !better(9) ||
+        better(0) || better(3) || better(4) || worse(5) || worse(6) || worse(7)
+        ? 'Расширение отложить. Разберите потери, доступность и затраты по сценариям.' :
+        'Численные условия выполнены. Сверьте выборки, отказы, независимую настройку и приёмку защиты до решения.';
+  }
+  document.querySelector('#print').onclick = () => window.print();
+  calculate();
+</script>
+</body>
+</html>

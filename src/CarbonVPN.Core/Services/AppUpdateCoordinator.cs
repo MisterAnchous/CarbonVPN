@@ -8,7 +8,7 @@ namespace CarbonVPN.Core.Services;
 /// </summary>
 internal sealed class AppUpdateCoordinator : IDisposable
 {
-    private readonly AppUpdateService _updateService = new();
+    private readonly AppUpdateService _updateService;
     private readonly SemaphoreSlim _updateLock = new(1, 1);
     private readonly Func<bool> _isPreviewMode;
     private readonly Func<bool> _isSelfTestMode;
@@ -17,26 +17,32 @@ internal sealed class AppUpdateCoordinator : IDisposable
     private readonly Func<AppStateSnapshot> _emitState;
 
     private AppUpdateInfo _appUpdate = new() { CurrentVersion = AppUpdateService.GetCurrentVersion() };
+    // The semaphore serializes long operations. Keep snapshots, consent and
+    // short UI actions atomic under _schedule. Never emit or await under it.
+    private AppUpdateInfo? _verifiedCache;
+    private bool _scheduleOnCompletion;
+    private readonly Func<bool> _canStartOnBoot;
     private bool _disposed;
     private CancellationTokenSource? _transfer;
     private readonly string _cache;
+    private readonly UpdateSchedule _schedule;
     private static string Mode => AppUpdateService.DetectInstallMode(AppContext.BaseDirectory);
 
     public async Task RestoreAsync(CancellationToken ct)
     {
-        if (_isPreviewMode() || _isSelfTestMode() || !Directory.Exists(_cache)) return;
+        if (_isPreviewMode() || _isSelfTestMode()) return;
         if (!await _updateLock.WaitAsync(0, ct).ConfigureAwait(false)) return;
         try
         {
             var restored = await _updateService.RestoreAsync(_cache, AppUpdateService.GetCurrentVersion(), Mode, ct)
                 .ConfigureAwait(false);
-            if (restored != null) _appUpdate = restored;
+            if (restored != null) RestoreChoice(restored);
+            else CancelSchedule();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
             // Access to an optional update must not prevent the client from opening.
-            _appUpdate.Status = "error";
-            _appUpdate.Error = AppLocalization.T("update.checkFailed");
+            lock (_schedule) FailLocked(AppLocalization.T("update.checkFailed"));
         }
         finally { _updateLock.Release(); }
     }
@@ -47,71 +53,189 @@ internal sealed class AppUpdateCoordinator : IDisposable
         Func<bool> isCoreRunning,
         Func<int?> getRunningMixedPort,
         Func<AppStateSnapshot> emitState,
-        string? dataDirectory = null)
+        string? dataDirectory = null,
+        AppUpdateService? updateService = null,
+        Func<bool>? canStartOnBoot = null)
     {
-        _cache = Path.Combine(dataDirectory ?? ConfigStore.ResolveDefaultDataDirectory(), "updates", "ready");
+        _updateService = updateService ?? new AppUpdateService();
+        string directory = Path.Combine(dataDirectory ?? ConfigStore.ResolveDefaultDataDirectory(), "updates");
+        _cache = Path.Combine(directory, "ready");
+        _schedule = new UpdateSchedule(directory, AppContext.BaseDirectory);
         _isPreviewMode = isPreviewMode;
         _isSelfTestMode = isSelfTestMode;
         _isCoreRunning = isCoreRunning;
+        _canStartOnBoot = canStartOnBoot ?? (() => false);
         _getRunningMixedPort = getRunningMixedPort;
         _emitState = emitState;
     }
 
-    public AppUpdateInfo GetSnapshot() => _appUpdate.Clone();
-
-    public async Task<AppStateSnapshot> CheckForUpdatesAsync(CancellationToken ct = default)
+    internal string? ReadyVersion
     {
-        if (!await _updateLock.WaitAsync(0, ct).ConfigureAwait(false)) return _emitState();
-        var previous = _appUpdate;
+        get { lock (_schedule) return _appUpdate.Status == "ready" && _appUpdate.ManifestExpiresAt > _updateService.UtcNow
+            ? _appUpdate.LatestVersion : null; }
+    }
+
+    internal bool Scheduled { get { lock (_schedule) return _appUpdate.InstallAtBoot && ReadyVersion != null; } }
+
+    internal void ScheduleWhenReady()
+    {
+        lock (_schedule)
+        {
+            _scheduleOnCompletion = _appUpdate.Status is "checking" or "downloading" or "verifying";
+            if (ReadyVersion is { } version && _appUpdate == _verifiedCache &&
+                !_appUpdate.InstallAtBoot && !_appUpdate.BootInstallAttempted)
+                _schedule.Change(_appUpdate, true, version, _appUpdate.ExpectedSha256!, true, _updateService.UtcNow);
+        }
+    }
+
+    internal async Task<AppStateSnapshot> ScheduleAsync(bool enabled, string version, string digest,
+        bool autostart, CancellationToken ct)
+    {
+        if (_isPreviewMode() || _isSelfTestMode())
+            throw new InvalidOperationException(AppLocalization.T("update.disabledInPreview"));
+        if (!await _updateLock.WaitAsync(0, ct).ConfigureAwait(false))
+            throw new InvalidOperationException(AppLocalization.T("update.noneCheckFirst"));
         try
         {
-            if (_appUpdate.Status is "downloading" or "installing")
-            {
-                return _emitState();
-            }
+            lock (_schedule) _schedule.Change(_appUpdate, enabled, version, digest, autostart, _updateService.UtcNow);
+            return _emitState();
+        }
+        finally { _updateLock.Release(); }
+    }
 
-            string currentVersion = AppUpdateService.GetCurrentVersion();
-            _appUpdate = new AppUpdateInfo
+    internal void CancelSchedule()
+    {
+        lock (_schedule)
+        {
+            _scheduleOnCompletion = false;
+            _schedule.CancelPending();
+            _appUpdate.InstallAtBoot = false;
+        }
+    }
+
+    private void RestoreChoice(AppUpdateInfo info)
+    {
+        // Autostart can be disabled while a package check is in flight.
+        // Never restore its cached boot choice over a more recent cancellation.
+        lock (_schedule)
+        {
+            if (info.Status == "ready")
             {
-                CurrentVersion = currentVersion,
-                Status = "checking"
-            };
+                _verifiedCache = info;
+                _schedule.Inspect(info, _updateService.UtcNow);
+            }
+            _appUpdate = info;
+            if (_scheduleOnCompletion) ScheduleWhenReady();
+        }
+    }
+
+    public AppUpdateInfo GetSnapshot()
+    {
+        AppUpdateInfo info;
+        lock (_schedule) info = _appUpdate.Clone();
+        if (info.UpdateAvailable && info.Status is ("available" or "ready" or "error") &&
+            info.ManifestExpiresAt is { } deadline && deadline <= _updateService.UtcNow)
+        {
+            info.Status = "error";
+            info.UpdateAvailable = info.InstallAtBoot = false;
+            info.Error = AppLocalization.F("update.manifestExpired",
+                deadline.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
+        }
+        return info;
+    }
+
+    private static bool SamePackage(AppUpdateInfo cached, AppUpdateInfo discovered) =>
+        discovered.UpdateAvailable && discovered.LatestVersion == cached.LatestVersion &&
+        discovered.AssetKind == cached.AssetKind && discovered.ExpectedSha256 == cached.ExpectedSha256;
+
+    public async Task<AppStateSnapshot> CheckForUpdatesAsync(CancellationToken ct = default, bool background = false)
+    {
+        if (_isPreviewMode() || _isSelfTestMode())
+            return MarkUpdateFailed(AppLocalization.T("update.disabledInPreview"));
+        if (!await _updateLock.WaitAsync(0, ct).ConfigureAwait(false)) return _emitState();
+        AppUpdateInfo previous;
+        string currentVersion = AppUpdateService.GetCurrentVersion();
+        lock (_schedule)
+        {
+            previous = _appUpdate;
+            if (previous.Status != "installing")
+                _appUpdate = new AppUpdateInfo { CurrentVersion = currentVersion, Status = "checking" };
+        }
+        try
+        {
+            if (previous.Status == "installing") return _emitState();
             _emitState();
 
             int? localPort = _getRunningMixedPort();
             var result = await _updateService
-                .CheckForUpdatesAsync(currentVersion, AppContext.BaseDirectory, localPort, ct)
+                .CheckForUpdatesAsync(currentVersion, AppContext.BaseDirectory, localPort, ct, proxyOnly: background)
                 .ConfigureAwait(false);
-            if (previous.Status == "ready" && (result.Status == "error" ||
-                result.UpdateAvailable && result.ExpectedSha256 == previous.ExpectedSha256))
+            if (previous.Status == "ready" && previous.ManifestExpiresAt > _updateService.UtcNow &&
+                (result.Status == "error" || SamePackage(previous, result)))
             {
+                previous.CheckUnavailable = false;
                 previous.Error = result.Error;
                 previous.CheckedAt = result.CheckedAt;
-                _appUpdate = previous;
+                RestoreChoice(previous);
             }
-            else _appUpdate = result;
+            else
+            {
+                // Preparation can have failed since this cache was verified.
+                if (result.Status == "available" && _verifiedCache is { } validCache &&
+                    SamePackage(validCache, result) && validCache.ManifestExpiresAt > _updateService.UtcNow)
+                {
+                    validCache.CheckUnavailable = false;
+                    validCache.Error = null;
+                    validCache.CheckedAt = result.CheckedAt;
+                    RestoreChoice(validCache);
+                    return _emitState();
+                }
+                if (result.Status is ("available" or "up_to_date") && (_verifiedCache is not { } cached ||
+                    !SamePackage(cached, result) || cached.ManifestExpiresAt <= _updateService.UtcNow))
+                {
+                    // A cleanup error must not put a withdrawn package back into
+                    // the ready state. Cancel boot consent even if files are busy.
+                    try
+                    {
+                        try { _updateService.RetireSuperseded(_cache, Mode, _verifiedCache, result); }
+                        finally { CancelSchedule(); }
+                        lock (_schedule) _verifiedCache = null;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                        InvalidDataException or ReleaseVerificationException or System.Security.SecurityException)
+                    {
+                        return MarkUpdateFailed(AppLocalization.T("update.cacheCleanupFailed"));
+                    }
+                }
+                RestoreChoice(result);
+            }
             return _emitState();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            _appUpdate = previous;
+            RestoreChoice(previous);
             _emitState();
             throw;
         }
         catch (Exception ex)
         {
-            if (previous.Status == "ready")
+            // A missed version check says nothing about the health of the installed app.
+            bool unavailable = ex is HttpRequestException or
+                InvalidOperationException { InnerException: HttpRequestException or OperationCanceledException };
+            if (previous.Status == "ready" && previous.ManifestExpiresAt > _updateService.UtcNow)
             {
-                _appUpdate = previous;
-                return RetryInstall(ex.Message);
+                previous.CheckUnavailable = unavailable;
+                RestoreChoice(previous);
+                return unavailable ? _emitState() : RetryInstall(MihomoConfigGenerator.SanitizeUiError(ex.Message));
             }
-            _appUpdate = new AppUpdateInfo
+            RestoreChoice(new AppUpdateInfo
             {
                 CurrentVersion = AppUpdateService.GetCurrentVersion(),
                 Status = "error",
-                CheckedAt = DateTimeOffset.UtcNow,
-                Error = ex.Message
-            };
+                CheckedAt = previous.CheckedAt,
+                CheckUnavailable = unavailable,
+                Error = unavailable ? null : MihomoConfigGenerator.SanitizeUiError(ex.Message)
+            });
             return _emitState();
         }
         finally
@@ -127,7 +251,7 @@ internal sealed class AppUpdateCoordinator : IDisposable
         return _emitState();
     }
 
-    public async Task<AppStateSnapshot> DownloadAsync(CancellationToken ct)
+    public async Task<AppStateSnapshot> DownloadAsync(CancellationToken ct, bool background = false)
     {
         if (_isPreviewMode() || _isSelfTestMode())
             return MarkUpdateFailed(AppLocalization.T("update.disabledInPreview"));
@@ -135,33 +259,70 @@ internal sealed class AppUpdateCoordinator : IDisposable
         using var transfer = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
-            if (_appUpdate.Status is "ready" or "installing") return _emitState();
-            if (!_appUpdate.UpdateAvailable) throw new InvalidOperationException(AppLocalization.T("update.noneCheckFirst"));
-            Volatile.Write(ref _transfer, transfer);
-            _appUpdate.Status = "downloading";
-            _appUpdate.Error = null;
-            _appUpdate.DownloadProgress = 0;
-            _appUpdate.DownloadedBytes = 0;
+            AppUpdateInfo? request = null;
+            lock (_schedule)
+            {
+                if (_appUpdate.Status is not ("ready" or "installing"))
+                {
+                    if (!_appUpdate.UpdateAvailable) throw new InvalidOperationException(AppLocalization.T("update.noneCheckFirst"));
+                    Volatile.Write(ref _transfer, transfer);
+                    _appUpdate.Status = "downloading";
+                    _appUpdate.CheckUnavailable = false;
+                    _appUpdate.Error = null;
+                    _appUpdate.DownloadProgress = 0;
+                    _appUpdate.DownloadedBytes = 0;
+                    request = _appUpdate.Clone();
+                }
+            }
+            if (request == null) return _emitState();
             _emitState();
-            await _updateService.DownloadToCacheAsync(_appUpdate.Clone(), _cache, Mode,
+            await _updateService.DownloadToCacheAsync(request, _cache, Mode,
                 _getRunningMixedPort(), (pct, bytes, total) =>
                 {
-                    _appUpdate.DownloadProgress = pct;
-                    _appUpdate.DownloadedBytes = bytes;
-                    _appUpdate.TotalBytes = total;
-                    if (pct == 100) _appUpdate.Status = "verifying";
+                    lock (_schedule)
+                    {
+                        _appUpdate.DownloadProgress = pct;
+                        _appUpdate.DownloadedBytes = bytes;
+                        _appUpdate.TotalBytes = total;
+                        if (pct == 100) _appUpdate.Status = "verifying";
+                    }
                     _emitState();
-                }, transfer.Token).ConfigureAwait(false);
-            _appUpdate.Status = "ready";
+                }, transfer.Token, proxyOnly: background).ConfigureAwait(false);
+            lock (_schedule)
+            {
+                _appUpdate.Status = "ready";
+                RestoreChoice(_appUpdate);
+            }
             return _emitState();
         }
         catch (OperationCanceledException) when (transfer.IsCancellationRequested)
         {
-            _appUpdate.Status = "available";
-            _appUpdate.DownloadProgress = null;
+            lock (_schedule)
+            {
+                _appUpdate.Status = "available";
+                _appUpdate.DownloadProgress = null;
+                _appUpdate.DownloadedBytes = 0;
+            }
             return _emitState();
         }
-        catch (Exception ex) { return MarkUpdateFailed(ex.Message); }
+        catch (Exception ex)
+        {
+            bool unavailable = background && ex is HttpRequestException or IOException or TimeoutException or
+                InvalidOperationException { InnerException: HttpRequestException or IOException or OperationCanceledException };
+            if (unavailable)
+            {
+                lock (_schedule)
+                {
+                    _appUpdate.Status = "available";
+                    _appUpdate.CheckUnavailable = true;
+                    _appUpdate.Error = null;
+                    _appUpdate.DownloadProgress = null;
+                    _appUpdate.DownloadedBytes = 0;
+                }
+                return _emitState();
+            }
+            return MarkUpdateFailed(MihomoConfigGenerator.SanitizeUiError(ex.Message));
+        }
         finally
         {
             Volatile.Write(ref _transfer, null);
@@ -169,7 +330,8 @@ internal sealed class AppUpdateCoordinator : IDisposable
         }
     }
 
-    public async Task<PreparedAppUpdate?> PrepareAppUpdateAsync(CancellationToken ct = default)
+    public async Task<PreparedAppUpdate?> PrepareAppUpdateAsync(CancellationToken ct = default, long? startup = null,
+        UpdatePackage? selected = null)
     {
         if (_isPreviewMode() || _isSelfTestMode())
         {
@@ -177,39 +339,106 @@ internal sealed class AppUpdateCoordinator : IDisposable
             return null;
         }
         if (!await _updateLock.WaitAsync(0, ct).ConfigureAwait(false)) return null;
+        AppUpdateInfo? request = null;
+        PreparedAppUpdate? prepared = null;
         try
         {
-            if (_appUpdate.Status == "installing") return null;
-            if (_appUpdate.Status != "ready" || _appUpdate.AssetName is null)
-                throw new InvalidOperationException(AppLocalization.T("update.noneCheckFirst"));
-            _appUpdate.Error = null;
-            _appUpdate.Status = "installing";
+            bool running = _isCoreRunning();
+            lock (_schedule)
+            {
+                if (_appUpdate.Status == "installing") return null;
+                if (_appUpdate.Status != "ready" || _appUpdate.AssetName is null || _appUpdate != _verifiedCache)
+                    throw new InvalidOperationException(AppLocalization.T("update.noneCheckFirst"));
+                if (startup is long boot)
+                {
+                    if (!_schedule.CanBegin(_appUpdate, _updateService.UtcNow, boot, !running)) return null;
+                }
+                else if (selected == null || selected.Version != _appUpdate.LatestVersion ||
+                    selected.Sha256 != _appUpdate.ExpectedSha256)
+                    throw new InvalidOperationException(AppLocalization.T("update.packageChanged"));
+
+                request = _appUpdate.Clone();
+                _appUpdate.CheckUnavailable = false;
+                _appUpdate.Error = null;
+                _appUpdate.Status = "installing";
+            }
             _emitState();
-            AppUpdateService.RequireSpace(AppContext.BaseDirectory, Math.Max(512L << 20, _appUpdate.TotalBytes * 6));
-            return await _updateService.PrepareAsync(_appUpdate.Clone(), AppContext.BaseDirectory,
-                _isCoreRunning(), Environment.ProcessId, _getRunningMixedPort(), null,
-                Path.Combine(_cache, _appUpdate.AssetName), ct).ConfigureAwait(false);
+            AppUpdateService.RequireSpace(AppContext.BaseDirectory, Math.Max(512L << 20, request.TotalBytes * 6));
+            prepared = await _updateService.PrepareAsync(request, AppContext.BaseDirectory,
+                running || startup.HasValue && _canStartOnBoot(), Environment.ProcessId, _getRunningMixedPort(), null,
+                Path.Combine(_cache, request.AssetName!), ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            bool stillOffline = !_isCoreRunning();
+            bool abortedSchedule = false;
+            lock (_schedule)
+            {
+                if (startup is long boot)
+                {
+                    if (!_schedule.TryBegin(request, _updateService.UtcNow, boot, stillOffline))
+                    {
+                        _appUpdate.Status = "ready";
+                        _schedule.Inspect(_appUpdate, _updateService.UtcNow);
+                        abortedSchedule = true;
+                    }
+                }
+                else _schedule.BeginManual(request, _updateService.UtcNow);
+                if (!abortedSchedule)
+                {
+                    _appUpdate.BootInstallAttempted = request.BootInstallAttempted;
+                    _appUpdate.InstallAtBoot = request.InstallAtBoot;
+                }
+            }
+            if (abortedSchedule)
+            {
+                _emitState();
+                return null;
+            }
+            var result = prepared;
+            prepared = null; // ownership passes to the handoff
+            return result;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (request != null)
         {
-            MarkUpdateFailed(ex.Message);
+            string error = MihomoConfigGenerator.SanitizeUiError(ex.Message);
+            var valid = await _updateService.RestoreAsync(_cache, request.CurrentVersion, Mode, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (valid != null && SamePackage(request, valid)) RetryInstall(error);
+            else MarkUpdateFailed(error);
             throw;
         }
-        finally { _updateLock.Release(); }
+        finally
+        {
+            if (prepared != null) AppUpdateService.DeleteStagingDirectory(prepared.WorkingDirectory);
+            _updateLock.Release();
+        }
     }
 
     public AppStateSnapshot RetryInstall(string error)
     {
-        _appUpdate.Status = "ready";
-        _appUpdate.Error = error;
+        lock (_schedule)
+        {
+            if (_appUpdate == _verifiedCache && _appUpdate.Status is "ready" or "installing")
+            {
+                _appUpdate.Status = "ready";
+                _appUpdate.Error = error;
+            }
+            else if (_appUpdate.Status is not ("checking" or "downloading" or "verifying"))
+                FailLocked(error);
+        }
         return _emitState();
+    }
+
+    private void FailLocked(string error)
+    {
+        _appUpdate.Status = "error";
+        _appUpdate.DownloadProgress = null;
+        _appUpdate.CheckUnavailable = false;
+        _appUpdate.Error = error;
     }
 
     public AppStateSnapshot MarkUpdateFailed(string errorMessage)
     {
-        _appUpdate.Status = "error";
-        _appUpdate.DownloadProgress = null;
-        _appUpdate.Error = errorMessage;
+        lock (_schedule) FailLocked(errorMessage);
         return _emitState();
     }
 

@@ -131,7 +131,6 @@
                         Margin="0,8,16,0">
                 <Button x:Name="SplashMinimizeButton"
                         Style="{StaticResource SplashCaptionButtonStyle}"
-                        ToolTip="Свернуть"
                         Click="SplashMinimizeButton_Click">
                     <Path Data="M 3,8 L 13,8"
                           Width="16"
@@ -144,7 +143,6 @@
                 <Button x:Name="SplashCloseButton"
                         Style="{StaticResource SplashCloseButtonStyle}"
                         Margin="4,0,0,0"
-                        ToolTip="Свернуть в трей"
                         Click="SplashCloseButton_Click">
                     <Path Data="M 4,4 L 12,12 M 12,4 L 4,12"
                           Width="16"

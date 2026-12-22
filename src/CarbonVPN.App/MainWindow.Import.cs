@@ -43,7 +43,7 @@ public partial class MainWindow
         }
         else if (!string.IsNullOrWhiteSpace(error))
         {
-            PostIpcEvent("toast", new { kind = "error", message = error });
+            PostIpcEvent("toast", new { kind = "error", message = error }, reliable: true);
         }
     }
 
@@ -65,7 +65,11 @@ public partial class MainWindow
             : (view?.Meta.SupportUrl ?? (id == "default" ? snapshot.Subscription.SupportUrl : null));
 
         string? safeUrl = SubscriptionService.SanitizeExternalUrl(rawUrl, allowTelegram: kind == "support");
-        if (string.IsNullOrWhiteSpace(safeUrl))
+        string? origin = kind == "renew" ? view?.Meta.ProviderOrigin : view?.Meta.SupportOrigin;
+        if (id == "default" && snapshot.Subscriptions.Count == 0)
+            origin = kind == "renew" ? snapshot.Subscription.ProviderOrigin : snapshot.Subscription.SupportOrigin;
+        if (string.IsNullOrWhiteSpace(safeUrl) || string.IsNullOrEmpty(origin) ||
+            !string.Equals(origin, GetRequiredString(payload, "origin"), StringComparison.Ordinal))
         {
             throw new InvalidOperationException(AppLocalization.T("app.missingProviderUrl"));
         }
@@ -137,6 +141,19 @@ public partial class MainWindow
         }
     }
 
+    internal static (byte[] Pixels, int Width, int Height) ReadCameraFrame(string frame)
+    {
+        try
+        {
+            using var stream = new MemoryStream(Convert.FromBase64String(frame));
+            return ReadQrFile(stream);
+        }
+        catch (FormatException)
+        {
+            throw new InvalidDataException(AppLocalization.T("app.qr.readImageFailed"));
+        }
+    }
+
     private async Task<ImportPreview?> ScanQrAsync(JsonElement payload)
     {
         var mode = GetRequiredString(payload, "mode");
@@ -175,7 +192,7 @@ public partial class MainWindow
             case "camera":
                 var frame = GetRequiredString(payload, "frame");
                 if (!WindowActive || frame.Length > 4_000_000) return null;
-                using (var stream = new MemoryStream(Convert.FromBase64String(frame))) data = ReadQrFile(stream);
+                data = ReadCameraFrame(frame);
                 break;
             default: throw new InvalidOperationException(AppLocalization.T("app.qr.selectSource"));
         }
@@ -183,6 +200,21 @@ public partial class MainWindow
         if (preview == null && mode != "camera")
             throw new InvalidDataException(AppLocalization.T("app.qr.notFound"));
         return preview;
+    }
+
+    private string? ChooseExecutable()
+    {
+        using var modalScope = EnterNativeModalScope();
+        var open = new Microsoft.Win32.OpenFileDialog
+        {
+            Filter = "*.exe|*.exe", Title = AppLocalization.T("routing.chooseExecutable"),
+            CheckFileExists = true, AddToRecent = false
+        };
+        if (open.ShowDialog(this) != true) return null;
+        var path = open.FileName;
+        if (CarbonVPN.Core.Services.MihomoConfigGenerator.NormalizeProcessPath(path).Length == 0)
+            throw new ArgumentException(AppLocalization.T("routing.invalidProcessEntry"));
+        return path;
     }
 
     private async Task<ImportPreview?> ImportConfigFileAsync()
@@ -225,6 +257,40 @@ public partial class MainWindow
 
             return _importSession.StageLocalConfig(text, suggestedTitle);
         });
+    }
+
+    private string? _lastSupportFile;
+    private bool _exportingSupportFile;
+
+    private async Task<bool> ShowSupportFileAsync(bool create)
+    {
+        if (_controller.IsPreviewMode || _controller.IsSelfTestMode || _exportingSupportFile) return false;
+        _exportingSupportFile = true;
+        try
+        {
+            if (create || !File.Exists(_lastSupportFile))
+            {
+                var report = SafeDiagnostics.Render(_controller.GetSnapshot());
+                var root = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                if (!Path.IsPathFullyQualified(root)) return false;
+                string folder = Path.Combine(root, "CarbonVPN", "Reports");
+                string path = Path.Combine(folder, $"CarbonVPN-{DateTime.Now:yyyy-MM-dd-HHmmss-fff}.json");
+                Directory.CreateDirectory(folder);
+                await using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
+                    await file.WriteAsync(System.Text.Encoding.UTF8.GetBytes(report));
+                _lastSupportFile = path;
+            }
+            // Explorer receives only a path generated here, never a renderer-supplied path.
+            var start = new System.Diagnostics.ProcessStartInfo(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"))
+            {
+                UseShellExecute = false,
+                Arguments = $"/select,\"{_lastSupportFile}\""
+            };
+            using var explorer = System.Diagnostics.Process.Start(start);
+            return true;
+        }
+        finally { _exportingSupportFile = false; }
     }
 
     private async Task<bool> SaveDiagnosticsAsync()

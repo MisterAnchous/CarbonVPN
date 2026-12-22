@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using CarbonVPN.Core.Localization;
 
@@ -18,18 +19,21 @@ public enum SubscriptionIssue
     HWID_RENEW_REQUIRED,
     HWID_UNAVAILABLE,
     SUBSCRIPTION_INACTIVE,
+    SUBSCRIPTION_INCOMPLETE,
     SUBSCRIPTION_RATE_LIMIT,
     SUBSCRIPTION_UNAUTHORIZED,
     SUBSCRIPTION_FORBIDDEN,
     SUBSCRIPTION_NOT_FOUND,
     SUBSCRIPTION_PROVIDER_ERROR,
     SUBSCRIPTION_NETWORK,
-    SUBSCRIPTION_TIMEOUT
+    SUBSCRIPTION_TIMEOUT,
+    SUBSCRIPTION_PAUSED
 }
 
 public class SubscriptionAccessException : InvalidOperationException
 {
     public SubscriptionIssue Issue { get; }
+    internal DateTimeOffset? RetryAfter { get; init; }
 
     internal SubscriptionAccessException(SubscriptionIssue issue, string? message = null)
         : base(message ?? Describe(issue)) => Issue = issue;
@@ -46,6 +50,7 @@ public class SubscriptionAccessException : InvalidOperationException
         SubscriptionIssue.HWID_RENEW_REQUIRED => "sub.hwidRenew",
         SubscriptionIssue.HWID_UNAVAILABLE => "sub.hwidUnavailable",
         SubscriptionIssue.SUBSCRIPTION_INACTIVE => "sub.inactive",
+        SubscriptionIssue.SUBSCRIPTION_INCOMPLETE => "sub.incomplete",
         SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT => "sub.rateLimited",
         SubscriptionIssue.SUBSCRIPTION_UNAUTHORIZED => "sub.unauthorized",
         SubscriptionIssue.SUBSCRIPTION_FORBIDDEN => "sub.forbidden",
@@ -53,6 +58,7 @@ public class SubscriptionAccessException : InvalidOperationException
         SubscriptionIssue.SUBSCRIPTION_PROVIDER_ERROR => "sub.providerError",
         SubscriptionIssue.SUBSCRIPTION_NETWORK => "sub.network",
         SubscriptionIssue.SUBSCRIPTION_TIMEOUT => "sub.timeout",
+        SubscriptionIssue.SUBSCRIPTION_PAUSED => "sub.paused",
         _ => "sub.fetchOrVerifyFailed"
     });
 }
@@ -71,8 +77,7 @@ internal static partial class SubscriptionAccess
         "x-hwid-limit-reached", "x-device-limit-exceeded", "x-hwid-max-devices-reached"
     ];
 
-    // A plain 403 may still be resolved by a supported client format.
-    // Map the final transport outcome only after those attempts are exhausted.
+    // The fetcher handles explicit format negotiation before mapping a final refusal.
     internal static SubscriptionIssue? FinalFailure(Exception? failure) => failure switch
     {
         HttpRequestException { StatusCode: HttpStatusCode.Unauthorized } => SubscriptionIssue.SUBSCRIPTION_UNAUTHORIZED,
@@ -83,6 +88,47 @@ internal static partial class SubscriptionAccess
         TimeoutException or OperationCanceledException => SubscriptionIssue.SUBSCRIPTION_TIMEOUT,
         _ => null
     };
+
+    // 3x-ui can deliberately return a successful HTTP response containing a single
+    // unusable endpoint (or only a blackhole). Never classify by a server name.
+    internal static SubscriptionIssue? StatusResponse(System.Net.Http.Headers.HttpResponseHeaders headers,
+        string body, NormalizedSubscription parsed, bool sentIdentity, bool crossOrigin)
+    {
+        if (body.Length > 65536 || !headers.TryGetValues("Announce", out var values)) return null;
+        string announcement = SubscriptionMetadataExtractor.DecodeProfileTitle(values.FirstOrDefault() ?? "").Trim();
+        if (announcement is not ("Device limit reached" or "Device blocked" or "HWID required")) return null;
+        if (parsed.Nodes.Count > 0 || parsed.EffectivePartialCandidates.Count > 0)
+        {
+            if (parsed.Nodes is not [{ Server: "192.0.2.1", Port: 1, Protocol: "socks5" }]) return null;
+        }
+        else
+        {
+            string text = body.Trim();
+            if (FormatDetector.TryDecodeBase64Text(text, 65536, out string decoded)) text = decoded.Trim();
+            bool statusUri = text.StartsWith("socks://192.0.2.1:1#", StringComparison.OrdinalIgnoreCase) &&
+                !text.Any(char.IsControl);
+            if (!statusUri && !BlackholeOnly(text)) return null;
+        }
+        if (announcement == "Device limit reached") return SubscriptionIssue.DEVICE_LIMIT;
+        if (announcement == "Device blocked") return SubscriptionIssue.HWID_REJECTED;
+        if (crossOrigin) return SubscriptionIssue.HWID_REDIRECT;
+        return sentIdentity ? SubscriptionIssue.HWID_REJECTED : SubscriptionIssue.HWID_CONSENT_REQUIRED;
+    }
+
+    private static bool BlackholeOnly(string text)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(text);
+            var root = json.RootElement;
+            if (root.ValueKind == JsonValueKind.Array && root.GetArrayLength() == 1) root = root[0];
+            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("outbounds", out var list) &&
+                list.ValueKind == JsonValueKind.Array && list.GetArrayLength() == 1 &&
+                list[0].ValueKind == JsonValueKind.Object && list[0].TryGetProperty("protocol", out var protocol) &&
+                protocol.ValueKind == JsonValueKind.String && protocol.GetString() == "blackhole";
+        }
+        catch (JsonException) { return false; }
+    }
 
     // x-hwid-limit:true is also sent by some panels for clients that omitted the ID.
     // A numeric quota (even 1) and x-hwid-active alone are informational.
@@ -115,22 +161,46 @@ internal static partial class SubscriptionAccess
         if ((int)status >= 500) return null;
         if (!string.IsNullOrEmpty(errorText))
         {
-            string text = errorText[..Math.Min(errorText.Length, 512)].ToLowerInvariant();
+            string text = DecisionText(errorText).ToLowerInvariant();
             if (text.Contains("rate limit") || text.Contains("too many requests") ||
                 text.Contains("слишком много запросов")) return SubscriptionIssue.SUBSCRIPTION_RATE_LIMIT;
-            if (text.Contains("subscription expired") || text.Contains("subscription has expired") ||
-                text.Contains("subscription disabled") || text.Contains("подписка истекла") ||
-                text.Contains("подписка отключена")) return SubscriptionIssue.SUBSCRIPTION_INACTIVE;
+            if (WithdrawalMessage().IsMatch(text)) return SubscriptionIssue.SUBSCRIPTION_INACTIVE;
             if (LimitMessage().IsMatch(text))
                 return missing ? SubscriptionIssue.HWID_CONFLICT : SubscriptionIssue.DEVICE_LIMIT;
-            missing |= text.Contains("hwid") &&
-                (text.Contains("required") || text.Contains("missing") || text.Contains("not supported") ||
-                 text.Contains("not provided") || text.Contains("обязател") || text.Contains("требует"));
+            missing |= IdentityRequest().IsMatch(text);
         }
         if (!missing) return legacyLimit ? SubscriptionIssue.DEVICE_LIMIT : null;
         if (crossOrigin) return SubscriptionIssue.HWID_REDIRECT;
         return sentIdentity ? SubscriptionIssue.HWID_REJECTED : SubscriptionIssue.HWID_CONSENT_REQUIRED;
     }
+
+    // A help page, a field name or a question is not an account decision.
+    // Only read a short direct message or one of the usual error fields.
+    private static string DecisionText(string body)
+    {
+        if (body.Length > 64 * 1024) return "";
+        string text = body.Trim();
+        if (text.Length > 4096 && !text.StartsWith('{')) return "";
+        if (text.StartsWith('<') || text.StartsWith('[')) return "";
+        if (!text.StartsWith('{')) return text;
+        try
+        {
+            using var json = JsonDocument.Parse(text);
+            var root = json.RootElement;
+            if (root.TryGetProperty("active", out var active) && active.ValueKind == JsonValueKind.True) return "";
+            foreach (string field in new[] { "detail", "message", "error" })
+                if (root.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String)
+                    return value.GetString()!.Trim();
+        }
+        catch (JsonException) { }
+        return "";
+    }
+
+    [GeneratedRegex(@"^(?:error:\s*)?(?:(?:your\s+)?subscription\s+(?:(?:has\s+|is\s+)?expired|(?:is\s+|has\s+been\s+)?disabled)|(?:ваша\s+)?подписка\s+(?:истекла|отключена))(?:[.!](?:\s|$)|$)", RegexOptions.CultureInvariant)]
+    private static partial Regex WithdrawalMessage();
+
+    [GeneratedRegex(@"(?:\b(?:x-)?hwid(?:\s+header)?\s+(?:is\s+)?(?:required|missing|not supported|not provided|обязател\w*|требуется)|\b(?:missing|required|требуется|обязательно)\s+(?:x-)?hwid)\b", RegexOptions.CultureInvariant)]
+    private static partial Regex IdentityRequest();
 
     [GeneratedRegex(@"(?:hwid|devices?)\s+limit\s+(?:has been\s+|is\s+)?(?:reached|exceeded)|max(?:imum)?\s+devices?\s+reached|too many devices|превышен\s+лимит устройств|лимит устройств\s+(?:исчерпан|превышен|достигнут)", RegexOptions.CultureInvariant)]
     private static partial Regex LimitMessage();

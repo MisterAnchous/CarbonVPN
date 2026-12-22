@@ -1,6 +1,3 @@
-using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
 using CarbonVPN.Core.Localization;
 using CarbonVPN.Core.Models;
 
@@ -20,6 +17,9 @@ internal sealed class PingOrchestratorHost
     public required Func<List<ServerNode>> GetNodes { get; init; }
     public required Func<List<CountrySummary>> GetCountries { get; init; }
     public required Func<string?> GetActiveMainNode { get; init; }
+    public required Func<RecoveryRoute[]> GetRecoveryRoutes { get; init; }
+    public required Func<int> NetworkEpoch { get; init; }
+    public required Func<bool> AllowPlannedChecks { get; init; }
     public required Func<bool> IsPreferredHotspotInterfaceUp { get; init; }
     public required Action<List<AdapterCandidate>> UpdateAdapters { get; init; }
     public required Func<CancellationToken, Task<bool>> TryAcquireOpLockZeroAsync { get; init; }
@@ -30,13 +30,13 @@ internal sealed class PingOrchestratorHost
 
 /// <summary>
 /// Orchestrates manual single/batch/country server pings, background auto-ping loop,
-/// headless no-TUN probe mihomo supervisor with idle shutdown, and direct TCP fallback ping.
+/// and the headless no-TUN probe core with idle shutdown.
 /// </summary>
 internal sealed class PingOrchestrator : IDisposable
 {
     public static readonly TimeSpan DefaultAutoPingInterval = TimeSpan.FromMinutes(20);
-    private const int AutoPingFullThreshold = 60;
-    private const int AutoPingFallbackTopCount = 40;
+    private const int StandbysPerRoute = 2;
+    private uint _autoPingCycle;
 
     private sealed record AutoPingSummary(DateTimeOffset At, int Count);
 
@@ -100,7 +100,8 @@ internal sealed class PingOrchestrator : IDisposable
 
     public async Task<int?> PingServerAsync(string name, CancellationToken ct = default)
     {
-        if (_disposed || _host.IsDisposed() || string.IsNullOrWhiteSpace(name))
+        if (_disposed || _host.IsDisposed() || _host.IsPreviewMode() || _host.IsSelfTestMode() ||
+            string.IsNullOrWhiteSpace(name) || ResolvePingTargetNodeName(name) == null)
         {
             return null;
         }
@@ -242,67 +243,35 @@ internal sealed class PingOrchestrator : IDisposable
         }
     }
 
-    public static List<ServerNode> SelectAutoPingTargets(
-        IReadOnlyList<ServerNode> nodes,
-        IReadOnlyList<string> favoriteServers,
-        string? activeMainNode,
-        string? mainPinnedServer,
-        int fullPingThreshold = AutoPingFullThreshold,
-        int fallbackTopCount = AutoPingFallbackTopCount)
+    // Use the selectors actually installed in the running core. A favourite is
+    // only a tiebreaker inside its route, never permission to contact another
+    // source. A manually locked main route has no standbys.
+    internal static List<ServerNode> SelectAutoPingTargets(
+        IReadOnlyList<RecoveryRoute> routes, ServerNode? activeMain,
+        IReadOnlyList<string> favorites, uint cycle)
     {
-        if (nodes is null || nodes.Count == 0)
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        HashSet<string> preferred = new(favorites, StringComparer.Ordinal);
+        List<ServerNode> targets = [];
+        void Add(ServerNode? node)
         {
-            return [];
+            if (node != null && seen.Add(node.Name)) targets.Add(node);
         }
 
-        if (nodes.Count <= fullPingThreshold)
+        if (!routes.Any(r => r.Group == "MAIN-VPN")) Add(activeMain);
+        foreach (var route in routes)
         {
-            return [.. nodes];
+            if (route.Selected is not { } current) continue;
+            Add(current);
+            if (!route.Policy.Enabled || route.Eligible.Length < 2) continue;
+            var pool = route.Eligible.Where(n => n.Name != current.Name)
+                .OrderByDescending(n => preferred.Contains(n.Name)).ToArray();
+            if (pool.Length == 0) continue;
+            int start = (int)((ulong)cycle * StandbysPerRoute % (uint)pool.Length);
+            for (int i = 0; i < Math.Min(StandbysPerRoute, pool.Length); i++)
+                Add(pool[(start + i) % pool.Length]);
         }
-
-        Dictionary<string, ServerNode> byName = new(StringComparer.Ordinal);
-        foreach (ServerNode node in nodes)
-        {
-            byName.TryAdd(node.Name, node);
-        }
-
-        HashSet<string> added = new(StringComparer.Ordinal);
-        List<ServerNode> selected = [];
-
-        void TryAddByName(string? name)
-        {
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                return;
-            }
-
-            string trimmed = name.Trim();
-            if (byName.TryGetValue(trimmed, out ServerNode? match) && added.Add(match.Name))
-            {
-                selected.Add(match);
-            }
-        }
-
-        if (favoriteServers is not null)
-        {
-            foreach (string fav in favoriteServers)
-            {
-                TryAddByName(fav);
-            }
-        }
-
-        TryAddByName(activeMainNode);
-        TryAddByName(mainPinnedServer);
-
-        foreach (ServerNode node in nodes.Take(Math.Max(0, fallbackTopCount)))
-        {
-            if (added.Add(node.Name))
-            {
-                selected.Add(node);
-            }
-        }
-
-        return selected;
+        return targets;
     }
 
     public void Dispose()
@@ -358,16 +327,13 @@ internal sealed class PingOrchestrator : IDisposable
                         var api = _host.IsCoreRunning() && _host.GetLiveApiClient() is { } live
                             ? live : await EnsureProbeApiAsync(token).ConfigureAwait(false);
                         token.ThrowIfCancellationRequested();
-                        string? bind = api == null ? await GetBestPhysicalIpv4Async(token).ConfigureAwait(false) : null;
+                        if (api == null) throw new InvalidOperationException();
                         return async (name, request) =>
                         {
                             await _manualSlots.WaitAsync(request).ConfigureAwait(false);
                             try
                             {
-                                var node = byName[name];
-                                return api != null
-                                    ? await api.MeasureServerDelayAsync(name, request).ConfigureAwait(false)
-                                    : await MeasureTcpPingAsync(node.Server, node.Port, bind, 2500, request).ConfigureAwait(false);
+                                return await api.MeasureServerDelayAsync(name, request).ConfigureAwait(false);
                             }
                             finally
                             {
@@ -405,34 +371,14 @@ internal sealed class PingOrchestrator : IDisposable
                 ? liveApi
                 : await EnsureProbeApiAsync(ct).ConfigureAwait(false);
 
-            List<ServerNode> nodes = _host.GetNodes();
-            if (api is not null)
-            {
-                delay = await api.MeasureServerDelayAsync(name, ct).ConfigureAwait(false);
-                if (!delay.HasValue && !string.IsNullOrWhiteSpace(resolvedNodeName) && resolvedNodeName != name)
-                {
-                    delay = await api.MeasureServerDelayAsync(resolvedNodeName, ct).ConfigureAwait(false);
-                }
+            // Bare TCP would bypass mandatory hops and is not an exit check.
+            if (api == null || resolvedNodeName == null) return null;
+            delay = await api.MeasureServerDelayAsync(name, ct).ConfigureAwait(false);
+            if (!delay.HasValue && resolvedNodeName != name)
+                delay = await api.MeasureServerDelayAsync(resolvedNodeName, ct).ConfigureAwait(false);
+            if (!_host.IsCoreRunning() && _probeSupervisor.IsRunning) ResetProbeIdleTimer();
 
-                if (!_host.IsCoreRunning() && _probeSupervisor.IsRunning)
-                {
-                    ResetProbeIdleTimer();
-                }
-            }
-            else
-            {
-                string lookupName = resolvedNodeName ?? name;
-                ServerNode? node = nodes.FirstOrDefault(n => string.Equals(n.Name, lookupName, StringComparison.Ordinal));
-                if (node is null)
-                {
-                    return null;
-                }
-
-                string? localBindIp = await GetBestPhysicalIpv4Async(ct).ConfigureAwait(false);
-                delay = await MeasureTcpPingAsync(node.Server, node.Port, localBindIp, 2500, ct).ConfigureAwait(false);
-            }
-
-            string targetName = resolvedNodeName ?? name;
+            string targetName = resolvedNodeName;
             List<ServerNode> currentNodes = _host.GetNodes();
             ServerNode? target = currentNodes.FirstOrDefault(n => string.Equals(n.Name, targetName, StringComparison.Ordinal));
             if (target is not null)
@@ -498,16 +444,28 @@ internal sealed class PingOrchestrator : IDisposable
             return false;
         try
         {
+            if (!_host.AllowPlannedChecks()) return true; // An intentional skip is not a busy retry.
             var catalog = _host.GetNodes();
+            var routes = _host.GetRecoveryRoutes();
+            var network = _host.NetworkEpoch();
             var version = Volatile.Read(ref _manualPingVersion);
             bool Superseded() => _disposed || _host.IsDisposed() || ct.IsCancellationRequested ||
                 !_host.GetConfig().AutoPingEnabled || !_host.IsCoreRunning() || catalog != _host.GetNodes() ||
+                routes != _host.GetRecoveryRoutes() || api != _host.GetLiveApiClient() || network != _host.NetworkEpoch() ||
                 Volatile.Read(ref _manualPingInFlight) > 0 || Volatile.Read(ref _manualPingVersion) != version;
 
-            if (Superseded()) return false;
-            AppConfig config = _host.GetConfig();
-            var targets = SelectAutoPingTargets(catalog, [.. config.FavoriteServers], _host.GetActiveMainNode(), config.MainPinnedServer);
-            if (targets.Count == 0) return false;
+            if (!await _host.TryAcquireOpLockZeroAsync(ct).ConfigureAwait(false)) return false;
+            List<ServerNode> targets;
+            try
+            {
+                if (Superseded()) return false;
+                var config = _host.GetConfig();
+                var active = config.MainVpnEnabled ? _host.GetActiveMainNode() : null;
+                targets = SelectAutoPingTargets(routes, catalog.FirstOrDefault(n => n.Name == active),
+                    config.FavoriteServers, _autoPingCycle);
+                if (targets.Count == 0) return true;
+            }
+            finally { _host.ReleaseOpLock(); }
 
             var results = await BackgroundChecks.MeasureAsync(targets, Superseded,
                 api.MeasureServerDelayAsync, ct).ConfigureAwait(false);
@@ -516,6 +474,7 @@ internal sealed class PingOrchestrator : IDisposable
             {
                 if (Superseded()) return false;
                 for (int i = 0; i < targets.Count; i++) targets[i].PingMs = results[i];
+                _autoPingCycle++;
                 _autoPingSummary = new(DateTimeOffset.UtcNow, targets.Count);
                 _host.OnPingsCommitted(catalog);
                 return true;
@@ -553,7 +512,7 @@ internal sealed class PingOrchestrator : IDisposable
                 return existing;
             }
 
-            List<AdapterCandidate> adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(config.RegionalDnsPreset, ct).ConfigureAwait(false);
+            List<AdapterCandidate> adapters = HotspotNetworkAdvisor.GetAdapters();
             _host.UpdateAdapters(adapters);
             string? uplinkName = config.HotspotLteMode && !string.IsNullOrWhiteSpace(config.PreferredHotspotInterface)
                 ? config.PreferredHotspotInterface
@@ -654,66 +613,5 @@ internal sealed class PingOrchestrator : IDisposable
 
         BackgroundChecks.Cancel(prevCts);
         prevCts?.Dispose();
-    }
-
-    private async Task<string?> GetBestPhysicalIpv4Async(CancellationToken ct)
-    {
-        List<AdapterCandidate> adapters = await HotspotNetworkAdvisor.ProbeAdaptersAsync(_host.GetConfig().RegionalDnsPreset, ct).ConfigureAwait(false);
-        _host.UpdateAdapters(adapters);
-        return adapters
-            .FirstOrDefault(a => a.IsUp && a.HasDefaultGateway && !string.IsNullOrWhiteSpace(a.IpAddress))
-            ?.IpAddress;
-    }
-
-    private static async Task<int?> MeasureTcpPingAsync(
-        string host,
-        int port,
-        string? localBindIp,
-        int timeoutMs,
-        CancellationToken ct)
-    {
-        if (string.IsNullOrWhiteSpace(host) || port is <= 0 or > 65535)
-        {
-            return null;
-        }
-
-        try
-        {
-            IPAddress? targetIp = null;
-            if (!IPAddress.TryParse(host, out targetIp))
-            {
-                IPAddress[] resolved = await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, ct).ConfigureAwait(false);
-                targetIp = resolved.FirstOrDefault();
-            }
-
-            if (targetIp is null)
-            {
-                return null;
-            }
-
-            using Socket socket = new(targetIp.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-            if (!string.IsNullOrWhiteSpace(localBindIp) &&
-                IPAddress.TryParse(localBindIp, out IPAddress? bindIp) &&
-                bindIp.AddressFamily == targetIp.AddressFamily)
-            {
-                socket.Bind(new IPEndPoint(bindIp, 0));
-            }
-
-            using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(timeoutMs);
-
-            Stopwatch sw = Stopwatch.StartNew();
-            await socket.ConnectAsync(targetIp, port, cts.Token).ConfigureAwait(false);
-            sw.Stop();
-            return Math.Max(1, (int)sw.ElapsedMilliseconds);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            return null;
-        }
     }
 }

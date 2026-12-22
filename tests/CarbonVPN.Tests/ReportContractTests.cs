@@ -23,7 +23,7 @@ public sealed class ReportContractTests
             var report = new ReportEvent(ReportKind.Launch, ReportArea.None, Failure.None, 0, 1, 0, route, 0, "none");
             store.Append(client, report.Project(new AppStateSnapshot(), Guid.NewGuid(), 1));
             var session = new ReportSession(store, client, () => new AppStateSnapshot(), () => 1234,
-                _ => new CaptureHandler(path));
+                (_, _, _) => Task.FromResult(true), _ => new CaptureHandler(path));
             try { Assert.True(await session.SendBatchAsync(1234, CancellationToken.None)); }
             finally { await session.StopAsync(); }
         }

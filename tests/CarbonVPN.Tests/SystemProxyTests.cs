@@ -73,6 +73,27 @@ public sealed class SystemProxyTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CoreExitBeforeOrDuringEnableCannotLeaveADeadProxy(bool exitDuringWrite)
+    {
+        string dir = CreateTempDir("exitrace");
+        try
+        {
+            var initial = new SystemProxyState(false, null, null, "http://pac.invalid/");
+            var backend = new FakeSystemProxyBackend(initial);
+            var proxy = new SystemProxyManager(dir, backend);
+            Assert.Throws<InvalidOperationException>(() => proxy.EnableWhileRunning(7890,
+                () => exitDuringWrite && backend.WriteCount == 0));
+            Assert.Equal(exitDuringWrite ? 2 : 0, backend.WriteCount);
+            Assert.Equal(initial, backend.Current);
+            Assert.False(proxy.IsApplied);
+            Assert.Empty(Directory.GetFiles(dir));
+        }
+        finally { CleanupDir(dir); }
+    }
+
     private static string CreateTempDir(string prefix)
     {
         string dir = Path.Combine(Path.GetTempPath(), $"cvpn_sysproxy_{prefix}_{Guid.NewGuid():N}");
@@ -290,6 +311,43 @@ public sealed class SystemProxyTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CorruptProxyBackupCannotTurnTheDeadListenerIntoTheUserProxy(bool loseBoth)
+    {
+        var root = Directory.CreateTempSubdirectory("CarbonVPN-proxy-");
+        try
+        {
+            var original = new SystemProxyState(false, "old.example:123", null, null);
+            var backend = new FakeSystemProxyBackend(original);
+            var manager = new SystemProxyManager(root.FullName, backend);
+            manager.Enable(7890);
+            Assert.True(manager.IsActive);
+            File.WriteAllText(manager.BackupFilePath, "{truncated");
+            var recovered = new SystemProxyManager(root.FullName, backend);
+            if (loseBoth)
+            {
+                File.WriteAllText(manager.BackupFilePath + ".bak", "{}");
+                Assert.Throws<InvalidDataException>(() => recovered.RecoverStaleOnStartup());
+                Assert.Throws<InvalidDataException>(() => recovered.Enable(7891));
+                Assert.Equal("{truncated", File.ReadAllText(manager.BackupFilePath));
+                Assert.Single(backend.History);
+                backend.Write(original);
+                Assert.False(manager.IsActive);
+                return;
+            }
+            Assert.True(recovered.RecoverStaleOnStartup());
+            Assert.Equal(original, backend.Current);
+            Assert.False(manager.IsActive);
+            recovered.Enable(7891);
+            Assert.True(recovered.RestoreIfApplied());
+            Assert.Equal(original, backend.Current);
+            Assert.Empty(root.EnumerateFiles());
+        }
+        finally { root.Delete(true); }
+    }
+
     [Fact]
     public void SystemProxyManager_WriteFailure_RollsBackAndPropagates()
     {
@@ -425,6 +483,217 @@ public sealed class SystemProxyTests
         finally { root.Delete(true); }
     }
 
+    private static VpnController CreateModeController(DirectoryInfo root, FakeSystemProxyBackend backend,
+        Func<string?, CancellationToken, Task<List<AdapterCandidate>>>? adapters = null)
+    {
+        new ConfigStore(root.FullName).Save(new AppConfig
+        {
+            AutoPingEnabled = false, MixedPort = AllocateFreeLoopbackPort(),
+            ApiPort = AllocateFreeLoopbackPort(), ProbePort = AllocateFreeLoopbackPort()
+        });
+        return new VpnController(root.FullName, TestPaths.ResolveRuntimeDir())
+        {
+            IsSelfTestMode = true, SystemProxyBackendOverride = backend, ForeignVpnForTests = new(),
+            RecoveryProbeForTests = (_, _) => Task.FromResult(true),
+            ProbeAdaptersAsync = adapters ?? ((_, _) => Task.FromResult(new List<AdapterCandidate>()))
+        };
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task StartupWaitsForTheFirstProfileAndHonorsStopWhileQueued(bool changeMode, bool stop)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        var root = Directory.CreateTempSubdirectory("queued-start-");
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var panel = new LocalHttpServer((_, _) =>
+        {
+            entered.TrySetResult();
+            release.Wait(ct);
+            return (200, "OK", [], System.Text.Encoding.UTF8.GetBytes(SampleDeVlessUri));
+        });
+        try
+        {
+            var backend = new FakeSystemProxyBackend();
+            using var app = CreateModeController(root, backend);
+            await app.InitializeAsync(ct);
+            var adding = app.ManageSubscriptionAsync(new("add", Source: panel.Origin, AutoUpdate: false), ct);
+            await entered.Task.WaitAsync(ct);
+            var stages = new System.Collections.Concurrent.ConcurrentQueue<ConnectionStage>();
+            app.ConnectionProgress += (stage, _, _) => stages.Enqueue(stage);
+            var starting = changeMode
+                ? app.SetConnectionModeAsync(ConnectionModes.SystemProxy, startCore: true, ct: ct)
+                : app.StartCoreAsync(ct: ct);
+            bool startedBeforeCommit = stages.Contains(ConnectionStage.Start);
+            if (stop) await app.StopCoreAsync(ct).WaitAsync(ct);
+            release.Set();
+            await Task.WhenAll(adding, starting).WaitAsync(ct);
+            Assert.False(startedBeforeCommit);
+            Assert.Single(app.GetSnapshot().Servers);
+            Assert.Equal(!stop, app.GetSnapshot().CoreRunning);
+            Assert.Equal(changeMode && !stop, backend.Current.ProxyEnable);
+            if (stop)
+            {
+                Assert.DoesNotContain(ConnectionStage.Start, stages);
+                Assert.Null(app.CoreProcessId);
+                Assert.Equal(0, backend.WriteCount);
+            }
+            else
+            {
+                Assert.Contains(ConnectionStage.Ready, stages);
+                await app.StopCoreAsync(ct);
+            }
+        }
+        finally { release.Set(); root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task StopInterruptsModeStartupWithoutReopeningThePreviousSession(bool running, bool rollback)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        var root = Directory.CreateTempSubdirectory("stop-mode-");
+        var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int startToHold = 0;
+        try
+        {
+            var backend = new FakeSystemProxyBackend();
+            using var app = CreateModeController(root, backend, async (_, token) =>
+            {
+                if (startToHold > 0 && --startToHold == 0)
+                {
+                    entered.SetResult(token);
+                    await release.Task.WaitAsync(token);
+                }
+                return [];
+            });
+            await app.InitializeAsync(ct);
+            await app.ManageSubscriptionAsync(new("add", Source: SampleDeVlessUri), ct);
+            if (running) await app.StartCoreAsync(ct: ct);
+            var stages = new System.Collections.Concurrent.ConcurrentQueue<ConnectionStage>();
+            app.ConnectionProgress += (stage, _, _) => stages.Enqueue(stage);
+            backend.ThrowOnNextWrite = rollback;
+            startToHold = rollback ? 2 : 1;
+            var switching = app.SetConnectionModeAsync(ConnectionModes.SystemProxy, startCore: true, ct: ct);
+            var startupToken = await entered.Task.WaitAsync(ct);
+            var stopping = app.StopCoreAsync(ct);
+            bool interrupted = startupToken.IsCancellationRequested;
+            release.SetResult();
+            var error = await Record.ExceptionAsync(() => switching.WaitAsync(ct));
+            await stopping.WaitAsync(ct);
+            Assert.True(interrupted);
+            if (rollback) Assert.IsType<IOException>(error);
+            else Assert.Null(error);
+            Assert.Equal(rollback ? 1 : 0, stages.Count(stage => stage == ConnectionStage.CoreStart));
+            Assert.Equal(rollback ? 1 : 0, stages.Count(stage => stage == ConnectionStage.StartFailed));
+            Assert.DoesNotContain(ConnectionStage.Ready, stages);
+            Assert.DoesNotContain(backend.History, state => state.ProxyEnable);
+            AssertStoppedInOriginalMode(app, root, backend);
+        }
+        finally { release.TrySetResult(); root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(ConnectionStage.Stop)]
+    [InlineData(ConnectionStage.Route)]
+    public async Task StopDuringModeChangePreventsALateReadyAndRestoresTheProxy(ConnectionStage interruptAt)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        var root = Directory.CreateTempSubdirectory("mode-stage-");
+        try
+        {
+            var backend = new FakeSystemProxyBackend();
+            using var app = CreateModeController(root, backend);
+            await app.InitializeAsync(ct);
+            await app.ManageSubscriptionAsync(new("add", Source: SampleDeVlessUri), ct);
+            Assert.True((await app.StartCoreAsync(ct: ct)).CoreRunning);
+
+            Task? stopping = null;
+            bool announcedAfterStop = false;
+            app.StateChanged += state =>
+            {
+                if (stopping != null && state.CoreRunning && !state.Starting) announcedAfterStop = true;
+            };
+            var stages = new System.Collections.Concurrent.ConcurrentQueue<ConnectionStage>();
+            app.ConnectionProgress += (stage, _, _) =>
+            {
+                stages.Enqueue(stage);
+                if (stage == interruptAt) stopping ??= app.StopCoreAsync(ct);
+            };
+            var result = await app.SetConnectionModeAsync(ConnectionModes.SystemProxy, ct: ct).WaitAsync(ct);
+            await Assert.IsAssignableFrom<Task>(stopping).WaitAsync(ct);
+            Assert.False(result.CoreRunning || result.Starting || result.SystemProxyActive);
+            Assert.False(announcedAfterStop);
+            Assert.DoesNotContain(ConnectionStage.Ready, stages);
+            Assert.DoesNotContain(ConnectionStage.StartFailed, stages);
+            Assert.Equal(interruptAt == ConnectionStage.Route, stages.Contains(ConnectionStage.CoreStart));
+            Assert.Equal(interruptAt == ConnectionStage.Route, backend.History.Any(s => s.ProxyEnable));
+            AssertStoppedInOriginalMode(app, root, backend);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TrayStartupReportsTheOutcomeOfStopIncludingFailedProxyRestore(bool failRestore)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        var root = Directory.CreateTempSubdirectory("tray-stop-");
+        try
+        {
+            var backend = new FakeSystemProxyBackend();
+            using var app = CreateModeController(root, backend);
+            await app.InitializeAsync(ct);
+            await app.ManageSubscriptionAsync(new("add", Source: SampleDeVlessUri), ct);
+            await app.SetConnectionModeAsync(ConnectionModes.SystemProxy, ct: ct);
+            Task? stopping = null;
+            app.ConnectionProgress += (stage, _, _) =>
+            {
+                if (stage != ConnectionStage.Route) return;
+                backend.ThrowOnNextWrite = failRestore;
+                stopping = app.StopCoreForTrayAsync(ct);
+            };
+            var result = await app.StartCoreForTrayAsync(ct: ct).WaitAsync(ct);
+            var stop = Assert.IsAssignableFrom<Task>(stopping);
+            if (failRestore) await Assert.ThrowsAsync<InvalidOperationException>(() => stop.WaitAsync(ct));
+            else await stop.WaitAsync(ct);
+            Assert.Equal(failRestore, result.CoreRunning);
+            Assert.Equal(failRestore, result.SystemProxyActive);
+            Assert.Equal(failRestore, !string.IsNullOrEmpty(result.LastError));
+            Assert.False(result.Starting);
+            Assert.Equal(failRestore, backend.Current.ProxyEnable);
+            if (failRestore)
+            {
+                Assert.True(File.Exists(Path.Combine(root.FullName, SystemProxyManager.BackupFileName)));
+                Assert.False((await app.StopCoreForTrayAsync(ct)).CoreRunning);
+                Assert.False(backend.Current.ProxyEnable);
+            }
+        }
+        finally { root.Delete(true); }
+    }
+
+    private static void AssertStoppedInOriginalMode(VpnController app, DirectoryInfo root, FakeSystemProxyBackend backend)
+    {
+        var state = app.GetSnapshot();
+        Assert.False(state.CoreRunning || state.Starting || state.SystemProxyActive || backend.Current.ProxyEnable);
+        Assert.Null(app.CoreProcessId);
+        Assert.Null(app.GetTrayState().LastError);
+        Assert.Equal(ConnectionModes.Tun, state.ConnectionMode);
+        Assert.Equal(ConnectionModes.Tun, new ConfigStore(root.FullName).Load().ConnectionMode);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -440,6 +709,7 @@ public sealed class SystemProxyTests
                 SystemProxyBackendOverride = backend,
                 ProbeAdaptersAsync = (_, _) => Task.FromResult(new List<AdapterCandidate>())
             };
+            controller.RecoveryProbeForTests = (_, _) => Task.FromResult(true);
             await controller.InitializeAsync();
             await controller.ManageSubscriptionAsync(new("add", Source: SampleDeVlessUri));
             if (running) await controller.StartCoreAsync(bypassForeignCheck: true);
@@ -457,9 +727,31 @@ public sealed class SystemProxyTests
             Assert.NotNull(failed.LastError);
             Assert.False(backend.Current.ProxyEnable);
 
+            if (!running)
+            {
+                var selected = await controller.SelectMainCountryAsync("DE");
+                Assert.Null(selected.LastError);
+            }
+            else Assert.Null((await controller.ToggleMainVpnForTrayAsync(true)).LastError);
+
             var changed = await controller.SetConnectionModeAsync(ConnectionModes.SystemProxy,
                 startCore: true, bypassForeignCheck: true);
             Assert.True(changed.SystemProxyActive);
+            Assert.True(controller.GetTrayState().SystemProxyActive);
+            var active = backend.Current;
+            var missing = new TaskCompletionSource<TrayState>(TaskCreationOptions.RunContinuationsAsynchronously);
+            controller.TrayStateChanged += s =>
+            {
+                if (s.CoreRunning && !s.SystemProxyActive) missing.TrySetResult(s);
+            };
+            backend.Write(active with { ProxyEnable = false });
+            var stale = controller.GetSnapshot();
+            Assert.False(stale.SystemProxyActive);
+            Assert.False(stale.MainConfirmed);
+            var tray = await missing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(tray.MainConfirmed);
+            backend.Write(active);
+            Assert.True(controller.GetTrayState().SystemProxyActive);
             Assert.Equal(ConnectionModes.SystemProxy, store.Load().ConnectionMode);
             await controller.StopCoreAsync();
         }
@@ -618,7 +910,11 @@ public sealed class SystemProxyTests
             Assert.False(afterCrash.CoreRunning);
             if (failNotification)
             {
-                Assert.True(afterCrash.SystemProxyActive);
+                // Windows accepted the original settings, but notification is
+                // still pending. A recovery record is not a running proxy.
+                Assert.False(afterCrash.SystemProxyActive);
+                Assert.Equal(original, backend.Current);
+                Assert.NotNull(afterCrash.LastError);
                 Assert.Equal(started.SystemProxyPort, afterCrash.SystemProxyPort);
                 Assert.True(File.Exists(Path.Combine(dataDir, SystemProxyManager.BackupFileName)));
                 backend.FailNotifications = false;

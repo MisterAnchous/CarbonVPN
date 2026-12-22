@@ -10,15 +10,52 @@ namespace CarbonVPN.Core.Services;
 internal sealed class SmartRuleSource(string root, bool direct)
 {
     internal const int MaxBytes = 256 * 1024;
-    private static readonly HttpClient Client = new(new HttpClientHandler
-    {
-        AllowAutoRedirect = false,
-        UseCookies = false
-    }) { Timeout = TimeSpan.FromSeconds(12), MaxResponseContentBufferSize = MaxBytes };
-
     private readonly string _category = direct ? "category-ru" : "category-ads-all";
     private string CachePath => Path.Combine(root, "rules", _category + ".list");
-    internal bool Updating { get; set; }
+    internal CancellationTokenSource? InFlight { get; set; }
+    internal bool Updating => InFlight != null;
+    internal Task? Queued { get; set; }
+    internal SmartList? Pending { get; private set; }
+    internal SmartRuleReview? Review { get; private set; }
+    internal DateTimeOffset? LastCheck(AppConfig cfg) => Pending?.UpdatedAt ?? Get(cfg)?.UpdatedAt;
+
+    internal void ForgetReview()
+    {
+        Pending = null;
+        Review = null;
+    }
+
+    // Only the widening side needs consent. A new exact entry already covered
+    // by an approved suffix adds no direct access. The converse is not true.
+    internal static string[] Wider(string[] proposed, string[] authorized)
+    {
+        var existing = authorized.ToHashSet(StringComparer.Ordinal);
+        bool Covered(string rule)
+        {
+            if (existing.Contains(rule)) return true;
+            string domain = rule.StartsWith("+.", StringComparison.Ordinal) ? rule[2..] : rule;
+            while (true)
+            {
+                if (existing.Contains("+." + domain)) return true;
+                int dot = domain.IndexOf('.');
+                if (dot < 0) return false;
+                domain = domain[(dot + 1)..];
+            }
+        }
+        return [.. proposed.Where(rule => !Covered(rule))];
+    }
+
+    internal bool NeedsReview(SmartList? previous, SmartList fresh)
+    {
+        string[] old = previous?.Domains ?? [];
+        // For blocking lists, removing coverage weakens protection.
+        string[] affected = direct ? Wider(fresh.Domains, old) : Wider(old, fresh.Domains);
+        ForgetReview();
+        if (affected.Length == 0) return false;
+        Pending = fresh;
+        Review = new(Guid.NewGuid(), affected);
+        return true;
+    }
     internal bool Failed { get; set; }
     internal bool Enabled(AppConfig cfg) => direct ? cfg.RuDirectEnabled : cfg.AdBlockEnabled;
     internal void Enable(AppConfig cfg, bool value)
@@ -35,19 +72,24 @@ internal sealed class SmartRuleSource(string root, bool direct)
     }
 
     internal SmartRuleStatus Status(AppConfig cfg, bool applied) =>
-        new(Enabled(cfg), Get(cfg)?.UpdatedAt, Updating && Enabled(cfg), Failed && Enabled(cfg), applied);
+        new(Enabled(cfg), Get(cfg)?.UpdatedAt, Updating && Enabled(cfg), Failed && Enabled(cfg), applied,
+            Enabled(cfg) ? Review?.Domains.Length ?? 0 : 0);
 
     internal bool CanAffectRoute(AppConfig cfg) =>
         cfg.MainVpnEnabled && !(direct && cfg.GuardEnabled);
 
     internal bool Due(AppConfig cfg) => Enabled(cfg) && !Updating &&
-        (Get(cfg) is not { } list || list.UpdatedAt > DateTimeOffset.UtcNow ||
-         DateTimeOffset.UtcNow - list.UpdatedAt >= TimeSpan.FromDays(1));
+        (LastCheck(cfg) is not { } last || last > DateTimeOffset.UtcNow ||
+         DateTimeOffset.UtcNow - last >= TimeSpan.FromDays(1));
 
-    internal async Task<SmartList> DownloadAsync(CancellationToken ct, HttpClient? client = null)
+    internal async Task<SmartList> DownloadAsync(CancellationToken ct, HttpClient? client = null, int? mixedPort = null)
     {
+        using var owned = client == null ? new HttpClient(CoreHttp.CreateHandler(mixedPort))
+        {
+            Timeout = TimeSpan.FromSeconds(12), MaxResponseContentBufferSize = MaxBytes
+        } : null;
         string url = $"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/{_category}.list";
-        using var response = await (client ?? Client).GetAsync(url, ct).ConfigureAwait(false);
+        using var response = await (client ?? owned!).GetAsync(url, ct).ConfigureAwait(false);
         if (response.StatusCode != System.Net.HttpStatusCode.OK) throw new InvalidDataException();
         byte[] bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
         if (bytes.Length > MaxBytes) throw new InvalidDataException();
@@ -106,10 +148,22 @@ internal sealed class SmartRuleSource(string root, bool direct)
         string body = string.Join('\n', list.Domains);
         try
         {
-            File.WriteAllText(temp, Digest(body) + "\n" + body);
+            byte[] payload = Encoding.UTF8.GetBytes(Digest(body) + "\n" + body);
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(payload);
+                stream.Flush(flushToDisk: true);
+            }
             File.SetLastWriteTimeUtc(temp, list.UpdatedAt.UtcDateTime);
             File.Move(temp, CachePath, overwrite: true);
         }
-        finally { File.Delete(temp); }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temp)) File.Delete(temp);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
     }
 }

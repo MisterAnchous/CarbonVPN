@@ -770,9 +770,34 @@ public sealed class PanelsAndHwidTests
         // Legacy & canonical schemes stay intact
         Assert.True(DeepLinkParser.TryParse("carbonvpn://import?url=https%3A%2F%2Fsub.provider.example%2Ftok&name=MyVPN", out ParsedDeepLink? cvpn, out _));
         Assert.Equal("MyVPN", cvpn!.SuggestedTitle);
+        Assert.True(DeepLinkParser.TryParse("carbonvpn://import?url=https%3A%2F%2Fsub.provider.example%2Ftok&name=Title%23A#outer", out var wrapped, out _));
+        Assert.Equal("Title#A", wrapped!.SuggestedTitle);
+        Assert.Equal("https://sub.provider.example/tok", wrapped.Source);
+        Assert.True(DeepLinkParser.TryParse("carbonvpn://add/https://sub.provider.example/tok?a=b&name=panel", out var raw, out _));
+        Assert.EndsWith("?a=b&name=panel", raw!.Source);
+        Assert.Null(raw.SuggestedTitle);
         Assert.True(DeepLinkParser.TryParse("incy://add/https://sub.provider.example/tok", out _, out _));
         Assert.True(DeepLinkParser.TryParse("clash://install-config?url=https%3A%2F%2Fsub.provider.example%2Ftok", out _, out _));
         Assert.True(DeepLinkParser.TryParse("flclashx://install-config?url=https%3A%2F%2Fsub.provider.example%2Ftok", out _, out _));
+    }
+
+    [Theory]
+    [InlineData("DirectIp", "DIRECT")]
+    [InlineData("ProxyIp", "MAIN-VPN")]
+    [InlineData("BlockIp", "REJECT")]
+    public void HappOffersOnlyIpRulesThatTheCoreWillAccept(string field, string target)
+    {
+        ParsedHappRouting Parse(params string[] values) => Assert.IsType<ParsedHappRouting>(
+            HappRoutingParser.TryParse(JsonSerializer.Serialize(new Dictionary<string, string[]> { [field] = values })));
+
+        var mixed = Parse("192.0.2.0/24", "::ffff:192.0.2.1/128", "2001:db8:1::/48", "::ffff:c000:201");
+        var expected = Parse("192.0.2.0/24", "2001:db8:1::/48");
+        Assert.Equal(2, mixed.IgnoredCount);
+        Assert.Equal(expected.Fingerprint, mixed.Fingerprint);
+        Assert.Equal([$"IP-CIDR,192.0.2.0/24,{target},no-resolve", $"IP-CIDR6,2001:db8:1::/48,{target},no-resolve"],
+            mixed.Rules.Select(rule => rule.ToMihomoExpression()));
+        Assert.All(mixed.Rules, rule =>
+            Assert.True(CoreConfigSchema.ValidateRule(rule.ToMihomoExpression(), null, null, out var error), error));
     }
 
     [Fact]
@@ -782,7 +807,7 @@ public sealed class PanelsAndHwidTests
             {
               "Name": "Provider Split V1",
               "DirectSites": ["domain:bank.example", "full:portal.provider.example", "geosite:cn", "regexp:.*\\.ru$"],
-              "DirectIp": ["198.51.100.0/24", "geoip:private"],
+              "DirectIp": ["198.51.100.0/24", "geoip:private", "::ffff:192.0.2.1/128"],
               "ProxySites": ["domain:api.service.example", "keyword:streamdemo"],
               "ProxyIp": ["203.0.113.10/32"],
               "BlockSites": ["domain:ads.tracker.example"],
@@ -849,7 +874,7 @@ public sealed class PanelsAndHwidTests
             Assert.Equal(1, offer.BlockCount);
             Assert.Equal(7, offer.TotalRules);
             Assert.True(offer.IgnoredSystemSettings);
-            Assert.Equal(3, offer.IgnoredCount); // geosite:cn, regexp:..., geoip:private
+            Assert.Equal(4, offer.IgnoredCount); // geosite, regexp, geoip and IPv4-mapped IPv6
 
             // Load entry via catalog to inspect MihomoConfigGenerator directly BEFORE approval.
             ConfigStore store = new(dir);
@@ -885,6 +910,7 @@ public sealed class PanelsAndHwidTests
             Assert.Contains("DOMAIN-SUFFIX,bank.example,DIRECT", genAfter.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN,portal.provider.example,DIRECT", genAfter.Yaml, StringComparison.Ordinal);
             Assert.Contains("IP-CIDR,198.51.100.0/24,DIRECT,no-resolve", genAfter.Yaml, StringComparison.Ordinal);
+            Assert.DoesNotContain("::ffff:192.0.2.1", genAfter.Yaml, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("DOMAIN-SUFFIX,api.service.example,MAIN-VPN", genAfter.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN-KEYWORD,streamdemo,MAIN-VPN", genAfter.Yaml, StringComparison.Ordinal);
             Assert.Contains("DOMAIN-SUFFIX,ads.tracker.example,REJECT", genAfter.Yaml, StringComparison.Ordinal);

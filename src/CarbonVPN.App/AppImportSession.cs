@@ -42,9 +42,9 @@ internal sealed class AppImportSession
             lock (_gate)
             {
                 _pendingImportPreview = null;
-                _pendingImportError = ex.Message;
+                _pendingImportError = MihomoConfigGenerator.SanitizeUiError(ex.Message);
             }
-            return (null, ex.Message);
+            return (null, MihomoConfigGenerator.SanitizeUiError(ex.Message));
         }
     }
 
@@ -76,9 +76,9 @@ internal sealed class AppImportSession
             lock (_gate)
             {
                 _pendingImportPreview = null;
-                _pendingImportError = ex.Message;
+                _pendingImportError = MihomoConfigGenerator.SanitizeUiError(ex.Message);
             }
-            return (null, ex.Message);
+            return (null, MihomoConfigGenerator.SanitizeUiError(ex.Message));
         }
     }
 
@@ -92,7 +92,7 @@ internal sealed class AppImportSession
         lock (_gate)
         {
             _pendingImportPreview = null;
-            _pendingImportError = errorMessage;
+            _pendingImportError = MihomoConfigGenerator.SanitizeUiError(errorMessage);
         }
     }
 
@@ -107,8 +107,8 @@ internal sealed class AppImportSession
     internal string ResolveImportToken(string token) =>
         _qrImport.Resolve(token);
 
-    internal void ForgetQr() =>
-        _qrImport.Forget();
+    internal bool ForgetQr(string? token = null) =>
+        _qrImport.Forget(token);
 
     internal (ImportPreview? Preview, string? Error) ConsumePendingImport()
     {

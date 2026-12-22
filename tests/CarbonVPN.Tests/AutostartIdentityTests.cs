@@ -5,6 +5,30 @@ namespace CarbonVPN.Tests;
 
 public sealed class AutostartIdentityTests
 {
+    [Theory]
+    [InlineData("write")]
+    [InlineData("delete")]
+    [InlineData("ok")]
+    public void TransitionToRunDoesNotLoseStartupOnWriteOrTaskFailure(string fail)
+    {
+        bool task = true;
+        string? value = null;
+        void Switch() => AutostartService.SetServiceStartup("startup", true, next =>
+        {
+            if (fail == "write") throw new IOException("write");
+            value = next;
+        }, () => value = null, () =>
+        {
+            Assert.Equal("startup", value);
+            if (fail == "delete") throw new IOException("delete");
+            task = false;
+        });
+        if (fail == "ok") Switch();
+        else Assert.Equal(fail, Assert.Throws<IOException>(Switch).Message);
+        Assert.Equal(fail != "ok", task);
+        Assert.Equal(fail == "ok" ? "startup" : null, value);
+    }
+
     [Fact]
     public void TaskMustMatchExecutableAndUser()
     {
