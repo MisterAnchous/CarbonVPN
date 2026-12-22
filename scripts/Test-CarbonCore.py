@@ -1,5 +1,8 @@
 """Black-box test of the packaged core. All servers and clients are loopback-only.
 No external DNS, real proxy, credentials, elevation, or TUN adapter are used."""
+if not __debug__:
+    raise SystemExit("CarbonVPN checks require Python assertions. Remove -O and PYTHONOPTIMIZE.")
+
 import http.client
 import json
 import secrets
@@ -137,7 +140,10 @@ def test_speed_limits(mixed, direct, call):
         print(f"Four TCP downloads, shared cap 60 Mbps: {mbps:.2f} Mbps")
         assert 35 < mbps < 65, mbps
         apply(0, 8)
-        assert .8 < transfer(250_000) < 3
+        # As for four parallel downloads, allow scheduler overhead down to
+        # ~60% of the requested rate, but reject a 2x regression on loopback.
+        upload = transfer(250_000)
+        assert .9 < upload < 1.65, upload
         call("carbon/limits", "PUT", body=[])
         assert transfer(250_000) < .8
 
@@ -155,7 +161,7 @@ def test_speed_limits(mixed, direct, call):
                 assert sock.recvfrom(4096)[0][10:] == PAYLOAD[:1200]
             elapsed = time.perf_counter() - start
             print(f"UDP download, cap 1 Mbps: {0.96 / elapsed:.2f} Mbps")
-            assert .9 < elapsed < 4, elapsed
+            assert .9 < elapsed < 1.6, elapsed
 
         with socket.create_connection((LOCAL, mixed), 4) as conn:
             negotiate(conn)
@@ -167,7 +173,7 @@ def test_speed_limits(mixed, direct, call):
             assert exact(conn, 1_000_000) == b"d" * 1_000_000
             elapsed = time.perf_counter() - start
             print(f"DIRECT download, cap 8 Mbps: {8 / elapsed:.2f} Mbps")
-            assert .8 < elapsed < 3, elapsed
+            assert .9 < elapsed < 1.65, elapsed
         call("carbon/limits", "PUT", body=[])
 
 
@@ -244,7 +250,12 @@ def test(root):
 
         for _ in range(120):
             try:
-                assert "carbon" in call("version")["version"]
+                startup = call("version")
+                if startup["listenersReady"] is None:
+                    time.sleep(.025)
+                    continue
+                assert startup["listenersReady"] is True, "Core failed to bind local listeners"
+                version = startup["version"]
                 break
             except urllib.error.URLError:
                 if core.poll() is not None:
@@ -262,6 +273,7 @@ def test(root):
 
         upstream_manifest = json.loads((root / "core/upstream.json").read_text(encoding="utf-8"))
         expected_version = upstream_manifest["version"]
+        assert expected_version == version, (expected_version, version)
 
         # Verify REST controller hardening against live mihomo.exe
         expect_status("upgrade?force=true", (404, 405), method="POST")
@@ -395,8 +407,13 @@ def test(root):
                 req = urllib.request.Request(f"http://{LOCAL}:{api2}/version")
                 req.add_header("Authorization", "Bearer " + secret)
                 with opener.open(req, timeout=4) as resp:
-                    ver = json.loads(resp.read())["version"]
-                    assert expected_version in ver, f"Expected {expected_version}, got {ver}"
+                    startup = json.loads(resp.read())
+                    if startup["listenersReady"] is None:
+                        time.sleep(.025)
+                        continue
+                    assert startup["listenersReady"] is True, "Fragment core failed to bind local listeners"
+                    ver = startup["version"]
+                    assert expected_version == ver, f"Expected {expected_version}, got {ver}"
                     break
             except urllib.error.URLError:
                 if core2.poll() is not None:
@@ -457,6 +474,11 @@ def test(root):
                 time.sleep(.025)
         else:
             raise TimeoutError("Chain controller is not ready")
+        req = urllib.request.Request(f"http://{LOCAL}:{api3}/version")
+        req.add_header("Authorization", "Bearer " + secret)
+        with opener.open(req, timeout=4) as resp:
+            version = json.loads(resp.read())["version"]
+            assert expected_version == version, (expected_version, version)
         print("Chain route detection (/carbon/main id vs firstHop + resolve=1) OK.")
 
 

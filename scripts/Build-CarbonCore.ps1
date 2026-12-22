@@ -106,8 +106,8 @@ try {
     Assert-ToolResult 'go mod verify'
     go mod vendor
     Assert-ToolResult 'go mod vendor'
-    go test -mod=vendor -tags with_gvisor -count=1 ./component/carbon ./hub/route
-    Assert-ToolResult 'counter, DNS, TLS fragment, and controller security tests'
+    go test -mod=vendor -tags with_gvisor -count=1 ./component/carbon ./hub/route ./adapter/outbound
+    Assert-ToolResult 'counter, DNS, TLS fragment, controller and outbound tests'
     $ldFlags = "-X github.com/metacubex/mihomo/constant.Version=$coreVersion -w -s -buildid="
     go build -mod=vendor -buildvcs=false -tags with_gvisor -trimpath -ldflags $ldFlags -o "$stage\mihomo.next.exe" .
     Assert-ToolResult 'go build'

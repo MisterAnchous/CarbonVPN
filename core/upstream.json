@@ -2,13 +2,29 @@
   "upstreamRepo": "https://github.com/MetaCubeX/mihomo.git",
   "upstreamTag": "v1.19.34",
   "upstreamCommit": "0455d0d28c4526937380505153e65a843d8612e8",
-  "carbonRevision": 8,
-  "version": "v1.19.34-carbon.8",
+  "carbonRevision": 12,
+  "version": "v1.19.34-carbon.12",
   "goVersion": "1.26.11",
   "minClientVersion": "2.0.0",
   "patchFile": "core/hooks.patch",
   "overlayDir": "core/overlay",
   "requiredHooks": [
+    {
+      "file": "adapter/outbound/wireguard.go",
+      "contains": "return w.startDevice(tunDevice, wgDevice)"
+    },
+    {
+      "file": "adapter/outbound/wireguard.go",
+      "contains": "wgDevice.Up()"
+    },
+    {
+      "file": "hub/route/server.go",
+      "contains": "executor.CarbonListenersReady()"
+    },
+    {
+      "file": "listener/listener.go",
+      "contains": "func CarbonMixedReady(port int) bool"
+    },
     {
       "file": "constant/adapters.go",
       "contains": "carbonPacketKey(packet, metadata)"
@@ -19,7 +35,19 @@
     },
     {
       "file": "tunnel/tunnel.go",
-      "contains": "carbon.HealthGroup(ada) || carbon.IsServer(ada)"
+      "contains": "return proxies[\"REJECT\"], rule, nil"
+    },
+    {
+      "file": "tunnel/tunnel.go",
+      "contains": "carbonAdmit(policy, metadata, pc.Chains())"
+    },
+    {
+      "file": "hub/executor/executor.go",
+      "contains": "tunnel.CommitCarbonRoutes(cfg.CarbonRoutes)"
+    },
+    {
+      "file": "hub/route/proxies.go",
+      "contains": "tunnel.SelectCarbonRoute(proxy, selector.Set, req.Name)"
     },
     {
       "file": "adapter/adapter.go",
@@ -48,6 +76,10 @@
     {
       "file": "hub/route/configs.go",
       "contains": "isSameConfigPath("
+    },
+    {
+      "file": "tunnel/statistic/tracker.go",
+      "contains": "carbon.HealthRoute(tt.Chain)"
     },
     {
       "file": "tunnel/statistic/tracker.go",

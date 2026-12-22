@@ -10,10 +10,33 @@ import (
 
 const maxSignals = 256
 
+func GoogleGroup(name string) bool {
+	return name == "GEMINI-ROUTE" || name == "ANTIGRAVITY-ROUTE"
+}
+
+func probeGroup(name string) bool {
+	return name == "PROBE-SELECT" || strings.HasPrefix(name, "PROBE-SELECT-")
+}
+
+// Chains begin with the exit. A service can use MAIN-VPN or a reserve, but
+// the failure belongs to its own gate. Never feed a probe back into recovery.
+func HealthRoute(chain []string) string {
+	group := ""
+	for _, hop := range chain {
+		if probeGroup(hop) {
+			return ""
+		}
+		if GoogleGroup(hop) || group == "" && HealthGroup(hop) {
+			group = hop
+		}
+	}
+	return group
+}
+
 // A hint can trigger a probe, never a route change on its own. No flow metadata,
 // addresses, payloads, errors or node names leave the core.
 func HealthGroup(name string) bool {
-	if name == "MAIN-VPN" || name == "SMART_GOOGLE_AI" || name == "CHROME-UDP-443" {
+	if name == "MAIN-VPN" || name == "SMART_GOOGLE_AI" || name == "CHROME-UDP-443" || GoogleGroup(name) {
 		return true
 	}
 	id, ok := strings.CutPrefix(name, "TUNNEL_")

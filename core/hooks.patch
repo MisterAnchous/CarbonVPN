@@ -41,11 +41,15 @@ index d6942ba..54021bd 100644
  }
  
 diff --git a/config/config.go b/config/config.go
-index cc8c101..b63060a 100644
 --- a/config/config.go
 +++ b/config/config.go
-@@ -597,10 +597,10 @@ func DefaultRawConfig() *RawConfig {
- 			ParsePureIp:     true,
+@@ -194,4 +194,5 @@
+ // Config is mihomo config manager
+ type Config struct {
++	CarbonRoutes  T.CarbonRoutes
+ 	General       *General
+ 	Controller    *Controller
+@@ -598,8 +599,8 @@
  			OverrideDest:    true,
  		},
 -		ExternalUIURL: "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip",
@@ -57,7 +61,12 @@ index cc8c101..b63060a 100644
 +			AllowPrivateNetwork: false,
  		},
  	}
- }
+@@ -625,4 +626,5 @@
+ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+ 	config := &Config{}
++	config.CarbonRoutes = T.NewCarbonRoutes(rawCfg.Proxy, rawCfg.ProxyGroup)
+ 	log.Infoln("Start initial configuration in progress") //Segment finished in xxm
+ 	startTime := time.Now()
 diff --git a/dns/resolver.go b/dns/resolver.go
 index b8742f2..a54af63 100644
 --- a/dns/resolver.go
@@ -158,20 +167,84 @@ index 0a0c6e4..52a6063 100644
  			return m, nil
  		})
 diff --git a/hub/executor/executor.go b/hub/executor/executor.go
-index 796face..1722cdb 100644
 --- a/hub/executor/executor.go
 +++ b/hub/executor/executor.go
-@@ -228,7 +228,7 @@ func updateNTP(c *config.NTP) {
- 			time.Duration(c.Interval),
+@@ -49,5 +49,5 @@
+ 		return nil, err
+ 	}
+-	data, err := os.ReadFile(path)
++	data, err := readCarbonConfig(path)
+ 	if err != nil {
+ 		return nil, err
+@@ -81,6 +81,16 @@
+ }
+ 
++// The controller can start before the first configuration has been applied.
++// A nil result means still starting. Each committed result is immutable.
++var carbonListenersReady *bool
++
++func CarbonListenersReady() *bool {
++	mux.Lock()
++	defer mux.Unlock()
++	return carbonListenersReady
++}
++
+ // ApplyConfig dispatch configure to all parts without ExternalController
+-func ApplyConfig(cfg *config.Config, force bool) {
++func ApplyConfig(cfg *config.Config, force bool) bool {
+ 	mux.Lock()
+ 	defer mux.Unlock()
+@@ -88,4 +98,5 @@
+ 
+ 	tunnel.OnSuspend()
++	tunnel.SuspendCarbonRoutes()
+ 
+ 	ca.ResetCertificate()
+@@ -105,5 +116,5 @@
+ 	updateDNS(cfg.DNS, cfg.General.IPv6)
+ 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
+-	updateListeners(cfg.General, cfg.Listeners, force)
++	ready := updateListeners(cfg.General, cfg.Listeners, force)
+ 	updateTun(cfg.General) // tun should not care "force"
+ 	updateIPTables(cfg)
+@@ -117,8 +128,11 @@
+ 	loadProvider(cfg.RuleProviders)
+ 	runtime.GC()
++	tunnel.CommitCarbonRoutes(cfg.CarbonRoutes)
+ 	tunnel.OnRunning()
+ 	updateUpdater(cfg)
+ 
+ 	resolver.ResetConnection()
++	carbonListenersReady = &ready
++	return ready
+ }
+ 
+@@ -184,8 +198,8 @@
+ }
+ 
+-func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) {
+-	listener.PatchInboundListeners(listeners, tunnel.Tunnel, true)
++func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) bool {
++	ready := listener.PatchInboundListeners(listeners, tunnel.Tunnel, true)
+ 	if !force {
+-		return
++		return ready && listener.CarbonMixedReady(general.MixedPort)
+ 	}
+ 
+@@ -206,4 +220,5 @@
+ 	listener.ReCreateVmess(general.VmessConfig, tunnel.Tunnel)
+ 	listener.ReCreateTuic(general.TuicServer, tunnel.Tunnel)
++	return ready && listener.CarbonMixedReady(general.MixedPort)
+ }
+ 
+@@ -229,5 +244,5 @@
  			c.DialerProxy,
  			tunnel.Tunnel,
 -			c.WriteToSystem,
 +			false,
  		)
  	} else {
- 		ntp.ReCreateNTPService("", 0, "", nil, false)
-@@ -372,13 +372,9 @@ func updateTunnels(tunnels []LC.Tunnel) {
- }
+@@ -373,11 +388,7 @@
  
  func updateUpdater(cfg *config.Config) {
 -	general := cfg.General
@@ -186,13 +259,10 @@ index 796face..1722cdb 100644
 +	updater.DefaultUiUpdater = updater.NewUiUpdater("", "", "")
  }
  
- //go:linkname temporaryUpdateGeneral github.com/metacubex/mihomo/config.temporaryUpdateGeneral
 diff --git a/hub/route/configs.go b/hub/route/configs.go
-index 75c2756..04ac744 100644
 --- a/hub/route/configs.go
 +++ b/hub/route/configs.go
-@@ -25,10 +25,8 @@ import (
- func configRouter() http.Handler {
+@@ -26,8 +26,6 @@
  	r := chi.NewRouter()
  	r.Get("/", getConfigs)
 -	if !embedMode { // disallow update/patch configs in embed mode
@@ -202,9 +272,7 @@ index 75c2756..04ac744 100644
 -		r.Patch("/", patchConfigs)
  	}
  	return r
- }
-@@ -418,37 +416,33 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
- 	var err error
+@@ -419,36 +417,36 @@
  
  	if req.Payload != "" {
 -		cfg, err = executor.ParseWithBytes([]byte(req.Payload))
@@ -251,6 +319,7 @@ index 75c2756..04ac744 100644
  		}
  	}
  
+-	executor.ApplyConfig(cfg, force)
 +	cfg, err = executor.ParseWithPath(activeConfig)
 +	if err != nil {
 +		render.Status(r, http.StatusBadRequest)
@@ -258,32 +327,36 @@ index 75c2756..04ac744 100644
 +		return
 +	}
 +
- 	executor.ApplyConfig(cfg, force)
++	if !executor.ApplyConfig(cfg, force) {
++		render.Status(r, http.StatusConflict)
++		render.JSON(w, r, newError("local listeners unavailable"))
++		return
++	}
  	render.NoContent(w, r)
  }
 diff --git a/hub/route/server.go b/hub/route/server.go
-index 6d37d48..0968efc 100644
 --- a/hub/route/server.go
 +++ b/hub/route/server.go
-@@ -8,7 +8,6 @@ import (
- 	"net"
+@@ -9,5 +9,4 @@
  	"os"
  	"path/filepath"
 -	"runtime/debug"
  	"strings"
  	"syscall"
- 	"time"
-@@ -23,8 +22,6 @@ import (
- 	"github.com/metacubex/mihomo/tunnel/statistic"
+@@ -19,4 +18,5 @@
+ 	"github.com/metacubex/mihomo/component/ech"
+ 	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/hub/executor"
+ 	"github.com/metacubex/mihomo/log"
+ 	"github.com/metacubex/mihomo/ntp"
+@@ -24,6 +24,4 @@
  
  	"github.com/metacubex/chi"
 -	"github.com/metacubex/chi/cors"
 -	"github.com/metacubex/chi/middleware"
  	"github.com/metacubex/chi/render"
  	"github.com/metacubex/http"
- 	"github.com/metacubex/tls"
-@@ -80,46 +77,23 @@ type Cors struct {
- }
+@@ -81,44 +79,21 @@
  
  func (c Cors) Apply(r chi.Router) {
 -	r.Use(cors.New(cors.Options{
@@ -307,10 +380,12 @@ index 6d37d48..0968efc 100644
  
  func SetUIPath(path string) {
 -	uiPath = C.Path.Resolve(path)
-+	uiPath = ""
- }
- 
+-}
+-
 -func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
++	uiPath = ""
++}
++
 +func router(isDebug bool, secret string, dohServer string, cors Cors, listenAddr string) *chi.Mux {
  	r := chi.NewRouter()
 -	cors.Apply(r)
@@ -334,9 +409,7 @@ index 6d37d48..0968efc 100644
 +		r.Mount("/carbon", carbonRouter())
  		r.Get("/", hello)
  		r.Get("/logs", getLogs)
- 		r.Get("/traffic", traffic)
-@@ -130,32 +104,11 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
- 		r.Mount("/group", groupRouter())
+@@ -131,29 +106,8 @@
  		r.Mount("/rules", ruleRouter())
  		r.Mount("/connections", connectionRouter())
 -		r.Mount("/providers/proxies", proxyProviderRouter())
@@ -351,7 +424,7 @@ index 6d37d48..0968efc 100644
  		addExternalRouters(r)
 -
  	})
- 
+-
 -	if uiPath != "" {
 -		r.Group(func(r chi.Router) {
 -			fs := http.StripPrefix("/ui", http.FileServer(http.Dir(uiPath)))
@@ -364,12 +437,9 @@ index 6d37d48..0968efc 100644
 -	if len(dohServer) > 0 && dohServer[0] == '/' {
 -		r.Mount(dohServer, dohRouter())
 -	}
--
+ 
  	return r
- }
- 
-@@ -168,6 +121,10 @@ func start(cfg *Config) {
- 
+@@ -169,4 +123,8 @@
  	// handle addr
  	if len(cfg.Addr) > 0 {
 +		if !isLoopbackListenAddr(cfg.Addr) {
@@ -378,45 +448,35 @@ index 6d37d48..0968efc 100644
 +		}
  		lc := inbound.NewListenConfig()
  		lc.SetRouteMark(cfg.RoutingMark)
- 		l, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
-@@ -178,7 +135,7 @@ func start(cfg *Config) {
- 		log.Infoln("RESTful API listening at: %s", l.Addr().String())
+@@ -179,5 +137,5 @@
  
  		server := &http.Server{
 -			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
 +			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, l.Addr().String()),
  		}
  		httpServer = server
- 		if err = server.Serve(l); err != nil {
-@@ -239,7 +196,7 @@ func startTLS(cfg *Config) {
- 			}
+@@ -240,5 +198,5 @@
  		}
  		server := &http.Server{
 -			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
 +			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, l.Addr().String()),
  		}
  		tlsServer = server
- 		if err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
-@@ -287,7 +244,7 @@ func startUnix(cfg *Config) {
- 		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
+@@ -288,5 +246,5 @@
  
  		server := &http.Server{
 -			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
 +			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors, ""),
  		}
  		unixServer = server
- 		if err = server.Serve(l); err != nil {
-@@ -318,7 +275,7 @@ func startPipe(cfg *Config) {
- 		log.Infoln("RESTful API pipe listening at: %s", l.Addr().String())
+@@ -319,5 +277,5 @@
  
  		server := &http.Server{
 -			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
 +			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors, ""),
  		}
  		pipeServer = server
- 		if err = server.Serve(l); err != nil {
-@@ -336,15 +293,9 @@ func safeEqual(a, b string) bool {
- func authentication(secret string) func(http.Handler) http.Handler {
+@@ -337,13 +295,7 @@
  	return func(next http.Handler) http.Handler {
  		fn := func(w http.ResponseWriter, r *http.Request) {
 -			// Browser websocket not support custom header
@@ -433,7 +493,13 @@ index 6d37d48..0968efc 100644
 +				render.JSON(w, r, ErrUnauthorized)
  				return
  			}
+@@ -571,4 +523,4 @@
  
+ func version(w http.ResponseWriter, r *http.Request) {
+-	render.JSON(w, r, render.M{"meta": C.Meta, "version": C.Version})
+-}
++	render.JSON(w, r, render.M{"meta": C.Meta, "version": C.Version, "listenersReady": executor.CarbonListenersReady()})
++}
 diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
 --- a/tunnel/statistic/tracker.go
 +++ b/tunnel/statistic/tracker.go
@@ -501,7 +567,7 @@ diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
  	return
  }
  
-@@ -104,10 +119,13 @@
+@@ -104,10 +119,19 @@
  			tt.manager.PushUploaded(upload)
  		}
  		tt.UploadTotal.Add(upload)
@@ -511,11 +577,17 @@ diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
  }
  
  func (tt *tcpTracker) Close() error {
++	// The server may close a handshake between two health samples.
++	if tt.DownloadTotal.Load() == 0 && tt.UploadTotal.Load() > 0 {
++		if group := carbon.HealthRoute(tt.Chain); carbon.GoogleGroup(group) {
++			carbon.DialFailed(group)
++		}
++	}
 +	tt.flow.Close()
  	tt.manager.Leave(tt)
  	return tt.Conn.Close()
  }
-@@ -136,6 +154,10 @@
+@@ -136,6 +160,10 @@
  	}
  
  	if pushToManager {
@@ -526,7 +598,7 @@ diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
  		if uploadTotal > 0 {
  			manager.PushUploaded(uploadTotal)
  		}
-@@ -176,6 +198,8 @@
+@@ -176,6 +204,8 @@
  		ut.manager.PushDownloaded(download)
  	}
  	ut.DownloadTotal.Add(download)
@@ -535,7 +607,7 @@ diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
  	return n, addr, err
  }
  
-@@ -186,6 +210,8 @@
+@@ -186,6 +216,8 @@
  		ut.manager.PushDownloaded(download)
  	}
  	ut.DownloadTotal.Add(download)
@@ -544,7 +616,7 @@ diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
  	return
  }
  
-@@ -196,10 +222,13 @@
+@@ -196,10 +228,13 @@
  		ut.manager.PushUploaded(upload)
  	}
  	ut.UploadTotal.Add(upload)
@@ -558,7 +630,7 @@ diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
  	ut.manager.Leave(ut)
  	return ut.PacketConn.Close()
  }
-@@ -228,6 +257,10 @@
+@@ -228,6 +263,10 @@
  	}
  
  	if pushToManager {
@@ -572,33 +644,76 @@ diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
 diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
-@@ -15,6 +15,7 @@
- 	"github.com/metacubex/mihomo/common/atomic"
+@@ -16,4 +16,5 @@
  	N "github.com/metacubex/mihomo/common/net"
  	"github.com/metacubex/mihomo/common/utils"
 +	"github.com/metacubex/mihomo/component/carbon"
  	"github.com/metacubex/mihomo/component/loopback"
  	"github.com/metacubex/mihomo/component/nat"
- 	"github.com/metacubex/mihomo/component/process"
-@@ -625,6 +626,7 @@
- }
+@@ -458,4 +459,5 @@
+ 			_ = preHandleMetadata(metadata) // error was pre-checked
+ 
++			policy := carbonEpoch.Load()
+ 			proxy, rule, err := resolveMetadata(metadata)
+ 			if err != nil {
+@@ -479,4 +481,10 @@
+ 			pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
+ 
++			// Publish before the final check. Either the committing policy
++			// observes this tracker or the dial observes the new policy.
++			if !carbonAdmit(policy, metadata, pc.Chains()) {
++				_ = pc.Close()
++				return nil, nil, net.ErrClosed
++			}
+ 			sender.AddMapping(originMetadata, dialMetadata)
+ 			oAddrPort := dialMetadata.AddrPort()
+@@ -552,4 +560,5 @@
+ 	}
+ 
++	policy := carbonEpoch.Load()
+ 	proxy, rule, err := resolveMetadata(metadata)
+ 	if err != nil {
+@@ -596,4 +605,8 @@
+ 			defer peekMutex.Unlock()
+ 			peekBytes, _ = conn.Peek(conn.Buffered())
++			if !carbonAdmit(policy, metadata, remoteConn.Chains()) {
++				err = net.ErrClosed
++				return
++			}
+ 			_, err = remoteConn.Write(peekBytes)
+ 			if err != nil {
+@@ -617,4 +630,8 @@
+ 		_ = remoteConn.Close()
+ 	}(remoteConn)
++
++	if !carbonAdmit(policy, metadata, remoteConn.Chains()) {
++		return
++	}
+ 
+ 	_ = conn.SetReadDeadline(time.Now()) // stop unfinished peek
+@@ -626,4 +643,5 @@
  
  func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {
 +	carbon.DialFailed(proxy.Name())
  	if rule == nil {
  		log.Warnln("[%s] dial %s %s --> %s error: %s", strings.ToUpper(metadata.NetWork.String()), proxy.Name(), metadata.SourceDetail(), metadata.RemoteAddress(), err.Error())
- 	} else {
-@@ -683,5 +685,10 @@
- 
+@@ -684,5 +702,7 @@
  				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
  					log.Debugln("%s UDP is not supported", adapter.Name())
+-					continue
 +					// An explicit VPN route must not fall through to a later
 +					// DIRECT rule or the implicit direct default.
-+					if carbon.HealthGroup(ada) || carbon.IsServer(ada) {
-+						return proxies["REJECT"], rule, nil
-+					}
- 					continue
++					return proxies["REJECT"], rule, nil
  				}
+ 
+@@ -722,4 +742,7 @@
+ 
+ func shouldStopRetry(err error) bool {
++	if errors.Is(err, net.ErrClosed) {
++		return true
++	}
+ 	if errors.Is(err, resolver.ErrIPNotFound) {
+ 		return true
 diff --git a/constant/adapters.go b/constant/adapters.go
 --- a/constant/adapters.go
 +++ b/constant/adapters.go
@@ -621,3 +736,139 @@ diff --git a/adapter/adapter.go b/adapter/adapter.go
 +	}
  	t = uint16(time.Since(start) / time.Millisecond)
  	if t == 0 {
+diff --git a/adapter/outboundgroup/selector.go b/adapter/outboundgroup/selector.go
+--- a/adapter/outboundgroup/selector.go
++++ b/adapter/outboundgroup/selector.go
+@@ -6,4 +6,5 @@
+ 	"errors"
+ 
++	"github.com/metacubex/mihomo/common/atomic"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	P "github.com/metacubex/mihomo/constant/provider"
+@@ -17,5 +18,5 @@
+ 	*GroupBase
+ 	disableUDP bool
+-	selected   string
++	selected   atomic.TypedValue[string]
+ 	testUrl    string
+ }
+@@ -84,5 +85,5 @@
+ 	for _, proxy := range s.GetProxies(false) {
+ 		if proxy.Name() == name {
+-			s.selected = name
++			s.selected.Store(name)
+ 			return nil
+ 		}
+@@ -93,5 +94,5 @@
+ 
+ func (s *Selector) ForceSet(name string) {
+-	s.selected = name
++	s.selected.Store(name)
+ }
+ 
+@@ -103,6 +104,7 @@
+ func (s *Selector) selectedProxy(touch bool) C.Proxy {
+ 	proxies := s.GetProxies(touch)
++	selected := s.selected.Load()
+ 	for _, proxy := range proxies {
+-		if proxy.Name() == s.selected {
++		if proxy.Name() == selected {
+ 			return proxy
+ 		}
+@@ -135,5 +137,5 @@
+ 			Providers:      providers,
+ 		}),
+-		selected:   selectorOption.DefaultSelected,
++		selected:   atomic.NewTypedValue(selectorOption.DefaultSelected),
+ 		disableUDP: option.DisableUDP,
+ 		testUrl:    option.URL,
+diff --git a/hub/route/proxies.go b/hub/route/proxies.go
+--- a/hub/route/proxies.go
++++ b/hub/route/proxies.go
+@@ -90,5 +90,5 @@
+ 	}
+ 
+-	if err := selector.Set(req.Name); err != nil {
++	if err := tunnel.SelectCarbonRoute(proxy, selector.Set, req.Name); err != nil {
+ 		render.Status(r, http.StatusBadRequest)
+ 		render.JSON(w, r, newError(fmt.Sprintf("Selector update error: %s", err.Error())))
+diff --git a/listener/listener.go b/listener/listener.go
+--- a/listener/listener.go
++++ b/listener/listener.go
+@@ -490,4 +490,5 @@
+ 	if err != nil {
+ 		mixedListener.Close()
++		mixedListener = nil
+ 		return
+ 	}
+@@ -625,7 +626,8 @@
+ }
+ 
+-func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C.Tunnel, dropOld bool) {
++func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C.Tunnel, dropOld bool) bool {
+ 	inboundMux.Lock()
+ 	defer inboundMux.Unlock()
++	ready := true
+ 
+ 	for name, newListener := range newListenerMap {
+@@ -633,4 +635,5 @@
+ 			if !oldListener.Config().Equal(newListener.Config()) {
+ 				_ = oldListener.Close()
++				delete(inboundListeners, name)
+ 			} else {
+ 				continue
+@@ -638,4 +641,6 @@
+ 		}
+ 		if err := newListener.Listen(tunnel); err != nil {
++			ready = false
++			_ = newListener.Close()
+ 			log.Errorln("Listener %s listen err: %s", name, err.Error())
+ 			continue
+@@ -652,4 +657,17 @@
+ 		}
+ 	}
++	return ready
++}
++
++// A TCP listener alone cannot provide the requested mixed proxy.
++func CarbonMixedReady(port int) bool {
++	mixedMux.Lock()
++	defer mixedMux.Unlock()
++	if port == 0 {
++		return mixedListener == nil && mixedUDPLister == nil
++	}
++	addr := genAddr(bindAddress, port, allowLan)
++	return mixedListener != nil && mixedUDPLister != nil &&
++		mixedListener.RawAddress() == addr && mixedUDPLister.RawAddress() == addr
+ }
+ 
+diff --git a/adapter/outbound/wireguard.go b/adapter/outbound/wireguard.go
+--- a/adapter/outbound/wireguard.go
++++ b/adapter/outbound/wireguard.go
+@@ -44,4 +44,5 @@
+ 
+ type wireguardGoDevice interface {
++	Up() error
+ 	Close()
+ 	IpcSet(uapiConf string) error
+@@ -589,9 +590,16 @@
+ 	}
+ 	w.serverAddrTime.Store(time.Now())
+-
+-	err = tunDevice.Start()
+-	if err != nil {
++	return w.startDevice(tunDevice, wgDevice)
++}
++
++func (w *WireGuard) startDevice(tunDevice wireguardDevice, wgDevice wireguardGoDevice) (err error) {
++	if err = tunDevice.Start(); err != nil {
+ 		w.initErr = err
+-		return w.initErr
++		return err
++	}
++	// Start only queues EventUp. Up serializes with the event handler and
++	// returns after peer.Start, so the first datagram cannot beat it.
++	if err = wgDevice.Up(); err != nil {
++		return err
+ 	}
+ 

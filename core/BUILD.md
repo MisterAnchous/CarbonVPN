@@ -1,4 +1,4 @@
-# CarbonVPN core · v1.19.34-carbon.8
+# CarbonVPN core · v1.19.34-carbon.12
 
 The Windows client talks to a separate mihomo process over an authenticated local HTTP API. The core is based on [MetaCubeX/mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8), revision `0455d0d28c4526937380505153e65a843d8612e8` (pinned in `core/upstream.json`). The core and CarbonVPN modifications are distributed under [GNU GPL v3](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE). The CarbonVPN overlay files carry `GPL-3.0-only` headers. The Windows client's MIT license is separate.
 
@@ -14,6 +14,13 @@ The Windows client talks to a separate mihomo process over an authenticated loca
 - In `carbon.7`, authenticated `PUT /carbon/limits` replaces local per-executable speed limits. TCP and UDP share one clock per direction across all tracked routes, including DIRECT. Limits apply to payload bytes and can be changed on open connections.
 - In `carbon.8`, authenticated `GET /carbon/health` consumes short-lived group hints and samples existing flow counters. Authenticated `POST /carbon/game` checks selected UDP proxies against fixed regional STUN targets. Managed UDP routes reject unsupported transports. The TUN and SOCKS UDP NAT key includes the destination to keep separate rules on one source socket independent.
 - Exit checks with an explicit expected status fail on a different HTTP response. Upstream recorded this difference in the URL-specific health history but returned a positive delay to the caller.
+- In `carbon.9`, `/carbon/health` identifies the Gemini and Antigravity routes separately, including unanswered TCP handshakes and requests that close before the next sample. Private probes never contribute failure hints. The client verifies a hint before making a routing decision.
+
+- In `carbon.10`, configuration changes recheck both open and in-flight flows against the new policy and endpoint identities. Unsupported UDP fails closed for every matched outbound, including provider groups.
+
+- In `carbon.11`, `GET /version` reports `listenersReady` after all configured local listeners have been bound. The client retries once with new ports on a bind conflict. A reload that fails to bind returns HTTP 409.
+
+- In `carbon.12`, WireGuard waits for the userspace device and its peers to start before accepting the first packet. A failed bind prevents the adapter from becoming ready.
 
 ## Managed upstream update workflow
 
@@ -44,6 +51,6 @@ $env:CGO_ENABLED='0'
 $env:GOOS='windows'
 $env:GOARCH='amd64'
 $env:GOAMD64='v1'
-go test -mod=vendor -tags with_gvisor ./component/carbon ./hub/route
-go build -mod=vendor -buildvcs=false -tags with_gvisor -trimpath -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.34-carbon.8 -w -s -buildid=' -o mihomo.exe .
+go test -mod=vendor -tags with_gvisor ./component/carbon ./hub/route ./adapter/outbound
+go build -mod=vendor -buildvcs=false -tags with_gvisor -trimpath -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.34-carbon.12 -w -s -buildid=' -o mihomo.exe .
 ```

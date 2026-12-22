@@ -180,7 +180,7 @@ func NewMeter(meta *C.Metadata, chain C.Chain) *Meter {
 		return nil
 	}
 	for _, hop := range chain {
-		if hop == "PROBE-SELECT" || strings.HasPrefix(hop, "PROBE-SELECT-") {
+		if probeGroup(hop) {
 			return nil
 		}
 	}

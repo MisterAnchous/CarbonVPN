@@ -7,21 +7,28 @@ import (
 
 	"github.com/gofrs/uuid/v5"
 	"github.com/metacubex/mihomo/component/carbon"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 // Sample existing atomic counters on demand, without changes to the packet path.
-// Require a previously responsive conversation and continued outgoing traffic.
-// A pause, a closed connection and a download-only stream produce no signal.
+// Regular conversations require continued uploads after a previous reply.
+// A Google TLS client can instead be waiting for its very first reply.
 type healthSample struct {
 	up, down int64
 	pending  time.Time
 	reported bool
 }
 
-func (s *healthSample) observe(now time.Time, up, down int64) bool {
+func (s *healthSample) observe(now time.Time, up, down int64, googleTCP bool) bool {
 	advanced := up > s.up
-	if down != s.down || !advanced || down == 0 {
+	delay := 3 * time.Second
+	if googleTCP && up > 0 && down == 0 {
+		delay = time.Second
+		if s.pending.IsZero() {
+			s.pending = now
+		}
+	} else if down != s.down || !advanced || down == 0 {
 		s.pending = time.Time{}
 		if down != s.down {
 			s.reported = false
@@ -30,7 +37,7 @@ func (s *healthSample) observe(now time.Time, up, down int64) bool {
 		s.pending = now
 	}
 	s.up, s.down = up, down
-	if !s.reported && !s.pending.IsZero() && now.Sub(s.pending) >= 3*time.Second {
+	if !s.reported && !s.pending.IsZero() && now.Sub(s.pending) >= delay {
 		s.reported = true
 		return true
 	}
@@ -57,16 +64,13 @@ func (m *healthMonitor) poll() []string {
 		statistic.DefaultManager.Range(func(conn statistic.Tracker) bool {
 			scanned++
 			info := conn.Info()
-			for _, group := range info.Chain {
-				if !carbon.HealthGroup(group) {
-					continue
-				}
+			if group := carbon.HealthRoute(info.Chain); group != "" {
 				s := m.previous[info.UUID]
-				if s.observe(now, info.UploadTotal.Load(), info.DownloadTotal.Load()) && len(signals) < 256 {
+				googleTCP := carbon.GoogleGroup(group) && info.Metadata != nil && info.Metadata.NetWork == C.TCP
+				if s.observe(now, info.UploadTotal.Load(), info.DownloadTotal.Load(), googleTCP) && len(signals) < 256 {
 					signals[group] = true
 				}
 				next[info.UUID] = s
-				break
 			}
 			return scanned < 4096 && len(next) < 2048
 		})
