@@ -33,6 +33,10 @@ actions = r"""
         case 'dismissWelcome':s.firstRun=false;return send(true);
         case 'zapret': {
           const z=s.zapret;
+          if(payload.action==='status' && window.holdStatus){
+            window.finishStatus=()=>{window.holdStatus=false; send(s)};
+            return;
+          }
           if(payload.action==='status' && window.serviceReady && z.state!=='installing')z.state=z.installed?'ready':'off';
           if(payload.action==='install' && window.holdZapret) {
             z.state='installing';
@@ -272,6 +276,48 @@ def run(browser, lang):
         assert last('zapret')['mode'] == 1
         page.get_by_test_id('zapret-test').click()
         assert last('zapret')['action'] == 'test'
+        # Reopen while a status reply is delayed. The fold must measure the
+        # actual controls, even when the alternate strategy is selected.
+        toggle.click()
+        zap.wait_for(state='detached')
+        # A cold inventory replaces a short checking row with a tall picker.
+        # The visible height must pass through intermediate values.
+        ev("""()=>{window.holdStatus=true;
+            emitState({zapret:{...s.zapret,state:'off',running:0,preference:0,installed:false}})}""")
+        toggle.click()
+        page.wait_for_function("()=>typeof window.finishStatus==='function'")
+        page.wait_for_timeout(330)
+        sizes = zap.evaluate("""async el=>{
+            const fold=el.closest('.settings-fold')
+            const sizes=[]
+            const sample=()=>sizes.push(fold.getBoundingClientRect().height)
+            sample()
+            Object.assign(s.zapret,{state:'running',running:5,preference:5,installed:true})
+            finishStatus()
+            window.finishStatus=null
+            const until=performance.now()+450
+            while(performance.now()<until){await new Promise(requestAnimationFrame);sample()}
+            return sizes
+        }""")
+        assert any(sizes[0]+1 < h < sizes[-1]-1 for h in sizes), (lang, sizes)
+        toggle.click()
+        zap.wait_for(state='detached')
+        ev("()=>window.holdStatus=true")
+        toggle.click()
+        page.wait_for_function("()=>typeof window.finishStatus==='function'")
+        page.wait_for_timeout(330)
+        height = zap.bounding_box()['height']
+        assert zap.evaluate("el=>el.inert")
+        ev("()=>window.finishStatus()")
+        page.wait_for_function("()=>!document.querySelector('[data-testid=zapret-panel]').inert")
+        zap.locator('.zap-service').first.wait_for()
+        page.wait_for_timeout(100)
+        final = zap.bounding_box()['height']
+        assert abs(final-height) < 1, (lang, height, final)
+        assert not zap.locator('button.primary').count()
+        assert zap.get_by_role('checkbox', name='YouTube').is_checked()
+        zap.scroll_into_view_if_needed()
+        frame('zapret-reopened')
         ev('()=>emitState({coreRunning:true,mainVpnEnabled:true,mainConfirmed:true,mainBlocked:false,mainDirect:false,chromeCompatibilityEnabled:false})')
         page.get_by_test_id('zapret-chrome').wait_for()
         zap.locator('summary').click()

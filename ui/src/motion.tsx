@@ -263,16 +263,30 @@ export function SwitchThumb({ checked, muted = false }: { checked: boolean; mute
   );
 }
 
-export function Disclosure({ open, children }: React.PropsWithChildren<{
+export function Disclosure({ open, children, trackHeight = false }: React.PropsWithChildren<{
   open: boolean;
+  trackHeight?: boolean;
 }>) {
   const { enabled } = usePresentationState();
+  const content = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState<number>();
+  const measure = trackHeight && enabled;
+  useLayoutEffect(() => {
+    if (trackHeight && !open) setHeight(undefined);
+    const node = content.current;
+    if (!measure || !open || !node) return;
+    // Motion resolves 'auto' once. A late service reply can change the
+    // destination mid-animation, so observe the unconstrained inner box.
+    const observer = new ResizeObserver(([entry]) => setHeight(entry.borderBoxSize[0].blockSize));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [open, measure, trackHeight]);
   return (
     <AnimatePresence initial={false}>
       {open && (
         <motion.div
           initial={enabled && { height: 0, opacity: 0 }}
-          animate={{ height: 'auto', opacity: 1 }}
+          animate={{ height: measure ? height ?? 0 : 'auto', opacity: 1 }}
           exit={{ height: 0, opacity: 0 }}
           transition={
             enabled
@@ -281,7 +295,7 @@ export function Disclosure({ open, children }: React.PropsWithChildren<{
           }
           className="overflow-clip"
         >
-          {children}
+          {trackHeight ? <div ref={content}>{children}</div> : children}
         </motion.div>
       )}
     </AnimatePresence>

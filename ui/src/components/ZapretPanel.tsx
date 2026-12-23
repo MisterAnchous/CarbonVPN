@@ -83,7 +83,9 @@ export function ZapretPanel({ state, update, openTunnels }: { openTunnels: () =>
       </div>
     </section>;
   }
-  if (available && (checking || view?.state === 'checking' || checkFailed)) {
+  // The disclosure measures its opening height on mount. Keep the last
+  // confirmed controls in place during a refresh, without accepting actions.
+  if (available && ((!showPicker && (checking || view?.state === 'checking')) || checkFailed)) {
     const reason = checking ? 'checking' : error ? 'failed' : view?.state;
     return <section className="tool-panel advanced-line zap-panel" data-testid="zapret-panel">
       <div className="zap-action">
@@ -95,7 +97,8 @@ export function ZapretPanel({ state, update, openTunnels }: { openTunnels: () =>
       </div>
     </section>;
   }
-  return <section className="tool-panel advanced-line zap-panel" data-testid="zapret-panel">
+  return <section className="tool-panel advanced-line zap-panel" data-testid="zapret-panel"
+    aria-busy={available && checking} inert={available && checking}>
     {showStatus && view?.state !== 'downloadFailed' && <p role="status">{t(`zap.${view?.state ?? 'unavailable'}` as TranslationKey)}</p>}
     {error && <p role="alert" className="error-box">{t('zap.failed')}</p>}
     {available && !view?.installed && <div className="zap-action">

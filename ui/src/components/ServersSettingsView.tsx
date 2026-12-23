@@ -260,7 +260,7 @@ export const ServersSettingsView: React.FC<ServersSettingsViewProps> = React.mem
         />
         {page === 5 && <div ref={zapretSection}>
           <SettingsFold id="zapret" title="zapret 2" icon={Unplug} hint="YouTube · Discord"
-            initiallyOpen={category === 6}
+            initiallyOpen={category === 6} trackHeight
             status={state.zapret?.running ? t('zap.active') : state.zapret?.installed ? t('common.off') : undefined}>
             <ZapretPanel state={state} update={onSnapshot} openTunnels={state.simpleMode ? () => onCategory(0) : onOpenTunnels} />
           </SettingsFold>

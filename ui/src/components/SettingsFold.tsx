@@ -11,10 +11,11 @@ type FoldProps = PropsWithChildren<{
   warning?: string | null;
   busy?: boolean;
   initiallyOpen?: boolean;
+  trackHeight?: boolean;
   onClose?: () => void;
 }>;
 
-export function SettingsFold({ id, icon: Icon, title, hint, status, warning, busy, initiallyOpen = false, onClose, children }: FoldProps) {
+export function SettingsFold({ id, icon: Icon, title, hint, status, warning, busy, initiallyOpen = false, trackHeight, onClose, children }: FoldProps) {
   const [open, setOpen] = useState(initiallyOpen);
   return (
     <section className="settings-fold material">
@@ -35,7 +36,7 @@ export function SettingsFold({ id, icon: Icon, title, hint, status, warning, bus
         </button>
       </h2>
       {!open && warning && <p className="fold-warning" role="status">{warning}</p>}
-      <Disclosure open={open}>
+      <Disclosure open={open} trackHeight={trackHeight}>
         <div className="fold-content">{children}</div>
       </Disclosure>
     </section>
