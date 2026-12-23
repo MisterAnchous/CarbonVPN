@@ -45,6 +45,26 @@ internal sealed partial class CoreHost : IDisposable
     private string? _activeApiSecret;
     private bool _intentionalStop;
     private int _lastUnexpectedOwnerPid;
+    private string? _lastUnexpectedOwnerSid;
+    private long? _lastUnexpectedOwnerStart;
+
+    private static long? Started(Process? process)
+    {
+        try { return process?.StartTime.ToUniversalTime().Ticks; }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException) { return null; }
+    }
+
+    private bool CanReadExit(CoreClientIdentity client)
+    {
+        if (_lastUnexpectedOwnerPid != client.ProcessId || _lastUnexpectedOwnerSid != client.UserSid ||
+            _lastUnexpectedOwnerStart == null) return false;
+        try
+        {
+            using var caller = Process.GetProcessById(client.ProcessId);
+            return Started(caller) == _lastUnexpectedOwnerStart;
+        }
+        catch (ArgumentException) { return false; }
+    }
     private int? _lastUnexpectedExitCode;
     private string? _lastUnexpectedLogs;
     private volatile bool _disposed;
@@ -227,10 +247,11 @@ internal sealed partial class CoreHost : IDisposable
     {
         bool running = _process is not null && !SafeHasExited(_process);
         bool owned = running && _ownerPid == client.ProcessId && _ownerProcess is not null && !SafeHasExited(_ownerProcess);
-        int? lastExit = !running && _lastUnexpectedOwnerPid == client.ProcessId ? _lastUnexpectedExitCode : null;
+        bool canRead = !running && CanReadExit(client);
+        int? lastExit = canRead ? _lastUnexpectedExitCode : null;
         string? recentLogs = owned
             ? GetRecentLogs()
-            : (!running && _lastUnexpectedOwnerPid == client.ProcessId ? _lastUnexpectedLogs : null);
+            : (canRead ? _lastUnexpectedLogs : null);
 
         return new CoreIpcResponse(
             Ok: true,
@@ -513,6 +534,8 @@ internal sealed partial class CoreHost : IDisposable
         int exitCode = -1;
         try { exitCode = exitedProc.ExitCode; } catch { }
         _lastUnexpectedOwnerPid = _ownerPid;
+        _lastUnexpectedOwnerSid = _ownerUserSid;
+        _lastUnexpectedOwnerStart = Started(_ownerProcess);
         _lastUnexpectedExitCode = exitCode;
         _lastUnexpectedLogs = GetRecentLogs();
     }

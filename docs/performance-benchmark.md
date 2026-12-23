@@ -133,7 +133,7 @@ wpr.exe -stop .\artifacts\perf\etw\carbonvpn-tray.etl
    ```
 
 7. **Повторное открытие и закрытие окна (`window-cycles`, 100 циклов):**
-   - Требует явного флага `-AllowWindowInteraction` (защита от случайного вмешательства в живую сессию).
+   - Запускается без повышения прав. Требует явного флага `-AllowWindowInteraction` (защита от случайного вмешательства в живую сессию).
    ```powershell
    .\scripts\Measure-Performance.ps1 -Target CarbonVPN -Scenario window-cycles -Mode tun -CatalogSize 50 -Cycles 100 -AllowWindowInteraction
    ```

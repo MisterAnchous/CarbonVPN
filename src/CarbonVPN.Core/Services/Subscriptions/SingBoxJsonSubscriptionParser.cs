@@ -39,7 +39,7 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
         SubscriptionValidationReport report = new() { Format = detected.FormatId };
         List<JsonProxyCandidate> candidates = [];
         List<StaticProxyGroupInput> staticGroups = [];
-        HashSet<string> usedNames = new(StringComparer.Ordinal);
+        ImportNames usedNames = new();
 
         if (root.ValueKind == JsonValueKind.Object)
         {
@@ -113,7 +113,7 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
         JsonElement configObj,
         List<JsonProxyCandidate> candidates,
         List<StaticProxyGroupInput> staticGroups,
-        HashSet<string> usedNames,
+        ImportNames usedNames,
         SubscriptionValidationReport report,
         SubscriptionImportLimits limits)
     {
@@ -161,7 +161,7 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
         List<JsonElement> endpoints,
         List<JsonProxyCandidate> candidates,
         List<StaticProxyGroupInput> staticGroups,
-        HashSet<string> usedNames,
+        ImportNames usedNames,
         SubscriptionValidationReport report,
         SubscriptionImportLimits limits)
     {
@@ -179,7 +179,8 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
             {
                 tagCounts[tag] = tagCounts.GetValueOrDefault(tag) + 1;
             }
-            if (type == "direct" && !string.IsNullOrEmpty(tag)) directTags.Add(tag);
+            if (type == "direct" && !string.IsNullOrEmpty(tag) &&
+                elem.EnumerateObject().All(p => p.Name is "type" or "tag")) directTags.Add(tag);
             else if (type == "block" && !string.IsNullOrEmpty(tag)) blockTags.Add(tag);
             else if (type == "dns" && !string.IsNullOrEmpty(tag)) dnsTags.Add(tag);
         }
@@ -200,6 +201,11 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
 
             if (type is "selector" or "urltest")
             {
+                if (staticGroups.Count + rawGroups.Count >= limits.MaxNodeCount)
+                {
+                    report.RecordInvalidGroups(1);
+                    continue;
+                }
                 List<string> members = GetStringList(elem, "outbounds");
                 if (string.IsNullOrWhiteSpace(tag) || members.Count == 0)
                 {
@@ -241,11 +247,11 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
                     allMembersResolved = false;
                     break;
                 }
-                if (directTags.Contains(m) || m.Equals("DIRECT", StringComparison.OrdinalIgnoreCase))
+                if (directTags.Contains(m) || !tagCounts.ContainsKey(m) && m.Equals("DIRECT", StringComparison.OrdinalIgnoreCase))
                 {
                     mappedMembers.Add("DIRECT");
                 }
-                else if (blockTags.Contains(m) || m.Equals("REJECT", StringComparison.OrdinalIgnoreCase))
+                else if (blockTags.Contains(m) || !tagCounts.ContainsKey(m) && m.Equals("REJECT", StringComparison.OrdinalIgnoreCase))
                 {
                     mappedMembers.Add("REJECT");
                 }
@@ -315,7 +321,7 @@ internal sealed class SingBoxJsonSubscriptionParser : ISubscriptionFormatParser
         JsonElement ob,
         string type,
         string tag,
-        HashSet<string> usedNames,
+        ImportNames usedNames,
         SubscriptionValidationReport report)
     {
         string displayLabel = !string.IsNullOrWhiteSpace(tag) ? tag : type;

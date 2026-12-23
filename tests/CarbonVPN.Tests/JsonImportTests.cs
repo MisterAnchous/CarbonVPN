@@ -20,6 +20,70 @@ public sealed class JsonImportTests
     private const string ValidUuid = "11111111-2222-3333-4444-555555555555";
     private const string ValidEchConfig = "AEj+DQBEAQAgACAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=";
 
+    [Fact]
+    public void SplitDownloadUsesCertificateVerificationByDefault()
+    {
+        string json = BuildRepresentativeCorpus().Single(c => c.Id == "xray-vless-xhttp-download-settings").Json;
+        string extra = Uri.EscapeDataString("""
+            {"downloadSettings":{"address":"down.example.invalid","port":443,"security":"tls"}}
+            """);
+        string uri = $"vless://{ValidUuid}@198.51.100.52:443?security=tls&type=xhttp&mode=stream-up&extra={extra}#Split";
+        foreach (var source in new[] { json, uri })
+        {
+            var node = Assert.Single(SubscriptionPipeline.Default.Parse(source).Nodes);
+            var options = Assert.IsType<Dictionary<string, object?>>(node.RawProxy["xhttp-opts"]);
+            var download = Assert.IsType<Dictionary<string, object?>>(options["download-settings"]);
+            Assert.Equal(false, download["skip-cert-verify"]);
+        }
+    }
+
+    [Fact]
+    public void NamesStayUniqueAcrossExistingSuffixes()
+    {
+        var names = new JsonSubscriptionHelpers.ImportNames();
+        string Add(string name) => JsonSubscriptionHelpers.MakeUniqueName(name, "node", names);
+        Assert.Equal("node #2", Add("node #2"));
+        Assert.Equal("node", Add("node"));
+        Assert.Equal("node #3", Add("node"));
+        for (int i = 4; i <= 2000; i++) Assert.Equal($"node #{i}", Add("node"));
+    }
+
+    [Fact]
+    public void ImportHonorsRelayTagsAndRejectsConstrainedDirectDetours()
+    {
+        const string input = """
+            {"outbounds":[
+              {"type":"socks","tag":"DIRECT","server":"relay.invalid","server_port":1080},
+              {"type":"selector","tag":"via","outbounds":["DIRECT"]},
+              {"type":"socks","tag":"exit","detour":"via","server":"exit.invalid","server_port":1080},
+              {"type":"direct","tag":"uplink","bind_interface":"required"},
+              {"type":"socks","tag":"restricted","detour":"uplink","server":"restricted.invalid","server_port":1080}
+            ]}
+            """;
+        var parsed = SubscriptionPipeline.Default.Parse(input);
+        Assert.Equal(2, parsed.Nodes.Count);
+        Assert.DoesNotContain(parsed.Nodes, n => n.Name == "restricted");
+        var group = Assert.Single(parsed.Routing!.ExportStaticGroups());
+        Assert.DoesNotContain("DIRECT", Assert.IsType<List<string>>(group["proxies"]));
+        Assert.Equal(3, SubscriptionPipeline.Default.Parse(input.Replace(",\"bind_interface\":\"required\"", "")).Nodes.Count);
+    }
+
+    [Fact]
+    public void ExpandedImportsHonorBudgetsBeforeCloning()
+    {
+        const string line = "mierus://user:pass@198.51.100.70?port=6666&port=9998&protocol=TCP&protocol=UDP#";
+        Assert.Empty(SubscriptionPipeline.Default.Parse(line + new string('a', 300)).Nodes);
+        Assert.Empty(SubscriptionPipeline.Default.Parse(line + "pair", new(MaxNodeCount: 1)).Nodes);
+        const string json = """
+            {"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"test.invalid","port":443,
+            "users":[{"id":"11111111-2222-3333-4444-555555555555"},{"id":"11111111-2222-3333-4444-555555555556"}]}]},
+            "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"test.invalid"},"padding":"PAD"}}]}
+            """;
+        string padded = json.Replace("PAD", new string('a', 1024));
+        Assert.Equal(2, SubscriptionPipeline.Default.Parse(padded).Nodes.Count);
+        Assert.Empty(SubscriptionPipeline.Default.Parse(padded, new(MaxDecompressedBytes: 1600)).Nodes);
+    }
+
     [Theory]
     [InlineData("invalid")]
     [InlineData("30000:10000")]

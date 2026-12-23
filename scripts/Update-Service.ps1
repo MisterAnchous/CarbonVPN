@@ -42,3 +42,29 @@ function Suspend-CarbonServiceForRollback([string]$Root, [bool]$WasInstalled) {
     } while ($timeout.Elapsed.TotalSeconds -lt 25)
     throw 'Service still in use. Backup retained.'
 }
+
+
+# The name only locates a pipe. Check the actual server before reading its status.
+function Get-CarbonStartupResult([int]$ClientId) {
+    if (-not ('CarbonStartupPeer' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+public static class CarbonStartupPeer {
+    [DllImport("kernel32.dll")]
+    public static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint pid);
+}
+"@
+    }
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', "CarbonVPN.Ready.$ClientId", 'In', 'Asynchronous', 'Anonymous')
+    try {
+        try { $pipe.Connect(80) } catch [TimeoutException] { return }
+        [uint32]$owner = 0
+        if (![CarbonStartupPeer]::GetNamedPipeServerProcessId($pipe.SafePipeHandle, [ref]$owner) -or $owner -ne $ClientId) { return }
+        $data = [byte[]]::new(1)
+        $read = $pipe.ReadAsync($data, 0, 1)
+        if ($read.Wait(1000) -and $read.Result -eq 1 -and $data[0] -in (1..7)) {
+            return @('', 'Ready', 'Ui', 'Profiles', 'Blocked', 'Access', 'Core', 'App')[$data[0]]
+        }
+    } catch [IO.IOException] { return }
+    finally { $pipe.Dispose() }
+}

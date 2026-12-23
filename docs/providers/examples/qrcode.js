@@ -477,6 +477,8 @@ var qrcode = function() {
 
     _this.createTableTag = function(cellSize, margin) {
 
+      if (cellSize !== undefined && (!Number.isFinite(cellSize) || cellSize <= 0) ||
+          margin !== undefined && (!Number.isFinite(margin) || margin < 0)) throw new TypeError('Invalid QR dimensions');
       cellSize = cellSize || 2;
       margin = (typeof margin == 'undefined')? cellSize * 4 : margin;
 
@@ -528,6 +530,8 @@ var qrcode = function() {
         title = opts.title;
       }
 
+      if (cellSize !== undefined && (!Number.isFinite(cellSize) || cellSize <= 0) ||
+          margin !== undefined && (!Number.isFinite(margin) || margin < 0)) throw new TypeError('Invalid QR dimensions');
       cellSize = cellSize || 2;
       margin = (typeof margin == 'undefined')? cellSize * 4 : margin;
 

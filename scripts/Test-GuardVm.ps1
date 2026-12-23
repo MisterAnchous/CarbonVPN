@@ -164,8 +164,23 @@ function Confirm-SetupHash([string]$installerPath, [string]$expectedSha256) {
 
 function Invoke-SilentSetup([string]$installerPath, [string]$expectedSha256) {
     $setup = Confirm-SetupHash $installerPath $expectedSha256
-    $child = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -PassThru -Wait
-    if ($child.ExitCode -ne 0) { throw "Setup failed ($($child.ExitCode))." }
+    # Stage in a trusted, non-user-writable parent. Verify and launch the same locked file.
+    $staged = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ("CarbonVPN-Setup-" + [guid]::NewGuid().ToString('N') + "-win-x64.exe")
+    $sourceHandle = [IO.File]::Open($setup.FullName, 'Open', 'Read', 'Read')
+    try {
+        if ((Get-FileHash -InputStream $sourceHandle -Algorithm SHA256).Hash -ne $expectedSha256) { throw 'Source Setup changed.' }
+        $sourceHandle.Position = 0
+        $output = [IO.File]::Open($staged, 'CreateNew', 'Write', 'None')
+        try { $sourceHandle.CopyTo($output) } finally { $output.Dispose() }
+    } finally { $sourceHandle.Dispose() }
+    try {
+        $lease = [IO.File]::Open($staged, 'Open', 'Read', 'Read')
+        try {
+            if ((Get-FileHash -InputStream $lease -Algorithm SHA256).Hash -ne $expectedSha256) { throw 'Staged Setup SHA-256 mismatch.' }
+            $child = Start-Process -FilePath $staged -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -PassThru -Wait
+            if ($child.ExitCode -ne 0) { throw "Setup failed ($($child.ExitCode))." }
+        } finally { $lease.Dispose() }
+    } finally { [IO.File]::Delete($staged) }
 }
 
 function Test-LabTcp([Net.IPAddress]$address,[int]$port) {

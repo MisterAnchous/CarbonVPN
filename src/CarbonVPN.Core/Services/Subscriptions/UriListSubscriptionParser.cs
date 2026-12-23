@@ -68,7 +68,7 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             {
                 if (scheme == "mierus")
                 {
-                    List<Dictionary<string, object?>> mieruProxies = TryParseMieruUri(rawLine);
+                    List<Dictionary<string, object?>> mieruProxies = TryParseMieruUri(rawLine, limits.MaxNodeCount - rawProxies.Count);
                     if (mieruProxies.Count > 0)
                     {
                         rawProxies.AddRange(mieruProxies);
@@ -1388,7 +1388,7 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
         return proxy;
     }
 
-    private static List<Dictionary<string, object?>> TryParseMieruUri(string line)
+    private static List<Dictionary<string, object?>> TryParseMieruUri(string line, int remaining)
     {
         List<Dictionary<string, object?>> result = [];
         if (!TrySplitAuthorityUriRaw(line, "mierus://", out string rawUserInfo, out string hostPort, out string rawQuery, out string fragment))
@@ -1447,10 +1447,12 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             string v = UnescapeUriComponentSafe(pair[(eq + 1)..]);
             if (k.Equals("port", StringComparison.OrdinalIgnoreCase))
             {
+                if (ports.Count >= remaining || v.Length > 128) return result;
                 ports.Add(v.Trim());
             }
             else if (k.Equals("protocol", StringComparison.OrdinalIgnoreCase))
             {
+                if (protocols.Count >= remaining || v.Length > 8) return result;
                 protocols.Add(v.Trim().ToUpperInvariant());
             }
             else
@@ -1472,6 +1474,7 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
             baseName = server;
         }
 
+        if (baseName.Length > 256) return result;
         string multiplexing = GetParam(singleParams, "multiplexing");
         string handshakeMode = GetParam(singleParams, "handshake-mode");
         string trafficPattern = GetParam(singleParams, "traffic-pattern");
@@ -1962,6 +1965,7 @@ internal sealed class UriListSubscriptionParser : ISubscriptionFormatParser
                 if (dsSec is "tls" or "reality")
                 {
                     ds["tls"] = true;
+                    if (dsSec == "tls") ds["skip-cert-verify"] = false;
                     if (dsEl.TryGetProperty("tlsSettings", out JsonElement tlsEl) && tlsEl.ValueKind == JsonValueKind.Object)
                     {
                         string sn = GetJsonString(tlsEl, "serverName").Trim();

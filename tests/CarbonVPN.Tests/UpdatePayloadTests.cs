@@ -8,6 +8,40 @@ namespace CarbonVPN.Tests;
 
 public sealed class UpdatePayloadTests : IDisposable
 {
+    [Theory]
+    [InlineData(1, "Ready")]
+    [InlineData(3, "Profiles")]
+    public async Task StartupReplyIsBoundToClientProcess(byte result, string expected)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var serving = CarbonVPN.App.App.ServeStartupResultAsync(result, limit.Token);
+        try
+        {
+            using var reader = new StreamReader(typeof(AppUpdateService).Assembly.GetManifestResourceStream("Update-Service.ps1")!);
+            var file = Path.Combine(_root.FullName, "check.ps1");
+            File.WriteAllText(file, reader.ReadToEnd() + $$"""
+                $ErrorActionPreference = 'Stop'
+                $own = [IO.Pipes.NamedPipeServerStream]::new('CarbonVPN.Ready.2147483646', 'Out', 1, 'Byte', 'Asynchronous')
+                try {
+                    $pending = $own.WaitForConnectionAsync()
+                    if (Get-CarbonStartupResult 2147483646) { exit 2 }
+                    if (!$pending.Wait(1000)) { exit 3 }
+                } finally { $own.Dispose() }
+                if ((Get-CarbonStartupResult {{Environment.ProcessId}}) -ne '{{expected}}') { exit 4 }
+                """, new UTF8Encoding(true));
+            var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start)!;
+            var error = process.StandardError.ReadToEndAsync();
+            try { await process.WaitForExitAsync(limit.Token); }
+            finally { if (!process.HasExited) process.Kill(true); }
+            Assert.True(process.ExitCode == 0, $"{process.ExitCode}: {await error}");
+        }
+        finally { limit.Cancel(); await serving; }
+    }
+
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("CarbonVPN-обновление O'Neil-");
     private readonly string _install;
     private readonly string _source;
@@ -290,6 +324,7 @@ public sealed class UpdatePayloadTests : IDisposable
                 archive == null ? null : Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(archive))),
                 expectedVersion: version);
         script = script.Replace("function Start-CarbonDeElevated(", "function DisabledLaunch(", StringComparison.Ordinal)
+            .Replace("function Get-CarbonStartupResult(", "function DisabledStatus(", StringComparison.Ordinal)
             .Replace("$shell = New-Object -ComObject WScript.Shell", "throw 'Popup suppressed'", StringComparison.Ordinal)
             .Replace("[Diagnostics.FileVersionInfo]::GetVersionInfo($exePath).ProductVersion", "'99.0.0'", StringComparison.Ordinal);
         if (service != null)
@@ -354,6 +389,11 @@ public sealed class UpdatePayloadTests : IDisposable
                     if ($script:failed -and (++$script:polls -ge 2)) { $script:started = $false }
                     [pscustomobject]@{ Path = $exePath; Id = $PID; SessionId = 99 }
                 }
+            }
+            function Get-CarbonStartupResult($ClientId) {
+                if ($ClientId -ne $PID) { throw 'Wrong client' }
+                if ($script:failed) { return '{{category}}' }
+                if ($script:started) { return 'Ready' }
             }
             function Start-CarbonDeElevated {
                 if ($script:startedOnce) {

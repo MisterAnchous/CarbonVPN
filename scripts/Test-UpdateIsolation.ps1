@@ -5,7 +5,8 @@ $tokens = $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($source), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
 $allowed = @('Resolve-UpdateDataDirectory', 'Get-DeviceProof', 'Test-ProfileFiles', 'Get-ProfileFileNames', 'Save-ProfileForRollback', 'Restore-PreviousProfile', 'Get-StartupFailure', 'Wait-CarbonStartup')
-$allowed += 'Invoke-ServiceMaintenance', 'Start-CarbonClientDeElevated', 'Get-StartupArguments', 'Test-TreeHashes', 'Test-InstallAcl'
+$script:directoryPins = @{}
+$allowed += 'Protect-UpdateDirectory', 'Copy-VerifiedFiles', 'Invoke-ServiceMaintenance', 'Start-CarbonClientDeElevated', 'Get-StartupArguments', 'Test-TreeHashes', 'Test-InstallAcl'
 foreach ($name in $allowed) {
     $method = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if (-not $method) { throw "Missing $name" }
@@ -77,25 +78,27 @@ function Get-CimInstance($ClassName, $Filter) {
 function Get-NetAdapter($Name, $ErrorAction) { [pscustomobject]@{ Status = 'Up' } }
 function Start-Sleep($Seconds) { }
 # Processes and an adapter can be healthy while the actual window is blank.
+. (Join-Path $PSScriptRoot 'Update-Service.ps1')
 $missing = $null
 try { Wait-CarbonStartup } catch { $missing = $_.Exception.Message }
 if ($missing -ne 'Readiness never detected.') { throw 'Accepted a client that never rendered the UI.' }
 $script:poll = 0
-$ready = [Threading.EventWaitHandle]::new($true, 'ManualReset', "Local\CarbonVPN.Ready.$PID")
-try { Wait-CarbonStartup } finally { $ready.Dispose() }
+# Real pipe peer identity is exercised separately by UpdatePayloadTests.
+function Get-CarbonStartupResult([int]$clientId) {
+    if ($clientId -eq $PID) { return $script:reply }
+}
+$script:reply = 'Ready'
+Wait-CarbonStartup
 if ($script:poll -ne 9) { throw 'Accepted an unrelated or unstable core.' }
-if (Get-StartupFailure $PID) { throw 'Unexpected startup failure without a signal.' }
+if (Get-StartupFailure 'Ready') { throw 'Unexpected startup failure without a signal.' }
 foreach ($category in 'Access', 'Core', 'Blocked', 'App', 'Ui', 'Profiles') {
-    $signal = [Threading.EventWaitHandle]::new($true, 'ManualReset', "Local\CarbonVPN.StartFailed.$PID.$category")
-    try {
-        if (-not (Get-StartupFailure $PID)) { throw "Missed startup failure: $category" }
-        if (Get-StartupFailure ($PID + 1)) { throw 'Failure attributed to another client.' }
-        $script:poll = 0
-        $reason = $null
-        try { Wait-CarbonStartup } catch { $reason = $_.Exception.Message }
-        if ($script:poll -ne 1 -or $reason -ne (Get-StartupFailure $PID)) { throw "Did not fail fast: $category" }
-    } finally { $signal.Dispose() }
-    if (Get-StartupFailure $PID) { throw 'Failure event leaked.' }
+    $script:reply = $category
+    if (-not (Get-StartupFailure $category)) { throw "Missed startup failure: $category" }
+    if (Get-CarbonStartupResult ($PID + 1)) { throw 'Failure attributed to another client.' }
+    $script:poll = 0
+    $reason = $null
+    try { Wait-CarbonStartup } catch { $reason = $_.Exception.Message }
+    if ($script:poll -ne 1 -or $reason -ne (Get-StartupFailure $category)) { throw "Did not fail fast: $category" }
 }
 $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $dataDir = Join-Path $temp ('CarbonVPN-Rollback-' + [Guid]::NewGuid().ToString('N'))
@@ -108,7 +111,18 @@ try {
         [IO.File]::WriteAllText($exe, 'one')
         $manifest = @{ 'test.exe' = (Get-FileHash -LiteralPath $exe).Hash }
         Test-TreeHashes $installDir 'lab'
+        $dest = Join-Path $dataDir 'copy'
+        Copy-VerifiedFiles $installDir $dest
+        Test-TreeHashes $dest 'copy'
+        Assert-UpdateRefusal { [IO.Directory]::Move($installDir, "$installDir-moved") } '.'
+        $junction = Join-Path $dataDir 'alias'
+        [void](New-Item -ItemType Junction -Path $junction -Target $installDir)
+        try {
+            Assert-UpdateRefusal { Protect-UpdateDirectory $junction } 'Unsafe directory link'
+        } finally { [IO.Directory]::Delete($junction) }
         [IO.File]::WriteAllText($exe, 'two')
+        Assert-UpdateRefusal { Copy-VerifiedFiles $installDir $dest } 'Package changed'
+        if ([IO.File]::ReadAllText((Join-Path $dest 'test.exe')) -ne 'one') { throw 'Unexpected stage change.' }
         Assert-UpdateRefusal { Test-TreeHashes $installDir 'lab' } 'SHA-256 не совпадает'
         foreach ($assignment in $ast.FindAll({param($n)
             $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$writeMask'
@@ -232,6 +246,7 @@ try {
     'Startup checks, failure signals, CheckOnly isolation, both profile formats and atomic rollback passed.'
 }
 finally {
+    foreach ($pin in $script:directoryPins.Values) { $pin.Dispose() }
     $resolved = (Resolve-Path -LiteralPath $dataDir).Path
     if ((Split-Path -Parent $resolved) -eq $temp -and (Split-Path -Leaf $resolved) -match '^CarbonVPN-Rollback-[0-9a-f]{32}$') {
         Remove-Item -LiteralPath $resolved -Recurse -Force

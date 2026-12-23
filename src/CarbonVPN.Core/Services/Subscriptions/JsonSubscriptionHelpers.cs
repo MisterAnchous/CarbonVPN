@@ -525,11 +525,19 @@ internal static partial class JsonSubscriptionHelpers
         return found;
     }
 
-    internal static string MakeUniqueName(string? preferred, string fallback, HashSet<string> usedNames)
+    internal sealed class ImportNames
+    {
+        internal readonly HashSet<string> Used = new(StringComparer.Ordinal);
+        internal readonly Dictionary<string, int> Next = new(StringComparer.Ordinal);
+        internal long ExpandedBytes;
+    }
+
+    internal static string MakeUniqueName(string? preferred, string fallback, ImportNames names)
     {
         string baseName = string.IsNullOrWhiteSpace(preferred) ? fallback : preferred.Trim();
         if (baseName.Length > 200) baseName = baseName[..200].Trim();
-        if (baseName.Length == 0 || baseName is "DIRECT" or "REJECT") baseName = fallback;
+        if (baseName.Length == 0 || baseName.Equals("DIRECT", StringComparison.OrdinalIgnoreCase) ||
+            baseName.Equals("REJECT", StringComparison.OrdinalIgnoreCase)) baseName = fallback;
         // Replace control chars with space
         if (baseName.Any(char.IsControl))
         {
@@ -538,11 +546,10 @@ internal static partial class JsonSubscriptionHelpers
         }
 
         string candidate = baseName;
-        int suffix = 2;
-        while (!usedNames.Add(candidate))
-        {
-            candidate = $"{baseName} #{suffix++}";
-        }
+        if (names.Used.Add(candidate)) return candidate;
+        int suffix = names.Next.GetValueOrDefault(baseName, 2);
+        do { candidate = $"{baseName} #{suffix++}"; } while (!names.Used.Add(candidate));
+        names.Next[baseName] = suffix;
         return candidate;
     }
 

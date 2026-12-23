@@ -48,7 +48,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
         DocumentSubscriptionMeta docMeta = new();
         SubscriptionValidationReport report = new() { Format = detected.FormatId };
         List<JsonProxyCandidate> candidates = [];
-        HashSet<string> usedNames = new(StringComparer.Ordinal);
+        ImportNames usedNames = new();
 
         if (root.ValueKind == JsonValueKind.Object)
         {
@@ -128,7 +128,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
         JsonElement configObj,
         string? remarks,
         List<JsonProxyCandidate> candidates,
-        HashSet<string> usedNames,
+        ImportNames usedNames,
         SubscriptionValidationReport report,
         SubscriptionImportLimits limits)
     {
@@ -172,7 +172,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
         List<JsonElement> outbounds,
         string? remarks,
         List<JsonProxyCandidate> candidates,
-        HashSet<string> usedNames,
+        ImportNames usedNames,
         SubscriptionValidationReport report,
         SubscriptionImportLimits limits)
     {
@@ -257,7 +257,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
             }
 
             List<(JsonProxyCandidate Candidate, string? RawDialerTag)> converted =
-                ConvertOutbound(ob, proto, preferredName, tag, usedNames, report);
+                ConvertOutbound(ob, proto, preferredName, tag, usedNames, report, limits);
 
             foreach (var item in converted)
             {
@@ -440,8 +440,8 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
         string proto,
         string? preferredName,
         string tag,
-        HashSet<string> usedNames,
-        SubscriptionValidationReport report)
+        ImportNames usedNames,
+        SubscriptionValidationReport report, SubscriptionImportLimits limits)
     {
         string displayLabel = preferredName ?? (string.IsNullOrEmpty(tag) ? proto : tag);
 
@@ -512,12 +512,19 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
             return [(cand, rawDialer)];
         }
 
-        if (!TryExtractXrayProtocolEntries(proto, settings, out List<(Dictionary<string, object?> Proxy, List<string> Diffs)> entries, out string? protoErr))
+        if (!TryExtractXrayProtocolEntries(proto, settings, limits.MaxNodeCount - usedNames.Used.Count, out List<(Dictionary<string, object?> Proxy, List<string> Diffs)> entries, out string? protoErr))
         {
             report.RecordIncompatibleNode(displayLabel, proto, protoErr ?? "invalid_settings");
             return [];
         }
 
+        // Charge shared fields before copying settings into each user's proxy.
+        long shared = (preferredName?.Length ?? 0) + (hasStreamSettings ? streamSettings.GetRawText().Length : 0L);
+        if ((usedNames.ExpandedBytes += shared * entries.Count) > limits.MaxDecompressedBytes)
+        {
+            report.RecordIncompatibleNode(displayLabel, proto, "expanded_settings_limit");
+            return [];
+        }
         List<(JsonProxyCandidate, string?)> result = [];
         for (int i = 0; i < entries.Count; i++)
         {
@@ -655,7 +662,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
 
     private static bool TryExtractXrayProtocolEntries(
         string proto,
-        JsonElement settings,
+        JsonElement settings, int remaining,
         out List<(Dictionary<string, object?> Proxy, List<string> Diffs)> entries,
         out string? errorCode)
     {
@@ -689,6 +696,11 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                         return false;
                     }
 
+                    if (users.GetArrayLength() > remaining - entries.Count)
+                    {
+                        errorCode = "too_many_users";
+                        return false;
+                    }
                     foreach (JsonElement user in users.EnumerateArray())
                     {
                         if (user.ValueKind != JsonValueKind.Object) continue;
@@ -729,6 +741,11 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                     return false;
                 }
 
+                if (servers.GetArrayLength() > remaining)
+                {
+                    errorCode = "too_many_servers";
+                    return false;
+                }
                 foreach (JsonElement srv in servers.EnumerateArray())
                 {
                     if (srv.ValueKind != JsonValueKind.Object) continue;
@@ -772,6 +789,11 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                     return false;
                 }
 
+                if (servers.GetArrayLength() > remaining)
+                {
+                    errorCode = "too_many_servers";
+                    return false;
+                }
                 foreach (JsonElement srv in servers.EnumerateArray())
                 {
                     if (srv.ValueKind != JsonValueKind.Object) continue;
@@ -828,6 +850,11 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                     return false;
                 }
 
+                if (servers.GetArrayLength() > remaining)
+                {
+                    errorCode = "too_many_servers";
+                    return false;
+                }
                 foreach (JsonElement srv in servers.EnumerateArray())
                 {
                     if (srv.ValueKind != JsonValueKind.Object) continue;
@@ -1650,6 +1677,7 @@ internal sealed class XrayJsonSubscriptionParser : ISubscriptionFormatParser
                 if (dsSec == "tls")
                 {
                     dsMap["tls"] = true;
+                    dsMap["skip-cert-verify"] = false;
                     if (TryGetProp(ds, "tlsSettings", out JsonElement dsTls) && dsTls.ValueKind == JsonValueKind.Object)
                     {
                         if (!TryApplyXrayTlsSettings("vless", dsMap, dsTls, diffs, out errorCode))

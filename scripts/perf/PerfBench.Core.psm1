@@ -1366,6 +1366,10 @@ function Measure-PerfWindowOpenCycles {
     if (-not $AllowWindowInteraction) {
         throw 'Window open/close cycle measurement requires explicit -AllowWindowInteraction switch (safety guard for live VPN sessions).'
     }
+    if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Run window-cycle measurements without elevation.'
+    }
     if (-not (Test-Path -LiteralPath $ClientExePath -PathType Leaf)) {
         throw "Client executable not found at '$ClientExePath'."
     }

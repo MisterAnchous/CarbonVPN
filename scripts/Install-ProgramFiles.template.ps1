@@ -5,7 +5,10 @@
 $ErrorActionPreference = 'Stop'
 $checkOnly = ($env:CVPN_MODE -eq '-CheckOnly')
 $selfPath = $env:CVPN_SELF
-$logPath = Join-Path $env:TEMP $(if ($checkOnly) { 'CarbonVPN-CheckOnly.log' } else { 'CarbonVPN-Install.log' })
+$logPath = Join-Path $env:TEMP ("CarbonVPN-" + [guid]::NewGuid().ToString('N') + ".log")
+$logWriter = [IO.StreamWriter]::new([IO.File]::Open($logPath, 'CreateNew', 'Write', 'Read'), [Text.Encoding]::UTF8)
+$logWriter.AutoFlush = $true
+$script:directoryPins = @{}
 $installDir = Join-Path $env:ProgramFiles 'CarbonVPN'
 $newExe = Join-Path $installDir 'CarbonVPN.exe'
 $newCore = Join-Path $installDir 'runtime\mihomo.exe'
@@ -20,7 +23,7 @@ $script:serviceWasInstalled = $false
 function Log([string]$m) {
     $line = '{0:HH:mm:ss} {1}' -f (Get-Date), $m
     Write-Host $line
-    Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
+    $logWriter.WriteLine($line)
 }
 function Step([string]$name) { $script:step = $name; Log "=== $name" }
 
@@ -42,6 +45,57 @@ $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 
 function Get-Sid($identity) {
     try { return $identity.Translate([Security.Principal.SecurityIdentifier]) } catch { return $identity }
+}
+
+# Hold each component from the volume down until commit or rollback finishes.
+function Protect-UpdateDirectory([string]$path) {
+    if (-not ('CarbonDirectoryPin' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class CarbonDirectoryPin {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr attr, uint mode, uint flags, IntPtr template);
+    public static SafeFileHandle Open(string path) {
+        // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, no delete sharing, OPEN_REPARSE_POINT | BACKUP_SEMANTICS
+        var h = CreateFile(path, 129, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            var flags = File.GetAttributes(path);
+            if ((flags & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                throw new IOException("Unsafe directory link");
+            return h;
+        } catch { h.Dispose(); throw; }
+    }
+}
+"@
+    }
+    $dir = [IO.DirectoryInfo]::new([IO.Path]::GetFullPath($path))
+    if ($dir.FullName -notmatch '^[A-Za-z]:\\') { throw 'Expected a local directory.' }
+    if ($script:directoryPins.ContainsKey($dir.FullName)) { return }
+    if ($dir.Parent) { Protect-UpdateDirectory $dir.Parent.FullName }
+    $script:directoryPins[$dir.FullName] = [CarbonDirectoryPin]::Open($dir.FullName)
+}
+
+function Copy-VerifiedFiles([string]$source, [string]$destination) {
+    foreach ($rel in $manifest.Keys) {
+        if ($rel -notmatch '^[a-zA-Z0-9._ -]+(\\[a-zA-Z0-9._ -]+)*$' -or
+            ($rel.Split('\') | Where-Object { $_ -match '[. ]$' })) { throw 'Invalid package path.' }
+        $file = [IO.Path]::Combine($source, $rel)
+        Protect-UpdateDirectory ([IO.Path]::GetDirectoryName($file))
+        if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked package file.' }
+        $inputFile = [IO.File]::Open($file, 'Open', 'Read', 'Read')
+        try {
+            if ((Get-FileHash -InputStream $inputFile -Algorithm SHA256).Hash -ne $manifest[$rel]) { throw 'Package changed.' }
+            $inputFile.Position = 0
+            $target = [IO.Path]::Combine($destination, $rel)
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            $out = [IO.File]::Open($target, 'CreateNew', 'Write', 'None')
+            try { $inputFile.CopyTo($out) } finally { $out.Dispose() }
+        } finally { $inputFile.Dispose() }
+    }
 }
 
 function Test-TreeHashes([string]$dir, [string]$label) {
@@ -206,6 +260,9 @@ function Get-ProfileFileNames {
 
 function Save-ProfileForRollback {
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
+    Protect-UpdateDirectory $dataDir
+    $profilesDir = Join-Path $dataDir 'profiles'
+    if ([IO.Directory]::Exists($profilesDir)) { Protect-UpdateDirectory $profilesDir }
     $lease = [IO.File]::Open((Join-Path $dataDir 'config.json.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
     try {
         $snapshot = [ordered]@{}
@@ -224,6 +281,9 @@ function Save-ProfileForRollback {
 function Restore-PreviousProfile {
     if ($checkOnly) { throw 'Запрещено в режиме проверки.' }
     if (-not $script:previousProfile) { return }
+    Protect-UpdateDirectory $dataDir
+    $profilesDir = Join-Path $dataDir 'profiles'
+    if ([IO.Directory]::Exists($profilesDir)) { Protect-UpdateDirectory $profilesDir }
     $lease = [IO.File]::Open((Join-Path $dataDir 'config.json.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
     $changes = [Collections.Generic.List[object]]::new()
     $committed = $false
@@ -243,6 +303,7 @@ function Restore-PreviousProfile {
             }
             $parent = Split-Path -Parent $path
             [void][IO.Directory]::CreateDirectory($parent)
+            Protect-UpdateDirectory $parent
             $tmp = Join-Path $parent ('cvpn-' + [Guid]::NewGuid().ToString('N') + '.tmp')
             $row = [pscustomobject]@{ Path=$path; Rel=$rel; Tmp=$tmp; Undo="$tmp.undo"; Handle=$null; Moved=$false; Replaced=$false }
             $changes.Add($row)
@@ -324,7 +385,7 @@ function Start-CarbonClientDeElevated([string]$exe, [string]$workDir, [string[]]
     throw 'Не удалось запустить CarbonVPN без повышения прав через планировщик или Explorer.'
 }
 
-function Get-StartupFailure([int]$clientId) {
+function Get-StartupFailure([string]$kind) {
     # A ready signal supplements the independent OS checks below.
     $reasons = @{
         Access = 'Клиенту отказано в доступе или не удалось подтвердить подлинность службы CarbonVPN.'
@@ -334,14 +395,7 @@ function Get-StartupFailure([int]$clientId) {
         Ui = 'Интерфейс CarbonVPN не загрузился.'
         Profiles = 'Не удалось подтвердить сохранность подписок CarbonVPN.'
     }
-    foreach ($key in $reasons.Keys) {
-        $signal = $null
-        $name = "Local\CarbonVPN.StartFailed.$clientId.$key"
-        if ([Threading.EventWaitHandle]::TryOpenExisting($name, [ref]$signal)) {
-            try { if ($signal.WaitOne(0)) { return $reasons[$key] } }
-            finally { $signal.Dispose() }
-        }
-    }
+    if ($kind) { return $reasons[$kind] }
 }
 
 function Wait-CarbonStartup {
@@ -353,13 +407,10 @@ function Wait-CarbonStartup {
         $app = @(Get-CimInstance Win32_Process -Filter "Name='CarbonVPN.exe'" | Where-Object { $_.ExecutablePath -ieq $newExe })
         $ready = $false
         foreach ($client in $app) {
-            $failure = Get-StartupFailure $client.ProcessId
+            $kind = Get-CarbonStartupResult $client.ProcessId
+            $failure = Get-StartupFailure $kind
             if ($failure) { throw $failure }
-            $signal = $null
-            if ([Threading.EventWaitHandle]::TryOpenExisting("Local\CarbonVPN.Ready.$($client.ProcessId)", [ref]$signal)) {
-                try { $ready = $ready -or $signal.WaitOne(0) }
-                finally { $signal.Dispose() }
-            }
+            if ($kind -eq 'Ready') { $ready = $true }
         }
         $core = @(Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" | Where-Object {
             $_.ExecutablePath -ieq $newCore -and $_.SessionId -eq 0 -and $svc -and $_.ParentProcessId -eq $svc.ProcessId
@@ -471,6 +522,8 @@ function Restore-Switch {
     $shell = New-Object -ComObject WScript.Shell
     foreach ($b in $script:shortcutBackups) {
         try {
+            Protect-UpdateDirectory ([IO.Path]::GetDirectoryName($b.Path))
+            if ([IO.File]::GetAttributes($b.Path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe shortcut.' }
             $s = $shell.CreateShortcut($b.Path); $s.TargetPath = $b.Target; $s.Arguments = $b.Args
             $s.WorkingDirectory = $b.WorkDir; $s.IconLocation = $b.Icon; $s.Save()
             Log "Откат ярлыка: $($b.Path)"
@@ -479,7 +532,7 @@ function Restore-Switch {
 }
 
 try {
-    Set-Content -LiteralPath $logPath -Value "CarbonVPN install $(Get-Date -Format s) mode=$($env:CVPN_MODE)" -Encoding UTF8
+    Log "Журнал установки $logPath"
 
     Step '1. Проверка сборки (SHA-256)'
     if (-not $sourceDir -or $manifest.Count -eq 0) { throw 'В батнике нет манифеста сборки.' }
@@ -560,13 +613,11 @@ try {
         if ($other.ExecutablePath -notin $allowed) { throw 'Обнаружена посторонняя копия VPN. Обновление отменено.' }
     }
     $icaclsExe = Join-Path $env:SystemRoot 'System32\icacls.exe'
-    $robocopyExe = Join-Path $env:SystemRoot 'System32\robocopy.exe'
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
     & $icaclsExe $installDir /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
     & $icaclsExe $installDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls (корень) завершился с кодом $LASTEXITCODE" }
-    & $robocopyExe $sourceDir $installDir /MIR /COPY:D /DCOPY:D /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | ForEach-Object { if ($_.Trim()) { Log $_ } }
-    if ($LASTEXITCODE -ge 8) { throw "robocopy завершился с кодом $LASTEXITCODE" }
+    Copy-VerifiedFiles $sourceDir $installDir
     & $icaclsExe "$installDir\*" /reset /T /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset завершился с кодом $LASTEXITCODE" }
     & $icaclsExe $installDir /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
@@ -595,7 +646,6 @@ try {
     Step '6. Проверка автозапуска и ярлыков'
     if ($task -and ($previousExe -ine $newExe -or $task.Principal.RunLevel -ne 'Limited')) {
         $script:taskBackupXml = Export-ScheduledTask -TaskPath '\' -TaskName $taskName
-        Set-Content -LiteralPath (Join-Path $env:TEMP 'CarbonVPN-Task-backup.xml') -Value $script:taskBackupXml -Encoding Unicode
         $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName
         $task.Actions[0].Execute = $newExe
         $task.Actions[0].WorkingDirectory = $installDir
@@ -611,6 +661,8 @@ try {
     if ($previousExe -ine $newExe) {
         $shell = New-Object -ComObject WScript.Shell
         foreach ($s in $shortcuts) {
+            Protect-UpdateDirectory ([IO.Path]::GetDirectoryName($s.Path))
+            if ([IO.File]::GetAttributes($s.Path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe shortcut.' }
             $script:shortcutBackups += $s
             $l = $shell.CreateShortcut($s.Path)
             $l.TargetPath = $newExe; $l.WorkingDirectory = $installDir; $l.IconLocation = "$newExe,0"; $l.Save()
@@ -673,4 +725,8 @@ catch {
     Write-Host "Установка остановлена на шаге: $($script:step)" -ForegroundColor Red
     Write-Host "Журнал: $logPath" -ForegroundColor Red
     exit 1
+}
+finally {
+    foreach ($pin in $script:directoryPins.Values) { $pin.Dispose() }
+    $logWriter.Dispose()
 }

@@ -87,6 +87,9 @@ public sealed class UpdateLifecycleTests
         foreach (var script in new[] { installer, portable })
         {
             Assert.Contains("CarbonVPN.Ready.", script);
+            Assert.Contains("GetNamedPipeServerProcessId", script);
+            Assert.Contains("Get-CarbonStartupResult $client.Id", script);
+            Assert.DoesNotContain("EventWaitHandle", script);
             Assert.Contains("rollback-backup", script);
             Assert.Contains("Confirm-Tree $installDir $saved", script);
             Assert.Contains("Read-CarbonPayload -Root $installDir", script);

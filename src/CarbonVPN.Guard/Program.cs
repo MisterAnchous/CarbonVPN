@@ -38,31 +38,38 @@ internal static class Program
                 return 0;
             }
 
-            using var mutex = new Mutex(false, @"Global\CarbonVPN.Guard.Maintenance.v1");
-            bool acquired;
-            try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(15)); }
-            catch (AbandonedMutexException) { acquired = true; }
-            if (!acquired) return 170;
-            try
+            using var maintenanceLock = AcquireMaintenanceLock();
+            if (maintenanceLock == null) return 170;
+            var maintenance = new GuardMaintenance(new WindowsGuardMaintenanceOps());
+            switch (args[0])
             {
-                var maintenance = new GuardMaintenance(new WindowsGuardMaintenanceOps());
-                switch (args[0])
-                {
-                    case "--install-service": maintenance.InstallService(); break;
-                    case "--enable": maintenance.EnableGuard(); break;
-                    case "--disable-guard": maintenance.DisableGuardKeepService(); break;
-                    case "--unlock": maintenance.TearDownAll(removeWorkRoot: false); break;
-                    case "--uninstall": maintenance.TearDownAll(removeWorkRoot: true); break;
-                    case "--prepare-update": maintenance.PrepareUpdate(); break;
-                    case "--resume": maintenance.ResumeService(); break;
-                    default: return 87;
-                }
-                return 0;
+                case "--install-service": maintenance.InstallService(); break;
+                case "--enable": maintenance.EnableGuard(); break;
+                case "--disable-guard": maintenance.DisableGuardKeepService(); break;
+                case "--unlock": maintenance.TearDownAll(removeWorkRoot: false); break;
+                case "--uninstall": maintenance.TearDownAll(removeWorkRoot: true); break;
+                case "--prepare-update": maintenance.PrepareUpdate(); break;
+                case "--resume": maintenance.ResumeService(); break;
+                default: return 87;
             }
-            finally { mutex.ReleaseMutex(); }
+            return 0;
         }
         catch (Win32Exception ex) { return ex.NativeErrorCode == 0 ? 1 : ex.NativeErrorCode; }
         catch { return 1; }
+    }
+
+    // Program Files is machine-wide and not writable by ordinary users.
+    private static FileStream? AcquireMaintenanceLock()
+    {
+        string path = Path.Combine(Path.GetDirectoryName(GuardProtocol.Root)!, "CarbonVPN.Guard.maintenance.lock");
+        long deadline = Environment.TickCount64 + 15000;
+        while (Environment.TickCount64 < deadline)
+        {
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose); }
+            catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33) { Thread.Sleep(150); }
+            catch (UnauthorizedAccessException) when (File.Exists(path)) { Thread.Sleep(150); }
+        }
+        return null;
     }
 
     internal static bool TrustedInstall()
@@ -281,11 +288,24 @@ internal static class Program
         }
     }
 
+    private static bool TrustedWorkPath(string directory)
+    {
+        string root = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return false;
+        foreach (var path in new[] { Path.Combine(root, "CarbonVPN"), directory })
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
+                !CorePipeSecurity.IsProtectedDirectorySecurityTrusted(new DirectoryInfo(path).GetAccessControl(), out _))
+                return false;
+        }
+        return true;
+    }
+
     private static void TryDeleteConfigArtifacts(string directory)
     {
         try
         {
-            if (!Directory.Exists(directory)) return;
+            if (!TrustedWorkPath(directory)) return;
             string configPath = Path.Combine(directory, "config.yaml");
             if (File.Exists(configPath)) File.Delete(configPath);
             foreach (string tmp in Directory.GetFiles(directory, "config.yaml.tmp.*"))
@@ -303,7 +323,7 @@ internal static class Program
     {
         try
         {
-            if (Directory.Exists(directory))
+            if (TrustedWorkPath(directory))
             {
                 Directory.Delete(directory, recursive: true);
             }

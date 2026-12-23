@@ -23,10 +23,15 @@ async def serve(reader, writer):
         while msg := await reader.readline():
             healthy = not any(start <= clock() < end for start, end in WINDOWS)
             writer.write(b"204\n" if msg == b"check\n" and healthy else b"503\n" if msg == b"check\n" else msg)
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=2)
+    except (asyncio.TimeoutError, ConnectionError):
+        writer.transport.abort()
     finally:
         writer.close()
-        await writer.wait_closed()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout=1)
+        except (asyncio.TimeoutError, ConnectionError):
+            writer.transport.abort()
 
 
 async def exercise(port, interval):

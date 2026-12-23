@@ -367,22 +367,12 @@ public sealed partial class AppUpdateService
                 do {
                     foreach ($client in @(Get-Process -Name CarbonVPN -ErrorAction SilentlyContinue)) {
                         if ($client.Path -ine $exePath -or $client.SessionId -ne (Get-Process -Id $PID).SessionId) { continue }
-                        foreach ($kind in 'App','Ui','Profiles','Blocked','Access','Core') {
-                            $failedEvent = $null
-                            if ([Threading.EventWaitHandle]::TryOpenExisting("Local\CarbonVPN.StartFailed.$($client.Id).$kind", [ref]$failedEvent)) {
-                                try { if ($failedEvent.WaitOne(0)) { throw "Updated client failed: $kind" } }
-                                finally { $failedEvent.Dispose() }
-                            }
+                        $kind = Get-CarbonStartupResult $client.Id
+                        if ($kind -eq 'Ready') {
+                            if ($hadService -and (Get-Service 'CarbonVPNGuard').Status -ne 'Running') { throw 'Service unavailable.' }
+                            return
                         }
-                        $event = $null
-                        if ([Threading.EventWaitHandle]::TryOpenExisting("Local\CarbonVPN.Ready.$($client.Id)", [ref]$event)) {
-                            try {
-                                if ($event.WaitOne(0)) {
-                                    if ($hadService -and (Get-Service 'CarbonVPNGuard').Status -ne 'Running') { throw 'Service unavailable.' }
-                                    return
-                                }
-                            } finally { $event.Dispose() }
-                        }
+                        if ($kind) { throw "Updated client failed: $kind" }
                     }
                     Start-Sleep -Milliseconds 400
                 } while ((Get-Date) -lt $deadline)

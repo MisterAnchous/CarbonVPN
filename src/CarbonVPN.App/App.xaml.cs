@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -50,6 +51,8 @@ public partial class App : System.Windows.Application
     private EventWaitHandle? _showWindowEvent;
     private EventWaitHandle? _startupFailure;
     private EventWaitHandle? _updateReady;
+    private bool _reportUpdate;
+    private int _startupResult;
     private VpnController? _controller;
     internal DiagnosticReports? Reports { get; private set; }
     private WindowLifecycleManager? _windowLifecycle;
@@ -163,6 +166,7 @@ public partial class App : System.Windows.Application
             bool afterUpdate = !options.Preview && e.Args.Contains("--after-update", StringComparer.OrdinalIgnoreCase);
             bool afterRollback = !afterUpdate && !options.Preview && options.ParentPid > 0 &&
                 e.Args.Contains("--after-rollback", StringComparer.OrdinalIgnoreCase);
+            _reportUpdate = afterUpdate;
             if (afterUpdate)
                 await VerifyPackageAsync();
 
@@ -297,9 +301,18 @@ public partial class App : System.Windows.Application
                 // Even a tray launch must pass the normal WebView and startup checks.
                 if (automaticStart && _controller.ReturnToTrayAfterUpdate)
                     _windowLifecycle.HideWindowToTray();
-                _updateReady = new EventWaitHandle(true, EventResetMode.ManualReset,
-                    $@"Local\CarbonVPN.Ready.{Environment.ProcessId}");
                 _controller.ResumeMaintenance();
+                ReportStartup(1);
+                try
+                {
+                    // Previous updaters can only observe the legacy event.
+                    _updateReady = new EventWaitHandle(true, EventResetMode.ManualReset,
+                        $@"Local\CarbonVPN.Ready.{Environment.ProcessId}");
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException)
+                {
+                    // A legacy event collision must not abort a verified startup.
+                }
                 // A scheduled handoff returns before the original tray exists.
                 // Claim this boot only after the new copy is accepted.
                 if (automaticStart) _ = RemindAtLogonAsync(_controller, _shutdownCts.Token);
@@ -1033,8 +1046,34 @@ public partial class App : System.Windows.Application
 
     // Let the updater roll back promptly even if a failed launch leaves the tray
     // running. Only fixed failure categories cross the integrity boundary.
+    private void ReportStartup(byte result)
+    {
+        if (!_reportUpdate || Interlocked.CompareExchange(ref _startupResult, result, 0) != 0) return;
+        ObserveFaultedTask(ServeStartupResultAsync(result, _shutdownCts.Token));
+    }
+
+    internal static async Task ServeStartupResultAsync(byte result, CancellationToken shutdown)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
+        limit.CancelAfter(TimeSpan.FromSeconds(100));
+        try
+        {
+            while (!limit.IsCancellationRequested)
+            {
+                using var server = new NamedPipeServerStream($"CarbonVPN.Ready.{Environment.ProcessId}",
+                    PipeDirection.Out, 2, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                await server.WaitForConnectionAsync(limit.Token).ConfigureAwait(false);
+                try { await server.WriteAsync(new byte[] { result }, limit.Token).ConfigureAwait(false); }
+                catch (IOException) { }
+                await Task.Delay(100, limit.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (limit.IsCancellationRequested) { }
+    }
+
     private void SignalStartupFailure(string category)
     {
+        ReportStartup(category switch { "Ui" => 2, "Profiles" => 3, "Blocked" => 4, "Access" => 5, "Core" => 6, _ => 7 });
         try
         {
             _startupFailure ??= new EventWaitHandle(true, EventResetMode.ManualReset,

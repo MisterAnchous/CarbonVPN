@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex,nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-LLQETjKOLw0zgjYi+YMwoaxtLnBI1HsVsmESrawmMAE='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-pTgh5NCjlB+/TbdbE/vs3qVjJ4zmPmorZzhd3jamom8='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
   <!-- Empty means the page's own HTTPS origin. Set this only if the panel uses another HTTPS origin. -->
   <meta name="subscription-origin" content="">
   <title>CarbonVPN · Windows</title>
@@ -216,7 +216,7 @@
         if (window.qrcode) return draw();
         const script = document.createElement('script');
         script.src = './qrcode.js';
-        script.integrity = 'sha384-YAZfaAVOxPq3CFo4ji+i/2uj6XLh7cIuhQFS+mHIqwkQaj7SBL9fypTN/0dkytfw';
+        script.integrity = 'sha384-7IPyC4jmO10ffa742Y7NI5lM6aIUbcaJR0KtgTTXZk9/G9Cq8kgS+ut3d3XYQA1U';
         $('qrBtn').disabled = true;
         script.onload = () => { $('qrBtn').disabled = false; draw(); };
         script.onerror = () => { $('qrBtn').disabled = false; message = 'failed'; render(); };

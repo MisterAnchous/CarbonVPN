@@ -38,7 +38,7 @@ if (-not $Upstream) {
 $Upstream = (Resolve-Path -LiteralPath $Upstream).Path
 
 $targetRevision = if ($CandidateCommit) { $CandidateCommit } else { $pinnedRevision }
-$actualHead = (git -C $Upstream rev-parse HEAD).Trim()
+$actualHead = (git --no-replace-objects -C $Upstream rev-parse HEAD).Trim()
 Assert-ToolResult 'git rev-parse HEAD'
 
 if (-not $AllowCandidateUpstream -and -not $CandidateCommit) {
@@ -47,7 +47,7 @@ if (-not $AllowCandidateUpstream -and -not $CandidateCommit) {
     }
 }
 elseif ($CandidateCommit) {
-    $resolvedCandidate = (git -C $Upstream rev-parse --verify "$CandidateCommit^{commit}").Trim()
+    $resolvedCandidate = (git --no-replace-objects -C $Upstream rev-parse --verify "$CandidateCommit^{commit}").Trim()
     Assert-ToolResult "git rev-parse $CandidateCommit"
     $targetRevision = $resolvedCandidate
 }
@@ -65,7 +65,7 @@ $env:GOTOOLCHAIN = 'local'
 
 Push-Location $src
 try {
-    git -c core.autocrlf=false -C $Upstream archive --format=tar --output="$src\original.tar" $targetRevision
+    git --no-replace-objects -c core.autocrlf=false -C $Upstream archive --format=tar --output="$src\original.tar" $targetRevision
     Assert-ToolResult 'git archive'
     tar.exe -xf original.tar
     Assert-ToolResult 'tar'
