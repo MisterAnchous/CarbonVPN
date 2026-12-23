@@ -271,10 +271,14 @@ public sealed class VpsLoopbackTests
             await controller.SelectMainCountryAsync("NL", ct: token);
             Assert.Equal("REJECT", await api.SelectorAsync("MAIN-VPN", token));
             // Explicitly allowing that subscription restores the ordinary selector.
-            await controller.SetMainRecoveryAsync(new() { ProfileIds = [alternate.Profile.Id] }, token);
+            var restored = await controller.SetMainRecoveryAsync(new() { ProfileIds = [alternate.Profile.Id] }, token);
+            Assert.False(restored.MainConfirmed);
             Assert.Equal("COUNTRY_NL", await api.SelectorAsync("MAIN-VPN", token));
             Assert.Null(store.Load().MainPinnedServer);
-            Assert.DoesNotContain(controller.GetSnapshot().RouteHealth, h => h.Group == "MAIN-VPN");
+            // Verify-only monitoring can already publish MAIN-VPN as checking, never verified or restricted.
+            Assert.DoesNotContain(controller.GetSnapshot().RouteHealth,
+                h => h.Group == "MAIN-VPN" && (h.State == "verified" || h.Restricted));
+            Assert.False(controller.GetSnapshot().MainConfirmed);
             await controller.SelectMainCountryAsync("NL", alternate.Nodes.Single().Name, token);
             Assert.Equal(alternate.Nodes.Single().Name, await api.SelectorAsync("MAIN-VPN", token));
         }
