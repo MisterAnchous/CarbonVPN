@@ -12,12 +12,23 @@ internal static class ZapretBundle
     internal const int ArchiveSize = 9988318;
     internal const int MaxFile = 6_000_000;
     internal const int Video = 1, Voice = 2, Alternate = 4;
+    // Bits 3..14 are the signed host exclusions. These two flags select only
+    // fixed YouTube strategies and never grant consent for another service.
+    internal const int VideoProfileShift = 15;
+    internal const int VideoOverlap = 1 << VideoProfileShift, VideoCombined = 2 << VideoProfileShift;
+    internal const int VideoProfileMask = VideoOverlap | VideoCombined;
     internal static bool ValidChoice(int mode) => mode is 1 or 2 or 3 or 5 or 6 or 7;
     // Bits above the strategy are exclusions, never arbitrary host names.
     // Keep youtube.com and discord.com for the two reachability checks.
-    internal static bool ValidMode(int mode) => ValidChoice(mode & 7) && (mode >> 3) >= 0 &&
-        (mode >> 3) < 1 << (VideoHosts.Length + VoiceHosts.Length) &&
-        ((mode >> 3) & (1 | (1 << VideoHosts.Length))) == 0;
+    internal static bool ValidMode(int mode)
+    {
+        int profile = mode & VideoProfileMask;
+        int excluded = (mode & ~VideoProfileMask) >> 3;
+        return ValidChoice(mode & 7) && profile != VideoProfileMask &&
+            (profile == 0 || (mode & Video) != 0) &&
+            (uint)excluded < 1u << (VideoHosts.Length + VoiceHosts.Length) &&
+            (excluded & (1 | (1 << VideoHosts.Length))) == 0;
+    }
     internal static readonly string[] VideoHosts = ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtubei.googleapis.com", "youtube-nocookie.com"];
     internal static readonly string[] VoiceHosts = ["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discordcdn.com"];
     internal static readonly string[] VoiceApps = ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"];
@@ -77,10 +88,33 @@ internal static class ZapretBundle
             "--lua-init=@zapret-lib.lua", "--lua-init=@zapret-antidpi.lua"
         ];
         if (voice) args.Add("--applist=voice:" + string.Join(',', VoiceApps));
+        const string split = "multisplit:pos=1,midsld";
+        // Pinned 1.0.9 includes a 680-byte TLS record.
+        const string overlap = "multisplit:pos=1:seqovl=680:seqovl_pattern=fake_default_tls";
+        void AddTls(string domains, string strategy, bool combined = false)
+        {
+            args.AddRange(["--filter-tcp=443", "--hostlist-domains=" + domains, "--payload=tls_client_hello"]);
+            if (combined) args.Add("--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=3");
+            args.AddRange(["--lua-desync=" + strategy, "--new"]);
+        }
+        bool alternate = (mode & Alternate) != 0;
+        int videoProfile = mode & VideoProfileMask;
+        if (!alternate && videoProfile == 0)
+            AddTls(hosts, split);
+        else
+        {
+            if ((mode & Video) != 0)
+                AddTls(string.Join(',', Hosts(mode & ~Voice)), videoProfile switch
+                {
+                    VideoOverlap => overlap,
+                    VideoCombined => split,
+                    _ => "multidisorder:pos=2"
+                }, videoProfile == VideoCombined);
+            if (voice)
+                AddTls(string.Join(',', Hosts(mode & ~Video)), alternate ? overlap : split);
+        }
         args.AddRange([
-            "--filter-tcp=443", "--hostlist-domains=" + hosts, "--payload=tls_client_hello",
-            (mode & Alternate) == 0 ? "--lua-desync=multisplit:pos=1,midsld" : "--lua-desync=multidisorder:pos=2",
-            "--new", "--filter-udp=443", "--hostlist-domains=" + hosts, "--payload=quic_initial",
+            "--filter-udp=443", "--hostlist-domains=" + hosts, "--payload=quic_initial",
             "--lua-desync=fake:blob=fake_default_quic:repeats=3"
         ]);
         if (voice)

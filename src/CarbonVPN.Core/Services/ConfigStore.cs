@@ -781,6 +781,7 @@ public sealed class ConfigStore
         if (!RecoveryPolicy.Valid(config.MainRecovery) || config.Tunnels.Any(t => !RecoveryPolicy.Valid(t.Recovery)))
             throw new InvalidDataException(AppLocalization.T("recovery.invalid"));
         if (config.ZapretPendingAction is not (null or "disable" or "remove") ||
+            config.ZapretVideoProfile > 2 ||
             config.ZapretPreference != 0 && !CarbonVPN.Protection.ZapretBundle.ValidChoice(config.ZapretPreference))
             throw new InvalidDataException(AppLocalization.T("config.readFailed"));
     }

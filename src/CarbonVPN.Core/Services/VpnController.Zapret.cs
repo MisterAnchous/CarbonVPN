@@ -17,11 +17,16 @@ public sealed partial class VpnController
         ? TestZapret ?? throw new InvalidOperationException()
         : !IsPreviewMode ? _zapretService : throw new InvalidOperationException();
 
+    private int ZapretConflicts() => ZapretAccess.Conflicts(_config, standalone:
+        !IsCoreEffectivelyRunning && !_core.IsSystemProxyApplied && !Starting && !WaitingForNetwork);
+
+    private int EffectiveZapretMode(int choice) => ZapretAccess.EffectiveMode(_config, choice, ZapretConflicts());
+
     private ZapretStatus GetZapretStatus(bool available)
     {
         var view = _zapretView;
         bool usable = IsSelfTestMode ? TestZapret != null : !IsPreviewMode && available;
-        int conflicts = ZapretAccess.Conflicts(_config);
+        int conflicts = ZapretConflicts();
         int running = ZapretAccess.EffectiveMode(_config, _config.RunningZapret, conflicts) & 7;
         string state = _config.GuardEnabled ? "guard" : !usable ? "unavailable" :
             running == 0 && view.State == "running" ? "stopped" : view.State;
@@ -132,7 +137,7 @@ public sealed partial class VpnController
                     try { await RevokeZapretRoutesAsync().ConfigureAwait(false); }
                     finally { await StopZapretAsync(action == "remove", ct).ConfigureAwait(false); }
                 }
-                SaveSetting(c => { c.ZapretPreference = 0; c.ZapretPendingAction = null; });
+                SaveSetting(c => { c.ZapretPreference = 0; c.ZapretVideoProfile = 0; c.ZapretPendingAction = null; });
                 _zapretView = new("off", action != "remove" && _zapretView.Installed, Revision: _zapretView.Revision);
                 return;
             }
@@ -162,7 +167,14 @@ public sealed partial class VpnController
                     "test" => original,
                     _ => preset?.Select(change.Mode, action == "auto") ?? change.Mode
                 };
-                if (ZapretAccess.EffectiveMode(_config, choice) == 0)
+                // A saved choice must not opt a newly tunnelled site into standalone
+                // access during startup. Only an explicit selection can do that.
+                if (action == "resume")
+                {
+                    if ((choice & ZapretBundle.Video) != 0) choice |= _config.ZapretVideoProfile << ZapretBundle.VideoProfileShift;
+                    choice = ZapretAccess.EffectiveMode(_config, choice);
+                }
+                if (EffectiveZapretMode(choice) == 0)
                 {
                     _zapretView = _zapretView with { State = "conflict" };
                     return;
@@ -185,10 +197,18 @@ public sealed partial class VpnController
         bool settled = false;
         try
         {
-            int attempts = action == "auto" ? 2 : 1;
+            int attempts = action != "auto" ? 1 : (choice & ZapretBundle.Video) != 0 ? 4 : 2;
+            int voiceChoice = choice & ZapretBundle.Alternate;
             for (int i = 0; i < attempts; i++)
             {
-                int candidate = i == 0 ? choice : choice ^ ZapretBundle.Alternate;
+                // Both new profiles leave the last verified Discord strategy in place.
+                int candidate = i switch
+                {
+                    0 => choice,
+                    1 => choice ^ ZapretBundle.Alternate,
+                    _ => (choice & ~ZapretBundle.Alternate) | voiceChoice |
+                        (i == 2 ? ZapretBundle.VideoOverlap : ZapretBundle.VideoCombined)
+                };
                 int effective = await SwitchZapretAsync(candidate, ct).ConfigureAwait(false);
                 bool? video = null, voice = null;
                 if (action is "test" or "auto")
@@ -196,7 +216,12 @@ public sealed partial class VpnController
                     _zapretView = _zapretView with { State = "testing", Video = null, Voice = null };
                     NotifyStateChanged();
                     (video, voice) = await ZapretService.TestAsync(effective, GetRunningMixedPortOrNull(), ct).ConfigureAwait(false);
-                    if (action == "auto" && (video == false || voice == false)) continue;
+                    if (action == "auto" && (video == false || voice == false))
+                    {
+                        if (voice == true) voiceChoice = candidate & ZapretBundle.Alternate;
+                        if (i >= 1 && video == null) break;
+                        continue;
+                    }
                 }
 
                 await _opLock.WaitAsync(ct).ConfigureAwait(false);
@@ -204,9 +229,13 @@ public sealed partial class VpnController
                 {
                     var status = await ZapretService.CommandAsync(CoreCommand.ZapretStatus, 0, ct).ConfigureAwait(false);
                     if (!status.Installed || status.Mode != effective || _config.RunningZapret != effective ||
-                        ZapretAccess.EffectiveMode(_config, candidate) != effective) throw new InvalidOperationException();
+                        EffectiveZapretMode(candidate) != effective) throw new InvalidOperationException();
                     ct.ThrowIfCancellationRequested();
-                    if (action is "enable" or "auto") SaveSetting(c => c.ZapretPreference = candidate & 7);
+                    if (action is "enable" or "auto") SaveSetting(c =>
+                    {
+                        c.ZapretPreference = candidate & 7;
+                        c.ZapretVideoProfile = (byte)((effective & ZapretBundle.VideoProfileMask) >> ZapretBundle.VideoProfileShift);
+                    });
                     _zapretView = new("running", true, video, voice, _zapretView.Revision);
                     settled = true;
                     if (!IsSelfTestMode && (_zapretWatch == null || _zapretWatch.IsCompleted))
@@ -256,7 +285,7 @@ public sealed partial class VpnController
         await _opLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            int target = ZapretAccess.EffectiveMode(_config, desired);
+            int target = EffectiveZapretMode(desired);
             if (!rollback && target == 0) throw new InvalidOperationException();
             if (target != _config.RunningZapret) await RevokeZapretRoutesAsync().ConfigureAwait(false);
             var active = await ZapretService.CommandAsync(CoreCommand.ZapretStatus, 0, ct).ConfigureAwait(false);
@@ -303,7 +332,7 @@ public sealed partial class VpnController
     private async Task CheckZapretAsync(bool manual, CancellationToken ct)
     {
         int expected = _config.RunningZapret;
-        int permitted = ZapretAccess.EffectiveMode(_config, expected);
+        int permitted = EffectiveZapretMode(expected);
         try
         {
             var status = await ZapretService.CommandAsync(CoreCommand.ZapretStatus, 0, ct).ConfigureAwait(false);

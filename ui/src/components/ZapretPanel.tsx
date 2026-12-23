@@ -26,7 +26,8 @@ export function ZapretPanel({ state, update, openTunnels }: { openTunnels: () =>
   const [checking, setChecking] = useState(bridge.isNativeHost);
   const [retry, setRetry] = useState(0);
   const conflicts = view?.conflicts ?? 0;
-  const running = view?.running ?? 0;
+  // Only the two service bits belong to the picker. The strategy is internal.
+  const running = (view?.running ?? 0) & 3;
   const vpn = connection(state);
   const usable = picked & ~conflicts;
   const blocked = (conflicts & 3) === 3;

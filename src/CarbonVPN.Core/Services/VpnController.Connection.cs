@@ -169,6 +169,10 @@ public sealed partial class VpnController
             await _subscriptions.EnsureNodesLoadedForStartAsync(ct).ConfigureAwait(false);
 
             ct.ThrowIfCancellationRequested();
+            // Starting already reserves enabled tunnels. Narrow standalone zapret
+            // under the same lock before the first packet can enter the core.
+            if (_config.RunningZapret != 0 && EffectiveZapretMode(_config.RunningZapret) != _config.RunningZapret)
+                await CheckZapretAsync(false, ct).ConfigureAwait(false);
             ConnectionProgress?.Invoke(ConnectionStage.CoreStart, 0, null);
             if (!IsPreviewMode) _config.Google = new();
             var (generated, useSystemProxy) = await _core.StartCoreProcessAsync(

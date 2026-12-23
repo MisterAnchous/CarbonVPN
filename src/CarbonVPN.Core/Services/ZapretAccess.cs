@@ -34,7 +34,7 @@ internal sealed class ZapretServiceException(string? code, bool installing = fal
 
 internal static class ZapretAccess
 {
-    internal static int Conflicts(AppConfig config)
+    internal static int Conflicts(AppConfig config, bool standalone = false)
     {
         static bool Suffix(string name, string suffix) =>
             name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) &&
@@ -48,6 +48,8 @@ internal static class ZapretAccess
         int mask = 0;
         foreach (var t in config.Tunnels.Where(t => t.Enabled && t.RouteMode != TunnelRouteMode.Direct))
         {
+            // An idle tunnel owns no traffic. An explicit block still vetoes consent.
+            if (standalone && t.RouteMode != TunnelRouteMode.Block) continue;
             foreach (var raw in t.Domains)
             {
                 string domain = MihomoConfigGenerator.NormalizeDomain(raw);
@@ -69,6 +71,7 @@ internal static class ZapretAccess
     {
         if (config.GuardEnabled || config.ZapretPendingAction != null || !ZapretBundle.ValidMode(mode)) return 0;
         int result = mode & ~(conflicts ?? Conflicts(config));
+        if ((result & ZapretBundle.Video) == 0) result &= ~ZapretBundle.VideoProfileMask;
         return (result & 3) == 0 ? 0 : result;
     }
 
@@ -264,19 +267,44 @@ internal static class ZapretAccess
         var handler = CoreHttp.CreateHandler(mixedPort, useSystemProxy: false);
         handler.ConnectTimeout = TimeSpan.FromSeconds(3);
         using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
-        async Task<bool?> Check(int bit, string url, int status)
+        return await CheckSitesAsync(mode, http, ct).ConfigureAwait(false);
+    }
+
+    internal static async Task<(bool? Video, bool? Voice)> CheckSitesAsync(int mode, HttpClient http, CancellationToken ct)
+    {
+        async Task<bool?> Check(int bit, string url, int status, CancellationToken token)
         {
             if ((mode & bit) == 0) return null;
             try
             {
-                using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                return (int)response.StatusCode == status;
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                if (bit == ZapretBundle.Video && status == 204) request.Version = System.Net.HttpVersion.Version20;
+                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                return (int)response.StatusCode == status && (status != 200 || bit != ZapretBundle.Video ||
+                    response.Content.Headers.ContentType?.MediaType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) == true);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException)
             { return false; }
         }
-        var result = await Task.WhenAll(Check(1, "https://www.youtube.com/generate_204", 204),
-            Check(2, "https://discord.com/api/v10/gateway", 200)).ConfigureAwait(false);
-        return (result[0], result[1]);
+        async Task<bool?> CheckVideo()
+        {
+            if ((mode & ZapretBundle.Video) == 0) return null;
+            // Each profile gets one shared budget, including the HTTP/1.1 fallback.
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            attempt.CancelAfter(TimeSpan.FromSeconds(5));
+            var primary = await Check(ZapretBundle.Video, "https://www.youtube.com/generate_204", 204, attempt.Token).ConfigureAwait(false);
+            if (attempt.IsCancellationRequested) { ct.ThrowIfCancellationRequested(); return false; }
+            if (primary != false) return primary;
+            // A filtered health endpoint alone must not undo a working selection.
+            return await Check(ZapretBundle.Video, "https://www.youtube.com/favicon.ico", 200, attempt.Token).ConfigureAwait(false);
+        }
+        // Desktop startup checks for updates before opening the gateway.
+        // Use the public Windows manifest without any installation identifier.
+        var result = await Task.WhenAll(
+            CheckVideo(),
+            Check(ZapretBundle.Voice, "https://discord.com/api/v10/gateway", 200, ct),
+            Check(ZapretBundle.Voice, "https://updates.discord.com/distributions/app/manifests/latest?channel=stable&platform=win&arch=x64", 200, ct)
+        ).ConfigureAwait(false);
+        return (result[0], result[1] & result[2]);
     }
 }

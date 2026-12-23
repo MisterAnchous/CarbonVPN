@@ -107,6 +107,8 @@ public sealed class AppConfig
     // User consent is local to this machine. Never import direct access from
     // backups. Running mode requires confirmation from the installed service.
     public int ZapretPreference { get; set; }
+    // Keep consent readable by older clients. This optional hint cannot enable a site.
+    public byte ZapretVideoProfile { get; set; }
     // A lost stop acknowledgement must not turn a restart into fresh consent.
     public string? ZapretPendingAction { get; set; }
     public Services.ZapretCatalog? ZapretCatalog { get; set; }

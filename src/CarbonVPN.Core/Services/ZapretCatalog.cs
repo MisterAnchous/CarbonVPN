@@ -5,7 +5,7 @@ using CarbonVPN.Protection;
 
 namespace CarbonVPN.Core.Services;
 
-// A separately signed, data-only update. The service understands only two built-in
+// A separately signed, data-only update. The service understands only built-in
 // strategies and a subset of its original host list, even for a valid signature.
 public sealed record ZapretCatalog(string? Current, string? Previous, int HighestRevision, bool CanRollback)
 {

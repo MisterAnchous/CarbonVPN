@@ -113,7 +113,15 @@ internal sealed class UpdateProfileCheckpoint(string dataDir)
                 p.AllowPartialNodes, p.ApprovedRoutingFingerprint, p.VerifiedVpsDigest
             })
         });
-        try { return Convert.ToHexStringLower(SHA256.HashData(json)); }
+        try
+        {
+            // Preserve the digest of profiles created before the optional video strategy existed.
+            if (c.ZapretVideoProfile == 0) return Convert.ToHexStringLower(SHA256.HashData(json));
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            hash.AppendData(json);
+            hash.AppendData([c.ZapretVideoProfile]);
+            return Convert.ToHexStringLower(hash.GetHashAndReset());
+        }
         finally { CryptographicOperations.ZeroMemory(json); }
     }
 

@@ -62,6 +62,7 @@ public sealed class ZapretTests
         public Exception? InstallError;
         public int? InstallPort;
         public int? CheckPort;
+        public HttpClient? Probe;
         public Task InstallAsync(int? mixedPort, CancellationToken ct)
         {
             InstallPort = mixedPort;
@@ -75,6 +76,7 @@ public sealed class ZapretTests
             CheckPort = mixedPort;
             Testing.TrySetResult();
             if (Wait) await Task.Delay(-1, ct);
+            if (Probe != null) return await ZapretAccess.CheckSitesAsync(mode, Probe, ct);
             bool success = !Failed && (mode & 4) != 0;
             return ((mode & 1) != 0 ? success : null, (mode & 2) != 0 ? success : null);
         }
@@ -402,6 +404,191 @@ public sealed class ZapretTests
     }
 
     [Fact]
+    public async Task DiscordAutoRetriesWhenOnlyUpdaterResetsAndRollsBackOnFailure()
+    {
+        var folder = Directory.CreateTempSubdirectory("ZapretDiscord-");
+        try
+        {
+            var service = new Fake();
+            bool allowAlternate = true;
+            using var probe = new HttpClient(new DownloadHandler(request =>
+            {
+                var uri = request.RequestUri!;
+                Assert.Equal("https", uri.Scheme);
+                if (uri.Host == "discord.com")
+                {
+                    Assert.Equal("/api/v10/gateway", uri.PathAndQuery);
+                    return new(HttpStatusCode.OK);
+                }
+                Assert.Equal("updates.discord.com", uri.Host);
+                Assert.Equal("/distributions/app/manifests/latest?channel=stable&platform=win&arch=x64", uri.PathAndQuery);
+                if (service.Mode == 2) throw new HttpRequestException("Connection reset");
+                return new(allowAlternate ? HttpStatusCode.OK : HttpStatusCode.Forbidden);
+            }));
+            service.Probe = probe;
+            using var client = Create(folder, service);
+            await client.InitializeAsync();
+            var selected = (await client.ChangeZapretAsync(new("auto", 2, true))).Zapret!;
+            Assert.Equal(6, selected.Running);
+            Assert.True(selected.VoiceReachable);
+            Assert.Null(selected.VideoReachable);
+            await client.ChangeZapretAsync(new("disable"));
+            allowAlternate = false;
+            var failed = (await client.ChangeZapretAsync(new("auto", 2, true))).Zapret!;
+            Assert.Equal("noMatch", failed.State);
+            Assert.Equal(0, failed.Preference);
+            Assert.Equal(0, service.Mode);
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(1, 3)]
+    [InlineData(3, 3)]
+    [InlineData(3, 4)]
+    public async Task YouTubeAutoTriesIndependentFallbacksAndRestoresTheWinner(int selected, int winner)
+    {
+        var folder = Directory.CreateTempSubdirectory("ZapretVideo-");
+        try
+        {
+            var service = new Fake();
+            int voiceChoice = winner == 3 ? 0 : 4;
+            using var probe = new HttpClient(new DownloadHandler(request =>
+            {
+                if (request.RequestUri!.Host != "www.youtube.com")
+                {
+                    Assert.Equal(3, selected);
+                    return new((service.Mode & 4) == voiceChoice ? HttpStatusCode.OK : HttpStatusCode.Forbidden);
+                }
+                if (service.Starts < winner) throw new HttpRequestException("TLS reset");
+                return new(HttpStatusCode.NoContent);
+            }));
+            service.Probe = probe;
+            int saved;
+            using (var client = Create(folder, service))
+            {
+                await client.InitializeAsync();
+                var result = (await client.ChangeZapretAsync(new("auto", selected, true))).Zapret!;
+                Assert.Equal("running", result.State);
+                Assert.True(result.VideoReachable);
+                Assert.Equal(winner, service.Starts);
+                Assert.Equal(selected, result.Running & 3);
+                if (selected == 3) Assert.True(result.VoiceReachable);
+                saved = service.Mode;
+                var args = ZapretBundle.Arguments(saved, [5]);
+                Assert.Contains(winner == 3 ? "--lua-desync=multisplit:pos=1:seqovl=680:seqovl_pattern=fake_default_tls"
+                    : "--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=3", args);
+            }
+            var restart = new Fake();
+            using var next = Create(folder, restart);
+            await next.InitializeAsync();
+            Assert.Equal(saved, restart.Mode);
+            restart.Failed = true;
+            var failed = (await next.ChangeZapretAsync(new("auto", selected, true))).Zapret!;
+            Assert.Equal("noMatch", failed.State);
+            Assert.Equal(saved, restart.Mode);
+            await next.ChangeZapretAsync(new("disable"));
+            Assert.Equal(0, new ConfigStore(folder.FullName).Load().ZapretVideoProfile);
+            Assert.Equal(0, restart.Mode);
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task YouTubeProbeConfirmsAvailabilityBeforeRollback(bool validImage)
+    {
+        int calls = 0;
+        using var http = new HttpClient(new DownloadHandler(request =>
+        {
+            calls++;
+            Assert.Equal("www.youtube.com", request.RequestUri!.Host);
+            if (request.RequestUri.AbsolutePath == "/generate_204")
+            {
+                Assert.Equal(HttpVersion.Version20, request.Version);
+                throw new HttpRequestException();
+            }
+            Assert.Equal(HttpVersion.Version11, request.Version);
+            Assert.Equal("/favicon.ico", request.RequestUri.AbsolutePath);
+            var response = new HttpResponseMessage(HttpStatusCode.OK);
+            response.Content.Headers.ContentType = new(validImage ? "image/x-icon" : "text/html");
+            return response;
+        }));
+        Assert.Equal(validImage, (await ZapretAccess.CheckSitesAsync(1, http, default)).Video);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task DiscordProbeRequiresGatewayAndSkipsUnselectedSites()
+    {
+        var hosts = new List<string>();
+        using var http = new HttpClient(new DownloadHandler(request =>
+        {
+            string host = request.RequestUri!.Host;
+            hosts.Add(host);
+            return new(host switch
+            {
+                "www.youtube.com" => HttpStatusCode.NoContent,
+                "updates.discord.com" => HttpStatusCode.OK,
+                _ => HttpStatusCode.Redirect
+            });
+        }));
+        var video = await ZapretAccess.CheckSitesAsync(1, http, default);
+        Assert.True(video.Video);
+        Assert.Null(video.Voice);
+        Assert.Equal(["www.youtube.com"], hosts);
+        var both = await ZapretAccess.CheckSitesAsync(3, http, default);
+        Assert.True(both.Video);
+        Assert.False(both.Voice);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ZapretAccess.CheckSitesAsync(2, http, new CancellationToken(true)));
+    }
+
+    [Fact]
+    public void AlternateDiscordTlsIsLimitedToSelectedHostsAndKeepsVideoStrategy()
+    {
+        const string alternate = "--lua-desync=multisplit:pos=1:seqovl=680:seqovl_pattern=fake_default_tls";
+        Assert.DoesNotContain(alternate, ZapretBundle.Arguments(2, [5]));
+        Assert.DoesNotContain(alternate, ZapretBundle.Arguments(5, [5]));
+        Assert.Contains(alternate, ZapretBundle.Arguments(6, [5]));
+        int mode = 7 | (8 << (ZapretBundle.VideoHosts.Length + 1));
+        var args = ZapretBundle.Arguments(mode, [5]);
+        int index = args.IndexOf(alternate);
+        Assert.True(index >= 3);
+        Assert.Equal("--filter-tcp=443", args[index - 3]);
+        Assert.Equal("--hostlist-domains=" + string.Join(',', ZapretBundle.Hosts(mode & ~1)), args[index - 2]);
+        Assert.Equal("--payload=tls_client_hello", args[index - 1]);
+        Assert.DoesNotContain("discord.gg", string.Join(" ", args));
+        Assert.Contains("--hostlist-domains=" + string.Join(',', ZapretBundle.VideoHosts), args);
+        Assert.Contains("--lua-desync=multidisorder:pos=2", args);
+        Assert.Contains("--wf-raw-filter=(ifIdx == 5)", args);
+    }
+
+    [Theory]
+    [InlineData(ZapretBundle.VideoOverlap)]
+    [InlineData(ZapretBundle.VideoCombined)]
+    public void VideoFallbackRespectsExclusionsAndCannotChangeVoiceOrExpandConsent(int profile)
+    {
+        const int excluded = 8 << 1; // youtu.be
+        int mode = 7 | profile | excluded;
+        Assert.True(ZapretBundle.ValidMode(mode));
+        Assert.False(ZapretBundle.ValidMode(2 | profile));
+        Assert.False(ZapretBundle.ValidMode(1 | ZapretBundle.VideoProfileMask));
+        Assert.False(ZapretBundle.ValidMode(mode | (1 << 17)));
+        Assert.False(ZapretBundle.ValidMode(mode | 8));
+        Assert.False(ZapretBundle.ValidMode(-1));
+        var args = ZapretBundle.Arguments(mode, [5]);
+        Assert.DoesNotContain("youtu.be", string.Join(" ", args));
+        int discord = args.IndexOf("--hostlist-domains=" + string.Join(',', ZapretBundle.VoiceHosts));
+        Assert.True(discord > 0);
+        Assert.Equal("--lua-desync=multisplit:pos=1:seqovl=680:seqovl_pattern=fake_default_tls", args[discord + 2]);
+        Assert.Equal("--new", args[discord + 3]);
+        Assert.Equal(6 | excluded, ZapretAccess.EffectiveMode(new AppConfig(), mode, ZapretBundle.Video));
+        Assert.Equal(0, ZapretAccess.EffectiveMode(new AppConfig { GuardEnabled = true }, mode));
+    }
+
+    [Fact]
     public void ServiceAcceptsOnlyKnownFileDigestsAndFixedModes()
     {
         var request = new CoreIpcRequest(CoreProtocol.Version, CoreCommand.ZapretStart, ZapretMode: 3);
@@ -631,7 +818,7 @@ public sealed class ZapretTests
         Assert.DoesNotContain(MihomoConfigGenerator.Generate(cfg, [node], enableTun: false).Plan.Rules,
             r => r.Feature == RouteChange.Zapret);
         Assert.DoesNotContain("zapret", System.Text.Encoding.UTF8.GetString(
-            SettingsBackup.Capture(new AppConfig { RunningZapret = 3, ZapretPreference = 3,
+            SettingsBackup.Capture(new AppConfig { RunningZapret = 3, ZapretPreference = 3, ZapretVideoProfile = 2,
                 ZapretCatalog = ZapretCatalog.BuiltIn }, "carbon").SerializeToUtf8Bytes()), StringComparison.OrdinalIgnoreCase);
     }
 
@@ -681,6 +868,88 @@ public sealed class ZapretTests
         finally { folder.Delete(true); }
     }
 
+    private static string LocalSeed(DirectoryInfo folder)
+    {
+        string seed = Path.Combine(folder.FullName, "seed.yaml");
+        File.WriteAllText(seed, "proxies:\n  - {name: Germany, type: socks5, server: 127.0.0.2, port: 34567}");
+        return seed;
+    }
+
+    [Fact]
+    public async Task StandaloneNeedsConsentForSavedTunnelAndStopsOnUnconfirmedHandoff()
+    {
+        var folder = Directory.CreateTempSubdirectory("ZapretHandoff-");
+        try
+        {
+            var store = new ConfigStore(folder.FullName);
+            var cfg = store.Load();
+            cfg.AutoPingEnabled = false;
+            cfg.ZapretPreference = 1;
+            cfg.Tunnels = [new() { Id = "video", Name = "Video", Domains = ["youtube.com"] },
+                new() { Id = "blocked", Name = "Blocked", RouteMode = TunnelRouteMode.Block,
+                    Processes = ["Discord.exe"] }];
+            store.Save(cfg);
+            var service = new Fake { IgnoreStop = true };
+            using var client = Create(folder, service, LocalSeed(folder));
+            await client.InitializeAsync();
+            Assert.Equal(0, service.Starts);
+            Assert.Equal(2, client.GetSnapshot().Zapret!.Conflicts);
+            Assert.Equal("conflict", (await client.ChangeZapretAsync(new("enable", 2, true))).Zapret!.State);
+            Assert.Equal(1, (await client.ChangeZapretAsync(new("enable", 1, true))).Zapret!.Running);
+            await Assert.ThrowsAsync<ZapretServiceException>(() => client.StartCoreAsync(true));
+            Assert.False(client.GetSnapshot().CoreRunning);
+            Assert.Equal(0, client.GetSnapshot().Zapret!.Running);
+            service.IgnoreStop = false;
+            await client.ChangeZapretAsync(new("disable"));
+            Assert.Equal(0, service.Mode);
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(3, 6)]
+    public async Task StandaloneYouTubeYieldsToItsSavedTunnelBeforeCoreStarts(int selected, int remaining)
+    {
+        var folder = Directory.CreateTempSubdirectory("ZapretStandalone-");
+        try
+        {
+            var store = new ConfigStore(folder.FullName);
+            var cfg = store.Load();
+            cfg.AutoPingEnabled = cfg.MainVpnEnabled = false;
+            cfg.Tunnels = [new() { Id = "video", Name = "Video", Domains = ["youtube.com"],
+                RouteMode = TunnelRouteMode.PinnedServer, TargetKey = "Germany", KillSwitch = true }];
+            store.Save(cfg);
+            var service = new Fake();
+            using var client = Create(folder, service, LocalSeed(folder));
+            await client.InitializeAsync();
+            Assert.Equal(0, client.GetSnapshot().Zapret!.Conflicts);
+            var standalone = await client.ChangeZapretAsync(new("auto", selected, true));
+            Assert.False(standalone.CoreRunning);
+            Assert.True(standalone.Zapret!.VideoReachable);
+            Assert.Equal(selected | 4, service.Mode);
+            Assert.Null(service.CheckPort);
+            try
+            {
+                var active = await client.StartCoreAsync(true);
+                Assert.True(active.CoreRunning);
+                Assert.Equal(1, active.Zapret!.Conflicts);
+                Assert.Equal(remaining, active.Zapret.Running);
+                Assert.Equal(remaining, service.Mode);
+                using var api = new MihomoApiClient(client.ActiveApiPort!.Value, client.ActiveApiSecret!);
+                var rules = await api.GetRulesAsync(CancellationToken.None);
+                Assert.Contains(rules, r => r.Payload == "youtube.com" && r.Proxy != "DIRECT");
+                Assert.DoesNotContain(rules, r => r.Payload == "youtube.com" && r.Proxy == "DIRECT");
+                Assert.Equal("conflict", (await client.ChangeZapretAsync(new("enable", 1, true))).Zapret!.State);
+            }
+            finally { await client.StopCoreAsync(); }
+            Assert.Equal(0, client.GetSnapshot().Zapret!.Conflicts);
+            Assert.Equal(remaining, service.Mode);
+            Assert.True(Assert.Single(store.Load().Tunnels, t => t.Id == "video").KillSwitch);
+        }
+        finally { folder.Delete(true); }
+    }
+
     [Fact]
     public async Task ProcessExitRevokesOnlyItsExceptionsInRunningLoopbackCore()
     {
@@ -693,8 +962,6 @@ public sealed class ZapretTests
         var folder = Directory.CreateTempSubdirectory("ZapretCore-");
         try
         {
-            string seed = Path.Combine(folder.FullName, "seed.yaml");
-            File.WriteAllText(seed, "proxies:\n  - {name: Germany, type: socks5, server: 127.0.0.2, port: 34567}");
             ConfigStore store = new(folder.FullName);
             var cfg = store.Load();
             cfg.AutoPingEnabled = false;
@@ -705,7 +972,7 @@ public sealed class ZapretTests
             cfg.MainSelectionMode = "PinnedServer";
             store.Save(cfg);
             var service = new Fake { Installed = false };
-            using var controller = Create(folder, service, seed);
+            using var controller = Create(folder, service, LocalSeed(folder));
             await controller.InitializeAsync();
             await controller.StartCoreAsync(true);
             try
