@@ -41,7 +41,7 @@
 
 ## First connection
 
-**[CarbonVPN 2.2.1](https://github.com/MisterAnchous/CarbonVPN/releases/tag/v2.2.1)** checks the provider address with you before importing a subscription, waits for the network at sign-in, runs an initial startup latency check and keeps automatic failover within the sources and countries you allow.
+**[CarbonVPN 2.2.2](https://github.com/MisterAnchous/CarbonVPN/releases/tag/v2.2.2)** checks the provider address with you before importing a subscription, waits for the network at sign-in, runs an initial startup latency check and keeps automatic failover within the sources and countries you allow.
 
 1. **Install CarbonVPN** on Windows 10 or 11 x64. Choose Setup for system-wide routing. Without admin access, extract Portable and use System Proxy. Games and calls may connect directly.
 2. **Copy the link from your provider’s bot** and click **Paste link**. Check the provider address, then choose **Check subscription**. For a QR code or file, choose **Other ways to import**. Cancel before the check to avoid contacting the provider.

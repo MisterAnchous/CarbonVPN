@@ -10,7 +10,7 @@
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
-    <Version>2.2.1</Version>
+    <Version>2.2.2</Version>
     <Company>MisterAnchous</Company>
     <Product>CarbonVPN Guard</Product>
     <ApplicationIcon>../CarbonVPN.App/Assets/CarbonVPN.ico</ApplicationIcon>
