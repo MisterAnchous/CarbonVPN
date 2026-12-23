@@ -1171,7 +1171,7 @@ export const zhCN: Record<TranslationKey, string> = {
   'settings.autostartWindowsDesc': '登录系统时启动 CarbonVPN 并自动应用已保存的规则。',
   'settings.autostartMinimized': '启动时最小化到系统托盘',
   'settings.autostartMinimizedDesc': '可随时通过任务栏右下角的 CarbonVPN 图标打开窗口。',
-  'settings.autoPingSubtitle': '每 20 分钟检查每条线路的当前节点和最多两个允许使用的备用节点。备用节点会轮换。',
+  'settings.autoPingSubtitle': '启动时检查每条线路选定的节点和最多两个允许使用的备用节点。VPN 运行期间每 20 分钟检查一次，并轮换备用节点。',
   'settings.autoPingSwitch': '自动监测节点延迟',
   'settings.autoPingScope': 'Windows 网络按流量计费或资费未知、开启热点模式或运行 CS2 时会跳过检查。仍可手动测试所有节点。',
   'settings.autoPingLastRun': '上次检测于 {time} · 共 {count} 个节点',

@@ -160,6 +160,7 @@ public sealed partial class VpnController
                 return;
             }
 
+            _ping.StopAutoPingLoop();
             await _ping.EndPingAsync(AppLocalization.T("ping.reason.coreStarting")).ConfigureAwait(false);
             await _ping.StopProbeSupervisorAsync().ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();

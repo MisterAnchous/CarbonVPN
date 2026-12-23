@@ -317,6 +317,8 @@ public partial class App : System.Windows.Application
                 // Claim this boot only after the new copy is accepted.
                 if (automaticStart) _ = RemindAtLogonAsync(_controller, _shutdownCts.Token);
             }
+            if (!options.StartOnLaunch && !options.Preview && !options.CheckUpdates)
+                ObserveFaultedTask(_controller.PingAtStandaloneLaunchAsync(_shutdownCts.Token));
         }
         catch (Exception ex)
         {

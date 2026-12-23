@@ -1179,7 +1179,7 @@ export const en: Record<TranslationKey, string> = {
   'settings.autostartWindowsDesc': 'Launches CarbonVPN on sign-in and applies your saved rules.',
   'settings.autostartMinimized': 'Start minimized to tray',
   'settings.autostartMinimizedDesc': 'Open the window anytime from the CarbonVPN tray icon.',
-  'settings.autoPingSubtitle': 'Every 20 minutes, check the current server and up to two eligible standbys per route. Standbys rotate.',
+  'settings.autoPingSubtitle': 'At startup, check the selected server and up to two eligible standbys per route. While the VPN runs, repeat every 20 minutes and rotate the standbys.',
   'settings.autoPingSwitch': 'Auto-ping servers',
   'settings.autoPingScope': 'Skipped on metered or unknown Windows connections, in hotspot mode and during CS2. You can still check all servers manually.',
   'settings.autoPingLastRun': 'Last check at {time} · {count} servers',

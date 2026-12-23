@@ -15,7 +15,8 @@ public sealed class RecoveryLifecycleTests(ITestOutputHelper output) : IDisposab
     private VpnController Create(Func<string, CancellationToken, Task<bool>> probe, Func<bool>? uplink = null,
         bool separate = false, bool conflict = false,
         Func<string?, CancellationToken, Task<List<AdapterCandidate>>>? adapters = null,
-        Func<CancellationToken, Task<string[]>>? hints = null, int mainPort = 34567, bool automatic = true)
+        Func<CancellationToken, Task<string[]>>? hints = null, int mainPort = 34567, bool automatic = true,
+        bool autoPing = false)
     {
         string seed = Path.Combine(_root.FullName, "test.yaml");
         File.WriteAllText(seed, $$"""
@@ -28,7 +29,8 @@ public sealed class RecoveryLifecycleTests(ITestOutputHelper output) : IDisposab
         cfg.MainSelectionMode = "PinnedServer";
         cfg.MainPinnedServer = "Germany";
         cfg.MainRecovery = new() { Enabled = automatic, Restricted = true, Countries = ["DE"] };
-        cfg.AutoPingEnabled = cfg.SimpleMode = false;
+        cfg.AutoPingEnabled = autoPing;
+        cfg.SimpleMode = false;
         cfg.MixedPort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
         cfg.ApiPort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
         cfg.ProbePort = CoreSessionService.GetFreeLoopbackPort(requireUdp: true);
@@ -42,6 +44,7 @@ public sealed class RecoveryLifecycleTests(ITestOutputHelper output) : IDisposab
         return new VpnController(_root.FullName, TestPaths.ResolveRuntimeDir(), seed)
         {
             IsSelfTestMode = true, RecoveryProbeForTests = probe, UplinkForTests = uplink, HealthHintsForTests = hints,
+            TestUnmetered = () => autoPing,
             ProbeAdaptersAsync = adapters ?? ((_, _) => Task.FromResult(new List<AdapterCandidate>())),
             ForeignVpnForTests = new() { HasConflict = conflict, Summary = conflict ? "conflict" : "" }
         };
@@ -345,6 +348,31 @@ public sealed class RecoveryLifecycleTests(ITestOutputHelper output) : IDisposab
             Assert.False(client.GetTrayState().WaitingForNetwork);
             Assert.Equal(1, waiting);
             Assert.Equal(issue with { Active = false }, client.GetSnapshot().RecentIssue);
+        }
+        finally { await client.StopCoreAsync(); }
+    }
+
+    [Fact]
+    public async Task TrayLogonPingsPinnedServerAsSoonAsNetworkReturns()
+    {
+        bool online = false;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var exit = new LoopbackExit.TaggedFakeSocks5Proxy("DE");
+        exit.Start();
+        using var client = Create((_, _) => Task.FromResult(true), () => Volatile.Read(ref online),
+            mainPort: exit.Port, automatic: false, autoPing: true);
+        await client.InitializeAsync(limit.Token);
+        var pending = client.StartAtLogonAsync(limit.Token);
+        try
+        {
+            while (!client.GetTrayState().WaitingForNetwork) await Task.Delay(10, limit.Token);
+            Assert.Null(client.GetSnapshot().LastAutoPingAt);
+            Volatile.Write(ref online, true);
+            client.NetworkResumed();
+            await pending.WaitAsync(limit.Token);
+            while (client.GetSnapshot().LastAutoPingAt == null) await Task.Delay(50, limit.Token);
+            Assert.True(client.GetTrayState().CoreRunning);
+            Assert.Equal(1, client.GetSnapshot().LastAutoPingCount);
         }
         finally { await client.StopCoreAsync(); }
     }

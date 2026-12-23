@@ -27,6 +27,39 @@ public sealed class BackgroundChecksTests
     }
 
     [Fact]
+    public async Task StandalonePingStopsRetryingIfStartupRemainsBusy()
+    {
+        int ticks = 0;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await BackgroundChecks.RunPingLoopAsync(TimeSpan.FromMinutes(20), () => true, _ =>
+        {
+            ticks++;
+            return Task.FromResult(false);
+        }, cts.Token, immediate: true, once: true);
+        Assert.False(cts.IsCancellationRequested);
+        Assert.Equal(4, ticks);
+    }
+
+    [Fact]
+    public async Task CancellingLaunchPingStopsAnInFlightCheckWithoutRetry()
+    {
+        using var cts = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int ticks = 0;
+        var loop = BackgroundChecks.RunPingLoopAsync(TimeSpan.FromMinutes(20), () => true, async token =>
+        {
+            ticks++;
+            started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return true;
+        }, cts.Token, immediate: true, once: true);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        cts.Cancel();
+        await loop.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, ticks);
+    }
+
+    [Fact]
     public async Task AutomatedPingRetriesBusyPeriodAndMeasuresFilteredCatalog()
     {
         var nodes = Enumerable.Range(0, 663).Select(i => new ServerNode { Name = $"Node {i}" }).ToList();

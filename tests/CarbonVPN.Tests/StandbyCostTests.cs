@@ -9,6 +9,96 @@ namespace CarbonVPN.Tests;
 public sealed class StandbyCostTests
 {
     [Fact]
+    public async Task FirstPlannedPingRunsAtLaunchEvenIfStartupStillOwnsTheLock()
+    {
+        int requests = 0;
+        using LocalHttpServer core = new((_, _) =>
+        {
+            Interlocked.Increment(ref requests);
+            return (200, "OK", [], """{"delay":23}"""u8.ToArray());
+        });
+        using MihomoApiClient api = new(core.Port, "synthetic");
+        List<ServerNode> nodes = [new() { Name = "selected" }, new() { Name = "other" }];
+        AppConfig config = new() { MainVpnEnabled = true, AutoPingEnabled = true };
+        RecoveryRoute[] routes = [];
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int attempts = 0;
+        using var ping = new PingOrchestrator(new()
+        {
+            IsDisposed = () => false, ThrowIfDisposed = () => { },
+            IsPreviewMode = () => false, IsSelfTestMode = () => false,
+            IsCoreRunning = () => true, GetLiveApiClient = () => api,
+            GetMihomoExePath = () => throw new InvalidOperationException(),
+            GetProbeWorkDir = () => throw new InvalidOperationException(),
+            GetConfig = () => config, GetNodes = () => nodes, GetCountries = () => [],
+            GetActiveMainNode = () => nodes[0].Name, GetRecoveryRoutes = () => routes,
+            NetworkEpoch = () => 0, AllowPlannedChecks = () => true,
+            IsPreferredHotspotInterfaceUp = () => true, UpdateAdapters = _ => { },
+            TryAcquireOpLockZeroAsync = _ => Task.FromResult(Interlocked.Increment(ref attempts) > 1),
+            ReleaseOpLock = () => { }, OnPingsCommitted = _ => done.TrySetResult(), GetSnapshot = () => new()
+        });
+        ping.StartAutoPingLoop();
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.Equal(23, nodes[0].PingMs);
+        Assert.Null(nodes[1].PingMs);
+        Assert.Equal(1, ping.LastAutoPingCount);
+        Assert.Equal(1, requests);
+    }
+
+    [Fact]
+    public async Task StandaloneLaunchUsesOneNoTunProbeAndHonorsOptOutAndGuard()
+    {
+        var folder = Directory.CreateTempSubdirectory("ping-launch-");
+        try
+        {
+            using LocalHttpServer proxy = new((_, _) => (502, "Unavailable", [], []));
+            List<ServerNode> nodes = [new()
+            {
+                Name = "selected", CountryCode = "DE", Protocol = "http", Server = "127.0.0.1", Port = proxy.Port,
+                RawProxy = new() { ["type"] = "http", ["name"] = "selected", ["server"] = "127.0.0.1", ["port"] = proxy.Port }
+            }];
+            var config = new AppConfig { MainVpnEnabled = true, MainSelectionMode = "PinnedServer",
+                MainPinnedServer = "selected", AutoPingEnabled = false };
+            RecoveryRoute[] routes = [];
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int commits = 0;
+            using var ping = new PingOrchestrator(new()
+            {
+                IsDisposed = () => false, ThrowIfDisposed = () => { },
+                IsPreviewMode = () => false, IsSelfTestMode = () => false,
+                IsCoreRunning = () => false, GetLiveApiClient = () => null,
+                GetMihomoExePath = () => Path.Combine(TestPaths.ResolveRuntimeDir(), "mihomo.exe"),
+                GetProbeWorkDir = () => folder.FullName,
+                GetConfig = () => config, GetNodes = () => nodes, GetCountries = () => [],
+                GetActiveMainNode = () => nodes[0].Name, GetRecoveryRoutes = () => routes,
+                NetworkEpoch = () => 0, AllowPlannedChecks = () => true,
+                IsPreferredHotspotInterfaceUp = () => true, UpdateAdapters = _ => { },
+                TryAcquireOpLockZeroAsync = _ => Task.FromResult(true), ReleaseOpLock = () => { },
+                OnPingsCommitted = _ => { Interlocked.Increment(ref commits); done.TrySetResult(); },
+                GetSnapshot = () => new()
+            }) { AutoPingInterval = TimeSpan.FromMilliseconds(20) };
+            ping.StartAutoPingLoop(standalone: true);
+            config.GuardEnabled = config.AutoPingEnabled = true;
+            ping.StartAutoPingLoop(standalone: true);
+            await Task.Delay(150);
+            Assert.Null(ping.ProbeProcessId);
+            Assert.Null(ping.LastAutoPingAt);
+            config.GuardEnabled = false;
+            ping.StartAutoPingLoop(standalone: true);
+            await done.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.NotNull(ping.ProbeProcessId);
+            Assert.Equal(1, ping.LastAutoPingCount);
+            Assert.Null(nodes[0].PingMs);
+            ping.StartAutoPingLoop(standalone: true);
+            await Task.Delay(150);
+            Assert.Equal(1, Volatile.Read(ref commits));
+            await ping.StopProbeSupervisorAsync();
+            Assert.Null(ping.ProbeProcessId);
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Fact]
     public void OnlyAnExplicitUnrestrictedCostPermitsBackgroundDownloads()
     {
         Assert.True(WindowsNetworkCost.IsUnrestricted(() => 1));

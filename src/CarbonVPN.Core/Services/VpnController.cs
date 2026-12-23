@@ -816,6 +816,17 @@ public sealed partial class VpnController : IDisposable
         CancellationToken ct = default) =>
         _subscriptions.SetAutoUpdateSubscriptionAsync(enabled, intervalHours, ct);
 
+    public async Task PingAtStandaloneLaunchAsync(CancellationToken ct)
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!Starting && !WaitingForNetwork && !_core.IsSystemProxyApplied && !_foreignVpn.HasConflict)
+                _ping.StartAutoPingLoop(standalone: true);
+        }
+        finally { _opLock.Release(); }
+    }
+
     public PingProgress? GetPingRunStatus() => _ping.GetPingRunStatus();
     public Task<string> StartPingRunAsync(string runId, string[] names) => _ping.StartPingRunAsync(runId, names);
     public void CancelPingRun(string runId) => _ping.CancelPingRun(runId);

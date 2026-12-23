@@ -387,7 +387,7 @@ export function AdvancedSettings({
             <p className="text-xs text-zinc-400">{t('settings.autoPingSubtitle')}</p>
             <div className="text-[12px] text-zinc-400">
               {t('settings.autoPingScope')}
-              {state.autoPingEnabled && state.coreRunning && state.lastAutoPingAt && (
+              {state.autoPingEnabled && state.lastAutoPingAt && (
                 <div className="mt-1 tabular-nums">
                   {t('settings.autoPingLastRun', {
                     time: formatUpdatedTime(state.lastAutoPingAt, language),

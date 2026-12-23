@@ -92,6 +92,7 @@ internal sealed class PingOrchestrator : IDisposable
 
     public async Task PrepareForCatalogReloadAsync(string reason)
     {
+        if (!_host.IsCoreRunning()) StopAutoPingLoop();
         await EndPingAsync(reason).ConfigureAwait(false);
         _pingRun = null;
         _probeNodesSignature = string.Empty;
@@ -171,14 +172,15 @@ internal sealed class PingOrchestrator : IDisposable
         return await PingTargetNodesAsync(targets, ct).ConfigureAwait(false);
     }
 
-    public void StartAutoPingLoop()
+    public void StartAutoPingLoop(bool standalone = false)
     {
+        bool Enabled() => !_disposed && !_host.IsDisposed() && !_host.IsPreviewMode() &&
+            _host.GetConfig().AutoPingEnabled && (standalone
+                ? !_host.IsCoreRunning() && !_host.IsSelfTestMode() && !_host.GetConfig().GuardEnabled
+                : _host.IsCoreRunning());
+        if (standalone && (!Enabled() || _autoPingSummary != null || _host.GetNodes().Count == 0)) return;
         StopAutoPingLoop();
-        AppConfig config = _host.GetConfig();
-        if (_disposed || _host.IsDisposed() || _host.IsPreviewMode() || !config.AutoPingEnabled || !_host.IsCoreRunning())
-        {
-            return;
-        }
+        if (!Enabled()) return;
 
         CancellationTokenSource cts = new();
         CancellationToken token = cts.Token;
@@ -193,10 +195,9 @@ internal sealed class PingOrchestrator : IDisposable
             }
 
             _autoPingCts = cts;
-            _autoPingSummary = null;
-            _autoPingTask = Task.Run(() => BackgroundChecks.RunPingLoopAsync(interval,
-                () => !_disposed && !_host.IsDisposed() && _host.IsCoreRunning() && _host.GetConfig().AutoPingEnabled,
-                RunAutoPingTickAsync, token), token);
+            bool immediate = _autoPingSummary == null;
+            _autoPingTask = Task.Run(() => BackgroundChecks.RunPingLoopAsync(interval, Enabled,
+                ct => RunAutoPingTickAsync(standalone, ct), token, immediate, once: standalone), token);
         }
     }
 
@@ -438,9 +439,10 @@ internal sealed class PingOrchestrator : IDisposable
         return nodes.FirstOrDefault(n => string.Equals(n.Name, nameOrGroup, StringComparison.Ordinal))?.Name;
     }
 
-    private async Task<bool> RunAutoPingTickAsync(CancellationToken ct)
+    private async Task<bool> RunAutoPingTickAsync(bool standalone, CancellationToken ct)
     {
-        if (_host.GetLiveApiClient() is not { } api || !await _autoPingRunLock.WaitAsync(0, ct).ConfigureAwait(false))
+        var api = standalone ? null : _host.GetLiveApiClient();
+        if ((!standalone && api == null) || !await _autoPingRunLock.WaitAsync(0, ct).ConfigureAwait(false))
             return false;
         try
         {
@@ -450,8 +452,10 @@ internal sealed class PingOrchestrator : IDisposable
             var network = _host.NetworkEpoch();
             var version = Volatile.Read(ref _manualPingVersion);
             bool Superseded() => _disposed || _host.IsDisposed() || ct.IsCancellationRequested ||
-                !_host.GetConfig().AutoPingEnabled || !_host.IsCoreRunning() || catalog != _host.GetNodes() ||
-                routes != _host.GetRecoveryRoutes() || api != _host.GetLiveApiClient() || network != _host.NetworkEpoch() ||
+                !_host.GetConfig().AutoPingEnabled || catalog != _host.GetNodes() ||
+                (standalone ? _host.IsCoreRunning() || _host.GetConfig().GuardEnabled
+                    : !_host.IsCoreRunning() || api != _host.GetLiveApiClient()) ||
+                routes != _host.GetRecoveryRoutes() || network != _host.NetworkEpoch() ||
                 Volatile.Read(ref _manualPingInFlight) > 0 || Volatile.Read(ref _manualPingVersion) != version;
 
             if (!await _host.TryAcquireOpLockZeroAsync(ct).ConfigureAwait(false)) return false;
@@ -467,6 +471,9 @@ internal sealed class PingOrchestrator : IDisposable
             }
             finally { _host.ReleaseOpLock(); }
 
+            // Only a launch without VPN may use the same no-TUN core as a manual ping.
+            if (standalone) api = await EnsureProbeApiAsync(ct).ConfigureAwait(false);
+            if (api == null || Superseded()) return true;
             var results = await BackgroundChecks.MeasureAsync(targets, Superseded,
                 api.MeasureServerDelayAsync, ct).ConfigureAwait(false);
             if (results is null || !await _host.TryAcquireOpLockZeroAsync(ct).ConfigureAwait(false)) return false;

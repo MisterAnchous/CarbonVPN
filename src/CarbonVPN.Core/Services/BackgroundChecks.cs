@@ -135,9 +135,10 @@ internal static class BackgroundChecks
     }
 
     internal static async Task RunPingLoopAsync(TimeSpan interval, Func<bool> enabled,
-        Func<CancellationToken, Task<bool>> tick, CancellationToken token)
+        Func<CancellationToken, Task<bool>> tick, CancellationToken token, bool immediate = false, bool once = false)
     {
-        var next = interval;
+        var next = immediate ? TimeSpan.Zero : interval;
+        int startupRetries = immediate ? 3 : 0;
         var retry = interval < TimeSpan.FromSeconds(30) ? interval : TimeSpan.FromSeconds(30);
         try
         {
@@ -147,10 +148,25 @@ internal static class BackgroundChecks
                 if (!enabled()) break;
                 try
                 {
-                    next = await tick(token).ConfigureAwait(false) ? interval : retry;
+                    if (await tick(token).ConfigureAwait(false))
+                    {
+                        if (once) return;
+                        startupRetries = 0;
+                        next = interval;
+                    }
+                    else if (startupRetries > 0)
+                    {
+                        // The core can still own the settings lock on its first tick.
+                        startupRetries--;
+                        next = TimeSpan.FromMilliseconds(350);
+                    }
+                    else if (once) return;
+                    else next = retry;
                 }
                 catch (Exception) when (!token.IsCancellationRequested)
                 {
+                    if (once) return;
+                    startupRetries = 0;
                     next = retry;
                 }
             }
