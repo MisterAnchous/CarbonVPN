@@ -766,7 +766,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
             }
             else if (change.Action is "refresh" or "scheduled")
             {
-                (candidates, reload, refreshedIndices) = await RefreshEntriesAsync(current, change.Id, automatic, change.HwidConsent, ct, change.RenewHwid).ConfigureAwait(false);
+                (candidates, reload, refreshedIndices) = await RefreshEntriesAsync(current, change.Id, automatic, change.HwidConsent, ct, change.RenewHwid, fromTray: onTrayRefreshOutcome != null).ConfigureAwait(false);
                 if (ReferenceEquals(candidates, current))
                 {
                     if (onTrayRefreshOutcome != null && refreshedIndices != null)
@@ -1084,11 +1084,11 @@ internal sealed class SubscriptionCoordinator : IDisposable
     private async Task<CatalogEntry> FetchProfileAsync(
         SubscriptionProfile profile, string source, bool changing, bool? hwidConsent, CancellationToken ct,
         bool includePartial, bool interactiveConfirmPartial, bool renewHwid, bool scheduled = false,
-        CatalogEntry? current = null)
+        CatalogEntry? current = null, bool fromTray = false)
     {
         using var request = BeginFetch(profile.Id, scheduled, ct);
         ct = request.Token;
-        SubscriptionRequestTrace trace = new();
+        SubscriptionRequestTrace trace = new() { RetryTransient = fromTray };
         var result = SubscriptionCheckResult.Failed;
         SubscriptionIssue? issue = null;
         bool requested = hwidConsent == true && !renewHwid;
@@ -1415,7 +1415,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
 
     private async Task<(CatalogEntry[] Entries, bool Reload, int[] Selected)> RefreshEntriesAsync(
         CatalogEntry[] original, string? id, bool dueOnly, bool? hwidConsent, CancellationToken ct,
-        bool renewHwid = false)
+        bool renewHwid = false, bool fromTray = false)
     {
         var result = original.ToArray();
         var now = DateTimeOffset.UtcNow;
@@ -1478,7 +1478,7 @@ internal sealed class SubscriptionCoordinator : IDisposable
                         token,
                         includePartial: old.Profile.AllowPartialNodes,
                         interactiveConfirmPartial: false,
-                        renewHwid: interactiveSingle && renewHwid, scheduled: dueOnly, current: old).ConfigureAwait(false);
+                        renewHwid: interactiveSingle && renewHwid, scheduled: dueOnly, current: old, fromTray: fromTray).ConfigureAwait(false);
                     if (LooksIncomplete(old, updated))
                         throw new SubscriptionAccessException(SubscriptionIssue.SUBSCRIPTION_INCOMPLETE);
                     _scheduledFailureBackoff.TryRemove(old.Profile.Id, out _);

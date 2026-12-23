@@ -12,6 +12,7 @@ namespace CarbonVPN.Core.Services;
 // Per request only. No raw headers, addresses, identifiers or body data.
 internal sealed class SubscriptionRequestTrace
 {
+    internal bool RetryTransient { get; set; }
     internal int? StatusCode { get; set; }
     internal bool? IdentitySent { get; set; } = false;
     internal bool CrossOrigin { get; set; }
@@ -147,6 +148,14 @@ internal sealed class SubscriptionFetcher
                 (response, finalUri, redirectedCrossOrigin) =
                     await SendWithManualRedirectsAsync(client, initialUri, uaProfile.UserAgent, identityHeaders, ct, trace).ConfigureAwait(false);
             }
+            catch (HttpRequestException ex) when (trace?.RetryTransient == true &&
+                ex.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError or HttpRequestError.ResponseEnded)
+            {
+                trace.RetryTransient = false;
+                await Task.Delay(750, ct).ConfigureAwait(false);
+                uaIndex--;
+                continue;
+            }
             catch (HttpRequestException ex)
             {
                 throw new InvalidOperationException(AppLocalization.T("sub.fetchOrVerifyFailed"), ex);
@@ -158,6 +167,15 @@ internal sealed class SubscriptionFetcher
                     string? errSnippet = await TryReadErrorSnippetAsync(response, ct).ConfigureAwait(false);
                     ThrowIfAccessDenied(response, errSnippet, sentDeviceIdentity, redirectedCrossOrigin, initialOrigin);
 
+                    // Retry once in the original timeout, through the same handler and with the same identity.
+                    if (trace?.RetryTransient == true && (int)response.StatusCode is 500 or 502 or 503 or 504 &&
+                        !response.Headers.Contains("Retry-After"))
+                    {
+                        trace.RetryTransient = false;
+                        await Task.Delay(750, ct).ConfigureAwait(false);
+                        uaIndex--;
+                        continue;
+                    }
                     lastException = new HttpRequestException(
                         $"HTTP {(int)response.StatusCode} ({response.ReasonPhrase})",
                         null,

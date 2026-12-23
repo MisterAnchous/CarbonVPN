@@ -892,6 +892,7 @@ public sealed class StabilityAndAppTests
                 uuid: 22222222-2222-2222-2222-222222222222
             """;
 
+        int temporaryFailures = 0;
         int statusCode = 200;
         string responseBody = bodyV1;
         int requestCount = 0;
@@ -901,6 +902,7 @@ public sealed class StabilityAndAppTests
         using var server = new LocalHttpServer((_, _) =>
         {
             Interlocked.Increment(ref requestCount);
+            if (Interlocked.Exchange(ref temporaryFailures, 0) > 0) return (503, "Busy", [], []);
             enteredServer?.Set();
             releaseServer?.Wait(TimeSpan.FromSeconds(10));
             return statusCode == 200
@@ -948,6 +950,15 @@ public sealed class StabilityAndAppTests
                 Assert.Equal([TrayRefreshOutcomeKind.Started, TrayRefreshOutcomeKind.Succeeded], updates.Select(u => u.Kind));
                 Assert.Single(iconSurface.Balloons);
                 Assert.Equal(Forms.ToolTipIcon.Info, iconSurface.Balloons[0].Icon);
+
+                updates.Clear();
+                iconSurface.Balloons.Clear();
+                int beforeRetry = requestCount;
+                temporaryFailures = 1;
+                await tray.DispatchMenuCommandAsync(TrayMenu.RefreshSubscription);
+                Assert.Equal(beforeRetry + 2, requestCount);
+                Assert.Equal([TrayRefreshOutcomeKind.Started, TrayRefreshOutcomeKind.Succeeded], updates.Select(u => u.Kind));
+                Assert.Equal(baselineSnapshots, controller.SnapshotBuildCount);
 
                 // 3. Temporary HTTP 500 error reports SavedServers on BOTH first and repeated clicks.
                 statusCode = 500;
